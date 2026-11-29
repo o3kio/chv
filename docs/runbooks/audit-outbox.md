@@ -15,109 +15,181 @@ attempt ceiling**: the dispatcher retries forever. This runbook covers
 detection, triage, and safe restart. It promises no manual data-loss
 recovery path we cannot honour.
 
-> **Rollout status (#706 half 1).** The outbox is live for the adopted
-> BFF routes, the three adopted gRPC enrollment RPCs, the five adopted
-> gRPC reconcile RPCs, the five adopted gRPC node-lifecycle
-> transitions, and the three adopted gRPC volume snapshot-family RPCs
-> listed below.
-> On those paths a pending row means the mutation **committed** and its
-> evidence row is waiting for the dispatcher. The response was normally
-> 2xx, but a committed mutation whose final response was later patched
-> to a non-2xx (e.g. a downstream middleware failure) keeps its pending
-> row too — with `outcome` and `status_code` rewritten to match; see the
-> patch note below. The rest of the gRPC lifecycle surface and every
-> unadopted BFF route still use the direct post-hoc insert; their rows
-> never appear in this table, and their narrow crash window remains open
-> (tracked under #706).
->
-> Adopted BFF routes: `POST /v1/users/create`, `/v1/users/update`,
-> `/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke`,
-> `/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`,
-> and the final transaction of `POST /v1/vms/import`.
->
-> Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
-> `ReportBootstrapResult`; `ApplyNodeDesiredState`,
-> `ApplyVmDesiredState`, `ApplyVolumeDesiredState`,
-> `ApplyNetworkDesiredState`, and `AcknowledgeDesiredStateVersion`;
-> `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,
-> `EnterMaintenance`, and `ExitMaintenance`; and `SnapshotVolume`,
-> `RestoreVolume`, and `DeleteVolumeSnapshot`.
->
-> **Enrollment specifics.** For `RotateNodeCertificate` and
-> `ReportBootstrapResult` the outbox row commits with the single
-> mutation transaction. For `EnrollNode` it commits with the **final**
-> fail-closed write of the sequence (fabric-identity registration when
-> the node reports a key, otherwise the version-history append): the
-> one-time bootstrap-token consumption, the node row, and the inventory
-> row commit earlier. A pending row therefore means "the enrollment's
-> final write committed, evidence is queued". The inverse is **not**
-> true: the token can be consumed and a crash can leave a pending-less,
-> partially applied enrollment with no row at all. That gap is a
-> documented residual risk, not something this table can show.
->
-> **Reconcile specifics.** Each `Apply*DesiredState` RPC commits the row
-> with its **desired-state write** (the fragment upsert). The
-> convergence event appended afterwards is a separate commit: a crash
-> between the two leaves the desired-state change and its evidence row
-> durable with no `events` row, and a late event-append failure patches
-> the already-committed row to a non-2xx outcome.
-> `AcknowledgeDesiredStateVersion` commits the row with the
-> observed-state acknowledgement; the operation-status update and the
-> event that follow are separate commits with the same residual shape.
-> A missing observed-state row fails the acknowledgement before the
-> commit, so no outbox row exists and the failed request appears only in
-> `audit_log`.
->
-> **Lifecycle specifics (node transitions).** `PauseNodeScheduling`,
-> `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
-> `ExitMaintenance` commit the row with the **intent write**
-> (`set_scheduling_paused`, `set_drain_intent`, or
-> `set_state_preserving_policy`). A pending row here means: the node's
-> scheduling/drain/maintenance state change **committed**, and its
-> evidence is queued. Their `operations` row and `OperationStarted` event
-> commit **earlier** and are not coupled: a crash between them and the
-> intent leaves no state change and **no row** (pre-existing window), and
-> a crash after the intent commit but before the operation status update
-> leaves the applied state and a `success` row with a possibly stale
-> operation status. An intent failure (e.g. pause/resume on a node with
-> no `node_desired_state` row) rolls the enqueue back and writes exactly
-> one direct failed row; no pending row appears. The five node
-> transitions above are adopted; the rest of the lifecycle surface,
-> apart from the volume snapshot family covered below, is still
-> post-hoc.
->
-> The BFF twin is also still post-hoc: `POST /v1/nodes/mutate`
-> (`node.mutate`, the WebUI/chvctl path) calls the same five service
-> methods in-process without a ticket, so a pause/drain/maintenance
-> change made from the WebUI keeps the post-hoc insert and its crash
-> window and never appears in this table.
->
-> **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
-> `DeleteVolumeSnapshot` commit the row with the **intent write**
-> (`set_volume_snapshot`: `snapshot_op = create`/`restore`/`delete`
-> plus `snapshot_name`). A pending row here means the snapshot intent
-> **committed** and its evidence is queued. Their `operations` row and
-> `OperationStarted` event commit **earlier** and are not coupled: a
-> crash between them and the intent leaves no state change and **no
-> row** (pre-existing window), and a crash after the intent commit but
-> before the operation status update leaves the applied intent and a
-> `success` row with a possibly stale operation status. A `Deleting`
-> tombstone refuses the patch inside the write transaction, so a
-> non-crash conflict after the journal produces exactly one direct
-> failed row (409) and **no pending row**, with the volume row
-> unchanged.
->
-> The BFF twin routes are still post-hoc: `POST /v1/volumes/snapshot`
-> (`volume.snapshot`), `POST /v1/volumes/restore-snapshot`
-> (`volume.restore_snapshot`), and `POST /v1/volumes/delete-snapshot`
-> (`volume.delete_snapshot`) call the same three service methods
-> in-process without a ticket, so a snapshot/restore/delete made from
-> the WebUI keeps the post-hoc insert and its crash window and never
-> appears in this table.
->
-> A non-zero `chv_audit_outbox_pending` on a build without this adoption
-> (or with no adopted traffic) means something wrote the table out of
-> band — investigate before assuming adoption.
+## Adoption and residual status (#706)
+
+The transactional outbox is adopted **per write**, not per surface. The
+normative classification with code anchors is
+[`docs/specs/component/audit-log.md` § Adoption and residual
+status](../specs/component/audit-log.md#adoption-and-residual-status-706);
+this section is the operator-facing view and states the same set.
+
+**Outbox-backed today: 9 BFF routes and 16 gRPC RPCs.** On these paths a
+pending row means the mutation **committed** and its evidence row is
+waiting for the dispatcher. The response was normally 2xx, but a
+committed mutation whose final response was later patched to a non-2xx
+(e.g. a downstream middleware failure) keeps its pending row too — with
+`outcome` and `status_code` rewritten to match; see the patch note below.
+
+Adopted BFF routes: `POST /v1/users/create`, `/v1/users/update`,
+`/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke`,
+`/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`, and
+the final transaction of `POST /v1/vms/import`.
+
+Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
+`ReportBootstrapResult`; `ApplyNodeDesiredState`, `ApplyVmDesiredState`,
+`ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, and
+`AcknowledgeDesiredStateVersion`; `PauseNodeScheduling`,
+`ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
+`ExitMaintenance`; and `SnapshotVolume`, `RestoreVolume`, and
+`DeleteVolumeSnapshot`.
+
+**Enrollment specifics.** For `RotateNodeCertificate` and
+`ReportBootstrapResult` the outbox row commits with the single mutation
+transaction. For `EnrollNode` it commits with the **final** fail-closed
+write of the sequence (fabric-identity registration when the node
+reports a key, otherwise the version-history append): the one-time
+bootstrap-token consumption, the node row, and the inventory row commit
+earlier. A pending row therefore means "the enrollment's final write
+committed, evidence is queued". The inverse is **not** true: the token
+can be consumed and a crash can leave a pending-less, partially applied
+enrollment with no row at all. That gap is a documented residual risk,
+not something the outbox table can show.
+
+**Reconcile specifics.** Each `Apply*DesiredState` RPC commits the row
+with its **desired-state write** (the fragment upsert). The convergence
+event appended afterwards is a separate commit: a crash between the two
+leaves the desired-state change and its evidence row durable with no
+`events` row, and a late event-append failure patches the
+already-committed row to a non-2xx outcome.
+`AcknowledgeDesiredStateVersion` commits the row with the observed-state
+acknowledgement; the operation-status update and the event that follow
+are separate commits with the same residual shape. A missing
+observed-state row fails the acknowledgement before the commit, so no
+outbox row exists and the failed request appears only in `audit_log`.
+
+**Lifecycle specifics (node transitions).** `PauseNodeScheduling`,
+`ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
+`ExitMaintenance` commit the row with the **intent write**
+(`set_scheduling_paused`, `set_drain_intent`, or
+`set_state_preserving_policy`). A pending row here means: the node's
+scheduling/drain/maintenance state change **committed**, and its evidence
+is queued. Their `operations` row and `OperationStarted` event commit
+**earlier** and are not coupled: a crash between them and the intent
+leaves no state change and **no row** (pre-existing window), and a crash
+after the intent commit but before the operation status update leaves the
+applied state and a `success` row with a possibly stale operation status.
+An intent failure (e.g. pause/resume on a node with no
+`node_desired_state` row) rolls the enqueue back and writes exactly one
+direct failed row; no pending row appears.
+
+**Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
+`DeleteVolumeSnapshot` commit the row with the **intent write**
+(`set_volume_snapshot`: `snapshot_op = create`/`restore`/`delete` plus
+`snapshot_name`). A pending row here means the snapshot intent
+**committed** and its evidence is queued. Their `operations` row and
+`OperationStarted` event commit **earlier** and are not coupled: a crash
+between them and the intent leaves no state change and **no row**
+(pre-existing window), and a crash after the intent commit but before the
+operation status update leaves the applied intent and a `success` row
+with a possibly stale operation status. A `Deleting` tombstone refuses
+the patch inside the write transaction, so a non-crash conflict after the
+journal produces exactly one direct failed row (409) and **no pending
+row**, with the volume row unchanged.
+
+**Still direct-write (crash window open).** These paths insert the
+`audit_log` row after the handler/RPC returns, with no retry. They never
+appear in `audit_outbox`. The only outbox-backed BFF routes are the nine
+listed above; every other audited BFF mutation is direct-write. Notable
+groups:
+
+- BFF VM lifecycle: `POST /v1/vms/create`, `/v1/vms/delete`,
+  `/v1/vms/resize`, `/v1/vms/mutate`, `/v1/vms/:vm_id/export`.
+- BFF volume lifecycle: `POST /v1/volumes/create`, `/v1/volumes/mutate`,
+  `/v1/volumes/delete`, `/v1/volumes/clone`.
+- BFF volume-snapshot twins: `POST /v1/volumes/snapshot`
+  (`volume.snapshot`), `/v1/volumes/restore-snapshot`
+  (`volume.restore_snapshot`), `/v1/volumes/delete-snapshot`
+  (`volume.delete_snapshot`) — the WebUI/chvctl path calls the same three
+  service methods in-process with a `None` ticket, so the intent is
+  crash-safe only on the gRPC wire surface.
+- BFF VM snapshots: `POST /v1/vms/snapshots/create`,
+  `/v1/vms/snapshots/delete`, `/v1/vms/snapshots/restore`.
+- BFF node actions: `POST /v1/nodes/mutate` (`node.mutate`) — the same
+  five node transitions in-process with a `None` ticket, so a
+  pause/drain/maintenance change made from the WebUI keeps the post-hoc
+  insert and its crash window.
+- BFF images/templates: `POST /v1/images/import`, `/v1/images/delete`,
+  template create/delete/clone (`/v1/vm-templates*`), and cloud-init
+  template create/delete (`/v1/cloud-init-templates*`; `.../render` is
+  read-shaped and unrecorded).
+- BFF alerting: `POST /v1/monitoring/alert-rules/{create,update,delete}`,
+  `/v1/monitoring/alerts/{acknowledge,silence}`. Their `events` rows are
+  journal entries, not `audit_log` rows.
+- BFF auth: `POST /v1/auth/change-password`, `/v1/auth/logout`.
+- BFF guest-agent browser routes: `/v1/monitoring/agents/*`.
+- BFF backup fence: `/v1/backups/*` (answers 501).
+- All remaining `/v1/*` mutations, for example `/v1/networks/mutate`,
+  `/v1/architectures/*`, and `/v1/nodes/revoke-certificate` (the last also
+  appends an `events` row).
+- Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
+  `/internal/*`, and the unknown-path fail-closed arm.
+- gRPC `LifecycleService` RPCs not listed as adopted: `StartVm`,
+  `CreateVm`, `StopVm`, `RebootVm`, `DeleteVm`, `ResizeVm`, `PauseVm`,
+  `ResumeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
+  `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
+  `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
+  `ResolveInspectRequiredOperation`, and the `CreateVolume`,
+  `DeleteVolume`, `ApplyNetworkPolicy` `Unimplemented` shims.
+- Interceptor-denial rows (`crates/chv-controlplane-service/src/denial_audit.rs`):
+  direct writer on a bounded queue. There is no mutation transaction to
+  couple to; queued denials are lost on a hard kill.
+
+`EventType::Audit` rows in the `events` journal (alerting, certificate
+revocation, NetBox projection, notification delivery, monitoring agent)
+are not `audit_log` rows and are outside this runbook's recovery surface.
+
+**Crash consequence, by class.**
+
+| Class | Crash after the mutation commits, before evidence | Crash at/before the commit |
+|---|---|---|
+| Outbox-backed | the row is in `audit_outbox`; replayed exactly once after restart | neither the mutation nor the row exists |
+| Direct-write | the mutation is durable and the row is **never written**; no retry, no replay source | no mutation; a real crash leaves no row, a returned failure writes one failed row |
+| No emitter | the mutation is durable and **no row exists at any point** | no mutation; no row in either case |
+
+A live insert failure (process still running) is not silent: a successful
+BFF mutation is replaced with 500 `AUDIT_LOG_WRITE_FAILED`, a successful
+gRPC mutation returns `INTERNAL`, and both increment their
+`*_audit_write_failures_total` counter. That converts "lost row" into a
+visible failure, but it does not retract or replay anything.
+
+**Not covered by the outbox.**
+
+- **No HA, single host.** `audit_outbox` and `audit_log` live in the
+  same control-plane SQLite database on one host. There is no
+  replication, failover, or second dispatcher; the 60 s lease only
+  recovers rows across a process restart on that host. Disk loss or
+  database corruption loses the mutation and its evidence together, and
+  no code path can replay it. Multi-host control planes are not
+  supported (ADR-029 is design-only).
+- **Multi-commit residuals.** `EnrollNode` consumes the token before its
+  coupled write; the lifecycle `operations`/`OperationStarted` commits
+  precede the intent; the reconcile event append and operation-status
+  update follow the coupled write. A crash between those commits leaves
+  a partial mutation with no row, or a correct row with a stale journal.
+- **No-emitter writers.** The migration reaper and the node-local
+  daemons (`chv-stord`, `chv-nwd`) have no `audit_log`/`audit_outbox`
+  reference. Their only record is the journal, session table, or daemon
+  logs; a crash changes nothing because no row was ever attempted.
+- **Login is excluded by design.** `POST /v1/auth/login` and
+  `POST /api/v1/auth/login` write no row; that is a scoping decision,
+  not an outbox gap.
+- **A stuck outbox delays, never loses.** No dead-letter and no attempt
+  ceiling: a wedged dispatcher leaves rows `pending` forever (SEV-3,
+  see §1). Pending rows are never pruned.
+
+A non-zero `chv_audit_outbox_pending` on a build without this adoption
+(or with no adopted traffic) means something wrote the table out of
+band — investigate before assuming adoption.
 
 ## What exists where
 
@@ -128,6 +200,12 @@ recovery path we cannot honour.
 | Dispatcher worker | inside `chv-controlplane`, spawned at boot next to the audit retention worker |
 | Configuration | `/etc/chv/controlplane.toml`, `[audit]` (`outbox_dispatch_interval_secs`, `outbox_retention_days`) |
 | Admin read surface | `POST /v1/audit-log`, `POST /v1/audit-log/export` — reads `audit_log` only; pending outbox rows are never exposed |
+
+Both tables live on **one** control-plane host in the same database
+file. There is no replication, failover, or second dispatcher; the 60 s
+lease recovers rows across a process restart only. Disk loss loses the
+mutation and its evidence together (see
+[Adoption and residual status](#adoption-and-residual-status-706)).
 
 A pending outbox row is **not** evidence that the mutation failed. On an
 adopted route it means the mutation committed — the caller normally
@@ -260,10 +338,12 @@ If an investigation needs a specific mutation's row **now**:
 4. Record the outbox `outbox_id` and `audit_id` in the incident notes so
    the eventual `audit_log` row can be correlated.
 
-Unadopted paths keep their old window: the audit row is inserted after
-the handler returns, with no retry. A crash in that narrow window can
-still yield an unrecorded mutation until adoption lands. The outbox
-cannot detect or recover rows that were never enqueued.
+Direct-write paths (the complete list is in
+[Adoption and residual status](#adoption-and-residual-status-706)) keep
+their old window: the audit row is inserted after the handler returns,
+with no retry. A crash in that narrow window can still yield an
+unrecorded mutation until adoption lands. The outbox cannot detect or
+recover rows that were never enqueued.
 
 For `EnrollNode` specifically: if the trail has no row for an enrollment
 attempt at all, check whether the bootstrap token was consumed (the
@@ -301,8 +381,8 @@ row means a `Deleting` tombstone refused the patch (the volume row is
 unchanged).
 
 A dispatched row is indistinguishable from a direct one in `audit_log`;
-for 7 days you can join `audit_outbox.audit_id` to prove a row was
-outbox-coupled.
+for `outbox_retention_days` (default 7) you can join
+`audit_outbox.audit_id` to prove a row was outbox-coupled.
 
 ## 4. Configuration
 
@@ -459,7 +539,8 @@ are never pruned, regardless of age.
   normal startup migrator; disk-full remains the only new startup
   failure class, identical to every other migration.
 - **Throughput:** at most 128 rows/pass at 1 pass/s, far below SQLite
-  write throughput. Dispatched rows are pruned after 7 days; outbox size
-  is bounded by mutation volume × dispatch lag.
+  write throughput. Dispatched rows are pruned after
+  `outbox_retention_days` (default 7); outbox size is bounded by mutation
+  volume × dispatch lag.
 - **Interaction with #762:** the interceptor-denial writer inserts
   directly into `audit_log` and is unaffected.

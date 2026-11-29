@@ -1,6 +1,6 @@
 # CHV Deployment Architecture — Single Source of Truth
 
-> **Status (2026-11-05, `main` `b816b24f`):**
+> **Status (2026-11-29, `main` `95e23f8b`):**
 > this document is the authoritative reference for **what deploys, how the
 > components connect, and which use cases are supported at which confidence
 > tier**. It does not replace the operator how-to ([DEPLOYMENT.md](DEPLOYMENT.md)),
@@ -100,6 +100,7 @@ KVM-VERIFIED, and multi-host behavior is reported as unproven.
 | `chv-stord` | Storage daemon | Volumes, pools, images, snapshots. Backends: local file and LVM (qualified, §7); Ceph RBD and iSCSI are coded but unqualified. Opt-in mTLS migration TCP listener, disabled by default. | Storage paths: [QUALIFIED — KVM-VERIFIED] within profiles ([m4.5](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.5-storage.md)); Ceph/iSCSI: [CODE-SUPPORTED, UNQUALIFIED] |
 | `chv-nwd` | Network daemon | Bridges, taps, per-network namespaces, nftables policy, dnsmasq DHCP/DNS. Stretched-L2 VXLAN + WireGuard fabric via `fabric-linux` v0.2.0 (`Cargo.toml` pin) — disabled and fails closed in the qualification configuration. | Local-bridge topology + host-safety gate: [QUALIFIED — KVM-VERIFIED] ([m4.4](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.4-network.md)); fabric: [DESIGN-ONLY] ([ADR-021](specs/adr/021-stretched-l2-vxlan-her-wireguard-fabric.md)) |
 | `chvctl` | CLI client | Talks to the BFF on `:8080`. Packaged standalone; not part of `chv-node`. | [QUALIFIED — KVM-VERIFIED] as the campaign's driver surface (all prompt-04 scenarios drive chvctl/BFF/API) |
+| `chv-monitor-agent` | Optional in-guest monitoring agent (ADR-026) | Guest-side only: installed inside a Linux VM image, never on the host. Read-only `/proc` collectors (CPU, memory, load, filesystem, uptime, OS identity), one-time claim enrollment over outbound HTTPS with mTLS, bounded disk spool, credential rotation. Opt-in install only; **not installed by default** and not pulled in by any host package — a VM without it is fully usable. First platform is Linux x86-64; arm64 and Windows are not claims. Reports observations only and holds no VM lifecycle authority: no lifecycle RPCs, no Core or VMM socket access; VM authority stays with `chv-agent`. | [CODE-SUPPORTED, UNQUALIFIED] — [ADR-026](specs/adr/026-optional-monitor-agent-and-guest-identity.md) is **Proposed**; package/unit install, disabled-by-default, and removal are container-smoke-tested, but the agent's collection and enrollment paths have no qualification evidence |
 
 ### 2.2 Web UI and edge
 
@@ -122,7 +123,10 @@ KVM-VERIFIED, and multi-host behavior is reported as unproven.
 Source of truth for contents: the nfpm configurations
 ([`../packaging/nfpm/chv-controlplane.yaml`](../packaging/nfpm/chv-controlplane.yaml),
 [`../packaging/nfpm/chv-node.yaml`](../packaging/nfpm/chv-node.yaml),
-[`../packaging/nfpm/chvctl.yaml`](../packaging/nfpm/chvctl.yaml)). Where
+[`../packaging/nfpm/chvctl.yaml`](../packaging/nfpm/chvctl.yaml),
+[`../packaging/nfpm/chv-monitor-agent.yaml`](../packaging/nfpm/chv-monitor-agent.yaml)).
+These four configurations are the complete packaged set (three host packages
+plus one optional guest package). Where
 [release/package-contract.md](release/package-contract.md) disagrees with the
 nfpm configurations, the nfpm configurations win; one such contradiction is
 recorded below.
@@ -132,6 +136,7 @@ recorded below.
 | `chv-controlplane` | Binary; UI tree at `/usr/share/chv/ui`; example reverse-proxy conf at `/usr/share/chv/examples/` (D3 interim, documentation only); migrations; `chv-controlplane.service`; `/etc/chv/controlplane.toml` (`config\|noreplace`) | `libssl3` (deb) / `openssl-libs` (rpm) | — |
 | `chv-node` | `chv-agent`, `chv-stord`, `chv-nwd` binaries; 3 units; tmpfiles.d entry; 4 configs (`agent.toml`, `stord.toml`, `nwd.toml`, plus the reference-only `chv.yaml`) | **hard-depends on `chv-controlplane`**; deb additionally hard-depends `wireguard-tools` (rpm: `recommends`) | The hard dependency installs a control plane on every node host — flagged as decision D2. `chvctl` is **not** included (nfpm is truth; `package-contract.md` states both "pulled in by `chv-node`" and "not included" — a self-contradiction resolved in favor of nfpm). |
 | `chvctl` | Binary only | `libssl3` / `openssl-libs` | Install separately on any management machine. |
+| `chv-monitor-agent` | **Guest package** (installs inside a VM, not on a host): `chv-monitor-agent` binary; `chv-monitor-agent.service`; tmpfiles.d entry; `/etc/chv-monitor/agent.toml` (`config\|noreplace`); README at `/usr/share/chv-monitor-agent/README.md` | `libc6` (deb) / `glibc` (rpm) only — deliberately **no** dependency on `chv-controlplane` or `chv-node` | Opt-in per-VM install; disabled by default (the unit is installed but not enabled) and never pulled in by a host package. ADR-026 is **Proposed**; see §2.1 for the capability tier. |
 
 Packaged systemd units ([`../packaging/systemd/`](../packaging/systemd/)):
 
@@ -140,7 +145,7 @@ Packaged systemd units ([`../packaging/systemd/`](../packaging/systemd/)):
 | `chv-controlplane.service` | `User=chv`; loads `-/etc/chv/encryption.env` via `EnvironmentFile`; `ProtectSystem=strict`. |
 | `chv-agent.service` | `User=chv`; `After=`/`Wants=` the other three units; `SupplementaryGroups=kvm`; `TimeoutStopSec=75` so SIGTERM drain (60 s budget) always completes before SIGKILL. |
 | `chv-stord.service` | `User=chv` by design (socket is 0600 with `chv-agent` as sole client; `cloud-hypervisor` spawned as `chv` must read/write volume files). Storage dirs `chv:chv-stord 0770`; the `chv-stord` group is the documented future isolation seam. |
-| `chv-nwd.service` | `User=chv`; `AmbientCapabilities`/`CapabilityBoundingSet` = `CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`; `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` as the compensating control. The `CAP_SYS_ADMIN` grant (needed for `ip netns add`) is a documented, deliberately accepted tradeoff — see the unit file and issue #328. `CAP_NET_BIND_SERVICE` is required because the dnsmasq child binds UDP/67 (`net.ipv4.ip_unprivileged_port_start` is 1024); without it the documented DHCP path fails closed (rc.8 blocker B8). The unit also creates `/var/lib/chv/nwd/topologies`, `/var/lib/chv/nwd/policies`, `/var/lib/chv/nwd/exposures`, and `/var/lib/chv/nwd/dhcp` (`0700 chv:chv`) before `ExecStart` for the durable topology journal, policy journal, service-exposure journal, and DHCP reservations (B9). |
+| `chv-nwd.service` | `User=chv`; `AmbientCapabilities`/`CapabilityBoundingSet` = `CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`; `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` as the compensating control. The `CAP_SYS_ADMIN` grant (needed for `ip netns add`) is a documented, deliberately accepted tradeoff — see the unit file and issue #328. `CAP_NET_BIND_SERVICE` is required because the dnsmasq child binds UDP/67 (`net.ipv4.ip_unprivileged_port_start` is 1024); without it the documented DHCP path fails closed (rc.8 blocker B8). The unit also creates `/var/lib/chv/nwd/topologies`, `/var/lib/chv/nwd/policies`, and `/var/lib/chv/nwd/dhcp` (`0700 chv:chv`) before `ExecStart` for the durable topology journal, policy journal, and DHCP reservations (B9; rc.8), plus `/var/lib/chv/nwd/exposures` for the service-exposure journal (added after rc.8 by #776). |
 
 Package scripts ([`../packaging/scripts/`](../packaging/scripts/)):
 
@@ -513,19 +518,27 @@ is not supported.
 | Multi-host | **Unsupported/absent.** Control-plane→agent dispatch is a Unix-socket path; the agent has no TCP gRPC listener. ADR-029 is accepted as design but **not implemented**. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md) |
 | Volvisor | **Design-only.** ADR-028 selects Volvisor as the future storage authority; runtime integration is pending (pin/contract work upstream). The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
 | Hardware minimums | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md) states "Minimum 4 cores, 8 GB RAM, 50 GB disk" and labels it an **unevidenced recommendation**. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
-| Qualification status | The full real-KVM lane (m4.3–m4.8) is green on **run 41938443045** (`e82d49a1`) and on the `v0.4.0-rc.1` lineage (`c25360a8`) in **Stage A run 42055268623** for m4.3–m4.7. Stage A's m4.8 leg failed only the pre-#702 metric-cardinality baseline (the registry families materialize on first use); the harness verdict was corrected and the **rc.2 lane [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852)** is green on the rc.2 product+harness tree (`c1effc71`; the tag adds docs only). rc.3, rc.4, and rc.5 change no runtime code, so that lane remains the runtime evidence for the pre-rc.6 runtime; the installer fixes (#722/#725/#727) are covered by the fresh-host lane instead. **rc.6 changes the agent runtime, the packaged agent unit, and the removal scripts (#732), so the rc.2 lane does not cover the rc.6 restart/drain or removal paths.** Those paths are covered by unit/runtime tests, packaging tests, and a pre-publication field-host drill; no rc.6 real-KVM lane has run. **rc.6 is disqualified by its own clean install** (B1–B5, B7 in the [blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md)); **rc.7 changes the agent unit, the boot-verdict path, the nwd dnsmasq spawn paths, three installer paths, and local-mode version reporting**, so no existing lane covers rc.7 either. rc.7's deltas are covered by targeted Rust tests, packaging contract tests, and the rc.6 pre-window mechanism probes; no rc.7 real-KVM lane or post-publication lane has run at tag time. #666's fresh-host demonstration passed on `v0.4.0-rc.1` in a clean container (run [42042149140](https://github.com/o3kio/chv/actions/runs/42042149140)), which is [CONTAINER-VERIFIED], not bare metal; #556's published quick installer passed in the same run. The rc.3 post-publication lane ([42139285660](https://github.com/o3kio/chv/actions/runs/42139285660)) is green on the tarball/package path, but its quick leg did not run the persistence gate and the rc.3 quick installer is defective. The rc.4 post-publication lane ([42148690329](https://github.com/o3kio/chv/actions/runs/42148690329)) passed tarball, packages, and upgrade, but its quick leg failed `node enrolled and visible`; the rc.4 quick installer is defective and fixed in rc.5 (#727). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the quick leg in candidate mode (an enrolled node and credential persistence across a control-plane restart); it is evidence for the #727 installer fixes only, and rc.5 was superseded by rc.6 for the restart defect. **rc.6 is disqualified by its clean-install blocker report and superseded by rc.7.** See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §4–§5; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); Stage A run 42055268623 |
+| Qualification status | The full real-KVM lane (m4.3–m4.8) is green on **run 41938443045** (`e82d49a1`) and on the `v0.4.0-rc.1` lineage (`c25360a8`) in **Stage A run 42055268623** for m4.3–m4.7. Stage A's m4.8 leg failed only the pre-#702 metric-cardinality baseline (the registry families materialize on first use); the harness verdict was corrected and the **rc.2 lane [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852)** is green on the rc.2 product+harness tree (`c1effc71`; the tag adds docs only). rc.3, rc.4, and rc.5 change no runtime code, so that lane remains the runtime evidence for the pre-rc.6 runtime; the installer fixes (#722/#725/#727) are covered by the fresh-host lane instead. **rc.6 changes the agent runtime, the packaged agent unit, and the removal scripts (#732), so the rc.2 lane does not cover the rc.6 restart/drain or removal paths.** Those paths are covered by unit/runtime tests, packaging tests, and a pre-publication field-host drill; no rc.6 real-KVM lane has run. **rc.6 is disqualified by its own clean install** (B1–B5, B7 in the [blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md)); **rc.7 changes the agent unit, the boot-verdict path, the nwd dnsmasq spawn paths, three installer paths, and local-mode version reporting**, so no existing lane covers rc.7 either. rc.7's deltas are covered by targeted Rust tests, packaging contract tests, and the rc.6 pre-window mechanism probes; no rc.7 real-KVM lane or post-publication lane has run at tag time. **rc.7 is disqualified by its own pre-window upgrade drill on `field-host-1`** (B8/B9 — see the [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md)). **rc.8 changes the nwd sandbox capabilities, the durable nwd topology/policy/DHCP journals, the `--wipe` durable-state cleanup, and persistent DHCP reservations**, so the rc.2 lane and the rc.6/rc.7 mechanism probes do not cover the rc.8 runtime. rc.8's deltas are covered by targeted Rust tests, packaging contract tests (22/22), and the pre-window drill evidence that reproduced B8/B9; **no rc.8 real-KVM lane or post-publication lane has run**, and neither is claimed. `main` has since advanced past rc.8 with product changes (#706 outbox adoption, #776 fixes, the Tailwind 3→4 move and dependency majors), so **`v0.4.0-rc.9` must be cut and qualified** before a stable tag; no rc.9 lane has run. #666's fresh-host demonstration passed on `v0.4.0-rc.1` in a clean container (run [42042149140](https://github.com/o3kio/chv/actions/runs/42042149140)), which is [CONTAINER-VERIFIED], not bare metal; #556's published quick installer passed in the same run. The rc.3 post-publication lane ([42139285660](https://github.com/o3kio/chv/actions/runs/42139285660)) is green on the tarball/package path, but its quick leg did not run the persistence gate and the rc.3 quick installer is defective. The rc.4 post-publication lane ([42148690329](https://github.com/o3kio/chv/actions/runs/42148690329)) passed tarball, packages, and upgrade, but its quick leg failed `node enrolled and visible`; the rc.4 quick installer is defective and fixed in rc.5 (#727). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the quick leg in candidate mode (an enrolled node and credential persistence across a control-plane restart); it is evidence for the #727 installer fixes only, and rc.5 was superseded by rc.6 for the restart defect. **rc.6 is disqualified by its clean-install blocker report and superseded by rc.7.** See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §4–§5; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); Stage A run 42055268623 |
 
 **Pending:** Prompt 06 (reference deployment / field qualification) will add the
 first field-evidence tier and is not pre-claimed here. The current release
-support matrix ([release/v0.4.0-rc.7-support-matrix.md](release/v0.4.0-rc.7-support-matrix.md))
-carries the same claims with per-row evidence pointers; `v0.4.0-rc.7` is a
-pre-release, not a stable support announcement. `v0.4.0-rc.2` is retained only
+support matrix ([release/v0.4.0-rc.8-support-matrix.md](release/v0.4.0-rc.8-support-matrix.md))
+carries the same claims with per-row evidence pointers; `v0.4.0-rc.8` is a
+pre-release, not a stable support announcement. **rc.8 is no longer the
+stable base:** `main` has since received product changes that no rc lane has
+exercised, so `v0.4.0-rc.9` must be cut and qualified before a stable tag
+(see the 2026-11-29 amendment in the
+[field qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md)).
+`v0.4.0-rc.2` is retained only
 as a historical, disclosed-defective build; the rc.3 quick installer is
 likewise disclosed as defective and superseded by rc.4, rc.4's quick installer
 is disclosed as defective and superseded by rc.5, `v0.4.0-rc.5` is disclosed
-as defective for agent restart with running VMs and superseded by rc.6, and
+as defective for agent restart with running VMs and superseded by rc.6,
 `v0.4.0-rc.6` is disclosed as defective for the default clean-install and
-superseded by rc.7.
+superseded by rc.7, and `v0.4.0-rc.7` is disqualified by its own pre-window
+drill (B8: dnsmasq could not bind UDP/67 without `CAP_NET_BIND_SERVICE`;
+B9: an nwd restart lost the in-memory topology table, so the next policy
+update failed `NOT_FOUND`/`DISPATCH_FAILED`) and superseded by rc.8.
 
 ## 8. Open design decisions
 
@@ -598,14 +611,43 @@ found it.
 - **#336** — the `CHV_JWT_SECRET` fallback still couples S3 credential
   encryption to the JWT signing secret (the fallback is now deprecated and
   loudly logged, but it is retained for compatibility).
-- **#706 — audit crash window.** The audit insert happens after the mutation's
+- **#700 — `chv-agent` and `chv-stord` share the `chv` user.** A compromised
+  stord process can read agent Core state, the legacy cache, and the agent
+  API socket; a compromised agent can read/write storage files and the stord
+  socket. The systemd `ReadWritePaths` sandbox limits writes but is not a
+  same-UID read-confidentiality boundary. The dedicated-user split and its
+  socket/volume permission contract are specified in
+  [service-user-isolation.md](specs/ops/service-user-isolation.md) and remain
+  a disclosed residual.
+- **#706 — audit crash window (partly closed).** The remaining window is the
+  post-hoc direct insert: the audit row is written after the mutation's
   handler returns, so a crash between commit and insert can leave a mutation
-  unrecorded. This crash window remains open. mTLS-interceptor denials
+  unrecorded. The transactional outbox (migration `0071`, dispatcher in
+  `chv-controlplane`) closes it for the adopted paths, where the evidence row
+  commits in the mutation's own transaction and is dispatched afterwards:
+  the nine adopted BFF routes (users create/update/delete, tokens
+  create/revoke, networks create/update/delete, and the final transaction of
+  `vm.import`), the three gRPC enrollment RPCs, all five reconcile RPCs, the
+  five gRPC node-lifecycle transitions (pause/resume scheduling, drain,
+  enter/exit maintenance), and the three volume snapshot-family RPCs. On those
+  paths a crash leaves a `pending` row — evidence is delayed, not lost.
+  `EnrollNode` couples the row only to its final write; the earlier
+  bootstrap-token consumption and node/inventory commits are not covered. The
+  window still applies to every other audited path, notably the rest of the
+  gRPC `LifecycleService` (`StartVm`, `CreateVm`, `StopVm`, `RebootVm`,
+  `DeleteVm`, `ResizeVm`, `PauseVm`, `ResumeVm`, `PowerButtonVm`, volume
+  attach/resize/clone, network lifecycle, `MigrateVm`, `UpdateOverlay`, and the
+  `Unimplemented` shims), the BFF twins of the adopted gRPC intents
+  (`POST /v1/nodes/mutate` and the three `/v1/volumes/*snapshot*` routes),
+  `vm.delete`, `volume.delete`, the guest-agent browser routes, and the denial
+  writer's queued rows on shutdown. mTLS-interceptor denials
   (missing, unparseable, or revoked certificate) now write a durable anonymous
   `audit_log` row (`action=interceptor_denied`, `outcome=denied`,
   `status_code=401`, `path=<gRPC service>`, 60s
   per-`(service, reason, peer)` dedupe) instead of only metrics/logs.
-  Tracked in #706 for the remaining outbox work.
+  See [audit-log.md](specs/component/audit-log.md) and the
+  [audit-outbox runbook](runbooks/audit-outbox.md). Tracked in #706 for the
+  remaining outbox slices.
 - **#709 — fixed in the rc.2 build.** In the `e82d49a1` candidate the
   first-enrollment `ReportBootstrapResult` was sent on the pre-enrollment
   certificate and rejected by the peer-node-id check, so a fresh install did
@@ -683,8 +725,10 @@ found it.
   delete-path kill-refusal (#351, #415), and the chvctl↔BFF contract drift
   (#372, #519–#521) are fixed on `main`. The pre-fix data caveats above
   remain.
-- **Installer and agent-restart defect lineage (#722/#725/#727/#732) and
-  rc.6 clean-install blockers (B1–B5, B7) — fixed in the final RC (rc.7).**
+- **Installer and agent-restart defect lineage (#722/#725/#727/#732), rc.6
+  clean-install blockers (B1–B5, B7), and rc.7 pre-window blockers (B8/B9) —
+  fixed in rc.8; rc.9 must be cut from `main` as the current stable-base
+  candidate.**
   `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
   acknowledged during the install process lifetime (a direct `sqlite3` write
   unlinked the WAL the live control plane still held open); fixed in
@@ -721,7 +765,17 @@ found it.
   legacy-`chvbr0` removal. Upgrading cannot restore writes or VMs
   already lost, and a VM that lost its NIC under rc.6 must be deleted and
   recreated. The tarball/package path was unaffected by the rc.4
-  quick-install defects and passed the rc.4 lane.
+  quick-install defects and passed the rc.4 lane. The rc.7 pre-window upgrade
+  drill on `field-host-1` then reproduced two further blocker-class defects:
+  the non-root nwd unit lacked `CAP_NET_BIND_SERVICE`, so dnsmasq could not
+  bind the DHCP server port (B8), and an nwd restart discarded the in-memory
+  topology table, so the next policy update failed `not found: topology <id>`
+  and the operation ended `DISPATCH_FAILED` (B9). rc.8 fixes both (capability
+  grant plus a durable topology/policy/DHCP-reservation journal that replays
+  on startup), adds persistent DHCP reservations, and makes `--wipe` remove
+  identity-bound durable state. The rc.7 → rc.8 upgrade requires the
+  documented nwd restart ordering so the journal replay seeds rc.8 nwd; a VM
+  re-create or clean rc.8 install repopulates any pre-journal state.
 
 **Documentation drift recorded at authoring time (not all of it is fixed in
 this pass):**
@@ -777,7 +831,7 @@ deploy them; do not file evidence against them.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design and data flow | The deleted upgrade stack and the removed `chvctl upgrade` surface are recorded there in past tense; this document supersedes on deployment matters. |
 | [specs/adr/](specs/adr/) | Design authority | ADRs are decisions; this document records their qualification tier (for example ADR-021 is DESIGN-ONLY). |
 | [evidence/](evidence/) (frozen prompt-04 milestones) | Proof | Every [QUALIFIED — KVM-VERIFIED] label here cites a milestone doc. |
-| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The published [v0.4.0-rc.7 support matrix](release/v0.4.0-rc.7-support-matrix.md) and [release notes](release/v0.4.0-rc.7-release-notes.md) restate this document's claims; the RC is a **pre-release**, not a stable support announcement. |
+| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The published [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) restate this document's claims; the RC is a **pre-release**, not a stable support announcement. |
 
 ---
 

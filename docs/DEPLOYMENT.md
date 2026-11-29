@@ -2,8 +2,8 @@
 
 This guide deploys CHV on a single Linux host. The host runs the **control plane** (orchestration, API, Web UI) and Cloud Hypervisor (the VMM) as the VM runtime.
 
-> **Version:** 0.4.0 (release candidate `v0.4.0-rc.7`; `VERSION` holds the base
-> `0.4.0` and the tag carries the `-rc.7` suffix)<br>
+> **Version:** 0.4.0 (release candidate `v0.4.0-rc.8`; `VERSION` holds the base
+> `0.4.0` and the tag carries the `-rc.8` suffix)<br>
 > **Target:** Ubuntu 22.04/24.04 LTS or equivalent Linux with KVM support<br>
 > **Database:** SQLite (no external database service required)
 
@@ -29,11 +29,13 @@ Run the qualified all-in-one installer on a fresh Ubuntu server with root access
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
 ```
 
-Or install a specific version (the current release candidate is `0.4.0-rc.7`;
-`0.3.0` remains the latest stable):
+Or install a specific version (the current published release candidate is
+`0.4.0-rc.8`; `0.3.0` remains the latest stable). `rc.8` is not the stable
+base — `main` has since advanced with unqualified product changes, so
+`v0.4.0-rc.9` must be cut and qualified before a stable tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.7 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.8 bash -s
 ```
 
 The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
@@ -150,8 +152,8 @@ GPG signature check in the installer.
 > tarball with a `.sha256` sidecar alongside the `.deb`/`.rpm` packages), so
 > this resolution leg is live — tagged releases are the artifact source, and
 > the rolling `nightly` pre-release is never selected. The current release
-> candidate `v0.4.0-rc.7` is a GitHub pre-release, so the stable resolver
-> correctly skips it; install it by pinning `0.4.0-rc.7` explicitly. The
+> candidate `v0.4.0-rc.8` is a GitHub pre-release, so the stable resolver
+> correctly skips it; install it by pinning `0.4.0-rc.8` explicitly. The
 > `get.cellhv.com` hosting surface is **not stood up** (the name does not
 > resolve); see
 > [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
@@ -199,8 +201,15 @@ in the install output. You will be required to change it on first login.
 > clean install (B1–B5: no `/dev/net/tun` device allowance, swallowed
 > `vm.boot` failure, duplicate default gateway, unwritable dnsmasq lease
 > file, and a `--wipe` identity conflict; B7: the install record named
-> `0.3.0` while installing the rc artifact); rc.7 fixes those. **Neither the
-> rc.6 nor the rc.7 post-publication lane has run at tag time.** The container
+> `0.3.0` while installing the rc artifact); rc.7 fixes those but is itself
+> **disqualified as the field/stable base** by its pre-window upgrade drill
+> (B8: dnsmasq could not bind UDP/67 without `CAP_NET_BIND_SERVICE`; B9: an
+> nwd restart lost the topology table and the next policy update failed
+> `NOT_FOUND`/`DISPATCH_FAILED`). rc.8 fixes B8/B9 and adds the durable nwd
+> journals, persistent DHCP reservations, and `--wipe` durable-state cleanup.
+> **No rc.6, rc.7, or rc.8 post-publication lane has run**, and rc.8 is not
+> the stable base: `v0.4.0-rc.9` must be cut from `main` and qualified before
+> a stable tag. The container
 > shares the host kernel/network namespace and has no `/dev/kvm`, so this is
 > not bare-metal evidence. `scripts/install.sh` remains the qualified
 > (KVM-verified) deployment path.
@@ -215,7 +224,7 @@ in the install output. You will be required to change it on first login.
 > `v0.4.0-rc.4` fixed that quick-installer defect (#725), but rc.4's quick
 > installer has two more: it can complete with no enrolled node, and a
 > documented re-run destroys the enrolled agent identity. Both are fixed in
-> `v0.4.0-rc.5` (#727) and retained in rc.6 and rc.7. The rc.4 tarball/package
+> `v0.4.0-rc.5` (#727) and retained through rc.8. The rc.4 tarball/package
 > and upgrade path is unaffected and passed its lane. See the
 > [rc.5 release notes](release/v0.4.0-rc.5-release-notes.md) §2.
 >
@@ -226,8 +235,10 @@ in the install output. You will be required to change it on first login.
 > its default clean install could not boot a VM with a NIC, could report a
 > failed boot as success, routed guest traffic to the wrong bridge, could not
 > serve DHCP, and could not complete a second `--wipe` install. **rc.7 fixes
-> B1–B5 and B7**; the [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md)
-> and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md) state the
+> B1–B5 and B7 but is disqualified by B8/B9; rc.8 fixes B8/B9** and is the
+> newest published candidate. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
+> [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md), and
+> [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md) state the
 > evidence boundary. The rc.5 post-publication lane
 > ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210))
 > passed all four legs; see the
@@ -242,7 +253,7 @@ in the install output. You will be required to change it on first login.
 > `Bridge=chvbr0`). A plain installer re-run refuses while persistent data
 > exists, so perform the removal manually; a full `install.sh --wipe`
 > (destructive) is the alternative if the deployment is expendable. A clean
-> rc.7 install does this automatically.
+> rc.8 install does this automatically.
 
 A curl-pipe-bash installer for trying CHV on a fresh Linux host — one
 command yields the control plane with the WebUI served by the binary
@@ -257,7 +268,7 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-instal
 Or pinned to a tagged release, with a dry run available:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.7
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.8
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --dry-run
 ```
 
@@ -280,7 +291,7 @@ package-serving shape where the control plane serves the WebUI itself
 that shape, so the script refuses them (`--version 0.3.0` fails closed)
 rather than install a host with a 404 UI. While v0.3.0 remains the latest
 stable during the v0.4.0-rc.N window, pin the pre-release explicitly:
-`--version 0.4.0-rc.7`.
+`--version 0.4.0-rc.8`.
 
 After it completes, open `http://<host-ip>:8080/` and log in as
 **admin** with the password from `/etc/chv/initial_admin_password`
@@ -341,8 +352,9 @@ four `/metrics` listeners (run
 `v0.4.0-rc.5`), which passed all four legs after the rc.4 quick-install defect
 was fixed. That run is installer evidence only. rc.5 was superseded by rc.6
 for the agent-restart defect; rc.6 is disqualified by its clean-install
-blocker report and superseded by rc.7. **Neither the rc.6 nor the rc.7
-post-publication lane has run at tag time.** This is the same gate shape as
+blocker report, rc.7 is disqualified by B8/B9, and rc.8 is the newest
+published candidate. **No rc.6, rc.7, or rc.8 post-publication lane has run**,
+and `v0.4.0-rc.9` must be cut and qualified before a stable tag. This is the same gate shape as
 the container package-smoke leg
 that ran in #549 (2026-10-08). The scope is the container contract — not
 bare-metal behavior and not guest execution.

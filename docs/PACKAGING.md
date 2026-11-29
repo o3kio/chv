@@ -2,7 +2,7 @@
 
 ## Overview
 
-CHV is distributed as three packages to allow flexible deployment:
+CHV ships three host packages plus one optional guest package:
 
 | Package | Purpose | Binaries |
 |---------|---------|----------|

@@ -242,7 +242,7 @@ Provenance:
 ### Publishing
 ```
 GitHub Release (if should_release == 'true'):
-   └── Created by softprops/action-gh-release@v2
+   └── Created by softprops/action-gh-release@v3
 
 Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
                     protected rc-repo/production-repo environment):
@@ -312,14 +312,25 @@ make bump-version BUMP_TYPE=patch   # or: minor / major
 
 # 2. Update CHANGELOG.md
 # 3. Commit and push
-# 4. Tag (triggers release.yml)
-git tag v<version>
-git push origin v<version>
-
-# For RC:
-git tag v<version>-rc.1
+# 4. Tag the RC (triggers release.yml). Signed annotated tags: the field
+#    plan's go/no-go verifies the signature, and release-process.md uses the
+#    same form.
+git tag -s -m "CHV v<version>-rc.1" v<version>-rc.1
 git push origin v<version>-rc.1
+
+# Stable: never tag `main`. Promote from the final qualified RC on a
+# stable-prep branch that changes only docs/** and CHANGELOG.md — see
+# release-process.md, "Promote RC to stable".
 ```
+
+**Stable tags must be promoted from a qualified RC.** Before pushing a stable
+tag, the only paths allowed between the final `rc.N` and `HEAD` are `docs/`
+and `CHANGELOG.md`, so the published product code is exactly what the rc
+lanes exercised. `release.yml` enforces this in the build job
+(`scripts/check-rc-drift.sh --base-prefix v<version> --require-base
+--strict`) and fails before packaging; there is no skip input. Run the same
+check locally with `make check-rc-drift`. If it reports product drift, cut a
+new `rc.N` and re-qualify it instead of tagging stable.
 
 ---
 
@@ -361,7 +372,8 @@ git push origin v<version>-rc.1
 **If the user asks you to:**
 - "Build packages" → run `make package-local` or `make package-deb` / `make package-rpm`
 - "Run smoke tests" → run `make package-smoke-deb` and `make package-smoke-rpm` (requires Docker); `make package-smoke-webui` for the converged WebUI container leg
-- "Cut a release" → bump VERSION, update CHANGELOG, commit, tag `vX.Y.Z`, push tag
+- "Cut an RC" → bump VERSION, update CHANGELOG, commit, tag `vX.Y.Z-rc.N` (`git tag -s`), push the tag
+- "Cut a stable" → do **not** tag `main`: promote from the final qualified RC on a docs/CHANGELOG-only stable-prep branch — `docs/release/release-process.md`, "Promote RC to stable"
 - "Fix the install script" → edit `scripts/install.sh` (not the hosting scripts unless explicitly asked)
 - "Update version everywhere" → run `make bump-version BUMP_TYPE=<major|minor|patch>`
 - "Review release workflow" → read `.github/workflows/release.yml` and `docs/release/PIPELINE.md`

@@ -59,6 +59,8 @@ jobs:
       # gate them explicitly and keep the release path free of the
       # instrumented coverage build.
       skip_optional_checks: true
+      # Check the tag being released, not a `workflow_dispatch` branch.
+      ref: ${{ inputs.version || github.ref }}
 
   # ---------------------------------------------------------------------------
   # Supply-chain preflight: the same two gates security.yml enforces on PRs
@@ -77,6 +79,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: audit/release jobs must see
+          # the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Run cargo audit
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0 (pinned 2026-09-29)
@@ -91,6 +97,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: audit/release jobs must see
+          # the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6 (pinned 2026-09-30)
@@ -136,7 +146,15 @@ jobs:
       channel: ${{ steps.version.outputs.channel }}
       should_release: ${{ steps.version.outputs.should_release }}
     steps:
+      # Full history and tags: the final-RC drift gate below compares the
+      # stable tag against the highest rc.N tag for the same version.
+      # `ref` pins the build to the tag being released. On a tag push that is
+      # the tag itself; a `workflow_dispatch` run that names a version would
+      # otherwise check out and publish the dispatch branch (typically main).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          ref: ${{ inputs.version || github.ref }}
+          fetch-depth: 0
 
       - name: Parse version
         id: version
@@ -184,6 +202,20 @@ jobs:
           echo "CHANNEL=${CHANNEL}" >> "$GITHUB_ENV"
           echo "CHV_PKG_PRERELEASE=${CHV_PKG_PRERELEASE}" >> "$GITHUB_ENV"
 
+      - name: Checkout matches release tag
+        # Belt and braces for the `ref:` above: never build a tree that the
+        # release version does not name. A tag push always matches; a
+        # `workflow_dispatch` that names a tag but checks out a branch fails
+        # here instead of publishing unqualified code under a green gate.
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          head_sha="$(git rev-parse HEAD)"
+          tag_sha="$(git rev-parse "${VERSION}^{commit}")"
+          if [ "$head_sha" != "$tag_sha" ]; then
+            echo "::error::checked-out HEAD (${head_sha}) is not ${VERSION} (${tag_sha}); refusing to build"
+            exit 1
+          fi
+
       - name: Validate changelog
         if: |
           steps.version.outputs.should_release == 'true' &&
@@ -194,6 +226,32 @@ jobs:
           ./scripts/release/extract-changelog.sh "${{ steps.version.outputs.pkg_version }}" > /tmp/changelog-section.md
           echo "Changelog section found:"
           head -5 /tmp/changelog-section.md
+
+      - name: Final-RC drift gate
+        # A stable tag may only add docs/ and CHANGELOG.md on top of the final
+        # release candidate, so the published artifact contains exactly the
+        # product code every rc lane, post-publication lane, and field day
+        # exercised. Product or release-engineering drift means the stable
+        # artifact is unqualified: cut a new rc.N instead of tagging stable.
+        # See docs/plans/2026-11-05-v0.4.0-field-qualification.md §7 and
+        # docs/release/release-process.md ("Promote RC to stable").
+        if: |
+          steps.version.outputs.should_release == 'true' &&
+          steps.version.outputs.is_prerelease == 'false'
+        run: |
+          if [ ! -f ./scripts/check-rc-drift.sh ]; then
+            # Tags cut before this gate existed (for example v0.3.0) do not
+            # contain the script. Re-releasing them is unsupported rather than
+            # silently ungated: rebuild-driven asset repair predates the gate,
+            # and a stable-prep commit that deletes the gate lands here too.
+            echo "::error::${VERSION} has no scripts/check-rc-drift.sh in its tree (it predates the final-RC drift gate, or the gate was deleted in the stable-prep commit). Re-releases of pre-gate stable tags are unsupported; repair assets on the existing release (gh release upload --clobber), or cut and qualify a new rc.N."
+            exit 1
+          fi
+          ./scripts/check-rc-drift.sh \
+            --base-prefix "v${PKG_VERSION}" \
+            --head "${VERSION}" \
+            --require-base \
+            --strict
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         uses: ./.github/actions/setup-rust
@@ -299,6 +357,10 @@ jobs:
       pkg_version_rpm: ${{ steps.pkg.outputs.pkg_version_rpm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: package/sign/release/publish
+          # must see the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Download release binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (pinned 2026-09-30)
@@ -494,6 +556,10 @@ jobs:
       CHV_REQUIRE_SIGNING: ${{ vars.CHV_REQUIRE_SIGNING }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: package/sign/release/publish
+          # must see the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Download tarball checksum sidecar
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (pinned 2026-09-30)
@@ -589,6 +655,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: package/sign/release/publish
+          # must see the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Download release tarball
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (pinned 2026-09-30)
@@ -754,6 +824,10 @@ jobs:
     environment: ${{ needs.build.outputs.is_prerelease == 'true' && 'rc-repo' || 'production-repo' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Same ref discipline as the build job: package/sign/release/publish
+          # must see the tagged tree, not a `workflow_dispatch` branch.
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Download packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (pinned 2026-09-30)

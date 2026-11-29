@@ -1,5 +1,36 @@
 # CHV Production Readiness Report
 
+> **Status (2026-11-29): historical snapshot — not a current readiness verdict.**
+> This report is dated 2026-06-26 and records the code and review findings of
+> that time. Do not use it to decide what ships today. The current authoritative
+> documents are [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
+> ("Supported envelope"), the
+> [v0.4.0-rc.8 release notes](release/v0.4.0-rc.8-release-notes.md), and the
+> [v0.4.0 field-qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md).
+>
+> **Current facts a reader would otherwise get wrong:**
+> - The release line is `0.4.0`. The latest stable release is `v0.3.0`
+>   (2026-10-04); `v0.4.0-rc.8` (2026-11-06) is the latest published candidate
+>   but is **not** the stable base: `main` has since advanced with
+>   unqualified product changes, so `v0.4.0-rc.9` must be cut and qualified
+>   before a stable tag. **No stable `v0.4.0` has been published.**
+> - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
+>   `gen/rust/`); any Go-era description is obsolete.
+> - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM
+>   storage qualified; backup/restore hard-fenced (`501 NOT_IMPLEMENTED`);
+>   multi-host ([ADR-029](specs/adr/029-multi-host-dispatch.md)) and Volvisor
+>   ([ADR-028](specs/adr/028-volvisor-storage-orchestration.md)) design-only;
+>   pause-first migration only; no HA.
+> - Several P0s below were fixed after this report (the 2026-10-30 note lists
+>   most). For example, `CHV_ALLOW_INSECURE` is now rejected unless the binary
+>   is built with the `dev` Cargo feature
+>   (`crates/chv-controlplane-service/src/peer_identity.rs`,
+>   `validate_security_mode`), and backup routes return `501` rather than
+>   silently no-op'ing. The body text for those items is historical.
+>
+> The 2026-06-26 body is preserved below as history. Where it conflicts with
+> the current documents above, they win.
+
 **Date:** 2026-06-26  
 **Phase:** 3 — Production Readiness & Observability (In Progress)  
 **Review basis:** 6 parallel code reviews across Correctness, Security, Error Handling, Observability, Code Quality, and Architecture dimensions. 51 findings total: **11 P0 blockers**, **24 P1 required**, **16 P2 recommended**.
