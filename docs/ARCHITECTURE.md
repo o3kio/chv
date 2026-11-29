@@ -179,7 +179,7 @@ Storage migration between nodes is secured with mandatory mTLS:
 - **Flow control**: A sliding send window (default 128 unacknowledged chunks) prevents memory exhaustion on either side.
 - **MigrationReaper**: A background task (`crates/chv-controlplane-service/src/migration_reaper.rs`) scans every 60s for migrations stuck beyond 2 hours and force-transitions them to `Failed`.
 
-Current status: quiescent-volume (single-writer) disk migration is qualified. M4.6 exercised it between two `chv-stord` instances over mTLS on a single host ([evidence](./evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md)). Concurrent-write migration remains unproven (issue #394). The control-plane-orchestrated `migrate_vm` path is outside the qualified surface.
+Current status: quiescent-volume (single-writer) disk migration is qualified. M4.6 exercised it between two `chv-stord` instances over mTLS on a single host ([evidence](./evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md)). Concurrent-write ("live") migration remains unproven (issue #394) and is refused: the API and `chvctl` require `--pause-first` until it is ([#656](https://github.com/o3kio/chv/issues/656)). The control-plane-orchestrated `migrate_vm` path is outside the qualified surface.
 
 Implementation: `crates/chv-stord-core/src/migration/sender.rs`
 

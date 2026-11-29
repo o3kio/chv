@@ -13,8 +13,10 @@
 "zero gaps across all categories" executive summary is **not current and must
 not be used for capability claims.** Effective 2026-10-30, capability claims
 are owned by [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
-("Supported envelope"). The rest of this file is preserved unchanged as
-historical analysis as of its original date.
+("Supported envelope"). The rest of this file is preserved as historical
+analysis, with "RESOLVED" labels corrected inline by the
+[2026-11-29 re-check](#status-re-check-2026-11-29--corrections-to-resolved-rows)
+below.
 
 Open gaps as of 2026-10-30 (verified against this branch):
 
@@ -45,10 +47,44 @@ status in the table above; no multi-host or Volvisor code exists.
 
 ---
 
+## Status re-check (2026-11-29) — corrections to "RESOLVED" rows
+
+**Current line:** `VERSION` is `0.4.0`; the latest stable release is `v0.3.0`
+(2026-10-04); the latest published candidate is `v0.4.0-rc.8` (2026-11-06),
+which is not the stable base: `v0.4.0-rc.9` must be cut and qualified after
+the post-rc.8 product changes on `main`.
+There is **no stable `v0.4.0`**.
+
+**Current envelope:** single host only; Cloud Hypervisor v53.0; local-file and
+LVM storage qualified; backup/restore hard-fenced (`501 NOT_IMPLEMENTED`);
+multi-host ([ADR-029](specs/adr/029-multi-host-dispatch.md)) and Volvisor
+([ADR-028](specs/adr/028-volvisor-storage-orchestration.md)) are design-only;
+migration is pause-first only; no HA
+([DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7).
+
+The 2026-06 analysis marked several rows "RESOLVED" that are not resolved
+against `main` at this date. They are corrected inline below:
+
+| Section | 2026-06 label | Actual status 2026-11-29 | Evidence |
+|---|---|---|---|
+| §1.1 disk migration | ✅ Resolved | ✅ Resolved **for pause-first only**; live/concurrent-write rejected (#656/#683), #582 skew residual disclosed | `crates/chv-stord-core/src/migration/sender.rs`; [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7 |
+| §1.3 iSCSI/Ceph | ✅ Resolved | 🟡 **Coded, unqualified**; `destroy()` refuses | `crates/chv-stord-backends/src/iscsi.rs:720`; `crates/chv-stord-backends/src/ceph.rs:488` |
+| §2.1 stord security | ✅ Resolved | 🟡 **Partial**; runs as `chv`, dedicated account deferred (#700) | `packaging/systemd/chv-stord.service`; [service-user-isolation.md](specs/ops/service-user-isolation.md) |
+| §3.1 components >300 lines | ✅ Resolved | ❌ **Open**; 767- and 520-line components remain | `wc -l` on the files named in §3.1 |
+| §4.1 multi-node WS routing | ✅ Resolved | 🟡 **Routing code only**; no agent TCP listener, multi-host unsupported | [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §3.3, §7 |
+| §4.2 Docker Compose | ✅ Resolved | ❌ **Unsupported**; banner says legacy/unmaintained | `docker-compose.prod.yml`; [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §10 |
+
+Open issues at the time of this re-check, not claimed closed here: #756, #755,
+#738, #706, #700, #665, #517, #480, #336, #186.
+
+---
+
 ## Executive Summary
 
 > **Historical (2026-06-02):** the zero-gap table below is superseded — see
-> [Correction](#correction-2026-10-30--superseded-for-capability-claims) above.
+> [Correction](#correction-2026-10-30--superseded-for-capability-claims) and
+> [Status re-check](#status-re-check-2026-11-29--corrections-to-resolved-rows)
+> above.
 
 | Category | Total Gaps | P0 | P1 | P2 | P3 |
 |----------|-----------|----|----|----|----|
@@ -58,19 +94,19 @@ status in the table above; no multi-host or Volvisor code exists.
 | Infrastructure / Deployment | 0 | 0 | 0 | 0 | 0 |
 | **Total** | **0** | **0** | **0** | **0** | **0** |
 
-**Previously reported gaps that are now resolved:**
+**Previously reported gaps (status corrected where the tree no longer matches):**
 - Partition policy (ADR-006) is fully implemented via `ConnectivityTracker`, the per-tick pending-queue drain (`drain_pending_control_plane_queue`), and agent-side RPC rejection.
 - VM resize is wired end-to-end (backend-for-frontend (BFF) → desired state → agent reconcile → Cloud Hypervisor (the VMM)).
 - Network mutations (`start`/`stop`/`restart`) are wired through BFF → control plane → agent → `chv-nwd`.
-- svelte-check reports **0 errors and 0 warnings**.
+- svelte-check reports **0 errors and 0 warnings** (re-run 2026-11-29).
 - Playwright E2E tests run in CI (`.github/workflows/ci.yml` `e2e` job).
 - Toast component uses design-system CSS variables (no hardcoded hex).
-- TopologyCanvas and settings/users page are under 300 lines after refactor; `SidebarNav.svelte` has since regressed above 300 (see §3.1 re-check).
+- TopologyCanvas (299 lines) and settings/users (251) are under 300 lines; `SidebarNav.svelte` has regressed to 346 and `architectures/[id]/+page.svelte` is 767 (see §3.1).
 - There are **zero** `unimplemented!()` stubs in production Rust code.
 - **`awaiting-operator-input` task state** implemented in `OperationStatus`, UI task list, and migration reaper exclusion.
-- **Disk migration dirty sync + final flush** implemented end-to-end: `chv-stord` `TriggerDiskMigration`/`GetDiskMigrationStatus`/`ResumeDiskMigration` RPCs, `MigrationTaskTable` with VM-pause coordination, agent progress polling and reporting to control plane.
-- **chv-stord security hardening** implemented: dedicated `chv-stord` service account, path/device allowlists, capability dropping in systemd, socket `chown` to the `chv-stord` group.
-- **Multi-node WebSocket routing** implemented: nginx `map`-based dynamic upstream by `node_id`, BFF proxied-mode URL generation, documented in `DEPLOYMENT.md`.
+- **Disk migration dirty sync + final flush** implemented for the pause-first path: `chv-stord` `TriggerDiskMigration`/`GetDiskMigrationStatus`/`ResumeDiskMigration` RPCs, `MigrationTaskTable` with VM-pause coordination, agent progress polling and reporting to control plane. Live/concurrent-write migration is rejected (#656/#683); #582 remains a disclosed residual.
+- **chv-stord security hardening is partial**: path/device allowlists and systemd sandboxing are present, but the unit runs as `chv`, has no dedicated `chv-stord` account (#700), and sets no `CapabilityBoundingSet=`.
+- **Node-routed WebSocket routing** code exists (nginx `map` by `node_id`, BFF proxied-mode URLs), but it is not multi-host support: the agent has no TCP listener and multi-host is unsupported ([DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7).
 
 ---
 
@@ -86,10 +122,11 @@ status in the table above; no multi-host or Volvisor code exists.
 
 ## 1. Backend / Control Plane Gaps
 
-### 1.1 Disk Migration Dirty Sync and Final Flush — ✅ RESOLVED 2026-06-02
+### 1.1 Disk Migration Dirty Sync and Final Flush — ✅ RESOLVED (pause-first only)
 - **Spec:** ADR-012, `chv-stord-spec.md`, live-migration-spec.md
-- **Resolution:** Implemented end-to-end with `chv-stord` `TriggerDiskMigration`/`GetDiskMigrationStatus`/`ResumeDiskMigration` RPCs. `MigrationTaskTable` coordinates VM pauses via `tokio::sync::watch`. The agent polls progress every 5s. It reports progress to the control plane via the `PendingControlPlaneMessage` queue.
-- **Evidence:** `proto/node/chv-stord-api.proto`, `crates/chv-stord-core/src/migration/task.rs`, `crates/chv-stord-core/src/handlers.rs:844-1067`, `crates/chv-agent-core/src/migration.rs:229-410`, `crates/chv-agent-core/src/daemon_clients.rs:422-520`
+- **Resolution:** Implemented for the qualified pause-first path with `chv-stord` `TriggerDiskMigration`/`GetDiskMigrationStatus`/`ResumeDiskMigration` RPCs. `MigrationTaskTable` coordinates VM pauses via `tokio::sync::watch`. The agent polls progress every 5s and reports it to the control plane via the `PendingControlPlaneMessage` queue. stord performs iterative dirty rounds and a paused final sync.
+- **Current boundary:** live/concurrent-write migration is rejected (#656/#683); the #582 multi-volume convergence-skew residual remains disclosed. Do not read this row as a live-migration claim.
+- **Evidence:** `proto/node/chv-stord-api.proto`, `crates/chv-stord-core/src/migration/task.rs`, `crates/chv-stord-core/src/migration/sender.rs` (`dirty_sync_rounds`), `crates/chv-agent-core/src/migration.rs`, `crates/chv-agent-core/src/daemon_clients.rs`, [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 - **Priority:** P1
 
 ### 1.2 Backup Jobs: Execution Engine Removed — Posture Hard-Fenced
@@ -112,32 +149,34 @@ status in the table above; no multi-host or Volvisor code exists.
 - **Evidence:** `crates/chv-webui-bff/src/handlers/backups.rs` (`BACKUP_NOT_IMPLEMENTED`), `crates/chv-controlplane-service/src/backup_worker.rs`, `crates/chv-controlplane-service/src/backup_shipper.rs`, `docs/DEPLOYMENT-ARCHITECTURE.md` §7
 - **Priority:** P2 (post-pre-production)
 
-### 1.3 iSCSI and Ceph RBD Storage Backend Adapters — ✅ RESOLVED 2026-06-03
+### 1.3 iSCSI and Ceph RBD Storage Backend Adapters — 🟡 CODED, NOT QUALIFIED
 - **Spec:** ADR-004, `chv-stord-spec.md`
-- **Resolution:** Both backends implement the full `StorageBackend` trait (open, close, attach, detach, health, resize, snapshot/clone preparation, restore/delete snapshot, device policy, read/write block, volume size, dirty tracking). They are selectable at runtime in `cmd/chv-stord/src/main.rs` via `backend_type = "iscsi"` or `backend_type = "ceph"` with corresponding config sections. Config parsing (`chv-config`) supports `StordIscsiConfig` and `StordCephConfig`. The generic `StorageServer<B>` and `StorageMigrationServiceImpl<B>` work with `Box<dyn StorageBackend>` via the blanket impl. All backends compile, pass clippy, and have unit tests.
-- **Evidence:** `crates/chv-stord-backends/src/iscsi.rs`, `crates/chv-stord-backends/src/ceph.rs`, `cmd/chv-stord/src/main.rs:43-77`, `crates/chv-config/src/lib.rs:237-242`
+- **Status correction (2026-11-29):** the earlier "RESOLVED 2026-06-03" label overstated the tree. Both backends implement most of the `StorageBackend` trait and are selectable via `backend_type = "iscsi"` or `backend_type = "ceph"`, but `StorageBackend::destroy` deliberately refuses with `InvalidArgument` for both. Neither adapter is field-qualified against a real array or cluster, and [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7 lists them as **coded but unqualified**.
+- **Historical implementation text (2026-06-03):** Both backends were wired through `cmd/chv-stord/src/main.rs`, config parsing (`StordIscsiConfig`, `StordCephConfig`), the generic `StorageServer<B>`/`StorageMigrationServiceImpl<B>`, and unit tests. That is code support, not qualification.
+- **Evidence:** `crates/chv-stord-backends/src/iscsi.rs:720-725`, `crates/chv-stord-backends/src/ceph.rs:488-493`, `cmd/chv-stord/src/main.rs`, `crates/chv-config/src/lib.rs`, [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 - **Priority:** P2
 
 ---
 
 ## 2. Agent / Node Runtime Gaps
 
-### 2.1 chv-stord-spec Security Requirements — ✅ RESOLVED 2026-06-02
+### 2.1 chv-stord-spec Security Requirements — 🟡 PARTIAL (dedicated user deferred, #700)
 - **Spec:** `chv-stord-spec.md` (dedicated service account, restricted socket permissions, explicit device/path allowlists, capability drop)
-- **Resolution:** Dedicated `chv-stord` system user/group created in `install.sh` and `postinstall.sh`. `path_allowlist` and `device_allowlist` enforced in `StorageServiceImpl::open_volume`. Systemd service updated with `CapabilityBoundingSet=CAP_SYS_ADMIN CAP_MKNOD CAP_DAC_OVERRIDE`, `RestrictAddressFamilies=AF_UNIX`, `RestrictSUIDSGID=true`, and socket `chown` to the `chv-stord` group.
-- **Evidence:** `scripts/install.sh:203-235`, `packaging/scripts/postinstall.sh:15-40`, `docs/examples/systemd/chv-stord.service`, `crates/chv-stord-core/src/handlers.rs:108-213`
+- **Status correction (2026-11-29):** the earlier "RESOLVED 2026-06-02" label was wrong about the service account and capabilities. The shipped unit runs as `User=chv`/`Group=chv`, not a dedicated `chv-stord` user; the `chv-stord` user/group is created and reserved but not used. The unit sets `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, and restricted `ReadWritePaths`, but it does **not** set `CapabilityBoundingSet=`. The dedicated-user isolation is tracked in #700. Path and device allowlists are enforced in `StorageServiceImpl::open_volume`.
+- **Evidence:** `packaging/systemd/chv-stord.service`, `packaging/scripts/postinstall.sh`, `scripts/install.sh`, [service-user-isolation.md](specs/ops/service-user-isolation.md), `crates/chv-stord-core/src/handlers.rs` (`path_allowlist`, `device_allowlist`)
 - **Priority:** P1
 
 ---
 
 ## 3. UI / Web Frontend Gaps
 
-### 3.1 Components Over 300 Lines — ✅ RESOLVED 2026-06-04
+### 3.1 Components Over 300 Lines — ❌ OPEN (regressed)
 - **Spec:** CLAUDE.md / CONTRIBUTING.md: "Keep Svelte components under ~300 lines"
 - **Gap:** Previously `CreateVMModal.svelte` (~580 lines) and `DataTable.svelte` exceeded the threshold.
-- **Resolution:** `CreateVMModal.svelte` is now 283 lines. `DataTable.svelte` is fully decomposed into `ResourceTable.svelte` (198 lines), `InventoryTable.svelte` (72 lines), and `UserTable.svelte` (125 lines). The monolithic `DataTable.svelte` no longer exists. Table logic utilities live in `table.svelte.ts` (451 lines of non-component logic).
-- **Re-check 2026-10-03:** `CreateVMModal.svelte` is 288 lines and `settings/users/+page.svelte` is 253 lines. `SidebarNav.svelte` has regressed to 346 lines and exceeds the threshold again. PR #213 later deleted `ResourceTable.svelte` as dead code; `table.svelte.ts` is now 12 lines.
-- **Evidence:** `wc -l ui/src/lib/components/vms/CreateVMModal.svelte` = 288; no file named `DataTable.svelte` exists in `ui/src/`
+- **Historical resolution (2026-06-04, superseded):** `CreateVMModal.svelte` was reduced and `DataTable.svelte` was decomposed; the monolithic `DataTable.svelte` no longer exists.
+- **Re-check 2026-10-03:** `CreateVMModal.svelte` was 288 lines, `settings/users/+page.svelte` 253, and `SidebarNav.svelte` had regressed to 346. PR #213 later deleted `ResourceTable.svelte` as dead code.
+- **Re-check 2026-11-29 (current): ❌ not resolved.** `ui/src/routes/architectures/[id]/+page.svelte` is **767** lines; `ui/src/lib/components/vms/VmConsole.svelte` is **520**; `ui/src/lib/components/shell/SidebarNav.svelte` is **346**; `ui/src/routes/vms/[id]/+page.svelte` is **385**; `ui/src/lib/components/shared/FilterBar.svelte` is **373**. `CreateVMModal.svelte` is 294 and stays under the threshold.
+- **Evidence:** `wc -l` on the paths above; `ls ui/src/lib/components/**/DataTable.svelte` (no such file)
 - **Priority:** P2
 
 ### 3.2 InventoryListPage Uses `any` Types — ✅ RESOLVED 2026-06-03
@@ -156,35 +195,38 @@ status in the table above; no multi-host or Volvisor code exists.
 
 ## 4. Infrastructure / Deployment Gaps
 
-### 4.1 Multi-Node WebSocket Routing — ✅ RESOLVED 2026-06-02
+### 4.1 Multi-Node WebSocket Routing — 🟡 ROUTING CODE ONLY (multi-host unsupported)
 - **Spec:** PHASED_IMPLEMENTATION_PLAN.md Phase 3: "Nginx Routing: configure multi-node WebSocket routing (`/ws/vms/`) using a dynamic upstream based on `node_id`"
-- **Resolution:** nginx `map $request_uri $ws_backend` selects the correct agent backend by `node_id` prefix. Regex location rewrites `/ws/vms/{node_id}/{vm_id}/console` to `/vms/{vm_id}/console` before proxying. BFF returns node-routed URLs when `proxied=true` or `agent_ws_address` is empty. Direct `ws://` URLs still work for single-node deployments.
-- **Evidence:** `docs/examples/nginx/chv-ui.conf:45-85`, `crates/chv-webui-bff/src/handlers/vms.rs:1047-1062`, `docs/DEPLOYMENT.md`
+- **Resolution:** nginx `map $request_uri $ws_backend` selects the agent backend by `node_id` prefix. Regex location rewrites `/ws/vms/{node_id}/{vm_id}/console` to `/vms/{vm_id}/console` before proxying. BFF returns node-routed URLs when `proxied=true` or `agent_ws_address` is empty. Direct `ws://` URLs still work for single-node deployments.
+- **Current boundary:** this is proxied console routing, not multi-host support. Agent dispatch is still a local Unix socket with no TCP gRPC listener; multi-host is unsupported and [ADR-029](specs/adr/029-multi-host-dispatch.md) is design-only ([DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §3.3, §7).
+- **Evidence:** `docs/examples/nginx/chv-ui.conf:45-85`, `crates/chv-webui-bff/src/handlers/vms.rs`, [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §3.3
 - **Priority:** P1
 
-### 4.2 Docker Compose Incomplete for Production Use — ✅ RESOLVED 2026-06-03
+### 4.2 Docker Compose Incomplete for Production Use — ❌ NOT SUPPORTED
 - **Spec:** DEPLOYMENT.md, CONTRIBUTING.md (Docker optional)
-- **Resolution:** Added `docker-compose.prod.yml` with production-oriented configuration. It provides health checks for all services and `read_only: true` root filesystems with `tmpfs` overlays. It adds dedicated service users (`chv`, `chv-stord`), KVM device passthrough for `chv-agent`, and host networking for `chv-nwd`. Services share volumes via named Docker volumes. An nginx reverse proxy handles WebSocket upgrades. `Dockerfile` updated with runtime dependencies, service user creation, and additional exposed ports.
-- **Evidence:** `docker-compose.prod.yml`, `Dockerfile`
+- **Status correction (2026-11-29):** the earlier "RESOLVED 2026-06-03" label is wrong. `docker-compose.prod.yml` carries an explicit LEGACY / UNMAINTAINED banner; neither compose stack provisions TLS/mTLS material or a bootstrap token, so both fail closed and do not run end-to-end. Neither is exercised by CI or the release gates. [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §10 lists them as unsupported; use the `.deb`/`.rpm` packages or `scripts/install.sh`.
+- **Historical implementation text (2026-06-03):** the compose file added health checks, read-only root filesystems, service users, KVM passthrough, host networking, named volumes, and an nginx WebSocket proxy. Those changes do not make the stack a supported install path.
+- **Evidence:** `docker-compose.prod.yml`, `docker-compose.yml`, [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §10
 - **Priority:** P2
 
 ---
 
-## 5. Already Implemented (No Gap)
+## 5. Already Implemented (with current corrections)
 
-These areas were previously flagged as gaps but are now complete:
+These areas were previously flagged as gaps. The evidence below records what
+exists on `main`; rows marked otherwise are not complete.
 
 | Area | Evidence |
 |------|----------|
 | **Partition policy (ADR-006)** | `crates/chv-agent-core/src/connectivity.rs` — `ConnectivityTracker` with `Connected`/`Disconnected`/`Reconnecting` states; `agent_server.rs:554` rejects `CreateVm` when disconnected; `agent_server.rs:1817` rejects `MigrateVm` when disconnected; `control_plane.rs` `drain_pending_control_plane_queue` drains `NodeCache::pending_control_plane_messages` on every tick and on reconnect |
 | **VM resize end-to-end** | `crates/chv-webui-bff/src/handlers/vms.rs:733-830` — BFF updates `vm_desired_state` cpu_count/memory_bytes and bumps generation; `crates/chv-agent-core/src/reconcile.rs:1318-1339` — agent detects drift and calls `vm_runtime.resize_vm()` |
 | **Network mutations end-to-end** | `crates/chv-webui-bff/src/handlers/networks.rs` — BFF lifecycle handlers. Network policy persists via the `networks/update` `firewall_rules` field (engine-vocabulary validated, #369 gate) into `network_desired_state.firewall_rules_json`, which `crates/chv-controlplane-service/src/orchestrator.rs` attaches to the VM spec at the next dispatch — core-managed nodes materialize it at attach time (#361, m4.4). Live re-dispatch of an updated ruleset to already-attached VMs lands with #355 (PR 1 carrier #565 + PR 2 journaling #566: the update journals an `UpdateNetworkPolicy` operation that the orchestrator fans out to every node with a live attached VM on the network), and the empty-ruleset boundary is the DP4 baseline (`[]` = DHCP/DNS/conntrack + default-deny, applied at dispatch and at attach — #355 PR 3). The `set_firewall_policy`/`set_nat_policy`/`ensure_dhcp_scope`/`ensure_dns_scope` reconcile call sites are the fenced `authority_mode = "legacy"` path, not the qualified one. |
-| **svelte-check warnings** | `npm run check` reports **0 errors and 0 warnings** |
-| **Playwright E2E in CI** | `.github/workflows/ci.yml` has dedicated `e2e` job running Playwright against a mock BFF server |
+| **svelte-check warnings** | `npm run check` reports **0 errors and 0 warnings** (re-run 2026-11-29) |
+| **Playwright E2E in CI** | `.github/workflows/ci.yml` has dedicated `e2e` job running Playwright against a mock BFF server; baseline 66 passed of 69 |
 | **Toast design tokens** | `ui/src/lib/components/primitives/Toast.svelte` uses `var(--color-success)`, `var(--color-danger)`, `var(--color-info)` |
-| **TopologyCanvas refactor** | Now 299 lines (was 986) |
-| **SidebarNav refactor** | Now 259 lines (was 688) |
-| **settings/users refactor** | Now 231 lines (was 815) |
+| **TopologyCanvas refactor** | `ui/src/lib/components/shared/TopologyCanvas.svelte` is 299 lines (was 986) |
+| **SidebarNav refactor** | ❌ Regressed: `ui/src/lib/components/shell/SidebarNav.svelte` is 346 lines (was reported as 259) |
+| **settings/users refactor** | `ui/src/routes/settings/users/+page.svelte` is 251 lines (was 815) |
 | **No production `unimplemented!()` stubs** | `grep -rn "unimplemented!()" crates/` returns only test-mock implementations |
 | **Operation ID propagation** | `crates/chv-agent-core/src/daemon_clients.rs:21-223` — `with_operation_id` wraps all stord/nwd RPCs with `x-operation-id` metadata and tracing spans |
 | **Console token replay prevention** | `crates/chv-agent-core/src/console_server.rs:24-151` — 2048-entry LRU cache + 2-second rate limiter per VM |
@@ -214,15 +256,15 @@ These areas were previously flagged as gaps but are now complete:
 
 | Gap | ADR | Component Spec | Plan Phase | Status |
 |-----|-----|---------------|------------|--------|
-| 1.1 Disk migration dirty sync/final flush | ADR-012 | chv-stord-spec | Phase 3 | ✅ Resolved |
+| 1.1 Disk migration dirty sync/final flush | ADR-012 | chv-stord-spec | Phase 3 | ✅ Resolved for pause-first only; live rejected (#656/#683), #582 residual |
 | 1.2 Backup execution engine | — | — | Phase 3 | ❌ Not implemented — hard-fenced (`501`); prior "resolved" record was stale |
-| 1.3 iSCSI / Ceph adapters | ADR-004 | chv-stord-spec | Phase 2 | ✅ Resolved |
-| 2.1 stord security hardening | — | chv-stord-spec | — | ✅ Resolved |
-| 3.1 Components >300 lines | CLAUDE.md | — | Phase 3 | ✅ Resolved |
+| 1.3 iSCSI / Ceph adapters | ADR-004 | chv-stord-spec | Phase 2 | 🟡 Coded, unqualified; `destroy()` refuses |
+| 2.1 stord security hardening | — | chv-stord-spec | — | 🟡 Partial; dedicated user deferred (#700) |
+| 3.1 Components >300 lines | CLAUDE.md | — | Phase 3 | ❌ Open (767/520/346-line components) |
 | 3.2 InventoryListPage `any` types | CONTRIBUTING.md | — | — | ✅ Resolved |
 | 3.3 awaiting-operator-input | ADR-004-WebUI | — | — | ✅ Resolved |
-| 4.1 Multi-node WS routing | — | — | Phase 3 | ✅ Resolved |
-| 4.2 Docker compose production | DEPLOYMENT.md | — | — | ✅ Resolved |
+| 4.1 Multi-node WS routing | — | — | Phase 3 | 🟡 Routing code only; multi-host unsupported |
+| 4.2 Docker compose production | DEPLOYMENT.md | — | — | ❌ Unsupported; legacy/unmaintained |
 
 ---
 

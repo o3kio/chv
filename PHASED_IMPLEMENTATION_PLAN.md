@@ -7,11 +7,73 @@
 > the known boundaries are in §9. Stale entries that were verified against the
 > code are corrected inline below.
 
+## Current Status (2026-11-29)
+
+**Actual phase:** early-to-MVP transitioning to stability (`AGENTS.md`). This
+section is the current status; the sprint-era plan body below is historical and
+is not a capability claim.
+
+**Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
+`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.8`
+(2026-11-06), but it is **no longer the stable base**: `main` has advanced
+past it with product changes that no rc lane exercised, so `v0.4.0-rc.9` must
+be cut and qualified before a stable tag. **No stable `v0.4.0` has been
+published.** See the
+[field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
+(2026-11-29 amendment) and the
+[rc.8 release notes](docs/release/v0.4.0-rc.8-release-notes.md).
+
+**Shipped through rc.8:**
+
+- Rust control plane, agent, `chv-stord`, and `chv-nwd`; the qualified install
+  path is single-host `.deb` packages or `scripts/install.sh`. RPM is built but
+  not exercised end-to-end, and Docker Compose is unsupported.
+- VM lifecycle, mTLS node enrollment, RBAC, quotas, audit logging, and
+  Prometheus metrics are present; the supported envelope is in
+  [`docs/DEPLOYMENT-ARCHITECTURE.md`](docs/DEPLOYMENT-ARCHITECTURE.md) §7 and
+  the known boundaries in §9.
+- Cloud Hypervisor pinned to v53.0; local-file and LVM storage qualified;
+  pause-first (stop-the-world) migration only; no HA.
+- rc.8 specifically fixes the rc.7 B8/B9 blockers: nwd can bind the DHCP
+  server port, and the bridge-only topology plus last-valid firewall/NAT policy
+  are journaled and replayed across an nwd restart. DHCP reservations now
+  persist across restart, and durable nwd state is removed by `--wipe` and
+  package removal so a clean install cannot replay a previous deployment. No
+  API, schema, or storage-format change
+  ([rc.8 notes](docs/release/v0.4.0-rc.8-release-notes.md) §2.1).
+
+**Not shipped:** backup/restore (hard-fenced, `501 NOT_IMPLEMENTED`),
+multi-host dispatch ([ADR-029](docs/specs/adr/029-multi-host-dispatch.md)
+design-only), Volvisor storage ([ADR-028](docs/specs/adr/028-volvisor-storage-orchestration.md)
+design-only), HA, live/concurrent-write migration, and qualified iSCSI/Ceph
+storage (coded, but `destroy()` refuses).
+
+**Quality baseline (main @ `95e23f8b`):** nextest 3,303 passed / 26 skipped;
+Vitest 451; Playwright 66 passed of 69; line coverage 78.97% against the CI
+floor of 76%; 43 workspace packages. The coverage floor and reproducible
+baseline are recorded in [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
+
+**Remaining before stable `v0.4.0`:**
+
+- Pass the stable-promotion gate in
+  [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
+  §7: a 21–30 day field campaign on rc.9 (starting from a clean rc.9 install),
+  zero blocker-class defects, an approved field report, and a support decision.
+- Complete the operator drills tracked in #738.
+- Give explicit residual dispositions for the audit crash window (#706), the
+  dedicated `chv-stord` user (#700), and JWT/encryption-key coupling (#336);
+  these remain open and are disclosed residuals, not fixes.
+- Produce a stable-prep delta limited to `docs/` and `CHANGELOG.md`, a signed
+  tag, and a support matrix no wider than the evidence.
+
+The "Remaining Work" table at the end of this file is a sprint-era list. The
+pre-stable blockers are the four items above.
+
 Based on the comprehensive repository review and existing roadmap, the following is a detailed, phased implementation plan to bring the CHV platform to production readiness.
 
-## Current Status Summary
+## Historical Status Summary (Sprint 15)
 
-As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward stability, but several production-readiness areas remain partial. The high-level VM lifecycle, node enrollment, desired-state reconciliation, and base storage/network daemons are usable; live migration, overlay policy enforcement, storage backends, and Backup/DR still have important gaps.
+As of Sprint 15 (PRs 49-52), the platform had transitioned from early-MVP toward stability, but several production-readiness areas remained partial. This sprint-era summary is superseded by [Current Status (2026-11-29)](#current-status-2026-11-29).
 
 **Delivered in recent sprints:**
 - Compatibility matrix boot gate (version validation before upgrade)
@@ -29,7 +91,12 @@ As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward
 - Dev-install teardown & reinstall hardening (SQLite WAL file cleanup, mTLS cert reset on `--wipe`, daemon socket mode `0666`, systemd `StateDirectoryMode=0750`, `0750` directory validation in `cellhv-core-*` crates)
 
 **Known partials that remain production-relevant:**
-- Disk migration orchestration is partial: control-plane phases, reaper, flow control, and mTLS exist, but dirty sync rounds, convergence reporting from stord, and paused final dirty flush remain incomplete.
+- Disk migration orchestration is implemented for the qualified pause-first
+  path: control-plane phases, reaper, flow control, mTLS, and stord-side
+  iterative dirty rounds plus a paused final sync exist
+  (`crates/chv-stord-core/src/migration/sender.rs`). Live/concurrent-write
+  migration is rejected (#656/#683); the #582 multi-volume convergence-skew
+  residual remains disclosed.
 - `chv-nwd` scope is kernel VXLAN plus explicit FDB management; eBPF is for policy/rate limiting only and is not the overlay datapath.
 - `chv-stord` ships local file, local block/LVM, iSCSI, and Ceph RBD adapters (`crates/chv-stord-backends/src/{local,lvm,iscsi,ceph}.rs`) implementing the `StorageBackend` trait. iSCSI and Ceph adapters are integrated and unit-tested but have not yet been validated against production-grade external arrays/clusters; field hardening (multi-portal failover, RBD locking edge cases, performance tuning) is the remaining work.
 - Backup/DR has SQLite pre-migration backup and schema/API surfaces, but still lacks the VM/volume backup execution engine, off-host shipping, restore validation, and operator-run DR automation.
@@ -66,7 +133,9 @@ As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward
 *   ~~`chv-nwd` Linux Executor (`A8`)~~
 *   ~~Storage Pool Provisioning (`B7`)~~
 *   ~~Image Import Validation (`B8`)~~
-*   **iSCSI and Ceph RBD backends**: planned by the storage datapath ADR/component spec, but not complete production adapters.
+*   **iSCSI and Ceph RBD backends**: coded and unit-tested but unqualified;
+    `StorageBackend::destroy` deliberately refuses for both backends, so they
+    are not production adapters. Qualification remains open.
 
 ---
 
@@ -79,7 +148,14 @@ As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward
 *   ~~**DataTable Refactoring**: Extracted `Selection`, `Sorting`, and `Visibility` into `shared/datatable/` sub-modules.~~
 *   ~~**Overview Logic Extraction**: Extracted `dashboard.ts` helpers and `dashboard.svelte.ts` store; reduced `+page.svelte` from 635 → 292 lines.~~
 *   ~~**Tailwind-first Migration**: Design system fully aligned with Tailwind config; `app.css` uses design tokens. Dark mode implemented with `[data-theme="dark"]` tokens.~~
-*   **Remaining**: Some components still exceed 300 lines (`vms/[id]/+page.svelte` at 467 lines, `CreateVMModal.svelte` at 580 lines). Full Tailwind-first purge of legacy CSS selectors not yet complete.
+*   **Remaining**: Some components still exceed 300 lines. Re-checked
+    2026-11-29: `ui/src/routes/architectures/[id]/+page.svelte` is 767 lines,
+    `ui/src/lib/components/vms/VmConsole.svelte` is 520,
+    `ui/src/lib/components/shell/SidebarNav.svelte` is 346, and
+    `ui/src/routes/vms/[id]/+page.svelte` is 385. The earlier counts for
+    `vms/[id]/+page.svelte` (467) and `CreateVMModal.svelte` (580) are stale;
+    `CreateVMModal.svelte` is now 294. Full Tailwind-first purge of legacy CSS
+    selectors is also not complete.
 
 ### 3.2 Backups & Role-Based Access [PARTIAL]
 *   **Backup/DR (`B2`)**: **Decision (2026-11-03): fenced, not implemented for
@@ -104,7 +180,10 @@ As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward
 *   ~~Compatibility matrix enforcement~~ (boot gate rejects incompatible versions)
 *   ~~mTLS on storage migration~~ (plaintext connections rejected)
 *   ~~Backpressure handling~~ (sender throttles based on receiver feedback)
-*   **Disk migration dirty sync/final flush**: partial; protocol messages and orchestration exist, but stord does not yet perform dirty rounds or paused final dirty flush.
+*   **Disk migration dirty sync/final flush**: implemented for the
+    pause-first/quiescent-source path (stord iterative dirty rounds and paused
+    final sync); live/concurrent-write mode is rejected (#656/#683), with the
+    #582 multi-volume skew residual disclosed.
 *   **eBPF policy enforcement**: scoped to policy/rate limiting. Kernel VXLAN remains the overlay datapath.
 *   ~~FDB cleanup on VM detach~~ (forwarding database entries cleaned)
 *   ~~Drain evacuation~~ (Draining state triggers VM migration requests)
@@ -122,15 +201,20 @@ As of Sprint 15 (PRs 49-52), the platform has transitioned from early-MVP toward
 3.  ~~All `unimplemented!()` stubs in the agent `reconcile.rs` are replaced with real daemon clients.~~
 4.  ~~No `BffError::NotImplemented` returned from any frontend API call.~~
 5.  CI pipeline is green; automated Backup/DR execution is **PARTIAL** and limited to SQLite pre-migration backup today.
-6.  All production-gap items (P0, P1) resolved — **PARTIAL** until disk migration dirty sync/final flush is complete.
+6.  All production-gap items (P0, P1) resolved — **PARTIAL**. Dirty sync and
+    final flush exist for pause-first migration; stable promotion is still
+    gated on field qualification, not on that item.
 
 ## Remaining Work
+
+This table is sprint-era. Current pre-stable blockers are listed under
+[Current Status (2026-11-29)](#current-status-2026-11-29).
 
 | Area | Item | Priority |
 |------|------|----------|
 | UI | Tailwind-first migration | P2 |
 | UI | Command palette | P2 |
 | Backend | Backup/DR job implementation | P2 |
-| Backend | Disk migration dirty sync rounds, convergence reporting, and paused final dirty flush | P1 |
-| Backend | iSCSI and Ceph RBD backend adapters | P2 |
+| Backend | Pause-first migration convergence residual (#582) | P2 |
+| Backend | Qualification of coded iSCSI/Ceph adapters (`destroy()` unimplemented) | P2 |
 | UI | DataTable / Overview refactor | P3 |

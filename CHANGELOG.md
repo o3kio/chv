@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Release engineering
+- **Final-RC drift gate enforced on stable tags (`scripts/check-rc-drift.sh`).**
+  The documented stable gate allows only `docs/**` and `CHANGELOG.md` between
+  the final release candidate and the stable tag, so the published artifact
+  carries exactly the product code the RC lanes, post-publication lane, and
+  field drills exercised. The new script reports the delta, has a `--strict`
+  mode, and `--require-base` refuses a stable tag that has no `rc.N`
+  predecessor. `release.yml` runs it in the build job with
+  `--base-prefix v<VERSION> --require-base --strict` before packaging, so a
+  drifted tree fails the release instead of shipping unqualified code (the gate
+  runs from the tagged tree, so the stable-prep commit itself is reviewed —
+  see the trust-boundary note in `docs/release/release-process.md`).
+  `make check-rc-drift` runs the same check locally. Unit tests build
+  throwaway git repos (`tests/test_check_rc_drift.py`) and run in CI, and they
+  also reject duplicate keys in the workflow YAML (a repeated `with:` block
+  once hid a checkout `ref:`); CI installs PyYAML so that guard cannot
+  silently skip. A stable tag whose tree has no `scripts/check-rc-drift.sh`
+  (any tag cut before the gate, or a stable-prep commit that deletes it) fails
+  with an actionable error instead of publishing ungated. See
+  `docs/release/release-process.md` ("Promote RC to stable") and
+  `docs/plans/2026-11-05-v0.4.0-field-qualification.md` §7.
+- **Release builds check out the tag they release.** Every `release.yml` job
+  now checks out `inputs.version || github.ref`, and the build job asserts
+  that `HEAD` is the tag commit. Previously a `workflow_dispatch` run that
+  named a version still checked out — and built, packaged, and published —
+  the dispatch branch (normally `main`), so the drift gate could bless a tag
+  whose artifacts came from a different tree. The called `ci.yml` quality
+  gate takes the same `ref`, so the checks and the artifacts describe one
+  commit.
+- **`v0.4.0-rc.9` is required as the stable base.** `v0.4.0-rc.8` was
+  published on 2026-11-06 as the then-final candidate, but `main` has since
+  advanced 25 commits / 371 files (115 product paths, 223 UI paths) with no
+  rc lane behind it — #706 audit-outbox adoption, #776 audit fixes, the
+  Tailwind 3→4 move, and dependency majors. Tagging stable from
+  rc.8 would publish code no lane or field day exercised; tagging stable from
+  `main` without an RC would fail the drift gate. The field-qualification
+  plan records the delta and the rc.9 requirement, and the release and status
+  documents (`README.md`, `docs/DEPLOYMENT.md`,
+  `docs/DEPLOYMENT-ARCHITECTURE.md`, `docs/PACKAGING.md`,
+  `docs/release/release-engineering-plan.md`,
+  `PHASED_IMPLEMENTATION_PLAN.md`, `docs/GAP_ANALYSIS.md`,
+  `docs/production-readiness-report.md`) were reconciled where they carry
+  release-state claims (rc.8 is the newest published candidate; rc.9 is the
+  required stable base; package and unit inventories match the tree). The rc.8
+  release notes and support matrix now carry a "superseded as the stable base"
+  banner, and the field-qualification evidence profile records the rc.9 re-pin
+  as a dated addendum.
+- **Dependency-update labels exist in the repository.** `.github/dependabot.yml`
+  named `dependencies`, `cargo`, `npm`, and `github-actions`, but none of those
+  labels existed, so GitHub silently dropped them and every Dependabot PR
+  arrived unlabeled. The labels are created and the configuration's comment
+  now states the requirement; team reviewers stay disabled until the org teams
+  in `docs/governance/CODEOWNERS_TEAMS.md` exist.
+
 ### Security
 - **`chv-agent` metrics fall back to loopback when `metrics_bind` is unset.**
   A config that omitted the key bound the Prometheus endpoint on
@@ -406,6 +460,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lease, so the supported topology remains a single active control plane.
 
 ## [0.4.0-rc.8] - 2026-11-06
+
+> **SUPERSEDED as the stable base (2026-11-29):** `main` advanced past the
+> rc.8 cut with product changes no rc lane exercised, so `v0.4.0-rc.9` must be
+> cut and qualified before a stable tag. See the Unreleased section above and
+> the 2026-11-29 amendment in
+> `docs/plans/2026-11-05-v0.4.0-field-qualification.md`. The rc.8 tag and
+> assets are not rewritten. The "final release candidate" statement below
+> describes the historical rc.8 cut; rc.9 supersedes it as the stable base.
 
 > **Final release candidate for `v0.4.0` and the base for the stable tag.**
 > Supersedes `v0.4.0-rc.7`, which is **disqualified**: the rc.7 pre-window

@@ -377,9 +377,11 @@ blocker evidence, not a field result. The rc.6 artifacts remain published and
 their digests are unchanged; the rc.6 tag is not rewritten. rc.7 was published
 on 2026-11-06 as the successor and then disqualified by its own pre-window
 drill (B8/B9, Part 2); it is not rewritten and its clean-install re-run was
-never completed. rc.8 is the approved successor; its artifact identity is
-recorded in the profile after publication, and the rc.8 clean-install and
-upgrade drills run before the window opens. Nothing in this report claims that
+never completed. rc.8 was the approved successor, superseded on 2026-11-29
+(rc.9 must be cut and qualified first; see the dated note before Part 2,
+"Status and decision"). Its artifact identity was recorded in the profile after
+publication and its clean-install and upgrade drills were required before the
+window. Nothing in this report claims that
 rc.7 fixes the defects on a published artifact.
 
 ## Evidence index
@@ -422,6 +424,14 @@ tarball install; authority `core-managed`; node
 `f22b8cc7-cd0d-435f-8d7e-22f81b4b04da`; network
 `eac319350ba9fff7b0b957aedef20ba6` (`10.200.0.0/24`, gateway `10.200.0.1`,
 DHCP `.50`–`.205`).
+
+> **2026-11-29:** `v0.4.0-rc.8` has since been superseded as the stable base —
+> `main` moved past the rc.8 cut with product code no rc lane exercised, so
+> `v0.4.0-rc.9` must be cut and qualified before a stable tag. See the
+> 2026-11-29 amendment in
+> [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md).
+> The rc.8 successor statements below describe the 2026-11-06 decision and are
+> preserved as written; rc.8's tag and assets are not rewritten.
 
 ## Status and decision
 
@@ -601,7 +611,8 @@ clean install.
 
 No field-window day has run and no stable tag exists. These are pre-window
 findings from a published artifact, not field results. The rc.7 tag and
-assets remain published and unchanged; rc.8 is the successor. Nothing here
+assets remain published and unchanged; rc.8 was the successor (superseded
+2026-11-29 — rc.9 must be cut and qualified first). Nothing here
 claims that rc.8 fixes the defects on a published artifact until the rc.8
 upgrade, clean install, DHCP lease, policy-change-plus-restart, and two
 consecutive `--wipe` drills run after publication. That claim is made only by

@@ -27,6 +27,13 @@ on:
         required: false
         default: false
         type: boolean
+      ref:
+        # release.yml passes the tag being released; a `workflow_dispatch`
+        # release must gate the tag's tree, not the dispatch branch.
+        description: 'Git ref to check out; empty means the caller ref'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   rust:
@@ -40,6 +47,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         uses: ./.github/actions/setup-rust
@@ -95,6 +105,33 @@ jobs:
             tests/test_cellhv_openstack_discovery.py \
             tests/test_openstack_discovery_lab.py
           bash -n scripts/openstack-discovery/*.sh
+
+      - name: Ensure PyYAML for the workflow guard
+        # The duplicate-key test below is the only automated guard against a
+        # repeated YAML key (one once hid a checkout `ref:`), so it must run
+        # rather than skip. Bounded timeouts keep the known apt-mirror hang
+        # from starving the job.
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then
+            exit 0
+          fi
+          sudo timeout -s KILL 120 apt-get install -y -qq python3-yaml \
+            || { sudo timeout -s KILL 120 apt-get update -qq \
+                 && sudo timeout -s KILL 180 apt-get install -y -qq python3-yaml; }
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+      - name: Release guard script tests
+        # Unit tests for scripts/check-rc-drift.sh, the final-RC drift gate
+        # release.yml enforces on stable tags. Builds throwaway git repos, so
+        # it needs no tags from this checkout. The count assertion stops an
+        # emptied or renamed test module from "passing" with zero tests.
+        run: |
+          if ! output="$(python3 -B -m unittest tests/test_check_rc_drift.py 2>&1)"; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^Ran [1-9][0-9]* tests?'
 
       - name: Prometheus alert/emitter label drift gate
         # Detects rules in monitoring/rules/*.yml that reference label keys
@@ -262,6 +299,9 @@ jobs:
       PROMETHEUS_SHA256: 6a726885328ad9efebbf36e876ce2fb6225468a71fd1e7ce3ba666d5f4d97a84
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install promtool (pinned, checksum-verified)
         run: |
@@ -323,6 +363,9 @@ jobs:
     if: ${{ !inputs.skip_optional_checks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         uses: ./.github/actions/setup-rust
@@ -402,6 +445,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 (pinned 2026-09-30)
@@ -434,6 +480,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 (pinned 2026-09-30)
@@ -460,6 +509,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 (pinned 2026-09-30)
@@ -512,6 +564,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         uses: ./.github/actions/setup-rust

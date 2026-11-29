@@ -1,7 +1,8 @@
 # Privileged-mutation audit log (#658)
 
 The control plane keeps one durable, append-only record of every
-privileged mutation, written to `audit_log` by two mutation emitters:
+privileged mutation that passes an audited request surface, written to
+`audit_log` by two mutation emitters:
 
 1. **HTTP (BFF)** — centralized in middleware wrapped around the whole
    HTTP surface; handlers do not call an audit function.
@@ -126,16 +127,20 @@ later. Successful and failed writes are counted by
 At shutdown the writer flushes at most 64 already-queued events; anything
 still queued is counted in
 `chv_grpc_denial_audit_dropped_total{cause="shutdown"}`. A hard process
-kill loses whatever is still queued — the same crash-window family as the
-still-open half of #706. If the listener fails or the 5s drain budget is
-exceeded, the writer is aborted and queued events are lost **uncounted**
-(the same crash-window family), bounded at ≤1024 events.
+kill loses whatever is still queued — the same direct-write crash-window
+family as the residual sites in #706. If the listener fails or the 5s
+drain budget is exceeded, the writer is aborted and queued events are
+lost **uncounted** (the same crash-window family), bounded at ≤1024
+events.
 
 The crash window (a mutation commits before its audit row is written)
 remains open for the denial writer and for every mutation site not
-coupled to the audit outbox; the **BFF, enrollment, reconcile,
-node-lifecycle, and volume-snapshot adoption below closes it** for the
-listed routes and tracks the rest under #706.
+coupled to the audit outbox. The outbox closes it **only for the paths
+listed in [Adoption and residual status](#adoption-and-residual-status-706)**
+— 9 BFF routes and 16 gRPC RPCs. Every other audited path keeps the
+post-hoc insert and its crash window under #706. Nothing here claims the
+audit surface as a whole is crash-safe, and no claim is made for HA or
+multi-host operation.
 
 ## Mounting
 
@@ -276,13 +281,141 @@ Residual risk: the mutation has already happened when the insert is
 attempted. A 500 `AUDIT_LOG_WRITE_FAILED` therefore does not roll the
 mutation back; it tells the caller the audit trail is incomplete.
 
+### Adoption and residual status (#706)
+
+The outbox is adopted **per write**, not per surface. This section is the
+authoritative status; the runbook
+([`docs/runbooks/audit-outbox.md`](../../runbooks/audit-outbox.md#adoption-and-residual-status-706))
+carries the operational view. The table and its indexes are
+`cmd/chv-controlplane/migrations/0071_audit_outbox.sql`; the dispatcher is
+`AuditOutboxDispatcher` in
+`crates/chv-controlplane-service/src/audit_outbox_dispatcher.rs`.
+
+**Adopted today (outbox-backed).** Each listed path enqueues the
+pre-minted evidence row with `enqueue_on_tx` inside the transaction that
+commits the mutation, so the mutation and its evidence commit together or
+not at all.
+
+| Surface | Adopted path(s) | Coupled write / enqueue anchor |
+|---|---|---|
+| HTTP/BFF | `POST /v1/users/create`, `/v1/users/update`, `/v1/users/delete` | `create_user`, `update_user`, `delete_user` in `crates/chv-webui-bff/src/handlers/users.rs` call `commit_adopted_mutation` |
+| HTTP/BFF | `POST /v1/tokens/create`, `/v1/tokens/revoke` | `create_token`, `revoke_token` in `crates/chv-webui-bff/src/handlers/tokens.rs` |
+| HTTP/BFF | `POST /v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete` | `create_network`, `update_network`, `delete_network` in `crates/chv-webui-bff/src/handlers/networks.rs` |
+| HTTP/BFF | `POST /v1/vms/import` | `import_vm` in `crates/chv-webui-bff/src/handlers/imports.rs`: the **final** VM/volume/desired-state/operation transaction only; filesystem work precedes it |
+| gRPC `EnrollmentService` | `EnrollNode` | **final fail-closed write only**: `VtepRepository::register_fabric_identity` (`crates/chv-controlplane-store/src/vtep.rs`) when the node reports a fabric key, otherwise `append_version` (`nodes.rs`). Token consumption, node, and inventory rows commit earlier |
+| gRPC `EnrollmentService` | `RotateNodeCertificate`, `ReportBootstrapResult` | `rotate_certificate_serial` (or `update_certificate_serial` in insecure dev mode) / `upsert_bootstrap_result` in `crates/chv-controlplane-store/src/nodes.rs` |
+| gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
+| gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
+| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
+
+The adapter-side check-or-insert for the gRPC paths lives in
+`finish_audited` (`crates/chv-controlplane-service/src/server.rs`); the
+BFF side lives in `record_privileged_mutation`
+(`crates/chv-webui-bff/src/audit.rs`).
+
+**Still direct-write (crash window open).** These paths write the
+`audit_log` row after the handler/RPC returns, through the middleware or
+adapter emitter, with no retry. They are not outbox-coupled today. The
+only outbox-backed BFF routes are the nine listed above; every other
+audited BFF mutation is direct-write. Notable groups:
+
+- BFF VM lifecycle: `POST /v1/vms/create`, `/v1/vms/delete`,
+  `/v1/vms/resize`, `/v1/vms/mutate`, `/v1/vms/:vm_id/export`.
+- BFF volume lifecycle: `POST /v1/volumes/create`, `/v1/volumes/mutate`,
+  `/v1/volumes/delete`, `/v1/volumes/clone`.
+- BFF volume-snapshot twins: `POST /v1/volumes/snapshot`,
+  `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` — they
+  call the same three service methods in-process with a `None` ticket
+  (`crates/chv-controlplane-service/src/bff_mutations.rs`), so those
+  intents are crash-safe only on the gRPC wire surface.
+- BFF VM snapshots: `POST /v1/vms/snapshots/create`,
+  `/v1/vms/snapshots/delete`, `/v1/vms/snapshots/restore`.
+- BFF node actions: `POST /v1/nodes/mutate` (`node.mutate`) — the same
+  five node transitions in-process with a `None` ticket, crash-safe only
+  on the gRPC wire surface.
+- BFF images/templates: `POST /v1/images/import`, `/v1/images/delete`,
+  template create/delete/clone (`/v1/vm-templates*`), and cloud-init
+  template create/delete (`/v1/cloud-init-templates*`; `.../render` is
+  read-shaped and unrecorded).
+- BFF alerting: `POST /v1/monitoring/alert-rules/{create,update,delete}`,
+  `/v1/monitoring/alerts/{acknowledge,silence}`. Their separate `events`
+  rows (`EventType::Audit`) are journal entries, not `audit_log` rows.
+- BFF auth: `POST /v1/auth/change-password`, `/v1/auth/logout`.
+- BFF guest-agent browser routes: `/v1/monitoring/agents/*`.
+- BFF backup fence: `/v1/backups/*` (answers 501).
+- All remaining `/v1/*` mutations, for example `/v1/networks/mutate`,
+  `/v1/architectures/*`, and `/v1/nodes/revoke-certificate` (the last also
+  appends an `events` row).
+- Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
+  `/internal/*`, and the unknown-path fail-closed arm.
+- gRPC `LifecycleService` RPCs not listed as adopted: `StartVm`,
+  `CreateVm`, `StopVm`, `RebootVm`, `DeleteVm`, `ResizeVm`, `PauseVm`,
+  `ResumeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
+  `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
+  `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
+  `ResolveInspectRequiredOperation`, and the `CreateVolume`,
+  `DeleteVolume`, `ApplyNetworkPolicy` `Unimplemented` shims.
+- Interceptor-denial rows (`crates/chv-controlplane-service/src/denial_audit.rs`):
+  direct writer on a bounded queue. There is no mutation transaction to
+  couple to; queued denials are lost on a hard kill (see the denial
+  boundary above).
+
+`EventType::Audit` rows appended to the `events` journal (alerting,
+certificate revocation, NetBox projection, notification delivery, and
+monitoring-agent paths) are **not** `audit_log` rows. They are outside
+this contract: they neither make a direct-write path crash-safe nor
+substitute for a missing audit row.
+
+**Crash consequence, by class.**
+
+| Class | Crash after the mutation commits, before evidence | Crash at/before the commit |
+|---|---|---|
+| Outbox-backed | the evidence row is already in `audit_outbox`; the dispatcher replays it exactly once after restart | neither the mutation nor the row exists |
+| Direct-write | the mutation is durable and the row is **never written**; there is no retry and no replay source | no mutation; a real crash leaves no row, while a returned failure writes one failed row |
+| No emitter | the mutation is durable and **no row exists at any point** | no mutation; no row in either case |
+
+A live insert failure (process still running) is not silent: a successful
+BFF mutation is replaced with 500 `AUDIT_LOG_WRITE_FAILED`, a successful
+gRPC mutation returns `INTERNAL`, and both increment their
+`*_audit_write_failures_total` counter. That converts "lost row" into a
+visible failure, but it does not retract or replay anything.
+
+**Not covered.**
+
+- **No HA, single host.** `audit_outbox` and `audit_log` live in the same
+  control-plane SQLite database on one host. There is no replication, no
+  failover, and no second dispatcher; the 60 s claim lease only recovers
+  rows across a process restart on that host. Disk loss or database
+  corruption loses the mutation and its evidence together, and no code
+  path can replay it. Multi-host control planes are not supported
+  (ADR-029 is design-only).
+- **Multi-commit residuals.** A path can be adopted and still have
+  earlier or later commits outside the coupled transaction: `EnrollNode`
+  token/node/inventory writes, the lifecycle `operations` +
+  `OperationStarted` commits, and the reconcile convergence-event /
+  operation-status commits. A crash between those commits and the
+  coupled one leaves a partial mutation with no row (or a stale journal
+  with the correct row). The per-PR detail below enumerates each shape.
+- **No-emitter writers.** The migration reaper and node-local daemons
+  (`chv-stord`, `chv-nwd`) perform privileged mutations with no
+  `audit_log`/`audit_outbox` reference at all. Their only record is the
+  journal, session table, or daemon logs. See
+  [Background and node-local writes](#background-and-node-local-writes).
+- **Login is excluded by design.** `POST /v1/auth/login` and
+  `POST /api/v1/auth/login` write no row (see Scope); that is a scoping
+  decision, not an outbox gap.
+- **A stuck outbox delays, never loses.** There is no dead-letter and no
+  attempt ceiling; a wedged dispatcher leaves rows `pending` forever.
+  Pending rows are never pruned.
+
 ### Transactional outbox (BFF and gRPC adopted)
 
 The control plane ships an `audit_outbox` table (migration `0071`) and a
-bounded dispatcher for it (#706 half 1). Mutation sites are adopted
-incrementally; the contract below holds for every adopted site, and
-everything else keeps the post-hoc insert above byte-for-byte, including
-its crash window.
+bounded dispatcher for it (#706). The contract below holds for every path
+listed as adopted above; everything else keeps the post-hoc insert above
+byte-for-byte, including its crash window. The per-PR sections below are
+the adoption detail behind the status table — they record how each surface
+was migrated, not a claim that only those PRs are done.
 
 **Adopted in PR 2 (HTTP/BFF).** These are pure-database,
 single-transaction mutations:
@@ -438,28 +571,23 @@ exactly one statement pair: the intent upsert (with its
   RPC (including `CloneVolume`) remain post-hoc. This PR makes **no
   claim that the lifecycle surface is globally closed**.
 
-**Not adopted (still post-hoc).** Every other audited route — notably
-the rest of the gRPC `LifecycleService` surface (agent-ack fan-out and
-filesystem work inside the handlers) including `StartVm`, `CreateVm`,
-`StopVm`, `RebootVm`, `DeleteVm`, `ResizeVm`, `PauseVm`, `ResumeVm`,
-`PowerButtonVm`, the volume attach/resize/clone RPCs, the BFF volume
-snapshot twin routes (`volume.snapshot`,
-`volume.restore_snapshot`, `volume.delete_snapshot` — they call the same
-three service methods in-process with no ticket, so those intents are
-crash-safe only on the gRPC wire surface), the
-network lifecycle RPCs, `MigrateVm`, `UpdateOverlay`,
-`SendGratuitousArp`, `ResolveInspectRequiredOperation`, the
-`Unimplemented` shims, the BFF node-action route `node.mutate`
-(`POST /v1/nodes/mutate`: its pause/resume/drain/maintenance actions run
-the same five service methods in-process with no ticket, so those
-transitions are crash-safe only on the gRPC wire surface),
-`vm.delete`, `volume.delete`, anything that
-performs filesystem or agent RPC work inside the handler, and the
-guest-agent browser routes. They keep today's direct insert and its
-narrow crash window. Denied and failed requests also stay post-hoc:
-there is no state change to lose. The reconcile surface has no
+**Not adopted (still post-hoc).** Every request-path not listed as
+adopted in
+[Adoption and residual status](#adoption-and-residual-status-706) keeps
+today's direct insert and its narrow crash window; the direct-write list
+there is complete. The reasons are per-path: the rest of the gRPC
+`LifecycleService` surface performs agent-ack fan-out or filesystem work
+inside the handler, the BFF volume-snapshot twins and `node.mutate` call
+the same service methods in-process with no ticket (crash-safe only on
+the gRPC wire surface), and HTTP paths such as `vm.delete`,
+`volume.delete`, image/template writes, alerting, and auth self-service
+mutate outside one pure-database transaction. Denied and failed requests
+also stay post-hoc: there is no state change to lose.
+
+Adoption is per-RPC, not per-surface. The reconcile surface has no
 read-shaped or agent-fan-out RPC, so all five of its RPCs are adopted;
-the lifecycle surface is adopted per-RPC, not as a whole.
+the lifecycle surface is not, and this document makes **no claim that
+the lifecycle or HTTP surface is globally closed**.
 
 **Check-or-insert (HTTP).** For every classified HTTP mutation the
 middleware mints (server-side, UUIDv4, never read from a request header
@@ -608,6 +736,11 @@ The contract adoption relies on:
     journal-anchoring was rejected for the same false-evidence reason.
   - `RotateNodeCertificate`, `ReportBootstrapResult`, and the reconcile
     RPCs have no earlier mutation commit on their adopted path.
+
+  This is a per-path guarantee only. It does not cover any direct-write
+  path or no-emitter writer, and it assumes the single control-plane
+  database survives a crash — there is no HA or replication (see
+  [Adoption and residual status](#adoption-and-residual-status-706)).
 
 **Lock scope.** Wrapping the formerly autocommit `users`/`tokens`
 statements in a transaction extends the SQLite write lock by one INSERT
@@ -776,9 +909,12 @@ mutation transaction to couple to.
 
 ### Background and node-local writes
 
-Two privileged-write classes are outside both emitters and the outbox
-above. They remain **post-hoc/none** today, are tracked under #706, and
-this branch changes no behavior for either.
+Three privileged-write classes are outside both request-path emitters
+and the outbox above. They are **no-emitter** — not post-hoc, because no
+row is ever attempted — are tracked under #706, and this branch changes
+no behavior for any of them. A crash consequence for this class is
+therefore "mutation durable, evidence absent forever" (see
+[Adoption and residual status](#adoption-and-residual-status-706)).
 
 **Migration reaper (background, no audit emitter).**
 `MigrationReaper` in
@@ -811,7 +947,16 @@ dispatch's `operations` row (for example the `Accepted` `DeleteVolume`
 operation behind `POST /v1/volumes/delete`), which is journal state, not
 audit evidence.
 
-Both classes need a deliberate system actor and a transaction (or a
+**Node-local networking (`chv-nwd`, no audit emitter).**
+`cmd/chv-nwd` and `crates/chv-nwd-core` apply host network topology
+(bridges, VXLAN/VTEP, the WireGuard fabric, dnsmasq) and keep their own
+topology/ownership journal. Neither crate references `audit_log` or
+`audit_outbox`. A control-plane-driven network change reaches nwd via the
+node agent, so the control-plane record is the dispatch's journal
+(`operations`) and desired-state rows, not audit evidence; nwd's journal
+is host-local state.
+
+All three classes need a deliberate system actor and a transaction (or a
 dedicated producer) to couple an evidence row to; that adoption remains
 #706 work.
 

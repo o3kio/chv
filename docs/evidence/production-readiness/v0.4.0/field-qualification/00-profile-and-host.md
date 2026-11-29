@@ -19,6 +19,21 @@ start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
 pass. No field-window evidence is claimed before that point.
 
+> **Addendum 2026-11-29 — the target artifact moved to rc.9.** The stop-work
+> record above is preserved as written on 2026-11-06. A later re-check found
+> that `main` advanced past the rc.8 cut with product changes no rc lane
+> exercised, so **rc.8 is no longer the stable base** and this profile is
+> re-pinned to `v0.4.0-rc.9` (not yet cut). Keep the status blocked until the
+> rc.9 upgrade/purge drill, the clean rc.9 install, the documented start with a
+> guest DHCP lease and `login:` console, a policy change plus nwd restart with
+> the reservation surviving, and two consecutive `--wipe` installs pass. See
+> the 2026-11-29 amendment in the
+> [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-29--rc8-is-no-longer-the-stable-base-cut-rc9-from-main).
+> The rc.8 digests recorded below remain valid for the rc.8 artifact. The rest
+> of this record below is preserved as written on 2026-11-06; its rc.8
+> target/pre-flight rows (including "Target: rc.8") are superseded by this
+> rc.9 re-pin.
+
 ## Approved profile
 
 This run uses the narrow profile in

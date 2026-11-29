@@ -17,7 +17,9 @@ This is a factual audit of release-related assets that exist **today** in the re
 - `CHANGELOG.md` exists with an `[Unreleased]` section and dated release notes.
 
 ### Binaries
-Five release binaries are produced from the Cargo workspace:
+Five host release binaries ship in the release tarball (the guest
+`chv-monitor-agent` is built for its own package and is not in the tarball —
+see [`package-contract.md`](package-contract.md)):
 
 | Binary | Source | Role |
 |--------|--------|------|
@@ -33,15 +35,18 @@ Five release binaries are produced from the Cargo workspace:
 - Served as static assets by `chv-controlplane`.
 
 ### Packaging Infrastructure (Already Implemented)
-- **`packaging/nfpm.yaml`** — envsubst-driven nfpm template for `.deb` and `.rpm`.
-- **`packaging/systemd/*.service`** — four systemd units:
+- **`packaging/nfpm/*.yaml`** — envsubst-driven nfpm configs, one per package
+  (three host packages plus the guest `chv-monitor-agent`), for `.deb` and
+  `.rpm`.
+- **`packaging/systemd/*.service`** — five systemd units:
   - `chv-controlplane.service`
   - `chv-agent.service`
   - `chv-stord.service`
   - `chv-nwd.service`
+  - `chv-monitor-agent.service` (guest-side, opt-in, disabled by default)
 - **`packaging/scripts/*-postinstall.sh`** — `chv-controlplane-postinstall.sh`, `chv-node-postinstall.sh`.
 - **`packaging/scripts/*-preremove.sh`** — `chv-controlplane-preremove.sh`, `chv-node-preremove.sh`.
-- **`scripts/build-packages.sh`** — local package builder that uses `nfpm` + `envsubst`. Builds three packages in both `.deb` and `.rpm` formats.
+- **`scripts/build-packages.sh`** — local package builder that uses `nfpm` + `envsubst`. Builds every `packaging/nfpm/*.yaml` package in both `.deb` and `.rpm` formats.
 - **`scripts/smoke-packages.sh`** — packaging smoke test that checks binaries, UI build, nfpm config, package contents, and metadata.
 - **`docs/PACKAGING.md`** — installation, upgrade, and uninstall instructions for Debian and RHEL families.
 - **`docs/examples/systemd/*.service`** — example units (updated to `/usr/bin/` paths).
@@ -204,8 +209,11 @@ fails if they differ.
 2. Review diff; update `CHANGELOG.md`.
 3. Commit and open PR.
 4. On merge to `main`, CI validates.
-5. To cut an RC: tag `v0.0.0.5-rc.1` and push.
-6. To cut stable: tag `v0.0.0.5` and push.
+5. To cut an RC: tag `v0.0.0.5-rc.1` (signed annotated) and push.
+6. To cut stable: do not tag `main`. Branch from the final qualified RC,
+   add only `docs/**` and the dated `CHANGELOG.md` section, run
+   `make check-rc-drift`, then tag the stable-prep commit. See
+   [`release-process.md`](release-process.md) — "Promote RC to stable".
 
 ---
 

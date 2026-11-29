@@ -12,7 +12,7 @@
 .PHONY: all build build-debug build-ui build-release release dev-install clean test fmt lint check
 .PHONY: package-deb package-rpm package-local package-smoke package-check bump-version
 .PHONY: integration-kvm integration-kvm-source integration-kvm-packages check-no-println
-.PHONY: netbox-demo netbox-qualify netbox-qualify-env
+.PHONY: check-rc-drift netbox-demo netbox-qualify netbox-qualify-env
 
 BUMP_TYPE ?= patch
 
@@ -74,6 +74,14 @@ lint:
 
 check-no-println:
 	./scripts/check-no-println.sh
+
+# Stable gate: only docs/ and CHANGELOG.md may differ from the highest rc.N
+# tag. Exits non-zero while main carries unqualified product changes — that is
+# the signal to cut a new RC rather than tag stable. This is the same
+# invocation shape as release.yml (`--require-base`, so a missing rc tag fails
+# instead of silently skipping).
+check-rc-drift:
+	./scripts/check-rc-drift.sh --base-prefix v$(shell cat VERSION) --require-base --strict
 
 check:
 	./scripts/check-release-local.sh
