@@ -358,3 +358,149 @@ PYEOF
 bcrypt_hash() {
     htpasswd -bnBC 10 "" "$1" 2>/dev/null | tr -d ':\n' | sed 's/^\$2y\$/\$2b\$/'
 }
+
+# ---------------------------------------------------------------------------
+# nwd durable-journal isolation
+# ---------------------------------------------------------------------------
+# nwd hardcodes its durable state roots to /var/lib/chv/nwd/{topologies,
+# policies,exposures,dhcp} (chv-nwd-core topology_store.rs/policy_store.rs/
+# exposure_store.rs/dhcp.rs) and replays every journaled topology on startup
+# (handlers.rs recover_topologies; log line "recovering journaled network
+# topologies"). That path is host-global — not
+# part of CHV_QUAL_ROOT or the per-deployment test dir — so a journal left by
+# one deployment is replayed by the next: it recreates that network's bridge
+# and gateway route. When two networks share the qualification CIDR, Linux
+# routes through the FIRST bridge, so every host→guest assertion fails for a
+# reason unrelated to the candidate (run 46392935101: 30 routes for
+# 10.200.0.0/24 after four weeks of leaked journals).
+#
+# The nightly lane clears these roots in its preflight sweep, and each
+# deployment snapshots/removes only the entries it created. CHV_NWD_STATE_ROOT
+# exists so the offline invariant test can point the helpers at a temp dir;
+# every qualification invocation uses the candidate's real path.
+NWD_STATE_ROOT="${CHV_NWD_STATE_ROOT:-/var/lib/chv/nwd}"
+NWD_STATE_SUBDIRS="topologies policies exposures dhcp"
+# Deliberately NOT swept: the fabric ownership journal and host WireGuard key
+# under /var/lib/chv/nwd/fabric (chv-nwd-core fabric.rs, chv-config lib.rs).
+# The qualification nwd.toml never enables [fabric], so the lane cannot write
+# it, and deleting it would destroy a real fabric install's identity. The
+# invariant test asserts this exclusion stays in sync with the source.
+# shellcheck disable=SC2034  # consumed by tests/scripts/qual-harness-invariants.sh
+NWD_STATE_EXCLUDED_SUBDIRS="fabric"
+
+# nwd_state_entries SUBDIR — print every entry name, including hidden and
+# dangling-symlink entries. `ls -A` counts those too, so enumeration must
+# agree with is_empty or a sweep can deadlock forever on an entry it can see
+# but never delete.
+nwd_state_entries() {
+    local d="$1"
+    [ -d "${NWD_STATE_ROOT}/${d}" ] || return 0
+    find "${NWD_STATE_ROOT}/${d}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null
+}
+
+# nwd_state_snapshot OUTDIR — record the current entry names per subdir.
+nwd_state_snapshot() {
+    local out="$1" d
+    mkdir -p "$out" || return 1
+    for d in $NWD_STATE_SUBDIRS; do
+        mkdir -p "${NWD_STATE_ROOT}/${d}" || return 1
+        # A failed listing must not leave an empty .before: every pre-existing
+        # entry would then look new and teardown would delete it.
+        nwd_state_entries "$d" > "${out}/${d}.before" || return 1
+    done
+}
+
+# nwd_state_list — print "subdir/entry " for every durable entry.
+nwd_state_list() {
+    local d entry entries
+    for d in $NWD_STATE_SUBDIRS; do
+        entries="$(nwd_state_entries "$d")" || continue
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            printf '%s/%s ' "$d" "$entry"
+        done <<< "$entries"
+    done
+}
+
+# nwd_state_is_empty — success only when every subdir has no entries.
+nwd_state_is_empty() {
+    local d entries
+    for d in $NWD_STATE_SUBDIRS; do
+        entries="$(nwd_state_entries "$d")" || return 1
+        [ -z "$entries" ] || return 1
+    done
+    return 0
+}
+
+# nwd_state_new_entries SNAPSHOT — print entries absent from SNAPSHOT.
+nwd_state_new_entries() {
+    local before="$1" d entry entries
+    for d in $NWD_STATE_SUBDIRS; do
+        entries="$(nwd_state_entries "$d")" || return 1
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            grep -Fxq -- "$entry" "${before}/${d}.before" 2>/dev/null && continue
+            printf '%s/%s ' "$d" "$entry"
+        done <<< "$entries"
+    done
+}
+
+# nwd_state_remove_new SNAPSHOT — delete entries absent from SNAPSHOT.
+nwd_state_remove_new() {
+    local before="$1" d entry entries
+    for d in $NWD_STATE_SUBDIRS; do
+        entries="$(nwd_state_entries "$d")" || return 1
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            grep -Fxq -- "$entry" "${before}/${d}.before" 2>/dev/null && continue
+            rm -rf -- "${NWD_STATE_ROOT:?}/${d:?}/${entry:?}"
+        done <<< "$entries"
+    done
+}
+
+# nwd_state_clear — remove every durable entry (nightly preflight sweep).
+nwd_state_clear() {
+    local d
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        find "${NWD_STATE_ROOT}/${d}" -mindepth 1 -maxdepth 1 \
+            -exec rm -rf -- {} + 2>/dev/null || return 1
+    done
+}
+
+# nwd network-namespace isolation. Every topology ensure creates
+# `ns-<network_id>` and only network delete / last-detach removes it, so a
+# passing lane still accumulates one namespace per deployment. They carry no
+# host route (unlike the journals) but they are the same host-global residue
+# class and nothing else sweeps them. `default` is the literal id of the
+# implicit default network (chv-common bridge_name_for_network).
+NWD_NETNS_PATTERN='^ns-([0-9a-f]{8,}|default)$'
+
+# nwd_netns_list — print the CHV-owned namespace names, sorted. A failed
+# enumeration returns non-zero so callers can fail closed instead of treating
+# "no output" as "no residue".
+nwd_netns_list() {
+    local out
+    out="$(ip netns list 2>/dev/null)" || return 1
+    printf '%s\n' "$out" | awk 'NF {print $1}' \
+        | grep -E "$NWD_NETNS_PATTERN" | sort -u || true
+}
+
+# nwd_netns_snapshot FILE — record the current CHV-owned namespaces.
+nwd_netns_snapshot() { nwd_netns_list > "$1"; }
+
+# nwd_netns_new SNAPSHOT — print namespaces absent from SNAPSHOT.
+nwd_netns_new() {
+    local before="$1" current
+    current="$(nwd_netns_list)" || return 1
+    [ -n "$current" ] || return 0
+    comm -13 "$before" <(printf '%s\n' "$current") 2>/dev/null || true
+}
+
+# nwd_netns_remove_new SNAPSHOT — delete namespaces absent from SNAPSHOT.
+nwd_netns_remove_new() {
+    local before="$1" ns
+    for ns in $(nwd_netns_new "$before"); do
+        ip netns del "$ns" 2>/dev/null || true
+    done
+}

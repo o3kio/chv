@@ -390,6 +390,18 @@ qual_info "candidate: $(cat "${QUAL_BINARY_DIR}/CANDIDATE_SHA" 2>/dev/null || ec
 NONCHV_TABLES_BEFORE="$(nft list tables 2>/dev/null | awk '{print $3}' | grep -v '^chv-' | sort || true)"
 save_evidence "start"
 
+# Early tripwire: replayed journals create their bridges when nwd starts, so a
+# duplicate qualification route is visible before any guest boots. Failing here
+# turns a 10-minute boot plus eight misleading connectivity failures into one
+# actionable runner-state error. The post-attach check below stays as the
+# authoritative one (it also proves the current bridge exists).
+CIDR_ROUTE_COUNT_PRE="$(ip -o route show 2>/dev/null \
+    | awk -v c="$QUAL_NETWORK_CIDR" '$1 == c' | wc -l)"
+if [ "$CIDR_ROUTE_COUNT_PRE" -gt 1 ]; then
+    save_evidence "preflight-duplicate-route"
+    qual_die "invalid runner state: ${CIDR_ROUTE_COUNT_PRE} host routes for ${QUAL_NETWORK_CIDR} before any VM started — an orphaned bridge from a previous lane (or a replayed nwd journal) still owns the prefix, so host→guest routing is ambiguous: $(ip route show | grep "$QUAL_NETWORK_CIDR" | tr '\n' ';')"
+fi
+
 # ---------------------------------------------------------------------------
 # Leg A — attach + connectivity (default network)
 # ---------------------------------------------------------------------------
@@ -425,17 +437,18 @@ save_console_evidence "$VM1_ID" "leg-a"
 [ -n "$(bridge_addr "$VM1_BRIDGE")" ] \
     && qual_pass "bridge ${VM1_BRIDGE} exists ($(bridge_addr "$VM1_BRIDGE"))" \
     || qual_error "FORBIDDEN: bridge ${VM1_BRIDGE} missing after attach"
-# One route per CIDR. A second route means an orphaned bridge from an
-# earlier lane still owns the prefix; Linux would use the FIRST route, so
-# every reachability assertion below would fail for a reason unrelated to
-# the candidate. Fail with the real cause instead (the nightly lane now
-# sweeps such links before preflight).
+# One route per CIDR. A second route means an orphaned bridge — from an
+# earlier lane or a journaled topology nwd replayed — still owns the prefix;
+# Linux would use the FIRST route, so every reachability assertion below
+# would fail for a reason unrelated to the candidate. This is a harness/
+# runner precondition, not a product result: abort with the real cause
+# instead of emitting a cascade of false policy failures.
 CIDR_ROUTE_COUNT="$(ip -o route show 2>/dev/null \
     | awk -v c="$QUAL_NETWORK_CIDR" '$1 == c' | wc -l)"
 if [ "$CIDR_ROUTE_COUNT" -le 1 ]; then
     qual_pass "exactly one host route for ${QUAL_NETWORK_CIDR} (no stale bridge)"
 else
-    qual_error "FORBIDDEN: ${CIDR_ROUTE_COUNT} host routes for ${QUAL_NETWORK_CIDR} — an orphaned bridge from a previous lane still owns the prefix: $(ip route show | grep "$QUAL_NETWORK_CIDR" | tr '\n' ';')"
+    qual_die "invalid runner state: ${CIDR_ROUTE_COUNT} host routes for ${QUAL_NETWORK_CIDR} — an orphaned bridge from a previous lane (or a replayed nwd journal) still owns the prefix, so host→guest routing is ambiguous: $(ip route show | grep "$QUAL_NETWORK_CIDR" | tr '\n' ';')"
 fi
 VM1_TAP="$(tap_of "$VM1_ID")"
 if [ -n "$VM1_TAP" ]; then

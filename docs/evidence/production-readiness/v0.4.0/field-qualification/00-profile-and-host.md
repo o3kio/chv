@@ -14,7 +14,7 @@ field/stable base. `v0.4.0-rc.9` is the current candidate and stable base,
 **published on 2026-11-30 and verified** (verified tag signature, tarball
 sidecar, eight package digests, SLSA provenance; identity below); it supersedes
 rc.8, which
-no longer contains the stable tree (2026-11-29 amendment). See
+is no longer the stable base (2026-11-29 amendment). See
 [`01-rc6-blockers.md`](01-rc6-blockers.md). The field window
 has not started. This profile is re-pinned to rc.9; keep this status blocked
 until the rc.9 upgrade/purge drill, the clean rc.9 install, the documented
@@ -144,13 +144,28 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.
-- **Only the post-publication fresh-host lane has run on this artifact.**
-  [46391384862](https://github.com/o3kio/chv/actions/runs/46391384862) passed
-  all four legs (tarball install, package install, `v0.3.0` upgrade, published
-  quick installer) in the container tier — see
+- **Fresh-host and real-KVM lanes have run on this artifact; field drills
+  have not.** [46391384862](https://github.com/o3kio/chv/actions/runs/46391384862)
+  passed all four fresh-host legs (tarball install, package install, `v0.3.0`
+  upgrade, published quick installer) in the container tier — see
   [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
-  The exact-tag real-KVM lane and the §6.4 pre-window drills on
-  `field-host-1` have not completed, so no field evidence is claimed (see
+  The real-KVM full lane is **green on the rc.9 product tree**:
+  [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) passed
+  all six scenarios (including m4.4) on a ref cut from the tag whose only
+  delta is the [PR #788](https://github.com/o3kio/chv/pull/788) harness fix;
+  the product tree is byte-identical to `v0.4.0-rc.9`. `m4.4` also passes on
+  the **literal** tag when run without m4.3 before it:
+  [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)
+  (386 s, exactly one route, network delete cleaned host state). A literal-tag
+  *full* lane cannot pass m4.4 because m4.3's own durable nwd journal survives
+  the tag harness's teardown and m4.4 replays it
+  ([46413253146](https://github.com/o3kio/chv/actions/runs/46413253146), 2
+  routes); the earlier
+  [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101) failed
+  the same way with 30 accumulated routes. Neither is a product regression;
+  see [`../../v0.4.0-rc9/real-kvm-full-lane.md`](../../v0.4.0-rc9/real-kvm-full-lane.md).
+  The §6.4 pre-window drills on `field-host-1` have not completed, so no field
+  evidence is claimed (see
   [`../../../../plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md)).
 
 ### Prior artifact: rc.8 (superseded 2026-11-30)
