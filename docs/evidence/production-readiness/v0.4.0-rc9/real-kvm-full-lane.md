@@ -152,6 +152,12 @@ its own network in Leg E (`network delete cleaned up all host state`). The
 defect is the full-lane ordering plus the tag harness's missing journal
 cleanup, not the scenario or the candidate.
 
+The final harness revision (`87039f35`, after the last defensive enumeration
+change) also passed the `lane=chaos` fault matrix
+([46434410398](https://github.com/o3kio/chv/actions/runs/46434410398)) with
+`no new nwd journal entries remain` and `no new CHV network namespaces
+remain`, exercising the sweep and per-deployment teardown paths.
+
 The fixed harness removes each deployment's own entries at teardown, so
 `m4.4` starts clean *within* the lane, and the preflight sweep clears
 prior-lane residue. Qualification therefore uses both a ref cut **from the
