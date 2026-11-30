@@ -836,6 +836,35 @@ else
 fi
 rm -rf "$link_tmp"
 
+# Hidden entries are invisible to a `*` glob but visible to `ls -A`; if
+# enumeration and clearing disagree, the fail-closed sweep can never empty the
+# root. Snapshot/new/remove/clear must all agree on dotfiles.
+hidden_tmp="$(mktemp -d)"
+(
+    export CHV_NWD_STATE_ROOT="${hidden_tmp}/nwd"
+    # shellcheck disable=SC1090
+    source "${QUAL}/lib.sh"
+    mkdir -p "${CHV_NWD_STATE_ROOT}/topologies"
+    printf 'pre-existing\n' > "${CHV_NWD_STATE_ROOT}/topologies/.keep"
+    nwd_state_snapshot "${hidden_tmp}/before" || exit 1
+    [ "$(nwd_state_new_entries "${hidden_tmp}/before")" = "" ] || exit 1
+    nwd_state_remove_new "${hidden_tmp}/before" || exit 1
+    [ -f "${CHV_NWD_STATE_ROOT}/topologies/.keep" ] || exit 1
+    printf 'new\n' > "${CHV_NWD_STATE_ROOT}/topologies/.new"
+    [ "$(nwd_state_new_entries "${hidden_tmp}/before")" = "topologies/.new " ] || exit 1
+    nwd_state_remove_new "${hidden_tmp}/before" || exit 1
+    [ ! -e "${CHV_NWD_STATE_ROOT}/topologies/.new" ] || exit 1
+    [ -f "${CHV_NWD_STATE_ROOT}/topologies/.keep" ] || exit 1
+    nwd_state_clear || exit 1
+    nwd_state_is_empty || exit 1
+)
+if [ "$?" -eq 0 ]; then
+    pass "nwd journal helpers enumerate and clear hidden entries"
+else
+    fail "a hidden nwd journal entry can permanently block the fail-closed sweep"
+fi
+rm -rf "$hidden_tmp"
+
 # Functional test of the namespace helpers with a fake `ip`: only CHV-owned
 # names are selected, and remove-new never touches a pre-existing namespace.
 netns_tmp="$(mktemp -d)"

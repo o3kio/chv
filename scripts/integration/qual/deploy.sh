@@ -313,8 +313,9 @@ cleanup() {
     assert_no_ch_residue "teardown" || true
     if [ -n "${NWD_SNAPSHOT:-}" ] && [ -d "${NWD_SNAPSHOT}" ]; then
         local new_nwd_state
-        new_nwd_state="$(nwd_state_new_entries "$NWD_SNAPSHOT")"
-        if [ -z "$new_nwd_state" ]; then
+        if ! new_nwd_state="$(nwd_state_new_entries "$NWD_SNAPSHOT")"; then
+            qual_error "teardown: could not enumerate nwd journal entries; residue is unverified"
+        elif [ -z "$new_nwd_state" ]; then
             qual_pass "teardown: no new nwd journal entries remain"
         else
             qual_error "teardown: FORBIDDEN new nwd journal entries remain: ${new_nwd_state}"
@@ -331,8 +332,9 @@ cleanup() {
     fi
     if [ -f "${TEST_DIR}/netns.before" ]; then
         local new_netns
-        new_netns="$(nwd_netns_new "${TEST_DIR}/netns.before")"
-        if [ -z "$new_netns" ]; then
+        if ! new_netns="$(nwd_netns_new "${TEST_DIR}/netns.before")"; then
+            qual_error "teardown: could not enumerate CHV network namespaces; residue is unverified"
+        elif [ -z "$new_netns" ]; then
             qual_pass "teardown: no new CHV network namespaces remain"
         else
             qual_error "teardown: FORBIDDEN new CHV network namespaces remain: $(echo "$new_netns" | tr '\n' ' ')"
