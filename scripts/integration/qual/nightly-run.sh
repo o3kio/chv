@@ -30,6 +30,8 @@ set -uo pipefail
 umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
 CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
 QUAL_ARTIFACT_ROOT="${QUAL_ARTIFACT_ROOT:-${PWD}/qual-artifacts}"
 SCENARIOS=""
@@ -206,6 +208,34 @@ sweep_stale_qual_state() {
     if [ -n "$stale_tables" ]; then
         echo "::warning::nightly-run: removing orphaned CHV nft tables from a previous lane: $(echo "$stale_tables" | tr '\n' ' ')" >&2
         for t in $stale_tables; do nft delete table inet "$t" 2>/dev/null || true; done
+    fi
+
+    # nwd's durable journals are host-global and replayed on every startup
+    # (lib.sh nwd durable-journal isolation). Deleting the links above is not
+    # enough: the next nwd recreates the same bridges from the journals, so
+    # every deployment would see the previous deployment's 10.200.0.0/24
+    # route. Clear the journals as part of the same sweep.
+    if ! nwd_state_is_empty; then
+        echo "::warning::nightly-run: clearing stale nwd journal state from a previous lane: $(nwd_state_list)" >&2
+        nwd_state_clear
+    fi
+
+    # Fail closed: the scenarios below assert real host connectivity, so a
+    # residual CHV link or qualification-CIDR route makes every result
+    # meaningless. Never let the lane proceed on a dirty host.
+    local residual_links residual_routes
+    residual_links="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' \
+        | awk '{print $1}' | grep -E '^(br|tap)-[0-9a-f]{8,}$' || true)"
+    if [ -n "$residual_links" ]; then
+        fail "stale CHV links survived the sweep: $(echo "$residual_links" | tr '\n' ' ')"
+    fi
+    residual_routes="$(ip -o route show 2>/dev/null \
+        | awk '$1 == "10.200.0.0/24" {print}' || true)"
+    if [ -n "$residual_routes" ]; then
+        fail "a 10.200.0.0/24 route survived the sweep: $(echo "$residual_routes" | tr '\n' ' ')"
+    fi
+    if ! nwd_state_is_empty; then
+        fail "nwd journal entries survived the sweep: $(nwd_state_list)"
     fi
 }
 
