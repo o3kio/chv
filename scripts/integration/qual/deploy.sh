@@ -115,6 +115,23 @@ if [ -d /run/chv/nwd ]; then
     echo yes > "${TEST_DIR}/nwd-runtime-dir.before"
 fi
 
+# A deployment must start with an empty nwd journal. The candidate replays
+# every durable topology on startup (lib.sh nwd durable-journal isolation), so
+# a leftover entry would recreate a foreign bridge with this deployment's
+# gateway CIDR and corrupt every host->guest measurement (run 46392935101).
+# Snapshot early: a dirty host must fail in seconds, not after the control
+# plane has booted and seeded.
+NWD_SNAPSHOT="${TEST_DIR}/nwd-state-before"
+nwd_state_snapshot "$NWD_SNAPSHOT" \
+    || qual_die "could not snapshot nwd durable state under ${NWD_STATE_ROOT}"
+if ! nwd_state_is_empty; then
+    qual_die "nwd durable state under ${NWD_STATE_ROOT} is not empty ($(nwd_state_list)); a stale journal would replay a foreign network — run the nightly sweep or clear it first"
+fi
+# Namespaces are cleaned at teardown by baseline diff (nwd creates one per
+# topology and removes it only on network delete / last-detach).
+nwd_netns_snapshot "${TEST_DIR}/netns.before" \
+    || qual_die "could not snapshot CHV network namespaces"
+
 cleanup() {
     local rc=$?
     if [ "$SKIP_CLEANUP" = true ]; then
@@ -235,6 +252,14 @@ cleanup() {
         ip link delete "$iface" 2>/dev/null || true
     done < "${TEST_DIR}/links.owned"
 
+    # Remove the CHV network namespaces this deployment created. nwd creates
+    # `ns-<network_id>` per topology and removes it only on network delete /
+    # last-detach, so without this every deployment leaks one namespace
+    # forever. Scoped by the pre-deploy baseline like the links.
+    if [ -f "${TEST_DIR}/netns.before" ]; then
+        nwd_netns_remove_new "${TEST_DIR}/netns.before"
+    fi
+
     # Remove nft tables this deployment created (nwd's per-network firewall
     # tables, e.g. 'table inet chv-default'). Normally nwd's own SIGTERM
     # shutdown removes them; when it cannot (a CH process still held the
@@ -286,14 +311,14 @@ cleanup() {
     # (|| true: an assertion failure must not abort the remaining cleanup —
     # every residue finding is reported, then the dir is preserved.)
     assert_no_ch_residue "teardown" || true
-    local new_nwd_state=""
     if [ -n "${NWD_SNAPSHOT:-}" ] && [ -d "${NWD_SNAPSHOT}" ]; then
+        local new_nwd_state
         new_nwd_state="$(nwd_state_new_entries "$NWD_SNAPSHOT")"
-    fi
-    if [ -z "$new_nwd_state" ]; then
-        qual_pass "teardown: no new nwd journal entries remain"
-    else
-        qual_error "teardown: FORBIDDEN new nwd journal entries remain: ${new_nwd_state}"
+        if [ -z "$new_nwd_state" ]; then
+            qual_pass "teardown: no new nwd journal entries remain"
+        else
+            qual_error "teardown: FORBIDDEN new nwd journal entries remain: ${new_nwd_state}"
+        fi
     fi
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}' \
         | sort > "${TEST_DIR}/links.after" || true
@@ -303,6 +328,15 @@ cleanup() {
         qual_pass "teardown: no new host links remain"
     else
         qual_error "teardown: FORBIDDEN new host links remain: $(echo "$new_links" | tr '\n' ' ')"
+    fi
+    if [ -f "${TEST_DIR}/netns.before" ]; then
+        local new_netns
+        new_netns="$(nwd_netns_new "${TEST_DIR}/netns.before")"
+        if [ -z "$new_netns" ]; then
+            qual_pass "teardown: no new CHV network namespaces remain"
+        else
+            qual_error "teardown: FORBIDDEN new CHV network namespaces remain: $(echo "$new_netns" | tr '\n' ' ')"
+        fi
     fi
     nft list tables 2>/dev/null | sort > "${TEST_DIR}/nft-tables.after" || true
     local new_tables
@@ -616,17 +650,6 @@ wait_for "control-plane up after seeding" 30 cp_users_table_ready \
 assert_file_contains "control plane mints migration authorizations (dedicated signing secret loaded)" \
     "${logs_dir}/controlplane.log" "migration authorization minting enabled" \
     || true
-
-# A deployment must start with an empty nwd journal. The candidate replays
-# every durable topology on startup (lib.sh nwd durable-journal isolation), so
-# a leftover entry would recreate a foreign bridge with this deployment's
-# gateway CIDR and corrupt every host→guest measurement (run 46392935101).
-NWD_SNAPSHOT="${TEST_DIR}/nwd-state-before"
-nwd_state_snapshot "$NWD_SNAPSHOT" \
-    || qual_die "could not snapshot nwd durable state under ${NWD_STATE_ROOT}"
-if ! nwd_state_is_empty; then
-    qual_die "nwd durable state under ${NWD_STATE_ROOT} is not empty ($(nwd_state_list)); a stale journal would replay a foreign network — run the nightly sweep or clear it first"
-fi
 
 # ---------------------------------------------------------------------------
 # 3. Start stord + nwd, then the agent (enrolls at startup)

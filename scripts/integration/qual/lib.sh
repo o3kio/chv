@@ -363,9 +363,10 @@ bcrypt_hash() {
 # nwd durable-journal isolation
 # ---------------------------------------------------------------------------
 # nwd hardcodes its durable state roots to /var/lib/chv/nwd/{topologies,
-# policies,exposures} (chv-nwd-core topology_store.rs/policy_store.rs/
-# exposure_store.rs) and replays every journaled topology on startup
-# (handlers.rs recover_journaled_topologies). That path is host-global — not
+# policies,exposures,dhcp} (chv-nwd-core topology_store.rs/policy_store.rs/
+# exposure_store.rs/dhcp.rs) and replays every journaled topology on startup
+# (handlers.rs recover_topologies; log line "recovering journaled network
+# topologies"). That path is host-global — not
 # part of CHV_QUAL_ROOT or the per-deployment test dir — so a journal left by
 # one deployment is replayed by the next: it recreates that network's bridge
 # and gateway route. When two networks share the qualification CIDR, Linux
@@ -379,6 +380,13 @@ bcrypt_hash() {
 # every qualification invocation uses the candidate's real path.
 NWD_STATE_ROOT="${CHV_NWD_STATE_ROOT:-/var/lib/chv/nwd}"
 NWD_STATE_SUBDIRS="topologies policies exposures dhcp"
+# Deliberately NOT swept: the fabric ownership journal and host WireGuard key
+# under /var/lib/chv/nwd/fabric (chv-nwd-core fabric.rs, chv-config lib.rs).
+# The qualification nwd.toml never enables [fabric], so the lane cannot write
+# it, and deleting it would destroy a real fabric install's identity. The
+# invariant test asserts this exclusion stays in sync with the source.
+# shellcheck disable=SC2034  # consumed by tests/scripts/qual-harness-invariants.sh
+NWD_STATE_EXCLUDED_SUBDIRS="fabric"
 
 # nwd_state_snapshot OUTDIR — record the current entry names per subdir.
 nwd_state_snapshot() {
@@ -386,7 +394,9 @@ nwd_state_snapshot() {
     mkdir -p "$out" || return 1
     for d in $NWD_STATE_SUBDIRS; do
         mkdir -p "${NWD_STATE_ROOT}/${d}" || return 1
-        ls -1 "${NWD_STATE_ROOT}/${d}" 2>/dev/null > "${out}/${d}.before" || true
+        # A failed listing must not leave an empty .before: every pre-existing
+        # entry would then look new and teardown would delete it.
+        ls -1 "${NWD_STATE_ROOT}/${d}" > "${out}/${d}.before" 2>/dev/null || return 1
     done
 }
 
@@ -396,7 +406,7 @@ nwd_state_list() {
     for d in $NWD_STATE_SUBDIRS; do
         [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
         for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || continue
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
             printf '%s/%s ' "$d" "$(basename "$entry")"
         done
     done
@@ -420,7 +430,7 @@ nwd_state_new_entries() {
     for d in $NWD_STATE_SUBDIRS; do
         [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
         for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || continue
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
             grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
             printf '%s/%s ' "$d" "$(basename "$entry")"
         done
@@ -433,7 +443,7 @@ nwd_state_remove_new() {
     for d in $NWD_STATE_SUBDIRS; do
         [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
         for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || continue
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
             grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
             rm -rf -- "$entry"
         done
@@ -446,8 +456,39 @@ nwd_state_clear() {
     for d in $NWD_STATE_SUBDIRS; do
         [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
         for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || continue
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
             rm -rf -- "$entry"
         done
+    done
+}
+
+# nwd network-namespace isolation. Every topology ensure creates
+# `ns-<network_id>` and only network delete / last-detach removes it, so a
+# passing lane still accumulates one namespace per deployment. They carry no
+# host route (unlike the journals) but they are the same host-global residue
+# class and nothing else sweeps them. `default` is the literal id of the
+# implicit default network (chv-common bridge_name_for_network).
+NWD_NETNS_PATTERN='^ns-([0-9a-f]{8,}|default)$'
+
+# nwd_netns_list — print the CHV-owned namespace names, sorted.
+nwd_netns_list() {
+    ip netns list 2>/dev/null | awk '{print $1}' \
+        | grep -E "$NWD_NETNS_PATTERN" | sort -u || true
+}
+
+# nwd_netns_snapshot FILE — record the current CHV-owned namespaces.
+nwd_netns_snapshot() { nwd_netns_list > "$1"; }
+
+# nwd_netns_new SNAPSHOT — print namespaces absent from SNAPSHOT.
+nwd_netns_new() {
+    local before="$1"
+    comm -13 "$before" <(nwd_netns_list) 2>/dev/null || true
+}
+
+# nwd_netns_remove_new SNAPSHOT — delete namespaces absent from SNAPSHOT.
+nwd_netns_remove_new() {
+    local before="$1" ns
+    for ns in $(nwd_netns_new "$before"); do
+        ip netns del "$ns" 2>/dev/null || true
     done
 }

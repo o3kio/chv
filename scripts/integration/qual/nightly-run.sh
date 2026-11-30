@@ -194,26 +194,35 @@ sweep_stale_qual_state() {
     # 41926076717's m4.4 could not reach any guest because a DOWN bridge
     # from a previous lane still owned 10.200.0.0/24, so every ping/ARP
     # looked like a policy failure. Names are CHV-specific (`br-`/`tap-`
-    # plus hex, `chv-<network_id>` table) and the lane holds the
+    # plus hex, `chvbr0` for the implicit default, `chv-<network_id>` or
+    # `chv-default` tables, `ns-<network_id>` namespaces) and the lane holds the
     # single-lane lock, so nothing else on this dedicated runner owns them.
-    local stale_links stale_tables l t
+    local stale_links stale_tables stale_netns l t ns
     stale_links="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' \
-        | awk '{print $1}' | grep -E '^(br|tap)-[0-9a-f]{8,}$' || true)"
+        | awk '{print $1}' \
+        | grep -E '^(br-|tap-)[0-9a-f]{8,}$|^chvbr[0-9]+$' || true)"
     if [ -n "$stale_links" ]; then
         echo "::warning::nightly-run: removing orphaned CHV host links from a previous lane: $(echo "$stale_links" | tr '\n' ' ')" >&2
         for l in $stale_links; do ip link delete "$l" 2>/dev/null || true; done
     fi
     stale_tables="$(nft list tables 2>/dev/null \
-        | awk '$2=="inet" && $3 ~ /^chv-[0-9a-f]{16,}$/ {print $3}' || true)"
+        | awk '($2=="inet" && ($3 ~ /^chv-[0-9a-f]{16,}$/ || $3 == "chv-default")) {print $3}' || true)"
     if [ -n "$stale_tables" ]; then
         echo "::warning::nightly-run: removing orphaned CHV nft tables from a previous lane: $(echo "$stale_tables" | tr '\n' ' ')" >&2
         for t in $stale_tables; do nft delete table inet "$t" 2>/dev/null || true; done
+    fi
+    # nwd creates one namespace per topology and removes it only on network
+    # delete / last-detach; they are host-global and nothing else cleans them.
+    stale_netns="$(nwd_netns_list)"
+    if [ -n "$stale_netns" ]; then
+        echo "::warning::nightly-run: removing orphaned CHV network namespaces from a previous lane: $(echo "$stale_netns" | tr '\n' ' ')" >&2
+        for ns in $stale_netns; do ip netns del "$ns" 2>/dev/null || true; done
     fi
 
     # nwd's durable journals are host-global and replayed on every startup
     # (lib.sh nwd durable-journal isolation). Deleting the links above is not
     # enough: the next nwd recreates the same bridges from the journals, so
-    # every deployment would see the previous deployment's 10.200.0.0/24
+    # every deployment would see the previous deployment's qualification-CIDR
     # route. Clear the journals as part of the same sweep.
     if ! nwd_state_is_empty; then
         echo "::warning::nightly-run: clearing stale nwd journal state from a previous lane: $(nwd_state_list)" >&2
@@ -223,16 +232,22 @@ sweep_stale_qual_state() {
     # Fail closed: the scenarios below assert real host connectivity, so a
     # residual CHV link or qualification-CIDR route makes every result
     # meaningless. Never let the lane proceed on a dirty host.
-    local residual_links residual_routes
+    local residual_links residual_netns residual_routes
+    local qual_cidr="${QUAL_NETWORK_CIDR:-10.200.0.0/24}"
     residual_links="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' \
-        | awk '{print $1}' | grep -E '^(br|tap)-[0-9a-f]{8,}$' || true)"
+        | awk '{print $1}' \
+        | grep -E '^(br-|tap-)[0-9a-f]{8,}$|^chvbr[0-9]+$' || true)"
     if [ -n "$residual_links" ]; then
         fail "stale CHV links survived the sweep: $(echo "$residual_links" | tr '\n' ' ')"
     fi
+    residual_netns="$(nwd_netns_list)"
+    if [ -n "$residual_netns" ]; then
+        fail "stale CHV network namespaces survived the sweep: $(echo "$residual_netns" | tr '\n' ' ')"
+    fi
     residual_routes="$(ip -o route show 2>/dev/null \
-        | awk '$1 == "10.200.0.0/24" {print}' || true)"
+        | awk -v c="$qual_cidr" '$1 == c {print}' || true)"
     if [ -n "$residual_routes" ]; then
-        fail "a 10.200.0.0/24 route survived the sweep: $(echo "$residual_routes" | tr '\n' ' ')"
+        fail "a ${qual_cidr} route survived the sweep: $(echo "$residual_routes" | tr '\n' ' ')"
     fi
     if ! nwd_state_is_empty; then
         fail "nwd journal entries survived the sweep: $(nwd_state_list)"
