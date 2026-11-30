@@ -215,17 +215,23 @@ dist/chv-<version>-linux-amd64.tar.gz.sha256 ─▶ release.yml:sign
 - The tarball checksum sidecar signature matters because `scripts/install.sh`
   verifies the tarball against `chv-<version>-linux-amd64.tar.gz.sha256`; the
   `.sha256.sig` is the published authenticity asset for that exact file.
-- **Graceful default:** with no signing secrets, `sign` logs
-  `SIGNING NOT CONFIGURED`, still uploads `SIGNING-STATUS.txt`, and the release
-  proceeds unsigned.
-- **Fail closed:** set the repository variable `CHV_REQUIRE_SIGNING=1` to make
-  missing or failed signing fail the `sign` job (and therefore block
-  `release`/`publish-repo`). Enable it for stable releases once keys exist.
+- **Graceful default (RC only):** with no signing secrets, an RC's `sign` job
+  logs `SIGNING NOT CONFIGURED`, still uploads `SIGNING-STATUS.txt`, and the
+  release proceeds unsigned. A stable tag never takes this path.
+- **Fail closed:** a **stable tag is always fail-closed** — `build` computes
+  `require_signing=1` for every non-prerelease tag, so a missing key fails the
+  `sign` job and blocks `release`/`publish-repo`. The repository variable
+  `CHV_REQUIRE_SIGNING=1` extends the same behavior to RCs. `release` also runs
+  [`scripts/release/verify-signatures.sh`](../../scripts/release/verify-signatures.sh)
+  after downloading the signature artifact and refuses to create the GitHub
+  Release when the expected signature assets are missing; its behavior and
+  the workflow wiring are covered by `tests/test_release_signing.py`.
 - **Operational prerequisite (not configured in this repository):** the
   maintainer must add `CHV_RELEASE_GPG_KEY` (and optional passphrase) or
   `CHV_RELEASE_COSIGN_KEY` (and optional password) as secrets on the protected
-  `rc` / `production` environments, then set `CHV_REQUIRE_SIGNING=1` when the
-  keys are verified. No keys are committed or invented by the pipeline.
+  `rc` / `production` environments. Until then a stable tag fails at `sign` by
+  design: do not add a bypass to publish an unsigned stable. No keys are
+  committed or invented by the pipeline.
 
 ```
 SBOM:
@@ -237,7 +243,8 @@ Provenance:
        including the tarball `.sha256` sidecar
 ```
 - Signature files are published as release assets when present
-- Without keys the release is unsigned, never falsely marked as signed
+- An RC without keys is unsigned, never falsely marked as signed; a stable
+  release cannot be published without both signature assets
 
 ### Publishing
 ```
@@ -360,8 +367,9 @@ new `rc.N` and re-qualify it instead of tagging stable.
 | `rpm` command not found (on Debian) | Can't inspect RPM metadata locally | Use CI, or install `rpm` package |
 | `systemd-analyze verify` fails locally | Binaries not in `/usr/bin/` during build | Expected in build container; verified in smoke tests instead |
 | Release workflow fails at "Create GitHub Release" | Missing `contents: write` permission | Check workflow `permissions` block |
-| `Sign artifacts` job shows "SIGNING NOT CONFIGURED" | Secrets not set | Add `CHV_RELEASE_GPG_KEY` or `CHV_RELEASE_COSIGN_KEY` to the protected `rc`/`production` environment, then set repo variable `CHV_REQUIRE_SIGNING=1` for stable releases |
-| `sign` job fails with "CHV_REQUIRE_SIGNING=1" | Required signing enabled but no keys/valid signature | Configure the signing secrets or unset `CHV_REQUIRE_SIGNING`; do not bypass by publishing unsigned |
+| `Sign artifacts` job shows "SIGNING NOT CONFIGURED" | Secrets not set (RC) | Add `CHV_RELEASE_GPG_KEY` or `CHV_RELEASE_COSIGN_KEY` to the protected `rc`/`production` environment. An RC may continue unsigned; a stable tag will fail at this job |
+| `sign` job fails with "CHV_REQUIRE_SIGNING=1" | Required signing enabled but no keys/valid signature (stable tags are always required; RCs only with the variable) | Configure the signing secrets; do not bypass by publishing unsigned |
+| `release` job fails at "Enforce the signature contract" | The signature artifact is missing, empty, or renamed | Check the `sign` job output and `SIGNING-STATUS.txt`; the expected assets are `packages/SHA256SUMS[.cosign].sig` and `chv-<version>-linux-amd64.tar.gz.sha256[.cosign].sig` |
 | `local: can only be used in a function` | Bash `local` outside function | Fix: remove `local` keyword from top-level code |
 | Nightly/RC RPM sorts below the stable release | CI stamps the Debian-derived `~` pre-release string on both formats; `~` sorts before the base version in RPM too | Expected behavior — nightly → RC → stable is a forward upgrade on both formats (`version.sh --rpm` emits the same `~` strings as `--deb`; see versioning-policy §3.1) |
 
@@ -377,7 +385,7 @@ new `rc.N` and re-qualify it instead of tagging stable.
 - "Fix the install script" → edit `scripts/install.sh` (not the hosting scripts unless explicitly asked)
 - "Update version everywhere" → run `make bump-version BUMP_TYPE=<major|minor|patch>`
 - "Review release workflow" → read `.github/workflows/release.yml` and `docs/release/PIPELINE.md`
-- "Sign artifacts" → check the protected `sign` job; if `CHV_RELEASE_GPG_KEY` / `CHV_RELEASE_COSIGN_KEY` are absent, explain graceful degradation and that `CHV_REQUIRE_SIGNING=1` makes it fail closed
+- "Sign artifacts" → check the protected `sign` job; if `CHV_RELEASE_GPG_KEY` / `CHV_RELEASE_COSIGN_KEY` are absent, explain that an RC degrades gracefully while a stable tag fails closed (`require_signing=1`), and that `CHV_REQUIRE_SIGNING=1` extends the strict path to RCs
 
 **Before modifying any packaging or release file:**
 1. Read this document (`docs/release/PIPELINE.md`)

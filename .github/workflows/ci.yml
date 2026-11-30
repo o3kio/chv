@@ -133,6 +133,20 @@ jobs:
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^Ran [1-9][0-9]* tests?'
 
+      - name: Release signing contract tests
+        # Unit tests for scripts/release/verify-signatures.sh (stable is
+        # always fail-closed, RC degrades gracefully unless required) and for
+        # the release.yml wiring that computes require_signing and runs the
+        # check before publication. The count assertion stops an emptied or
+        # renamed test module from "passing" with zero tests.
+        run: |
+          if ! output="$(python3 -B -m unittest tests/test_release_signing.py 2>&1)"; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^Ran [1-9][0-9]* tests?'
+
       - name: Prometheus alert/emitter label drift gate
         # Detects rules in monitoring/rules/*.yml that reference label keys
         # the emitter source code never produces (recurrence guard for the

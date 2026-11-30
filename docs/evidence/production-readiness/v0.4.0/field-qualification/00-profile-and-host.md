@@ -133,7 +133,14 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   because no `CHV_RELEASE_GPG_KEY` / `CHV_RELEASE_COSIGN_KEY` secret set is
   configured, so no `.sig` / `.cosign.sig` assets are published. Field-plan
   decision D6 is therefore still open: configure a signing key and confirm the
-  `sign` job produces and publishes signatures **before** the stable tag.
+  `sign` job produces and publishes signatures **before** the stable tag. The
+  release-engineering gate on `main` now computes `require_signing=1` for
+  stable tags and independently verifies the signature assets before creating
+  a Release; the `v0.4.0` tag descends from rc.9, so its tree keeps the rc.9
+  `release.yml` and is held fail-closed by the repository variable
+  `CHV_REQUIRE_SIGNING=1` (set 2026-11-30). An unsigned stable cannot publish
+  silently; the remaining work is key provisioning and proof on a signed run
+  ([#786](https://github.com/o3kio/chv/issues/786)).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.

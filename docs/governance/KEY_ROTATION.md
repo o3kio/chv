@@ -1,6 +1,6 @@
 # Release signing key rotation
 
-Last reviewed: 2026-11-03.
+Last reviewed: 2026-11-30.
 
 This document defines custody, rotation, and offboarding for the keys used to
 sign CHV release artifacts and package-repository metadata. It cites the actual
@@ -31,8 +31,8 @@ keyless signing or an OIDC identity.
 
 The release signing secrets and the package-repository key are separate.
 Rotating one does not rotate the other. The release signing job runs in the
-`rc` or `production` environment (currently without a required-reviewer
-protection rule; see [`docs/release/release-process.md`](../release/release-process.md)),
+`rc` or `production` environment, which requires a reviewer from the
+maintainer set (see [`docs/release/release-process.md`](../release/release-process.md)),
 and the package-repository job runs
 in `rc-repo` or `production-repo`. Store each secret as an environment secret
 on the environment its job declares, not as a repository secret.
@@ -44,14 +44,15 @@ artifacts to that job.
 ## Key custodians
 
 The pipeline supports one active GPG release key and one active cosign release
-key at a time. No such key is configured today. Both maintainers are designated
+key at a time. No such key is configured as of 2026-11-30 (`v0.4.0-rc.9` was
+published unsigned). Both maintainers are designated
 custodians so that neither is a single point of failure. A custodian must be an
 active maintainer in [`MAINTAINERS.md`](../../MAINTAINERS.md).
 
 | Custodian | GitHub | Release GPG | Release cosign | Package-repository GPG | Current key status |
 | --------- | ------ | ----------- | -------------- | ---------------------- | ------------------ |
-| Primary custodian | @zoorpha | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-03 |
-| Backup custodian | @senolcolak | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-03 |
+| Primary custodian | @zoorpha | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-30 |
+| Backup custodian | @senolcolak | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-30 |
 
 "Designated" means the person is expected to hold a recovery copy in the
 approved secret store and to be able to perform rotation. It does not mean that
@@ -69,8 +70,9 @@ key material is committed to the repository or stored in a personal account.
   secret, or artifact containing key material is exposed.
 - **Policy or algorithm change:** rotate when the signing algorithm, key size,
   or verification policy changes.
-- **Signing enablement:** provision the first key before setting
-  `CHV_REQUIRE_SIGNING=1` for stable releases.
+- **Signing enablement:** provision the first key before tagging stable (a
+  stable tag already fails closed without one); set `CHV_REQUIRE_SIGNING=1` to
+  extend the same gate to release candidates.
 
 Do not reuse a key across the release artifact and package-repository roles.
 
@@ -87,8 +89,8 @@ issues, pull requests, chat, and logs.
    - Cosign: generate a key pair with `cosign generate-key-pair`. Keep the
      private key and password separate.
 3. Store the new private key and passphrase as `rc` and `production`
-   environment secrets (environment scoping, not a required-reviewer gate —
-   see the note above):
+   environment secrets (environment-scoped, and those environments require a
+   reviewer — see the note above):
    - `CHV_RELEASE_GPG_KEY` and `CHV_RELEASE_GPG_PASSPHRASE`; or
    - `CHV_RELEASE_COSIGN_KEY` and `CHV_RELEASE_COSIGN_PASSWORD`.
    Do not put key material in repository secrets: those are visible to every
@@ -101,8 +103,8 @@ issues, pull requests, chat, and logs.
    and in the release notes for the first release signed with it. Publish the
    fingerprint in a channel that users already trust.
 6. Run a release candidate signed with the new key, or a release workflow run
-   that exercises the `sign` job. Set the repository variable
-   `CHV_REQUIRE_SIGNING=1` for the test so a missing signature fails the job.
+   that exercises the `sign` job. Set `CHV_REQUIRE_SIGNING=1` for the test so a
+   missing signature fails the RC job; stable tags enforce this regardless.
 7. Verify the outputs before enabling a stable release:
    - `gpg --verify SHA256SUMS.sig SHA256SUMS`
    - `cosign verify-blob --key <public-key> --signature SHA256SUMS.cosign.sig SHA256SUMS`
@@ -129,8 +131,8 @@ compromise. Treat the event as a security incident and follow
 3. Remove or replace `CHV_RELEASE_GPG_KEY`, `CHV_RELEASE_GPG_PASSPHRASE`,
    `CHV_RELEASE_COSIGN_KEY`, and `CHV_RELEASE_COSIGN_PASSWORD` in both the
    `rc` and `production` environments.
-4. Set or keep `CHV_REQUIRE_SIGNING=1` so a missing replacement key fails the
-   `sign` job.
+4. Set or keep `CHV_REQUIRE_SIGNING=1` so a missing replacement key fails an
+   RC `sign` job; stable tags fail closed regardless.
 5. Generate the replacement key, store it, and publish the new public key
    fingerprint.
 6. Verify a signed release candidate before publishing a stable release.
@@ -188,7 +190,8 @@ For a rotation, verify all of the following:
 - [ ] The release job verifies the artifacts against their checksums before
       publication.
 - [ ] `CHV_REQUIRE_SIGNING=1` is set only after a successful signed release
-      candidate, and an unsigned test fails closed.
+      candidate, and an unsigned RC test fails closed (a stable tag fails
+      closed without the variable).
 - [ ] The old key is revoked and the revocation certificate is published after
       the new key is in use.
 
@@ -196,7 +199,7 @@ For a rotation, verify all of the following:
 
 | Date | Key type | Fingerprint | Reason | Custodians |
 | ---- | -------- | ----------- | ------ | ---------- |
-| — | — | — | No rotation recorded; no release signing key is configured as of 2026-11-03 | @zoorpha, @senolcolak |
+| — | — | — | No rotation recorded; no release signing key is configured as of 2026-11-30 | @zoorpha, @senolcolak |
 
 Add one row per rotation. Do not include private key material or passphrases.
 
