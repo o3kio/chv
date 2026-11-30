@@ -100,12 +100,30 @@ qualification route a fatal runner precondition in `m4.4-network.sh`. The
 preflight sweep now fails closed on any residual CHV link, `10.200.0.0/24`
 route, or journal entry.
 
+The tag's own harness cannot recover by itself: it never clears the journals,
+so an exact-tag lane on a reused runner starts from whatever the previous lane
+left. The green 2026-11-05 run shows the within-lane path is clean (no
+`recovering journaled network topologies` line in any scenario; passing
+scenarios delete their networks and journals), which is why a clean start is
+sufficient and the product is not implicated. Qualification therefore uses a
+ref cut **from the tag** whose only delta is this harness fix; the product
+tree is verified identical before the run:
+
+```text
+git diff --quiet v0.4.0-rc.9..HEAD -- crates cmd proto gen ui Cargo.toml Cargo.lock
+```
+
 ## Required before rc.9 can claim m4.4
 
-Re-run the full lane against a ref whose **product tree is exactly the rc.9
-tag** and which carries only the harness fix, on a runner whose journal root
-is clean. Record the run link and the harness delta here, then change the
-status above. Until that run is green, rc.9 has no valid `m4.4` evidence and
+1. Run the full lane on the tag-derived harness ref
+   (`qual/rc.9-harness`). Its preflight sweep clears the 30 stale journals,
+   giving a clean measurement of the rc.9 product tree.
+2. Re-run the full lane on the **exact tag ref** (`v0.4.0-rc.9`) immediately
+   after, while the runner is clean, so the m4.4 evidence names the tag itself
+   rather than a tag-derived branch.
+
+Record both run links and the harness delta here, then change the status
+above. Until an exact-tag run is green, rc.9 has no valid `m4.4` evidence and
 the stable gate in the field plan is not met for this scenario.
 
 The stable-prep commit remains `v0.4.0-rc.9` + `docs/**`/`CHANGELOG.md` only;
