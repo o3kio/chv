@@ -144,10 +144,10 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.
-- **Only the post-publication fresh-host lane has run on this artifact.**
-  [46391384862](https://github.com/o3kio/chv/actions/runs/46391384862) passed
-  all four legs (tarball install, package install, `v0.3.0` upgrade, published
-  quick installer) in the container tier — see
+- **Fresh-host and real-KVM lanes have run on this artifact; field drills
+  have not.** [46391384862](https://github.com/o3kio/chv/actions/runs/46391384862)
+  passed all four fresh-host legs (tarball install, package install, `v0.3.0`
+  upgrade, published quick installer) in the container tier — see
   [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
   The real-KVM full lane is **green on the rc.9 product tree**:
   [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) passed
