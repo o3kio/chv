@@ -131,18 +131,25 @@ git diff --quiet v0.4.0-rc.9..HEAD -- . \
   ':!scripts/integration/qual' ':!tests/scripts/qual-harness-invariants.sh' ':!docs'
 ```
 
-## Required before rc.9 can claim m4.4
+## Qualification runs
 
-1. Run the full lane on the tag-derived harness ref
-   (`qual/rc.9-harness`). Its preflight sweep clears the stale journals,
-   giving a clean measurement of the rc.9 product tree.
-2. Re-run the full lane on the **exact tag ref** (`v0.4.0-rc.9`) immediately
-   after, while the runner is clean and no scheduled lane runs in between, so
-   the m4.4 evidence names the tag itself rather than a tag-derived branch.
+1. **Tag-derived harness ref — PASS.** [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536)
+   ran the full lane on `qual/rc.9-harness` (base = rc.9 tag commit
+   `3fc61d75`; single delta = the journal-isolation fix `3dffae4b`). The
+   recorded candidate SHA is `3dffae4bc765f68c5ead8ecf207bed27849c2d7d`, and
+   the product tree is verified identical to the tag. All six scenarios
+   passed; `m4.4` reports `exactly one host route for 10.200.0.0/24`, all
+   connectivity and teardown assertions pass (including `no new nwd journal
+   entries remain`), and there are zero `FORBIDDEN` lines in any scenario
+   log. The sweep cleared the stale journals on the shared runner before the
+   first deployment.
+2. **Exact tag ref — PENDING.** The full lane on `v0.4.0-rc.9` is the gate
+   this document waits on. A scheduled `main` chaos run interleaved after the
+   sweep run (and before it merged), so the exact-tag dispatch was requeued
+   behind a fresh sweep run to guarantee a clean start.
 
-Record both run links and the harness delta here, then change the status
-above. Until an exact-tag run is green, rc.9 has no valid `m4.4` evidence and
-the stable gate in the field plan is not met for this scenario.
+Until the exact-tag run is green, rc.9 has no valid `m4.4` evidence and the
+stable gate in the field plan is not met for this scenario.
 
 The stable-prep commit remains `v0.4.0-rc.9` + `docs/**`/`CHANGELOG.md` only;
 this harness fix is not part of that delta and does not change the published
