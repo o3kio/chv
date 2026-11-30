@@ -3,18 +3,21 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
+**Updated:** 2026-11-30 (rc.9 cut and published)
 **Status:** pre-flight, **blocked pending pre-window drills**. A clean
 `v0.4.0-rc.6` install reproduced blocker-class defects on 2026-11-06, and the
 published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
 (dnsmasq cannot bind UDP/67 without `CAP_NET_BIND_SERVICE`) and B9 (an nwd
 restart loses the topology table, so the next policy update fails
 `NOT_FOUND` / `DISPATCH_FAILED`). rc.6 and rc.7 are disqualified as the
-field/stable base; `v0.4.0-rc.8` is the approved successor and final release
-candidate, **published on 2026-11-06 and verified** (signed tag, tarball
-sidecar, eight package digests, SLSA provenance; identity below). See
+field/stable base. `v0.4.0-rc.9` is the current candidate and stable base,
+**published on 2026-11-30 and verified** (verified tag signature, tarball
+sidecar, eight package digests, SLSA provenance; identity below); it supersedes
+rc.8, which
+no longer contains the stable tree (2026-11-29 amendment). See
 [`01-rc6-blockers.md`](01-rc6-blockers.md). The field window
-has not started. This profile is re-pinned to rc.8; keep this status blocked
-until the rc.8 upgrade/purge drill, the clean rc.8 install, the documented
+has not started. This profile is re-pinned to rc.9; keep this status blocked
+until the rc.9 upgrade/purge drill, the clean rc.9 install, the documented
 start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
 pass. No field-window evidence is claimed before that point.
@@ -23,8 +26,8 @@ pass. No field-window evidence is claimed before that point.
 > record above is preserved as written on 2026-11-06. A later re-check found
 > that `main` advanced past the rc.8 cut with product changes no rc lane
 > exercised, so **rc.8 is no longer the stable base** and this profile is
-> re-pinned to `v0.4.0-rc.9` (cut 2026-11-30; its artifact identity is
-> recorded after publication). Keep the status blocked until the
+> re-pinned to `v0.4.0-rc.9` (cut and published 2026-11-30; identity below).
+> Keep the status blocked until the
 > rc.9 upgrade/purge drill, the clean rc.9 install, the documented start with a
 > guest DHCP lease and `login:` console, a policy change plus nwd restart with
 > the reservation surviving, and two consecutive `--wipe` installs pass. See
@@ -95,7 +98,51 @@ residue purge transcript is in
 
 ## Artifact identity
 
-### Target: rc.8 (published 2026-11-06)
+### Target: rc.9 (published 2026-11-30)
+
+Published from the `Release` workflow run
+[`46386874385`](https://github.com/o3kio/chv/actions/runs/46386874385) on tag
+push, as a GitHub **pre-release** (`releases/latest` still resolves
+`v0.3.0`). The tarball sidecar and all eight package digests were
+re-verified by downloading the release assets and running `sha256sum -c`;
+the tag object verifies on GitHub.
+
+| Artifact | Digest / identity |
+|---|---|
+| rc.9 tag | annotated tag object `edfb0f5bf67f323d257d70d930f5a5a8417376e0`, commit `3fc61d751b1ac8b283ad0a0727468b2bdd6ce59e`; tag signature verified |
+| rc.9 tarball | `chv-0.4.0-rc.9-linux-amd64.tar.gz` = `4803e9811c5db2a5d6512cdf8553365e601cfcd4a09e6eeb77b6d5b5aeb8f829` |
+| rc.9 tarball sidecar | `chv-0.4.0-rc.9-linux-amd64.tar.gz.sha256` = `c1fea926ecfd009f513fb5182788b2fa6742d5a2b44c25e423d6547c391ff2b6` (verifies the tarball) |
+| rc.9 `SHA256SUMS` | `4b3d255daf059fd64b86080e7a5c77d14d0d20a87567d0ebf56ff309c2d30d69` (8 package lines) |
+| rc.9 control plane deb | `3b35796a6da18f152f2a16f33eedfd614dcdb530fa845386e003f18349b5c883` |
+| rc.9 monitor-agent deb | `9a02e7c6242595fb924eacbfda26c28f680ff8cf0373afc0fde9456ae4dcc2e4` |
+| rc.9 node deb | `a81d51631c1cdac209a34f28f617de5e2359ca19f510a683eeca2b88eae95621` |
+| rc.9 chvctl deb | `4e8651c091281f7655584edb56c249a126d1e03c8502f5a98e15a82da72284c2` |
+| rc.9 control plane rpm | `a9e615c704c750004773cfc0f4d70065c7ddf978ab5913de48a31624d6498671` |
+| rc.9 monitor-agent rpm | `90160692515b16e0d63bdd9fa037126c1a1b0233938995cfac5632753aa60530` |
+| rc.9 node rpm | `840c8dd43c667d553f3b7bc4b302826fa04e645b08fa82800fd10c5d4c8a0ade` |
+| rc.9 chvctl rpm | `122b7e8601a6ec7ccdcf60145db727a0f71c40fa91f91899d8013881b8136caf` |
+| v0.3.0 tarball (upgrade start) | `chv-0.3.0-linux-amd64.tar.gz` = `45990c38f9ba0a1ca573e0c7549479464ff6a0eb763da6ecec4bf1eb376eea0d` |
+
+SLSA build provenance is present for the tarball, its sidecar, and all eight
+packages (`repos/o3kio/chv/attestations/sha256:<digest>` returns one sigstore
+bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
+
+**Known gaps at this cut, recorded rather than glossed:**
+
+- **The artifact is unsigned.** The `sign` job logged `SIGNING NOT CONFIGURED`
+  because no `CHV_RELEASE_GPG_KEY` / `CHV_RELEASE_COSIGN_KEY` secret set is
+  configured, so no `.sig` / `.cosign.sig` assets are published. Field-plan
+  decision D6 is therefore still open: configure a signing key and confirm the
+  `sign` job produces and publishes signatures **before** the stable tag.
+- **No package repository upload.** `publish-repo` ran in dry-run mode
+  (no repository credentials), so rc.9 is available as GitHub release assets
+  only.
+- **No qualification lane or drill has run on this artifact.** The exact-tag
+  real-KVM lane, the post-publication fresh-host lane, and the §6.4
+  pre-window drills are the next steps (see
+  [`../../../../plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md)).
+
+### Prior artifact: rc.8 (superseded 2026-11-30)
 
 Published from the `Release` workflow run
 [`42282459311`](https://github.com/o3kio/chv/actions/runs/42282459311) on tag
