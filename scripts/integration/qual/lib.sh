@@ -388,6 +388,16 @@ NWD_STATE_SUBDIRS="topologies policies exposures dhcp"
 # shellcheck disable=SC2034  # consumed by tests/scripts/qual-harness-invariants.sh
 NWD_STATE_EXCLUDED_SUBDIRS="fabric"
 
+# nwd_state_entries SUBDIR — print every entry name, including hidden and
+# dangling-symlink entries. `ls -A` counts those too, so enumeration must
+# agree with is_empty or a sweep can deadlock forever on an entry it can see
+# but never delete.
+nwd_state_entries() {
+    local d="$1"
+    [ -d "${NWD_STATE_ROOT}/${d}" ] || return 0
+    find "${NWD_STATE_ROOT}/${d}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null
+}
+
 # nwd_state_snapshot OUTDIR — record the current entry names per subdir.
 nwd_state_snapshot() {
     local out="$1" d
@@ -396,69 +406,65 @@ nwd_state_snapshot() {
         mkdir -p "${NWD_STATE_ROOT}/${d}" || return 1
         # A failed listing must not leave an empty .before: every pre-existing
         # entry would then look new and teardown would delete it.
-        ls -1 "${NWD_STATE_ROOT}/${d}" > "${out}/${d}.before" 2>/dev/null || return 1
+        nwd_state_entries "$d" > "${out}/${d}.before" || return 1
     done
 }
 
 # nwd_state_list — print "subdir/entry " for every durable entry.
 nwd_state_list() {
-    local d entry
+    local d entry entries
     for d in $NWD_STATE_SUBDIRS; do
-        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
-        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || [ -L "$entry" ] || continue
-            printf '%s/%s ' "$d" "$(basename "$entry")"
-        done
+        entries="$(nwd_state_entries "$d")" || continue
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            printf '%s/%s ' "$d" "$entry"
+        done <<< "$entries"
     done
 }
 
 # nwd_state_is_empty — success only when every subdir has no entries.
 nwd_state_is_empty() {
-    local d
+    local d entries
     for d in $NWD_STATE_SUBDIRS; do
-        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
-        if [ -n "$(ls -A "${NWD_STATE_ROOT}/${d}" 2>/dev/null)" ]; then
-            return 1
-        fi
+        entries="$(nwd_state_entries "$d")" || return 1
+        [ -z "$entries" ] || return 1
     done
     return 0
 }
 
 # nwd_state_new_entries SNAPSHOT — print entries absent from SNAPSHOT.
 nwd_state_new_entries() {
-    local before="$1" d entry
+    local before="$1" d entry entries
     for d in $NWD_STATE_SUBDIRS; do
-        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
-        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || [ -L "$entry" ] || continue
-            grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
-            printf '%s/%s ' "$d" "$(basename "$entry")"
-        done
+        entries="$(nwd_state_entries "$d")" || return 1
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            grep -Fxq -- "$entry" "${before}/${d}.before" 2>/dev/null && continue
+            printf '%s/%s ' "$d" "$entry"
+        done <<< "$entries"
     done
 }
 
 # nwd_state_remove_new SNAPSHOT — delete entries absent from SNAPSHOT.
 nwd_state_remove_new() {
-    local before="$1" d entry
+    local before="$1" d entry entries
     for d in $NWD_STATE_SUBDIRS; do
-        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
-        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || [ -L "$entry" ] || continue
-            grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
-            rm -rf -- "$entry"
-        done
+        entries="$(nwd_state_entries "$d")" || return 1
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            grep -Fxq -- "$entry" "${before}/${d}.before" 2>/dev/null && continue
+            rm -rf -- "${NWD_STATE_ROOT:?}/${d:?}/${entry:?}"
+        done <<< "$entries"
     done
 }
 
 # nwd_state_clear — remove every durable entry (nightly preflight sweep).
 nwd_state_clear() {
-    local d entry
+    local d
     for d in $NWD_STATE_SUBDIRS; do
         [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
-        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
-            [ -e "$entry" ] || [ -L "$entry" ] || continue
-            rm -rf -- "$entry"
-        done
+        find "${NWD_STATE_ROOT}/${d}" -mindepth 1 -maxdepth 1 \
+            -exec rm -rf -- {} + 2>/dev/null || return 1
     done
 }
 
@@ -470,9 +476,13 @@ nwd_state_clear() {
 # implicit default network (chv-common bridge_name_for_network).
 NWD_NETNS_PATTERN='^ns-([0-9a-f]{8,}|default)$'
 
-# nwd_netns_list — print the CHV-owned namespace names, sorted.
+# nwd_netns_list — print the CHV-owned namespace names, sorted. A failed
+# enumeration returns non-zero so callers can fail closed instead of treating
+# "no output" as "no residue".
 nwd_netns_list() {
-    ip netns list 2>/dev/null | awk '{print $1}' \
+    local out
+    out="$(ip netns list 2>/dev/null)" || return 1
+    printf '%s\n' "$out" | awk 'NF {print $1}' \
         | grep -E "$NWD_NETNS_PATTERN" | sort -u || true
 }
 
@@ -481,8 +491,10 @@ nwd_netns_snapshot() { nwd_netns_list > "$1"; }
 
 # nwd_netns_new SNAPSHOT — print namespaces absent from SNAPSHOT.
 nwd_netns_new() {
-    local before="$1"
-    comm -13 "$before" <(nwd_netns_list) 2>/dev/null || true
+    local before="$1" current
+    current="$(nwd_netns_list)" || return 1
+    [ -n "$current" ] || return 0
+    comm -13 "$before" <(printf '%s\n' "$current") 2>/dev/null || true
 }
 
 # nwd_netns_remove_new SNAPSHOT — delete namespaces absent from SNAPSHOT.

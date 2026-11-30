@@ -213,7 +213,8 @@ sweep_stale_qual_state() {
     fi
     # nwd creates one namespace per topology and removes it only on network
     # delete / last-detach; they are host-global and nothing else cleans them.
-    stale_netns="$(nwd_netns_list)"
+    stale_netns="$(nwd_netns_list)" \
+        || fail "cannot enumerate network namespaces for the sweep"
     if [ -n "$stale_netns" ]; then
         echo "::warning::nightly-run: removing orphaned CHV network namespaces from a previous lane: $(echo "$stale_netns" | tr '\n' ' ')" >&2
         for ns in $stale_netns; do ip netns del "$ns" 2>/dev/null || true; done
@@ -240,7 +241,8 @@ sweep_stale_qual_state() {
     if [ -n "$residual_links" ]; then
         fail "stale CHV links survived the sweep: $(echo "$residual_links" | tr '\n' ' ')"
     fi
-    residual_netns="$(nwd_netns_list)"
+    residual_netns="$(nwd_netns_list)" \
+        || fail "cannot enumerate network namespaces after the sweep"
     if [ -n "$residual_netns" ]; then
         fail "stale CHV network namespaces survived the sweep: $(echo "$residual_netns" | tr '\n' ' ')"
     fi
