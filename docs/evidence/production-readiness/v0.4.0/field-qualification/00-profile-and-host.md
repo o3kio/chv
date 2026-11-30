@@ -149,8 +149,17 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   all four legs (tarball install, package install, `v0.3.0` upgrade, published
   quick installer) in the container tier — see
   [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
-  The exact-tag real-KVM lane and the §6.4 pre-window drills on
-  `field-host-1` have not completed, so no field evidence is claimed (see
+  The exact-tag real-KVM lane is **not green**:
+  [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101)
+  passed m4.3 and m4.5–m4.8, but m4.4 was invalidated by leaked nwd journals on
+  the shared runner (30 bridges owning `10.200.0.0/24`; the current network was
+  route #30). The product data plane was not implicated — guest-3 on a
+  distinct CIDR was reachable. The harness fix is
+  [PR #788](https://github.com/o3kio/chv/pull/788); m4.4 must be re-run on a
+  clean journal root before rc.9 has full-lane evidence — see
+  [`../../v0.4.0-rc9/real-kvm-full-lane.md`](../../v0.4.0-rc9/real-kvm-full-lane.md).
+  The §6.4 pre-window drills on `field-host-1` have not completed, so no field
+  evidence is claimed (see
   [`../../../../plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md)).
 
 ### Prior artifact: rc.8 (superseded 2026-11-30)

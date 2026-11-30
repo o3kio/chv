@@ -1,0 +1,113 @@
+# Real-KVM full lane (m4.3–m4.8) — v0.4.0-rc.9
+
+**Status:** `FAIL` — [run 46392935101](https://github.com/o3kio/chv/actions/runs/46392935101)
+(2026-11-30, `workflow_dispatch`, `lane=full`). `m4.4-network` was invalidated
+by **qualification-runner state**, not by a product defect; `m4.3` and
+`m4.5`–`m4.8` passed. **No rc.9 `m4.4` pass is claimed by this document.**
+
+**Candidate:** `v0.4.0-rc.9`, tag object
+`edfb0f5bf67f323d257d70d930f5a5a8417376e0`, commit
+`3fc61d751b1ac8b283ad0a0727468b2bdd6ce59e`.
+**Environment:** self-hosted `chv-kvm` runner (`runner-2404`) with `/dev/kvm`,
+passwordless sudo, and the persisted `/var/lib/chv/qual` root. This is the CI
+qualification runner, **not** `field-host-1`; nothing here is field evidence.
+
+## Results
+
+Downloaded from artifact `nightly-kvm-full-46392935101`:
+
+| Scenario | Result | Duration | Disposition |
+|---|---|---|---|
+| `m4.3-lifecycle` | pass | 476 s | valid |
+| `m4.4-network` | **fail** | 875 s | **invalid runner state** — see below |
+| `m4.5-storage` | pass | 618 s | valid |
+| `m4.6-migration` | pass | 177 s | valid |
+| `m4.7-faults` | pass | 388 s | valid |
+| `m4.8-perf-soak` | pass | 797 s | valid |
+
+## Why m4.4 failed
+
+The first host-stack assertion after attach reported:
+
+```text
+[QUAL][FAIL] FORBIDDEN: 30 host routes for 10.200.0.0/24 — an orphaned
+bridge from a previous lane still owns the prefix: 10.200.0.0/24 dev
+br-121f5ec7d902 ... linkdown ; ... ; 10.200.0.0/24 dev br-31cdf0669efd ...
+```
+
+`br-31cdf0669efd` is the network this run created; the other 29 routes belong
+to bridges from earlier lanes. Linux resolves `10.200.0.0/24` through the
+**first** route, so every host→guest ping went to a link-down stale bridge.
+That produced the cascade of misleading assertions:
+
+```text
+[QUAL][FAIL] FORBIDDEN: policy allows ICMP but guest connectivity still fails
+[QUAL][FAIL] FORBIDDEN: guest connectivity lost with nwd down
+[QUAL][FAIL] FORBIDDEN: guest connectivity lost after nwd restart
+[QUAL][FAIL] FORBIDDEN: host → guest-1 ping FAILED with the policy applied
+```
+
+The product data plane was working: guest-3 on the **distinct** operator CIDR
+`10.99.0.0/24` was directly reachable (`host → guest-3 directly reachable
+(10.99.0.114)`) in the same run.
+
+### Root cause
+
+`nwd` hardcodes its durable state root to
+`/var/lib/chv/nwd/{topologies,policies,exposures}` (`chv-nwd-core`
+`topology_store.rs`, `policy_store.rs`, `exposure_store.rs`) and replays every
+journaled topology on startup (`handlers.rs recover_journaled_topologies`).
+That path is **host-global** — outside `CHV_QUAL_ROOT` and outside the
+per-deployment test directory. The harness deleted the bridges and nft tables
+at teardown but never the journals, so every deployment recreated every
+earlier deployment's bridge with the same `10.200.0.1/24` gateway.
+
+The preserved `m4.4` `nwd.log` names the source directly:
+
+```text
+recovering journaled network topologies count=29 dir=/var/lib/chv/nwd/topologies
+ensuring topology network_id=121f5ec7... bridge=br-121f5ec7d902 ...
+...
+ensuring topology network_id=31cdf066... bridge=br-31cdf0669efd ...
+```
+
+The 29 replayed bridges are exactly the 29 stale routes; the current network
+became route #30.
+
+### This was a four-week ratchet
+
+Every weekly full lane added journals and failed the same way:
+
+| Date | Run | `10.200.0.0/24` routes |
+|---|---|---|
+| 2026-11-09 | [42602086699](https://github.com/o3kio/chv/actions/runs/42602086699) | 5 |
+| 2026-11-16 | [43848078799](https://github.com/o3kio/chv/actions/runs/43848078799) | 14 |
+| 2026-11-23 | [45165645231](https://github.com/o3kio/chv/actions/runs/45165645231) | 22 |
+| 2026-11-30 | [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101) | 30 |
+
+The last green weekly full lane was
+[42067288852](https://github.com/o3kio/chv/actions/runs/42067288852) on
+2026-11-05. `m4.3` and `m4.5`–`m4.8` passed throughout; only `m4.4` was
+invalidated by the route conflict.
+
+## Fix and disposition
+
+Harness fix only (no product path changes): [PR #788](https://github.com/o3kio/chv/pull/788)
+adds deployment-scoped nwd journal isolation (`lib.sh`), clears the journals
+in the nightly preflight sweep (`nightly-run.sh`), snapshots/removes only the
+current deployment's entries (`deploy.sh`), and makes a duplicate
+qualification route a fatal runner precondition in `m4.4-network.sh`. The
+preflight sweep now fails closed on any residual CHV link, `10.200.0.0/24`
+route, or journal entry.
+
+## Required before rc.9 can claim m4.4
+
+Re-run the full lane against a ref whose **product tree is exactly the rc.9
+tag** and which carries only the harness fix, on a runner whose journal root
+is clean. Record the run link and the harness delta here, then change the
+status above. Until that run is green, rc.9 has no valid `m4.4` evidence and
+the stable gate in the field plan is not met for this scenario.
+
+The stable-prep commit remains `v0.4.0-rc.9` + `docs/**`/`CHANGELOG.md` only;
+this harness fix is not part of that delta and does not change the published
+artifact.

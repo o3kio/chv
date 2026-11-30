@@ -34,7 +34,11 @@ byte-identical to `scripts/quick-install.sh` at the tag.
 audit-outbox adoption, #776 fixes, the Tailwind 3→4 move and dependency
 majors), so the rc.2 runtime lane is **not** evidence for it. The fresh-host
 lane does not execute VMs and does not add a real-KVM claim; the exact-tag
-real-KVM lane and the §6.4 pre-window drills are separate, pending evidence.
+real-KVM lane and the §6.4 pre-window drills are separate evidence. The
+2026-11-30 full lane failed `m4.4` on leaked nwd journals on the shared
+runner, not on product behavior — see
+[`real-kvm-full-lane.md`](real-kvm-full-lane.md); `m4.4` is not claimed until
+a clean re-run passes.
 
 ---
 
