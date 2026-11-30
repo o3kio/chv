@@ -36,7 +36,7 @@ majors), so the rc.2 runtime lane is **not** evidence for it. The fresh-host
 lane does not execute VMs and does not add a real-KVM claim; the real-KVM
 full lane and the §6.4 pre-window drills are separate evidence. The real-KVM
 lane is green on the byte-identical rc.9 product tree via a tag-derived
-harness ref ([46403218536](https://github.com/o3kio/chv/actions/runs/46403218536)),
+harness ref ([46438537855](https://github.com/o3kio/chv/actions/runs/46438537855)),
 and `m4.4` passes on the literal tag when run alone
 ([46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)). A
 literal-tag *full* lane fails `m4.4` because `m4.3`'s durable nwd journal

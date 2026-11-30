@@ -150,10 +150,12 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   upgrade, published quick installer) in the container tier — see
   [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
   The real-KVM full lane is **green on the rc.9 product tree**:
-  [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) passed
-  all six scenarios (including m4.4) on a ref cut from the tag whose only
-  delta is the [PR #788](https://github.com/o3kio/chv/pull/788) harness fix;
-  the product tree is byte-identical to `v0.4.0-rc.9`. `m4.4` also passes on
+  [46438537855](https://github.com/o3kio/chv/actions/runs/46438537855) passed
+  all six scenarios (including m4.4) on the final harness revision
+  (byte-identical to the #788 merge) cut from the tag;
+  [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) also
+  passed 6/6 on the initial revision. The product tree is byte-identical to
+  `v0.4.0-rc.9`. `m4.4` also passes on
   the **literal** tag when run without m4.3 before it:
   [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)
   (386 s, exactly one route, network delete cleaned host state). A literal-tag
