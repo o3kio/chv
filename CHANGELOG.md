@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.9] - 2026-11-30
+
+> **Stable base under the 2026-11-29 amendment.** `main` advanced 25 commits /
+> 371 files past the `v0.4.0-rc.8` cut (115 product paths, 223 UI), so rc.8 no
+> longer contains the tree a stable tag would publish. This candidate
+> supersedes it as the base for `v0.4.0`; rc.8 stays published and is not
+> rewritten. Its own exact-tag real-KVM lane, post-publication fresh-host
+> lane, and §6.4 pre-window drills run after publication — this section does
+> not claim they passed. See the 2026-11-29 amendment in
+> [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-29--rc8-is-no-longer-the-stable-base-cut-rc9-from-main).
+
 ### Release engineering
 - **Final-RC drift gate enforced on stable tags (`scripts/check-rc-drift.sh`).**
   The documented stable gate allows only `docs/**` and `CHANGELOG.md` between

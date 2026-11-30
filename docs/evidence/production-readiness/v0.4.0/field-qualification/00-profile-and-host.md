@@ -23,7 +23,8 @@ pass. No field-window evidence is claimed before that point.
 > record above is preserved as written on 2026-11-06. A later re-check found
 > that `main` advanced past the rc.8 cut with product changes no rc lane
 > exercised, so **rc.8 is no longer the stable base** and this profile is
-> re-pinned to `v0.4.0-rc.9` (not yet cut). Keep the status blocked until the
+> re-pinned to `v0.4.0-rc.9` (cut 2026-11-30; its artifact identity is
+> recorded after publication). Keep the status blocked until the
 > rc.9 upgrade/purge drill, the clean rc.9 install, the documented start with a
 > guest DHCP lease and `login:` console, a policy change plus nwd restart with
 > the reservation surviving, and two consecutive `--wipe` installs pass. See
