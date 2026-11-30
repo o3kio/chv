@@ -14,11 +14,11 @@ section is the current status; the sprint-era plan body below is historical and
 is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
-`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.8`
-(2026-11-06), but it is **no longer the stable base**: `main` has advanced
-past it with product changes that no rc lane exercised, so `v0.4.0-rc.9` must
-be cut and qualified before a stable tag. **No stable `v0.4.0` has been
-published.** See the
+`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.9`
+(cut from `main` on 2026-11-30), which supersedes `v0.4.0-rc.8` (2026-11-06)
+as the stable base. rc.9 is **not yet qualified**: its exact-tag real-KVM
+lane, post-publication fresh-host lane, and §6.4 pre-window drills are
+pending. **No stable `v0.4.0` has been published.** See the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
 (2026-11-29 amendment) and the
 [rc.8 release notes](docs/release/v0.4.0-rc.8-release-notes.md).

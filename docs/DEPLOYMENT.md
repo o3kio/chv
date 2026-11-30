@@ -30,12 +30,12 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh |
 ```
 
 Or install a specific version (the current published release candidate is
-`0.4.0-rc.8`; `0.3.0` remains the latest stable). `rc.8` is not the stable
-base — `main` has since advanced with unqualified product changes, so
-`v0.4.0-rc.9` must be cut and qualified before a stable tag:
+`0.4.0-rc.9`, cut on 2026-11-30; `0.3.0` remains the latest stable). rc.9 is
+the stable base but is not yet qualified — its exact-tag real-KVM lane,
+post-publication fresh-host lane, and pre-window drills are pending:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.8 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.9 bash -s
 ```
 
 The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
@@ -208,8 +208,8 @@ in the install output. You will be required to change it on first login.
 > `NOT_FOUND`/`DISPATCH_FAILED`). rc.8 fixes B8/B9 and adds the durable nwd
 > journals, persistent DHCP reservations, and `--wipe` durable-state cleanup.
 > **No rc.6, rc.7, or rc.8 post-publication lane has run**, and rc.8 is not
-> the stable base: `v0.4.0-rc.9` must be cut from `main` and qualified before
-> a stable tag. The container
+> the stable base: `v0.4.0-rc.9`, cut from `main` on 2026-11-30, supersedes it
+> and its own lanes are pending. The container
 > shares the host kernel/network namespace and has no `/dev/kvm`, so this is
 > not bare-metal evidence. `scripts/install.sh` remains the qualified
 > (KVM-verified) deployment path.
@@ -235,8 +235,9 @@ in the install output. You will be required to change it on first login.
 > its default clean install could not boot a VM with a NIC, could report a
 > failed boot as success, routed guest traffic to the wrong bridge, could not
 > serve DHCP, and could not complete a second `--wipe` install. **rc.7 fixes
-> B1–B5 and B7 but is disqualified by B8/B9; rc.8 fixes B8/B9** and is the
-> newest published candidate. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
+> B1–B5 and B7 but is disqualified by B8/B9; rc.8 fixes B8/B9.** rc.9 (cut
+> 2026-11-30) is the newest published candidate and the stable base; its own
+> lanes are pending. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
 > [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md), and
 > [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md) state the
 > evidence boundary. The rc.5 post-publication lane
@@ -352,9 +353,10 @@ four `/metrics` listeners (run
 `v0.4.0-rc.5`), which passed all four legs after the rc.4 quick-install defect
 was fixed. That run is installer evidence only. rc.5 was superseded by rc.6
 for the agent-restart defect; rc.6 is disqualified by its clean-install
-blocker report, rc.7 is disqualified by B8/B9, and rc.8 is the newest
-published candidate. **No rc.6, rc.7, or rc.8 post-publication lane has run**,
-and `v0.4.0-rc.9` must be cut and qualified before a stable tag. This is the same gate shape as
+blocker report, rc.7 is disqualified by B8/B9, and rc.8 fixes B8/B9. rc.9
+(cut 2026-11-30) supersedes it as the newest published candidate and the
+stable base, with its own lanes still pending. **No rc.6, rc.7, or rc.8
+post-publication lane has run.** This is the same gate shape as
 the container package-smoke leg
 that ran in #549 (2026-10-08). The scope is the container contract — not
 bare-metal behavior and not guest execution.

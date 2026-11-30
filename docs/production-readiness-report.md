@@ -1,19 +1,21 @@
 # CHV Production Readiness Report
 
-> **Status (2026-11-29): historical snapshot — not a current readiness verdict.**
+> **Status (2026-11-30): historical snapshot — not a current readiness verdict.**
 > This report is dated 2026-06-26 and records the code and review findings of
 > that time. Do not use it to decide what ships today. The current authoritative
 > documents are [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 > ("Supported envelope"), the
-> [v0.4.0-rc.8 release notes](release/v0.4.0-rc.8-release-notes.md), and the
-> [v0.4.0 field-qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md).
+> [v0.4.0 field-qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md),
+> and the `v0.4.0-rc.9` section of
+> [CHANGELOG.md](../CHANGELOG.md#040-rc9---2026-11-30).
 >
 > **Current facts a reader would otherwise get wrong:**
 > - The release line is `0.4.0`. The latest stable release is `v0.3.0`
->   (2026-10-04); `v0.4.0-rc.8` (2026-11-06) is the latest published candidate
->   but is **not** the stable base: `main` has since advanced with
->   unqualified product changes, so `v0.4.0-rc.9` must be cut and qualified
->   before a stable tag. **No stable `v0.4.0` has been published.**
+>   (2026-10-04); `v0.4.0-rc.9` (cut from `main` on 2026-11-30) is the latest
+>   published candidate and the stable base, superseding `v0.4.0-rc.8`. rc.9
+>   is **not yet qualified**: its exact-tag lane, post-publication lane, and
+>   §6.4 pre-window drills are pending. **No stable `v0.4.0` has been
+>   published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
 > - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM
