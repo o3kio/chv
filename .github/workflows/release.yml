@@ -145,6 +145,10 @@ jobs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       channel: ${{ steps.version.outputs.channel }}
       should_release: ${{ steps.version.outputs.should_release }}
+      # Stable releases fail closed on signing; RCs inherit the repository
+      # variable. Computed once here so `sign`, `release`, and their status
+      # records cannot disagree.
+      require_signing: ${{ steps.version.outputs.require_signing }}
     steps:
       # Full history and tags: the final-RC drift gate below compares the
       # stable tag against the highest rc.N tag for the same version.
@@ -158,6 +162,10 @@ jobs:
 
       - name: Parse version
         id: version
+        env:
+          # Passed through the environment, never string-interpolated into the
+          # shell script with `${{ }}`.
+          CHV_REQUIRE_SIGNING_VAR: ${{ vars.CHV_REQUIRE_SIGNING }}
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             VERSION="${GITHUB_REF_NAME}"
@@ -188,12 +196,21 @@ jobs:
             echo "Detected stable release"
           fi
 
+          # A stable tag may not publish unsigned: force the fail-closed path
+          # regardless of the repository variable. RCs keep the graceful
+          # default unless CHV_REQUIRE_SIGNING=1 opts in.
+          REQUIRE_SIGNING="0"
+          if [ "$IS_PRERELEASE" = "false" ] || [ "$CHV_REQUIRE_SIGNING_VAR" = "1" ]; then
+            REQUIRE_SIGNING="1"
+          fi
+
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "pkg_version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tarball_name=${TARBALL_NAME}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "require_signing=${REQUIRE_SIGNING}" >> "$GITHUB_OUTPUT"
 
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "PKG_VERSION=${PKG_VERSION}" >> "$GITHUB_ENV"
@@ -553,7 +570,9 @@ jobs:
       contents: read
     env:
       TARBALL_NAME: ${{ needs.build.outputs.tarball_name }}
-      CHV_REQUIRE_SIGNING: ${{ vars.CHV_REQUIRE_SIGNING }}
+      # Computed by `build`: stable tags are always 1 (fail closed); RCs are
+      # 1 only when the repository variable CHV_REQUIRE_SIGNING=1.
+      CHV_REQUIRE_SIGNING: ${{ needs.build.outputs.require_signing }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
         with:
@@ -595,9 +614,8 @@ jobs:
           CHV_RELEASE_GPG_PASSPHRASE: ${{ secrets.CHV_RELEASE_GPG_PASSPHRASE }}
           CHV_RELEASE_COSIGN_KEY: ${{ secrets.CHV_RELEASE_COSIGN_KEY }}
           CHV_RELEASE_COSIGN_PASSWORD: ${{ secrets.CHV_RELEASE_COSIGN_PASSWORD }}
-          # Repository variable (not a secret): set to 1 to make missing/broken
-          # signing fail the release instead of degrading gracefully.
-          CHV_REQUIRE_SIGNING: ${{ vars.CHV_REQUIRE_SIGNING }}
+          # CHV_REQUIRE_SIGNING comes from the job env (build output): stable
+          # tags are always fail-closed.
 
       - name: Sign tarball checksum sidecar
         # scripts/install.sh verifies the tarball against
@@ -610,7 +628,6 @@ jobs:
           CHV_RELEASE_GPG_PASSPHRASE: ${{ secrets.CHV_RELEASE_GPG_PASSPHRASE }}
           CHV_RELEASE_COSIGN_KEY: ${{ secrets.CHV_RELEASE_COSIGN_KEY }}
           CHV_RELEASE_COSIGN_PASSWORD: ${{ secrets.CHV_RELEASE_COSIGN_PASSWORD }}
-          CHV_REQUIRE_SIGNING: ${{ vars.CHV_REQUIRE_SIGNING }}
 
       - name: Record signing status
         # Guarantees the signature artifact exists even when signing is not
@@ -618,7 +635,7 @@ jobs:
         run: |
           {
             echo "channel=${{ needs.build.outputs.channel }}"
-            echo "require_signing=${{ vars.CHV_REQUIRE_SIGNING || '0' }}"
+            echo "require_signing=${CHV_REQUIRE_SIGNING:-0}"
             echo "signature files:"
             find dist -name '*.sig' -type f -printf '%p\n' | sort || true
           } > dist/SIGNING-STATUS.txt
@@ -680,6 +697,14 @@ jobs:
         with:
           name: release-signatures
           path: dist/
+
+      - name: Enforce the signature contract
+        # Independent of the sign job's env: a stable release must not be
+        # published without both expected signature assets, and an RC that
+        # opted into CHV_REQUIRE_SIGNING=1 must not degrade silently.
+        env:
+          CHV_REQUIRE_SIGNING: ${{ needs.build.outputs.require_signing }}
+        run: ./scripts/release/verify-signatures.sh --channel "${{ needs.build.outputs.channel }}" dist
 
       - name: Stage artifacts
         run: |

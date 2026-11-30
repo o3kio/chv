@@ -101,9 +101,10 @@ exists.
 
 A release must pass the quality gate, the supply-chain preflight, package smoke
 and lifecycle tests, and the protected signing job before publication. A
-maintainer may not use administrator access to bypass a failed gate. If signing
-is enabled with `CHV_REQUIRE_SIGNING=1`, a missing or invalid signature blocks
-the release.
+maintainer may not use administrator access to bypass a failed gate. A stable
+tag is always fail-closed on signing: a missing or invalid signature blocks
+the release even when `CHV_REQUIRE_SIGNING` is unset. Setting
+`CHV_REQUIRE_SIGNING=1` extends the same rule to release candidates.
 
 Release signing key custody, rotation, and offboarding are documented in
 [`docs/governance/KEY_ROTATION.md`](docs/governance/KEY_ROTATION.md). The

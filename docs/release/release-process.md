@@ -95,7 +95,8 @@ The workflow performs the following steps:
 2. Build release binaries and UI
 3. Build `.deb` and `.rpm` packages
 4. Run package smoke and lifecycle tests
-5. Sign checksums (if signing secrets are configured)
+5. Sign checksums (required for stable; optional for an RC unless
+   `CHV_REQUIRE_SIGNING=1`)
 6. Generate SBOM and build provenance attestation
 7. Create a GitHub **pre-release**
 8. Publish to the RC package repository (if configured)
@@ -191,6 +192,14 @@ publishing them ungated. A pre-gate release that needs asset repair should be
 repaired in place (`gh release upload <tag> <file> --clobber`) or superseded by
 a new `rc.N`; a rebuild through the workflow is not supported for those tags.
 
+**Signing gate for `v0.4.0`.** The 2026-11-30 release-engineering change that
+computes `require_signing=1` for stable tags is not part of the
+`v0.4.0-rc.9` tree, and this same drift gate forbids adding it to the
+stable-prep commit. The `v0.4.0` tag therefore runs the rc.9 `release.yml`, so
+the repository variable `CHV_REQUIRE_SIGNING=1` is set and is the enforcing
+lever for that release; do not unset it before the tag. Stable tags whose trees
+contain the computed gate do not depend on the variable.
+
 The base is the **highest** `v<version>-rc.N` tag in version order, so promotion
 assumes the final qualified candidate *is* the highest RC. If a later RC is
 disqualified, cut and qualify the next `rc.N` (for example `rc.11` after a
@@ -209,10 +218,17 @@ The workflow performs the following steps:
 4. Build release binaries and UI
 5. Build `.deb` and `.rpm` packages
 6. Run package smoke and lifecycle tests
-7. Sign checksums (if signing secrets are configured)
+7. Sign checksums (required for stable; optional for an RC unless
+   `CHV_REQUIRE_SIGNING=1`)
 8. Generate SBOM and build provenance attestation
 9. Create a GitHub **release**
 10. Publish to the stable package repository (if configured)
+
+A stable tag cannot skip step 7: `build` forces `require_signing=1` for every
+non-prerelease tag, and `release` additionally runs
+`scripts/release/verify-signatures.sh` and refuses to create the Release when
+the expected signature assets are missing. Without configured signing keys a
+stable tag therefore fails by design.
 
 ## Verifying a release
 
@@ -339,13 +355,17 @@ two of them). The conditions table in
 
 ### 5. Sign
 - Signs `SHA256SUMS` and the tarball checksum sidecar (GPG and/or cosign)
-- With `CHV_REQUIRE_SIGNING=1`, a missing or broken signature fails the
-  release instead of degrading gracefully
+- A stable tag is always fail-closed: `build` computes `require_signing=1`
+  for every non-prerelease tag, so a missing or broken signature fails the
+  release instead of degrading gracefully. `CHV_REQUIRE_SIGNING=1` extends the
+  same behavior to release candidates
 - Runs in the `production` environment for a stable tag and `rc` for a
   candidate (see [Required environments](#required-environments))
 
 ### 6. Release
-- Downloads tarball and packages
+- Downloads tarball, packages, and the signature artifact
+- Enforces the signature contract with `scripts/release/verify-signatures.sh`
+  (stable: both expected signature assets; RC: strict only when required)
 - Generates SBOM (`anchore/sbom-action`)
 - Generates build provenance attestation (`actions/attest-build-provenance`)
 - Extracts release notes from `CHANGELOG.md`
@@ -416,11 +436,12 @@ Configure these environments in **Settings → Environments** with required revi
 | `CHV_RELEASE_GPG_PASSPHRASE` | GPG key passphrase |
 | `CHV_RELEASE_COSIGN_KEY` | cosign private key (key-based signing) |
 | `CHV_RELEASE_COSIGN_PASSWORD` | cosign key password |
-| `CHV_REQUIRE_SIGNING` | Repository **variable** (not a secret): set to `1` to make a missing or broken signature fail the release instead of degrading gracefully |
+| `CHV_REQUIRE_SIGNING` | Repository **variable** (not a secret): set to `1` to make a missing or broken signature fail an RC release. Stable tags are always required regardless of this value |
 
-Without these, the `sign` job records a "signing not configured" status and
-the release ships unsigned; field-plan decision D6 requires the signing path
-to be confirmed before the stable tag. See
+Without these keys a release candidate records a "signing not configured"
+status and ships unsigned; a **stable tag fails at `sign` by design**. Thus
+field-plan decision D6 requires the signing path to be configured and proven
+before the stable tag. See
 [PIPELINE.md](PIPELINE.md#signing-and-trust-artifacts) for the same list in the
 pipeline reference.
 
