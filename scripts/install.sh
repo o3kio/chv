@@ -1319,7 +1319,8 @@ download_base_image() {
         info "Base image ready (${img_size}) -> ${BASE_IMAGE_PATH}"
     else
         warn "Failed to download base image from ${BASE_IMAGE_URL}"
-        warn "You can manually download and import it later via the Web UI."
+        warn "A seeded install (the default) will fail without it; place the"
+        warn "image at ${BASE_IMAGE_PATH} and re-run, or set INSTALL_CHV_NO_SEED=1"
     fi
 }
 
@@ -1461,25 +1462,35 @@ import_base_image() {
 # owners (the legacy chvbr0 and nwd's bridge) make the kernel route guest
 # traffic to the dead device, so this is a hard install failure, not a warn.
 assert_single_gateway_owner() {
-    local gateway_ip="$1" attempt owners count
+    local gateway_ip="$1" wait_seconds="${2:-60}" attempt owners count
     owners=""
-    for ((attempt = 1; attempt <= 60; attempt++)); do
+    for ((attempt = 1; attempt <= wait_seconds; attempt++)); do
+        # `|| true` keeps a failing `ip` (pipefail) from exiting with no
+        # message; an empty owner set then reaches the fatal below.
         owners=$(ip -o -4 addr show 2>/dev/null \
             | awk -v gw="${gateway_ip}/" 'index($4, gw) == 1 { print $2 }' \
-            | sort -u)
+            | sort -u || true)
         [ -n "$owners" ] && break
         sleep 1
     done
     count=$(printf '%s\n' "$owners" | sed '/^$/d' | wc -l)
+    if [ "$count" -eq 0 ]; then
+        fatal "Expected exactly one interface to own the default gateway ${gateway_ip}, found 0 (none).
+The seeded default network was not materialized by chv-nwd. dev-vm-1 was
+created, so the attach was accepted but the agent never ensured the NIC (or
+the dispatch is still retrying). Inspect:
+  journalctl -u chv-agent -n 100
+  journalctl -u chv-nwd -n 100
+  ip -o -4 addr show
+Re-run with --wipe once the control plane and agent are healthy."
+    fi
     if [ "$count" -ne 1 ]; then
-        fatal "Expected exactly one interface to own the default gateway ${gateway_ip}, found ${count} (${owners:-none}).
-The seeded default network must be materialized by chv-nwd and the legacy
-${INSTALL_CHV_BRIDGE_NAME} bridge must not also carry that address.
-Inspect: ip -o -4 addr show; journalctl -u chv-nwd -n 50
-On a host installed by rc.6 or earlier, remove the legacy bridge once
-(ip link del ${INSTALL_CHV_BRIDGE_NAME}) and its persisted networkd/ifupdown
-config, then re-run this installer (a plain re-run refuses while persistent
-data exists; use --wipe only if the deployment is expendable)."
+        fatal "Expected exactly one interface to own the default gateway ${gateway_ip}, found ${count} (${owners}).
+The seeded default network must be the only owner: the legacy
+${INSTALL_CHV_BRIDGE_NAME} bridge must not also carry that address. Remove the
+legacy bridge and its persisted networkd/ifupdown config, then re-run the
+installer (a plain re-run refuses while persistent data exists; use --wipe
+only if the deployment is expendable)."
     fi
     info "Verified exactly one owner of the default gateway ${gateway_ip} (${owners})."
 }
@@ -1508,35 +1519,42 @@ seed_dev_resources() {
         ((attempt++))
     done
     if [ $attempt -gt 30 ]; then
-        warn "Control plane API not available, skipping dev resource seeding."
-        return
+        fatal "Control plane API ${api_base} was not healthy within 30s, so the default network and test VM could not be seeded.
+Seeding is part of the documented install: without it the host has no
+default network. Check the service and re-run with --wipe:
+  systemctl status chv-controlplane
+  journalctl -u chv-controlplane -n 100"
     fi
 
     # Login as admin to get JWT token. Read the bootstrap password from the
     # 0600 root-only file written by seed_admin_user(); never embed credentials.
     local admin_pw
     admin_pw=$(cat "${CHV_CONFIG_DIR}/initial_admin_password" 2>/dev/null) || {
-        warn "Cannot read ${CHV_CONFIG_DIR}/initial_admin_password — skipping dev resource seeding."
-        return
+        fatal "Cannot read ${CHV_CONFIG_DIR}/initial_admin_password, so the default network and test VM could not be seeded.
+The bootstrap admin password is written by seed_admin_user(); check the
+installer log above and re-run with --wipe."
     }
     if [ -z "$admin_pw" ]; then
-        warn "Empty admin password file — skipping dev resource seeding."
-        return
+        fatal "${CHV_CONFIG_DIR}/initial_admin_password is empty, so the default network and test VM could not be seeded.
+Check the installer log above and re-run with --wipe."
     fi
     local login_response
     login_response=$(curl -sf -X POST "${api_base}/api/v1/auth/login" \
         -H "Content-Type: application/json" \
         -d "{\"username\":\"admin\",\"password\":\"${admin_pw}\"}" 2>/dev/null || true)
     if [ -z "$login_response" ]; then
-        warn "Failed to login as admin, skipping dev resource seeding."
-        return
+        fatal "Failed to login as admin (${api_base}/api/v1/auth/login), so the default network and test VM could not be seeded.
+Check that chv-controlplane is serving and re-run with --wipe:
+  systemctl status chv-controlplane
+  journalctl -u chv-controlplane -n 100"
     fi
 
     local token
     token=$(echo "$login_response" | grep -o '"token":"[^"]*"' | head -1 | sed 's/"token":"//;s/"//' || true)
     if [ -z "$token" ]; then
-        warn "Failed to extract auth token, skipping dev resource seeding."
-        return
+        fatal "Login succeeded but no session token was returned, so the default network and test VM could not be seeded.
+Response: ${login_response}
+Re-run with --wipe; if it recurs, file a bug with this response."
     fi
 
     local auth_header="Authorization: Bearer ${token}"
@@ -1548,8 +1566,18 @@ seed_dev_resources() {
     local gateway_ip="${bridge_ip}"
 
     # --- Create default network via API ---
-    local net_response
-    net_response=$(curl -sf -X POST "${api_base}/v1/networks/create" \
+    #
+    # Every path that reaches this function has an empty control-plane database:
+    # clean_previous_install() refuses a plain re-run while persistent data
+    # exists, and --wipe removes the database. A failed create is therefore a
+    # hard error. Falling back to the name "default" (the old behaviour) made
+    # POST /v1/vms/create take its implicit-network branch: a node-scoped
+    # network named "default" on the legacy chvbr0 bridge with the built-in
+    # CIDR instead of the configured one. That either fails the gateway gate
+    # with a misleading message or, when the CIDRs happen to coincide, passes
+    # it while installing a network nobody asked for.
+    local net_response net_id
+    net_response=$(curl -sS -X POST "${api_base}/v1/networks/create" \
         -H "Content-Type: application/json" \
         -H "$auth_header" \
         -d "{
@@ -1559,25 +1587,35 @@ seed_dev_resources() {
             \"dhcp_enabled\": true,
             \"ipam_mode\": \"internal\",
             \"is_default\": true
-        }" 2>/dev/null || true)
-
-    if [ -n "$net_response" ]; then
-        local net_id
-        net_id=$(echo "$net_response" | grep -o '"network_id":"[^"]*"' | head -1 | sed 's/"network_id":"//;s/"//' || true)
-        info "Default network created via API (id=${net_id}, ${network_cidr}, gateway ${gateway_ip})."
-    else
-        info "Default network creation skipped (may already exist)."
-        # Try to find existing default network ID for VM creation
-        net_id="default"
+        }" 2>&1 || true)
+    net_id=$(echo "$net_response" | grep -o '"network_id":"[^"]*"' | head -1 | sed 's/"network_id":"//;s/"//' || true)
+    if [ -z "$net_id" ]; then
+        fatal "Failed to create the seeded default network (${network_cidr}, gateway ${gateway_ip}).
+Response: ${net_response}
+Nothing was seeded, so this install is incomplete. Fix the control plane and
+re-run with --wipe (a plain re-run refuses while the failed install's
+database exists)."
     fi
-
-    # rc.6 B3: fail the install if the gateway is owned twice (or never).
-    assert_single_gateway_owner "${gateway_ip}"
+    info "Default network created via API (id=${net_id}, ${network_cidr}, gateway ${gateway_ip})."
 
     # --- Create test VM via API ---
+    #
+    # A BFF-created network is fleet-wide (networks.node_id IS NULL) and has
+    # no standalone materialization path: chv-nwd builds br-<id> and assigns
+    # the gateway when a VM attaches, or when the agent replays VM-attached
+    # topologies at startup. The attach below is therefore what creates the
+    # seeded network's topology, so the rc.6 B3 single-owner gate runs after
+    # it. (It used to run above, before any attach: on a fresh seed no owner
+    # could exist yet, so every seeding install aborted with "found 0
+    # (none)".) Each failure before the attach is fatal with its own cause,
+    # because the alternative is an install that reports success with a
+    # default network nothing serves.
     if [ ! -f "$BASE_IMAGE_PATH" ]; then
-        warn "Base image not found at ${BASE_IMAGE_PATH}, skipping test VM creation."
-        return
+        fatal "Base image is missing at ${BASE_IMAGE_PATH}, so the test VM that attaches the seeded default network cannot be created.
+Seeding cannot continue: the network would have no serving owner. The
+download step above warned; check connectivity to ${BASE_IMAGE_URL}, place
+the image at ${BASE_IMAGE_PATH} or /root/noble-server-cloudimg-${CHV_ARCH}.img,
+then re-run with --wipe (or set INSTALL_CHV_NO_SEED=1 to skip seeding)."
     fi
 
     # Wait for node to reach TenantReady before attempting VM placement
@@ -1597,13 +1635,15 @@ seed_dev_resources() {
         ((attempt++))
     done
     if [ $attempt -gt 60 ]; then
-        warn "No node reached TenantReady within 60s, skipping test VM creation."
-        warn "Check node state: journalctl -u chv-agent -n 50"
-        return
+        fatal "No node reached TenantReady within 60s, so the test VM that attaches the seeded default network was not created.
+The network has no serving owner and this install is incomplete. Check:
+  systemctl status chv-agent chv-nwd chv-stord
+  journalctl -u chv-agent -n 100
+Re-run with --wipe once the node reports TenantReady."
     fi
 
-    local vm_response
-    vm_response=$(curl -sf -X POST "${api_base}/v1/vms/create" \
+    local vm_response vm_id
+    vm_response=$(curl -sS -X POST "${api_base}/v1/vms/create" \
         -H "Content-Type: application/json" \
         -H "$auth_header" \
         -d "{
@@ -1611,18 +1651,26 @@ seed_dev_resources() {
             \"cpu_count\": 1,
             \"memory_mb\": 512,
             \"image_ref\": \"${BASE_IMAGE_PATH}\",
-            \"network_id\": \"${net_id:-default}\",
+            \"network_id\": \"${net_id}\",
             \"volume_size_gb\": 10,
             \"requested_by\": \"dev-install\"
-        }" 2>/dev/null || true)
-
-    if [ -n "$vm_response" ]; then
-        local vm_id
-        vm_id=$(echo "$vm_response" | grep -o '"vm_id":"[^"]*"' | head -1 | sed 's/"vm_id":"//;s/"//' || true)
-        info "Test VM created via API (id=${vm_id}, 1 CPU, 512 MB, 10 GB disk)."
-    else
-        warn "Failed to create test VM via API."
+        }" 2>&1 || true)
+    vm_id=$(echo "$vm_response" | grep -o '"vm_id":"[^"]*"' | head -1 | sed 's/"vm_id":"//;s/"//' || true)
+    if [ -z "$vm_id" ]; then
+        fatal "Failed to create the test VM that attaches the seeded default network.
+Response: ${vm_response}
+Without the attach chv-nwd never materializes br-<id>/gateway, so this
+install is incomplete. Fix the control plane and re-run with --wipe."
     fi
+    info "Test VM created via API (id=${vm_id}, 1 CPU, 512 MB, 10 GB disk)."
+
+    # rc.6 B3: fail the install if the gateway is owned twice (or never).
+    # The attach above materializes the seeded network, but POST /v1/vms/create
+    # only commits an accepted operation: the orchestrator dispatches on a 2 s
+    # tick (up to three retries with 10/20/40 s backoff and a 30 s RPC timeout
+    # each), and the agent seeds the 10 GB volume before it ensures the NIC.
+    # The 300 s budget covers that chain on slow storage.
+    assert_single_gateway_owner "${gateway_ip}" 300
 }
 
 # -----------------------------------------------------------------------------

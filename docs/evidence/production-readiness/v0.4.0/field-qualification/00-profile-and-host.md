@@ -3,7 +3,7 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-11-30 (rc.9 cut and published)
+**Updated:** 2026-11-30 (rc.9 disqualified by its clean-install drill; rc.10 is the candidate)
 **Status:** pre-flight, **blocked pending pre-window drills**. A clean
 `v0.4.0-rc.6` install reproduced blocker-class defects on 2026-11-06, and the
 published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
@@ -37,6 +37,21 @@ pass. No field-window evidence is claimed before that point.
 > of this record below is preserved as written on 2026-11-06; its rc.8
 > target/pre-flight rows (including "Target: rc.8") are superseded by this
 > rc.9 re-pin.
+
+> **Addendum 2026-11-30 — rc.9 disqualified by its own drill; re-pinned to
+> rc.10.** The rc.9 pre-window drill on `field-host-1` passed its upgrade leg
+> (published rc.1 → rc.9 package upgrade: `0.4.0~rc.9`/`3fc61d75`, unchanged
+> cert/key hashes, unchanged node id, schema and VMM PID, console still
+> growing, one gateway owner, `TenantReady`) and failed its clean-install leg:
+> `install.sh --wipe` from the published tarball created the default network,
+> then exited 1 after the single-owner gate found 0 owners because the gate ran
+> before any VM attach could materialize the fleet-wide network. rc.9 stays
+> published and is not rewritten; stable is not cut from it. The fix is
+> [PR #790](https://github.com/o3kio/chv/pull/790), and the candidate and
+> stable base is now `v0.4.0-rc.10`. rc.10's exact-tag lanes and its own §6.4
+> drills run after publication and are not claimed here. This record stays
+> blocked until they pass. See the 2026-11-30 rc.10 amendment in the
+> [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-30--rc9-disqualified-by-its-own-clean-install-drill-rc10-is-the-final-rc).
 
 ## Approved profile
 

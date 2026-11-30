@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.10] - 2026-11-30
+
+> **Candidate superseding rc.9 as the stable base.** The rc.9 §6.4 pre-window
+> drill disqualified rc.9: the documented fresh-host `install.sh` with seeding
+> enabled created the default network and then aborted at the rc.6 B3
+> single-owner gateway gate, because the gate ran before any VM attach could
+> materialize the network. rc.9 stays published and is not rewritten. This
+> section claims the installer fix only; rc.10's lanes and field drills run
+> after publication.
+
+### Fixed
+- **Fresh-host `install.sh` no longer aborts on the seeded default network.**
+  A BFF-created network is fleet-wide (`networks.node_id IS NULL`) and chv-nwd
+  builds `br-<id>` and assigns the gateway when a VM attaches (the agent
+  ensures the topology on VM spec dispatch) or when the agent replays
+  VM-attached topologies at startup. The rc.6 B3 single-owner gate ran
+  immediately after `POST /v1/networks/create` and polled for 60 s, so a fresh
+  seeding install could never find an owner and exited 1 with
+  `found 0 (none)` before its own `dev-vm-1` create. The gate now runs after
+  that attach, and its ordering is pinned by
+  `tests/test_cellhv_core_packaging.py`. The post-attach gate allows 300 s
+  because `POST /v1/vms/create` only commits an accepted operation (the
+  orchestrator dispatches on a tick with bounded retries) and the agent seeds
+  the 10 GB volume before it ensures the NIC; a slow edge disk can take
+  minutes.
+- **Seeding failures now fail the install instead of warning and skipping.**
+  Every precondition in `seed_dev_resources` (control-plane health, the
+  bootstrap admin password file, login, token extraction, default-network
+  create, base image, `TenantReady`, test-VM create) used to `warn` and
+  `return`, so a host could exit 0 with no default network or with a network
+  nothing serves. They now exit non-zero with the cause. The
+  `net_id="default"` fallback is gone as well: it made `/v1/vms/create` take
+  the implicit-network branch and build a node-scoped `network-default` on the
+  legacy `chvbr0` bridge (with the built-in CIDR, not the configured one),
+  which either failed the gateway gate with a misleading message or passed it
+  when the CIDRs coincided.
+- The seed path had no automated coverage (every install lane sets
+  `INSTALL_CHV_NO_SEED=1`), which is how the mis-order survived rc.7–rc.9.
+
 ## [0.4.0-rc.9] - 2026-11-30
 
 > **Stable base under the 2026-11-29 amendment.** `main` advanced 25 commits /

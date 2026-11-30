@@ -15,7 +15,7 @@ not be used for capability claims.** Effective 2026-10-30, capability claims
 are owned by [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 ("Supported envelope"). The rest of this file is preserved as historical
 analysis, with "RESOLVED" labels corrected inline by the
-[2026-11-29 re-check](#status-re-check-2026-11-29-rc9-cut-2026-11-30--corrections-to-resolved-rows)
+[2026-11-29 re-check](#status-re-check-2026-11-29-rc10-cut-2026-11-30--corrections-to-resolved-rows)
 below.
 
 Open gaps as of 2026-10-30 (verified against this branch):
@@ -47,14 +47,16 @@ status in the table above; no multi-host or Volvisor code exists.
 
 ---
 
-## Status re-check (2026-11-29; rc.9 cut 2026-11-30) — corrections to "RESOLVED" rows
+## Status re-check (2026-11-29; rc.10 cut 2026-11-30) — corrections to "RESOLVED" rows
 
 **Current line:** `VERSION` is `0.4.0`; the latest stable release is `v0.3.0`
-(2026-10-04); the latest published candidate is `v0.4.0-rc.9` (cut from
-`main` on 2026-11-30), which supersedes `v0.4.0-rc.8` as the stable base.
-rc.9 carries the post-rc.8 product changes but is **not yet qualified**: its
-exact-tag real-KVM lane, post-publication fresh-host lane, and §6.4
-pre-window drills have not run.
+(2026-10-04); the latest candidate is `v0.4.0-rc.10` (cut from `main` on
+2026-11-30). `v0.4.0-rc.9` is disqualified by its own §6.4 clean-install drill
+(the seeded default network was never materialized because the single-owner
+gate ran before the VM attach); it stays published and is not rewritten.
+rc.10 carries the rc.9 product changes plus the installer fix but is **not yet
+qualified**: its exact-tag real-KVM lane, post-publication fresh-host lane, and
+§6.4 pre-window drills have not run.
 There is **no stable `v0.4.0`**.
 
 **Current envelope:** single host only; Cloud Hypervisor v53.0; local-file and
@@ -85,7 +87,7 @@ Open issues at the time of this re-check, not claimed closed here: #756, #755,
 
 > **Historical (2026-06-02):** the zero-gap table below is superseded — see
 > [Correction](#correction-2026-10-30--superseded-for-capability-claims) and
-> [Status re-check](#status-re-check-2026-11-29-rc9-cut-2026-11-30--corrections-to-resolved-rows)
+> [Status re-check](#status-re-check-2026-11-29-rc10-cut-2026-11-30--corrections-to-resolved-rows)
 > above.
 
 | Category | Total Gaps | P0 | P1 | P2 | P3 |

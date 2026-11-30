@@ -264,16 +264,54 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("MASQUERADE", forwarding)
 
         seed = re.search(r"seed_dev_resources\(\) \{(.*?)\n\}", installer, re.S).group(1)
+        # rc.9 clean-install blocker: a BFF-created network is fleet-wide
+        # (networks.node_id IS NULL) and is only materialized when a VM
+        # attaches (the agent ensures the topology on spec dispatch) or when
+        # the agent replays VM-attached topologies at startup. The single-owner
+        # gate polled 60 s *before* the installer's own dev-vm-1 create, so a
+        # fresh seeding install could never find an owner and aborted every
+        # time. The VM create must come first, and the final gate after it.
+        network_create = '"${api_base}/v1/networks/create"'
+        vm_create = '"${api_base}/v1/vms/create"'
+        self.assertLess(seed.index(network_create), seed.index(vm_create))
         self.assertLess(
-            seed.index("/v1/networks/create"),
-            seed.index('assert_single_gateway_owner "${gateway_ip}"'),
+            seed.index(vm_create),
+            seed.rindex('assert_single_gateway_owner "${gateway_ip}"'),
         )
+        self.assertIn('\\"network_id\\": \\"${net_id}\\"', seed)
+        # The attach is asynchronous and the agent seeds the volume before it
+        # ensures the NIC; the post-attach gate must outlast a slow copy.
+        self.assertIn('assert_single_gateway_owner "${gateway_ip}" 300', seed)
+        self.assertEqual(
+            seed.count('assert_single_gateway_owner "${gateway_ip}"'), 1
+        )
+        # Seeding is part of the documented install. Every precondition that
+        # used to warn-and-return now fails the install: a silent skip leaves a
+        # host with an unserved (or missing) default network while reporting
+        # success. The name fallback is gone too: it made /v1/vms/create build
+        # an implicit node-scoped network on the legacy chvbr0 bridge.
+        self.assertNotIn("skipping dev resource seeding", seed)
+        self.assertNotIn('net_id="default"', seed)
+        for message in (
+            "Control plane API ${api_base} was not healthy",
+            "Cannot read ${CHV_CONFIG_DIR}/initial_admin_password",
+            "${CHV_CONFIG_DIR}/initial_admin_password is empty",
+            "Failed to login as admin",
+            "no session token was returned",
+            "Failed to create the seeded default network",
+            "Base image is missing at ${BASE_IMAGE_PATH}",
+            "No node reached TenantReady within 60s",
+            "Failed to create the test VM",
+        ):
+            self.assertIn(message, seed)
         owner = re.search(
             r"assert_single_gateway_owner\(\) \{(.*?)\n\}", installer, re.S
         ).group(1)
         self.assertIn("index($4, gw) == 1", owner)
         self.assertIn('gw="${gateway_ip}/"', owner)
         self.assertIn("sort -u", owner)
+        self.assertIn('wait_seconds="${2:-60}"', owner)
+        self.assertIn("-eq 0", owner)
         self.assertIn("-ne 1", owner)
         self.assertIn("fatal", owner)
 

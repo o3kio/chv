@@ -194,11 +194,12 @@ a new `rc.N`; a rebuild through the workflow is not supported for those tags.
 
 **Signing gate for `v0.4.0`.** The 2026-11-30 release-engineering change that
 computes `require_signing=1` for stable tags is not part of the
-`v0.4.0-rc.9` tree, and this same drift gate forbids adding it to the
-stable-prep commit. The `v0.4.0` tag therefore runs the rc.9 `release.yml`, so
-the repository variable `CHV_REQUIRE_SIGNING=1` is set and is the enforcing
-lever for that release; do not unset it before the tag. Stable tags whose trees
-contain the computed gate do not depend on the variable.
+`v0.4.0-rc.9` tree (rc.9 was disqualified before promotion), but it is part of
+`v0.4.0-rc.10`, which is the stable base. The `v0.4.0` tag therefore runs the
+rc.10 `release.yml`, which computes `require_signing=1` for the stable tag and
+fails closed on missing signatures, so it does not depend on the repository
+variable. The variable `CHV_REQUIRE_SIGNING=1` is also still set; do not unset
+it before the tag.
 
 The base is the **highest** `v<version>-rc.N` tag in version order, so promotion
 assumes the final qualified candidate *is* the highest RC. If a later RC is

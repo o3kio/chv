@@ -6,16 +6,18 @@
 > documents are [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 > ("Supported envelope"), the
 > [v0.4.0 field-qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md),
-> and the `v0.4.0-rc.9` section of
-> [CHANGELOG.md](../CHANGELOG.md#040-rc9---2026-11-30).
+> and the `v0.4.0-rc.10` section of
+> [CHANGELOG.md](../CHANGELOG.md#040-rc10---2026-11-30).
 >
 > **Current facts a reader would otherwise get wrong:**
 > - The release line is `0.4.0`. The latest stable release is `v0.3.0`
->   (2026-10-04); `v0.4.0-rc.9` (cut from `main` on 2026-11-30) is the latest
->   published candidate and the stable base, superseding `v0.4.0-rc.8`. rc.9
->   is **not yet qualified**: its exact-tag lane, post-publication lane, and
->   §6.4 pre-window drills are pending. **No stable `v0.4.0` has been
->   published.**
+>   (2026-10-04); `v0.4.0-rc.10` (cut from `main` on 2026-11-30) is the latest
+>   candidate and the stable base. `v0.4.0-rc.9` is disqualified by its own
+>   §6.4 clean-install drill (the seeded default network was never
+>   materialized because the single-owner gate ran before the VM attach); it
+>   stays published and is not rewritten. rc.10 is **not yet qualified**: its
+>   exact-tag lane, post-publication lane, and §6.4 pre-window drills are
+>   pending. **No stable `v0.4.0` has been published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
 > - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM
