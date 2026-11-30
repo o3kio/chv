@@ -137,9 +137,13 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.
-- **No qualification lane or drill has run on this artifact.** The exact-tag
-  real-KVM lane, the post-publication fresh-host lane, and the §6.4
-  pre-window drills are the next steps (see
+- **Only the post-publication fresh-host lane has run on this artifact.**
+  [46391384862](https://github.com/o3kio/chv/actions/runs/46391384862) passed
+  all four legs (tarball install, package install, `v0.3.0` upgrade, published
+  quick installer) in the container tier — see
+  [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
+  The exact-tag real-KVM lane and the §6.4 pre-window drills on
+  `field-host-1` have not completed, so no field evidence is claimed (see
   [`../../../../plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md)).
 
 ### Prior artifact: rc.8 (superseded 2026-11-30)
