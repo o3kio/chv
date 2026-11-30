@@ -14,7 +14,7 @@ field/stable base. `v0.4.0-rc.9` is the current candidate and stable base,
 **published on 2026-11-30 and verified** (verified tag signature, tarball
 sidecar, eight package digests, SLSA provenance; identity below); it supersedes
 rc.8, which
-no longer contains the stable tree (2026-11-29 amendment). See
+is no longer the stable base (2026-11-29 amendment). See
 [`01-rc6-blockers.md`](01-rc6-blockers.md). The field window
 has not started. This profile is re-pinned to rc.9; keep this status blocked
 until the rc.9 upgrade/purge drill, the clean rc.9 install, the documented

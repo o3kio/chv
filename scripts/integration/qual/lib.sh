@@ -365,7 +365,8 @@ bcrypt_hash() {
 # nwd hardcodes its durable state roots to /var/lib/chv/nwd/{topologies,
 # policies,exposures,dhcp} (chv-nwd-core topology_store.rs/policy_store.rs/
 # exposure_store.rs/dhcp.rs) and replays every journaled topology on startup
-# (handlers.rs recover_journaled_topologies). That path is host-global — not
+# (handlers.rs recover_topologies; log line "recovering journaled network
+# topologies"). That path is host-global — not
 # part of CHV_QUAL_ROOT or the per-deployment test dir — so a journal left by
 # one deployment is replayed by the next: it recreates that network's bridge
 # and gateway route. When two networks share the qualification CIDR, Linux

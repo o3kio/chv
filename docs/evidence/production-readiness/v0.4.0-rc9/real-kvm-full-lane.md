@@ -27,7 +27,7 @@ Downloaded from artifact `nightly-kvm-full-46392935101`:
 
 ## Why m4.4 failed
 
-The first host-stack assertion after attach reported:
+The first failed host-stack assertion after attach reported:
 
 ```text
 [QUAL][FAIL] FORBIDDEN: 30 host routes for 10.200.0.0/24 — an orphaned
@@ -54,9 +54,12 @@ The product data plane was working: guest-3 on the **distinct** operator CIDR
 ### Root cause
 
 `nwd` hardcodes its durable state root to
-`/var/lib/chv/nwd/{topologies,policies,exposures}` (`chv-nwd-core`
-`topology_store.rs`, `policy_store.rs`, `exposure_store.rs`) and replays every
-journaled topology on startup (`handlers.rs recover_journaled_topologies`).
+`/var/lib/chv/nwd/{topologies,policies,exposures,dhcp}` (`chv-nwd-core`
+`topology_store.rs`, `policy_store.rs`, `exposure_store.rs`, `dhcp.rs`) and
+replays every journaled topology on startup (`handlers.rs
+recover_topologies`, whose log line is `recovering journaled network
+topologies`). `fabric` is a fifth nwd root but the qualification config never
+enables it, so it is deliberately excluded from the sweep.
 That path is **host-global** — outside `CHV_QUAL_ROOT` and outside the
 per-deployment test directory. The harness deleted the bridges and nft tables
 at teardown but never the journals, so every deployment recreated every
@@ -76,7 +79,8 @@ became route #30.
 
 ### This was a four-week ratchet
 
-Every weekly full lane added journals and failed the same way:
+Every full lane after 2026-11-05 failed the same way, and the stale-route
+count ratcheted up week over week:
 
 | Date | Run | `10.200.0.0/24` routes |
 |---|---|---|
@@ -85,10 +89,14 @@ Every weekly full lane added journals and failed the same way:
 | 2026-11-23 | [45165645231](https://github.com/o3kio/chv/actions/runs/45165645231) | 22 |
 | 2026-11-30 | [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101) | 30 |
 
-The last green weekly full lane was
+The last green full lane was
 [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852) on
-2026-11-05. `m4.3` and `m4.5`–`m4.8` passed throughout; only `m4.4` was
-invalidated by the route conflict.
+2026-11-05 — a manual `workflow_dispatch` on `release/v0.4.0-rc.2`, not the
+Monday schedule (which has been red since its first full lane on 2026-11-09).
+The rc.2-branch and rc.9-tag harnesses are equivalent for the scenarios that
+matter here: `deploy.sh`, `m4.3-lifecycle.sh`, and m4.4's route check are
+unchanged between `c1effc7` and `3fc61d75`. `m4.3` and `m4.5`–`m4.8` passed
+throughout; only `m4.4` was invalidated by the route conflict.
 
 ## Fix and disposition
 
@@ -104,30 +112,33 @@ residual CHV link, namespace, qualification-CIDR route (honouring
 The tag's own harness cannot recover by itself: it never clears the journals,
 so an exact-tag lane on a reused runner starts from whatever the previous lane
 left. The green 2026-11-05 run shows the within-lane path is clean for
-`m4.4` (no `recovering journaled network topologies` line in any scenario;
-`m4.3` deletes its VM, so last-detach teardown removes its journal before
-`m4.4` starts). The other scenarios may leave their own deployment journal
-behind — `m4.6` is migration-only and deletes nothing — which is why the
-runner must be clean *before* the lane starts, and why the exact-tag re-run
-follows the sweep run immediately. This also means the exact-tag result
-depends on `m4.3`'s non-fatal `vm delete` (`m4.3-lifecycle.sh` records a
-rejected delete as `qual_error` but continues); the branch run will show
-whether that path is healthy on rc.9. Qualification therefore uses a
-ref cut **from the tag** whose only delta is this harness fix; the product
-tree is verified identical before the run:
+`m4.4`: its exactly-one-route check passed, so the deployments before it left
+no stale `10.200.0.0/24` journal (`m4.3` deletes its VM, so last-detach
+teardown removes its journal before `m4.4` starts). Other deployments can
+still leave a journal behind — the nightly `m4.7` chaos lane kills daemons
+mid-flight, so even a green lane can leak one — which is why the runner must
+be clean *before* the lane starts, and why the exact-tag re-run follows the
+sweep run immediately with no scheduled lane in between. This also means the
+exact-tag result depends on `m4.3`'s non-fatal `vm delete`
+(`m4.3-lifecycle.sh` records a rejected delete as `qual_error` but
+continues); the branch run will show whether that path is healthy on rc.9.
+Qualification therefore uses a ref cut **from the tag** whose only delta is
+this harness fix (plus its own tests/docs); the product tree is verified
+identical before the run:
 
 ```text
-git diff --quiet v0.4.0-rc.9..HEAD -- crates cmd proto gen ui Cargo.toml Cargo.lock
+git diff --quiet v0.4.0-rc.9..HEAD -- . \
+  ':!scripts/integration/qual' ':!tests/scripts/qual-harness-invariants.sh' ':!docs'
 ```
 
 ## Required before rc.9 can claim m4.4
 
 1. Run the full lane on the tag-derived harness ref
-   (`qual/rc.9-harness`). Its preflight sweep clears the 30 stale journals,
+   (`qual/rc.9-harness`). Its preflight sweep clears the stale journals,
    giving a clean measurement of the rc.9 product tree.
 2. Re-run the full lane on the **exact tag ref** (`v0.4.0-rc.9`) immediately
-   after, while the runner is clean, so the m4.4 evidence names the tag itself
-   rather than a tag-derived branch.
+   after, while the runner is clean and no scheduled lane runs in between, so
+   the m4.4 evidence names the tag itself rather than a tag-derived branch.
 
 Record both run links and the harness delta here, then change the status
 above. Until an exact-tag run is green, rc.9 has no valid `m4.4` evidence and
