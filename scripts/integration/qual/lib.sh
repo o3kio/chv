@@ -358,3 +358,96 @@ PYEOF
 bcrypt_hash() {
     htpasswd -bnBC 10 "" "$1" 2>/dev/null | tr -d ':\n' | sed 's/^\$2y\$/\$2b\$/'
 }
+
+# ---------------------------------------------------------------------------
+# nwd durable-journal isolation
+# ---------------------------------------------------------------------------
+# nwd hardcodes its durable state roots to /var/lib/chv/nwd/{topologies,
+# policies,exposures} (chv-nwd-core topology_store.rs/policy_store.rs/
+# exposure_store.rs) and replays every journaled topology on startup
+# (handlers.rs recover_journaled_topologies). That path is host-global — not
+# part of CHV_QUAL_ROOT or the per-deployment test dir — so a journal left by
+# one deployment is replayed by the next: it recreates that network's bridge
+# and gateway route. When two networks share the qualification CIDR, Linux
+# routes through the FIRST bridge, so every host→guest assertion fails for a
+# reason unrelated to the candidate (run 46392935101: 30 routes for
+# 10.200.0.0/24 after four weeks of leaked journals).
+#
+# The nightly lane clears these roots in its preflight sweep, and each
+# deployment snapshots/removes only the entries it created. CHV_NWD_STATE_ROOT
+# exists so the offline invariant test can point the helpers at a temp dir;
+# every qualification invocation uses the candidate's real path.
+NWD_STATE_ROOT="${CHV_NWD_STATE_ROOT:-/var/lib/chv/nwd}"
+NWD_STATE_SUBDIRS="topologies policies exposures dhcp"
+
+# nwd_state_snapshot OUTDIR — record the current entry names per subdir.
+nwd_state_snapshot() {
+    local out="$1" d
+    mkdir -p "$out" || return 1
+    for d in $NWD_STATE_SUBDIRS; do
+        mkdir -p "${NWD_STATE_ROOT}/${d}" || return 1
+        ls -1 "${NWD_STATE_ROOT}/${d}" 2>/dev/null > "${out}/${d}.before" || true
+    done
+}
+
+# nwd_state_list — print "subdir/entry " for every durable entry.
+nwd_state_list() {
+    local d entry
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
+            [ -e "$entry" ] || continue
+            printf '%s/%s ' "$d" "$(basename "$entry")"
+        done
+    done
+}
+
+# nwd_state_is_empty — success only when every subdir has no entries.
+nwd_state_is_empty() {
+    local d
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        if [ -n "$(ls -A "${NWD_STATE_ROOT}/${d}" 2>/dev/null)" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# nwd_state_new_entries SNAPSHOT — print entries absent from SNAPSHOT.
+nwd_state_new_entries() {
+    local before="$1" d entry
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
+            [ -e "$entry" ] || continue
+            grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
+            printf '%s/%s ' "$d" "$(basename "$entry")"
+        done
+    done
+}
+
+# nwd_state_remove_new SNAPSHOT — delete entries absent from SNAPSHOT.
+nwd_state_remove_new() {
+    local before="$1" d entry
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
+            [ -e "$entry" ] || continue
+            grep -Fxq -- "$(basename "$entry")" "${before}/${d}.before" 2>/dev/null && continue
+            rm -rf -- "$entry"
+        done
+    done
+}
+
+# nwd_state_clear — remove every durable entry (nightly preflight sweep).
+nwd_state_clear() {
+    local d entry
+    for d in $NWD_STATE_SUBDIRS; do
+        [ -d "${NWD_STATE_ROOT}/${d}" ] || continue
+        for entry in "${NWD_STATE_ROOT}/${d}"/*; do
+            [ -e "$entry" ] || continue
+            rm -rf -- "$entry"
+        done
+    done
+}

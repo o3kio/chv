@@ -272,10 +272,29 @@ cleanup() {
         qual_info "teardown: removed /run/chv/nwd (nwd dnsmasq runtime dir)"
     fi
 
+    # Remove the durable nwd journals this deployment created. The candidate
+    # only clears its in-memory table on SIGTERM; the files under
+    # ${NWD_STATE_ROOT} are host-global and survive, so the next deployment's
+    # nwd replays every network and recreates a bridge with the same gateway
+    # CIDR (run 46392935101). Scoped by the pre-deploy snapshot so a
+    # pre-existing entry is never removed.
+    if [ -n "${NWD_SNAPSHOT:-}" ] && [ -d "${NWD_SNAPSHOT}" ]; then
+        nwd_state_remove_new "$NWD_SNAPSHOT"
+    fi
+
     # --- Forbidden-outcome residue assertions ---
     # (|| true: an assertion failure must not abort the remaining cleanup —
     # every residue finding is reported, then the dir is preserved.)
     assert_no_ch_residue "teardown" || true
+    local new_nwd_state=""
+    if [ -n "${NWD_SNAPSHOT:-}" ] && [ -d "${NWD_SNAPSHOT}" ]; then
+        new_nwd_state="$(nwd_state_new_entries "$NWD_SNAPSHOT")"
+    fi
+    if [ -z "$new_nwd_state" ]; then
+        qual_pass "teardown: no new nwd journal entries remain"
+    else
+        qual_error "teardown: FORBIDDEN new nwd journal entries remain: ${new_nwd_state}"
+    fi
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}' \
         | sort > "${TEST_DIR}/links.after" || true
     local new_links
@@ -597,6 +616,17 @@ wait_for "control-plane up after seeding" 30 cp_users_table_ready \
 assert_file_contains "control plane mints migration authorizations (dedicated signing secret loaded)" \
     "${logs_dir}/controlplane.log" "migration authorization minting enabled" \
     || true
+
+# A deployment must start with an empty nwd journal. The candidate replays
+# every durable topology on startup (lib.sh nwd durable-journal isolation), so
+# a leftover entry would recreate a foreign bridge with this deployment's
+# gateway CIDR and corrupt every host→guest measurement (run 46392935101).
+NWD_SNAPSHOT="${TEST_DIR}/nwd-state-before"
+nwd_state_snapshot "$NWD_SNAPSHOT" \
+    || qual_die "could not snapshot nwd durable state under ${NWD_STATE_ROOT}"
+if ! nwd_state_is_empty; then
+    qual_die "nwd durable state under ${NWD_STATE_ROOT} is not empty ($(nwd_state_list)); a stale journal would replay a foreign network — run the nightly sweep or clear it first"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Start stord + nwd, then the agent (enrolls at startup)

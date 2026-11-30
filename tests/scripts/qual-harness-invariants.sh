@@ -714,4 +714,64 @@ fi
     && pass "package_asset_version maps 0.4.0~rc.1 to the published 0.4.0.rc.1" \
     || fail "package_asset_version does not match GitHub's filename sanitization"
 
+# ---------------------------------------------------------------------------
+# nwd durable-journal isolation (run 46392935101)
+# ---------------------------------------------------------------------------
+# A full lane failed m4.4 with 30 routes for 10.200.0.0/24: every deployment
+# replayed nwd's host-global journal, so prior networks' bridges outranked the
+# current one and every host→guest ping looked like a policy failure. Keep the
+# sweep, the per-deployment teardown, and the fatal precondition in place.
+nightly="${QUAL}/nightly-run.sh"
+grep -q 'nwd_state_clear' "$nightly" \
+    && pass "nightly sweep clears stale nwd durable journals" \
+    || fail "nightly sweep no longer clears nwd durable journals"
+grep -q 'a 10.200.0.0/24 route survived the sweep' "$nightly" \
+    && pass "nightly sweep fails closed on a surviving qualification route" \
+    || fail "nightly sweep does not fail closed on a surviving qualification route"
+grep -q 'nwd_state_is_empty' "$nightly" \
+    && pass "nightly sweep verifies the journal dirs are empty" \
+    || fail "nightly sweep does not verify the journal dirs are empty"
+
+grep -q 'nwd_state_snapshot' "$deploy" \
+    && pass "deploy.sh snapshots nwd durable state before starting nwd" \
+    || fail "deploy.sh does not snapshot nwd durable state"
+grep -q 'nwd_state_remove_new' "$deploy" \
+    && pass "deploy.sh teardown removes only its own nwd journals" \
+    || fail "deploy.sh teardown leaves nwd journals behind"
+grep -q 'nwd durable state under' "$deploy" \
+    && pass "deploy.sh refuses a dirty nwd journal before starting nwd" \
+    || fail "deploy.sh starts nwd on a dirty journal"
+
+grep -q 'invalid runner state: .* host routes' "${QUAL}/m4.4-network.sh" \
+    && pass "m4.4 aborts on an ambiguous qualification route (no false policy failures)" \
+    || fail "m4.4 keeps running after a duplicate qualification route"
+
+# Functional test of the shared helpers: snapshot/remove-new must be scoped,
+# or teardown could delete a real install's journals.
+journal_tmp="$(mktemp -d)"
+(
+    export CHV_NWD_STATE_ROOT="${journal_tmp}/nwd"
+    # shellcheck disable=SC1090
+    source "${QUAL}/lib.sh"
+    mkdir -p "${CHV_NWD_STATE_ROOT}/topologies" "${CHV_NWD_STATE_ROOT}/dhcp"
+    : > "${CHV_NWD_STATE_ROOT}/topologies/foreign.pb"
+    : > "${CHV_NWD_STATE_ROOT}/dhcp/foreign.hosts"
+    nwd_state_snapshot "${journal_tmp}/before" || exit 1
+    nwd_state_is_empty && exit 1
+    : > "${CHV_NWD_STATE_ROOT}/topologies/ours.pb"
+    [ "$(nwd_state_new_entries "${journal_tmp}/before")" = "topologies/ours.pb " ] || exit 1
+    nwd_state_remove_new "${journal_tmp}/before" || exit 1
+    [ -f "${CHV_NWD_STATE_ROOT}/topologies/foreign.pb" ] || exit 1
+    [ ! -e "${CHV_NWD_STATE_ROOT}/topologies/ours.pb" ] || exit 1
+    [ "$(nwd_state_new_entries "${journal_tmp}/before")" = "" ] || exit 1
+    nwd_state_clear || exit 1
+    nwd_state_is_empty || exit 1
+)
+if [ "$?" -eq 0 ]; then
+    pass "nwd journal helpers isolate new entries and preserve pre-existing state"
+else
+    fail "nwd journal helpers are not deployment-scoped"
+fi
+rm -rf "$journal_tmp"
+
 exit "$rc"
