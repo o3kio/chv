@@ -33,12 +33,15 @@ byte-identical to `scripts/quick-install.sh` at the tag.
 **Runtime lineage:** rc.9 carries the post-rc.8 product delta (#706
 audit-outbox adoption, #776 fixes, the Tailwind 3→4 move and dependency
 majors), so the rc.2 runtime lane is **not** evidence for it. The fresh-host
-lane does not execute VMs and does not add a real-KVM claim; the exact-tag
-real-KVM lane and the §6.4 pre-window drills are separate evidence. The
-2026-11-30 full lane failed `m4.4` on leaked nwd journals on the shared
-runner, not on product behavior — see
-[`real-kvm-full-lane.md`](real-kvm-full-lane.md); `m4.4` is not claimed until
-a clean re-run passes.
+lane does not execute VMs and does not add a real-KVM claim; the real-KVM
+full lane and the §6.4 pre-window drills are separate evidence. The real-KVM
+lane is green on the byte-identical rc.9 product tree via a tag-derived
+harness ref ([46403218536](https://github.com/o3kio/chv/actions/runs/46403218536)),
+and `m4.4` passes on the literal tag when run alone
+([46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)). A
+literal-tag *full* lane fails `m4.4` because `m4.3`'s durable nwd journal
+precedes it and the tag harness cannot clean it — not because of product
+behavior. See [`real-kvm-full-lane.md`](real-kvm-full-lane.md).
 
 ---
 

@@ -149,15 +149,21 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   all four legs (tarball install, package install, `v0.3.0` upgrade, published
   quick installer) in the container tier — see
   [`../../v0.4.0-rc9/fresh-host-qualification.md`](../../v0.4.0-rc9/fresh-host-qualification.md).
-  The exact-tag real-KVM lane is **not green**:
-  [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101)
-  passed m4.3 and m4.5–m4.8, but m4.4 was invalidated by leaked nwd journals on
-  the shared runner (30 bridges owning `10.200.0.0/24`; the current network was
-  route #30). The product data plane was not implicated — guest-3 on a
-  distinct CIDR was reachable. The harness fix is
-  [PR #788](https://github.com/o3kio/chv/pull/788); m4.4 must be re-run on a
-  clean journal root before rc.9 has full-lane evidence — see
-  [`../../v0.4.0-rc9/real-kvm-full-lane.md`](../../v0.4.0-rc9/real-kvm-full-lane.md).
+  The real-KVM full lane is **green on the rc.9 product tree**:
+  [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) passed
+  all six scenarios (including m4.4) on a ref cut from the tag whose only
+  delta is the [PR #788](https://github.com/o3kio/chv/pull/788) harness fix;
+  the product tree is byte-identical to `v0.4.0-rc.9`. `m4.4` also passes on
+  the **literal** tag when run without m4.3 before it:
+  [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)
+  (386 s, exactly one route, network delete cleaned host state). A literal-tag
+  *full* lane cannot pass m4.4 because m4.3's own durable nwd journal survives
+  the tag harness's teardown and m4.4 replays it
+  ([46413253146](https://github.com/o3kio/chv/actions/runs/46413253146), 2
+  routes); the earlier
+  [46392935101](https://github.com/o3kio/chv/actions/runs/46392935101) failed
+  the same way with 30 accumulated routes. Neither is a product regression;
+  see [`../../v0.4.0-rc9/real-kvm-full-lane.md`](../../v0.4.0-rc9/real-kvm-full-lane.md).
   The §6.4 pre-window drills on `field-host-1` have not completed, so no field
   evidence is claimed (see
   [`../../../../plans/2026-11-05-v0.4.0-field-qualification.md`](../../../../plans/2026-11-05-v0.4.0-field-qualification.md)).
