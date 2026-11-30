@@ -746,6 +746,25 @@ grep -q 'invalid runner state: .* host routes' "${QUAL}/m4.4-network.sh" \
     && pass "m4.4 aborts on an ambiguous qualification route (no false policy failures)" \
     || fail "m4.4 keeps running after a duplicate qualification route"
 
+# The helper list must track the candidate's hardcoded durable-state dirs. If a
+# future nwd stores a new journal root, a silent miss would recreate the exact
+# cross-deployment replay this fix exists to prevent.
+nwd_src="${REPO_ROOT}/crates/chv-nwd-core/src"
+declared_dirs="$(grep -ho '/var/lib/chv/nwd/[a-z_]*' \
+    "${nwd_src}/topology_store.rs" "${nwd_src}/policy_store.rs" \
+    "${nwd_src}/exposure_store.rs" "${nwd_src}/dhcp.rs" 2>/dev/null \
+    | sed 's|.*/||' | sort -u | tr '\n' ' ')"
+lib_dirs="$(sed -n 's/^NWD_STATE_SUBDIRS="\(.*\)"$/\1/p' "${QUAL}/lib.sh" \
+    | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+if [ -n "$declared_dirs" ] && [ "$declared_dirs" = "$lib_dirs" ]; then
+    pass "lib.sh journal subdirs match chv-nwd-core's durable-state constants"
+else
+    fail "lib.sh NWD_STATE_SUBDIRS ('${lib_dirs}') drifted from chv-nwd-core's state dirs ('${declared_dirs}')"
+fi
+grep -q '^NWD_STATE_ROOT="${CHV_NWD_STATE_ROOT:-/var/lib/chv/nwd}"$' "${QUAL}/lib.sh" \
+    && pass "lib.sh journal root defaults to the candidate's /var/lib/chv/nwd" \
+    || fail "lib.sh journal root no longer defaults to the candidate's state root"
+
 # Functional test of the shared helpers: snapshot/remove-new must be scoped,
 # or teardown could delete a real install's journals.
 journal_tmp="$(mktemp -d)"
