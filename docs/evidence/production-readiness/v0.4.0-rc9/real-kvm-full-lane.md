@@ -3,11 +3,16 @@
 **Status:** `PASS` — the rc.9 product tree has both a green full lane and a
 green **exact-tag** `m4.4`:
 
+- [46438537855](https://github.com/o3kio/chv/actions/runs/46438537855) —
+  full lane (m4.3–m4.8) on the **final** harness revision
+  (`qual/rc.9-harness` @ `87039f35`, byte-identical to the harness merged in
+  [PR #788](https://github.com/o3kio/chv/pull/788)), based on the rc.9 tag
+  commit `3fc61d75`. The product tree is verified byte-identical to
+  `v0.4.0-rc.9`; all six scenarios pass (`m4.4`: exactly one route; teardown:
+  no new journals or namespaces; zero `FAIL`/`FORBIDDEN` lines).
 - [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536) —
-  full lane (m4.3–m4.8) on a ref cut **from the rc.9 tag**
-  (`qual/rc.9-harness` @ `3dffae4b`) whose only delta is the
-  [PR #788](https://github.com/o3kio/chv/pull/788) harness fix. The product
-  tree is verified byte-identical to `v0.4.0-rc.9`; all six scenarios pass.
+  the first full lane on the same product tree, on the initial
+  journal-isolation revision (`3dffae4b`). All six scenarios pass.
 - [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523) —
   `m4.4-network` on the **literal tag ref** `v0.4.0-rc.9` (sha
   `3fc61d75`), dispatched immediately after a sweep run on the fixed harness.
@@ -172,16 +177,21 @@ git diff --quiet v0.4.0-rc.9..HEAD -- . \
 
 ## Qualification runs
 
-1. **Full lane on the tag-derived harness ref — PASS.** [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536)
-   ran the full lane on `qual/rc.9-harness` (base = rc.9 tag commit
-   `3fc61d75`; single delta = the journal-isolation fix `3dffae4b`). The
-   recorded candidate SHA is
-   `3dffae4bc765f68c5ead8ecf207bed27849c2d7d`, and the product tree is
-   verified identical to the tag. All six scenarios passed; `m4.4` reports
-   `exactly one host route for 10.200.0.0/24`, all connectivity and teardown
-   assertions pass (including `no new nwd journal entries remain`), and there
-   are zero `FORBIDDEN` lines in any scenario log.
-2. **Literal tag ref, `m4.4` alone — PASS.** [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)
+1. **Full lane on the final harness — PASS.** [46438537855](https://github.com/o3kio/chv/actions/runs/46438537855)
+   ran the full lane on `qual/rc.9-harness` @ `87039f35` (base = rc.9 tag
+   commit `3fc61d75`; harness content byte-identical to the #788 merge
+   `5ba75867`). The recorded candidate SHA is
+   `87039f350976b964b9be0f808dffb7fccc346ac6`, and the product tree is
+   verified identical to the tag. All six scenarios passed (`m4.3` 457 s,
+   `m4.4` 390 s, `m4.5` 589 s, `m4.6` 160 s, `m4.7` 359 s, `m4.8` 778 s);
+   `m4.4` reports `exactly one host route for 10.200.0.0/24`, teardown reports
+   `no new nwd journal entries remain` and `no new CHV network namespaces
+   remain`, and there are zero `FAIL`/`FORBIDDEN` lines in any scenario log.
+2. **Full lane on the initial harness revision — PASS.** [46403218536](https://github.com/o3kio/chv/actions/runs/46403218536)
+   ran the same six scenarios on `qual/rc.9-harness` @ `3dffae4b` (the first
+   journal-isolation revision), candidate SHA
+   `3dffae4bc765f68c5ead8ecf207bed27849c2d7d`, also 6/6 green.
+3. **Literal tag ref, `m4.4` alone — PASS.** [46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)
    ran `lane=full`, `scenarios=m4.4-network` on `v0.4.0-rc.9` (sha
    `3fc61d75`) immediately after [46422170656](https://github.com/o3kio/chv/actions/runs/46422170656)
    swept the host on `qual/rc.9-harness` @ `e82daa25`. Result: pass in 386 s,
@@ -189,7 +199,7 @@ git diff --quiet v0.4.0-rc.9..HEAD -- . \
    host state`, zero `FORBIDDEN`/`FAIL` lines, candidate SHA
    `3fc61d751b1ac8b283ad0a0727468b2bdd6ce59e`. This is a literal-tag pass,
    not a tag-derived pass.
-3. **Literal tag ref, full lane — structural harness failure, not a product
+4. **Literal tag ref, full lane — structural harness failure, not a product
    result.** [46413253146](https://github.com/o3kio/chv/actions/runs/46413253146)
    ran the full lane on `v0.4.0-rc.9` (sha `3fc61d75`) after a sweep. `m4.4`
    failed with **2 routes** (`br-cbcc14d51976` linkdown + the current
@@ -204,9 +214,10 @@ git diff --quiet v0.4.0-rc.9..HEAD -- . \
 
 Every scenario now has a green run on the literal tag (`m4.3` and `m4.5`–`m4.8`
 in 46413253146; `m4.4` in 46432615523), and the whole sequence is green in one
-run on the byte-identical product tree (46403218536). rc.9 has valid `m4.4`
-evidence; the remaining stable blockers are Stage C field evidence and D6
-signing, not this scenario.
+run on the byte-identical product tree with the final harness (46438537855;
+also 46403218536 on the earlier revision). rc.9 has valid `m4.4` evidence; the
+remaining stable blockers are Stage C field evidence and D6 signing, not this
+scenario.
 
 The stable-prep commit remains `v0.4.0-rc.9` + `docs/**`/`CHANGELOG.md` only;
 this harness fix is not part of that delta and does not change the published
