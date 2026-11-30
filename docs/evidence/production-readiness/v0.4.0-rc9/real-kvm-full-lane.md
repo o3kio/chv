@@ -95,17 +95,24 @@ invalidated by the route conflict.
 Harness fix only (no product path changes): [PR #788](https://github.com/o3kio/chv/pull/788)
 adds deployment-scoped nwd journal isolation (`lib.sh`), clears the journals
 in the nightly preflight sweep (`nightly-run.sh`), snapshots/removes only the
-current deployment's entries (`deploy.sh`), and makes a duplicate
-qualification route a fatal runner precondition in `m4.4-network.sh`. The
-preflight sweep now fails closed on any residual CHV link, `10.200.0.0/24`
-route, or journal entry.
+current deployment's entries and its leak-prone `ns-<network_id>` namespaces
+(`deploy.sh`), and makes a duplicate qualification route a fatal runner
+precondition in `m4.4-network.sh`. The preflight sweep now fails closed on any
+residual CHV link, namespace, qualification-CIDR route (honouring
+`QUAL_NETWORK_CIDR`), or journal entry.
 
 The tag's own harness cannot recover by itself: it never clears the journals,
 so an exact-tag lane on a reused runner starts from whatever the previous lane
-left. The green 2026-11-05 run shows the within-lane path is clean (no
-`recovering journaled network topologies` line in any scenario; passing
-scenarios delete their networks and journals), which is why a clean start is
-sufficient and the product is not implicated. Qualification therefore uses a
+left. The green 2026-11-05 run shows the within-lane path is clean for
+`m4.4` (no `recovering journaled network topologies` line in any scenario;
+`m4.3` deletes its VM, so last-detach teardown removes its journal before
+`m4.4` starts). The other scenarios may leave their own deployment journal
+behind — `m4.6` is migration-only and deletes nothing — which is why the
+runner must be clean *before* the lane starts, and why the exact-tag re-run
+follows the sweep run immediately. This also means the exact-tag result
+depends on `m4.3`'s non-fatal `vm delete` (`m4.3-lifecycle.sh` records a
+rejected delete as `qual_error` but continues); the branch run will show
+whether that path is healthy on rc.9. Qualification therefore uses a
 ref cut **from the tag** whose only delta is this harness fix; the product
 tree is verified identical before the run:
 

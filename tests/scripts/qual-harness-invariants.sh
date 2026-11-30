@@ -725,12 +725,21 @@ nightly="${QUAL}/nightly-run.sh"
 grep -q 'nwd_state_clear' "$nightly" \
     && pass "nightly sweep clears stale nwd durable journals" \
     || fail "nightly sweep no longer clears nwd durable journals"
-grep -q 'a 10.200.0.0/24 route survived the sweep' "$nightly" \
+grep -q 'route survived the sweep' "$nightly" \
     && pass "nightly sweep fails closed on a surviving qualification route" \
     || fail "nightly sweep does not fail closed on a surviving qualification route"
+grep -q 'QUAL_NETWORK_CIDR:-10.200.0.0/24' "$nightly" \
+    && pass "nightly sweep checks the configured qualification CIDR, not a hardcoded one" \
+    || fail "nightly sweep ignores QUAL_NETWORK_CIDR overrides"
 grep -q 'nwd_state_is_empty' "$nightly" \
     && pass "nightly sweep verifies the journal dirs are empty" \
     || fail "nightly sweep does not verify the journal dirs are empty"
+grep -q 'nwd_netns_list' "$nightly" \
+    && pass "nightly sweep removes stale CHV network namespaces" \
+    || fail "nightly sweep leaves stale CHV network namespaces behind"
+grep -q 'stale CHV network namespaces survived' "$nightly" \
+    && pass "nightly sweep fails closed on residual CHV namespaces" \
+    || fail "nightly sweep does not fail closed on residual CHV namespaces"
 
 grep -q 'nwd_state_snapshot' "$deploy" \
     && pass "deploy.sh snapshots nwd durable state before starting nwd" \
@@ -741,6 +750,12 @@ grep -q 'nwd_state_remove_new' "$deploy" \
 grep -q 'nwd durable state under' "$deploy" \
     && pass "deploy.sh refuses a dirty nwd journal before starting nwd" \
     || fail "deploy.sh starts nwd on a dirty journal"
+grep -q 'nwd_netns_remove_new' "$deploy" \
+    && pass "deploy.sh teardown removes only its own CHV network namespaces" \
+    || fail "deploy.sh teardown leaves CHV network namespaces behind"
+grep -q 'no new CHV network namespaces remain' "$deploy" \
+    && pass "deploy.sh asserts no new CHV namespaces survive teardown" \
+    || fail "deploy.sh never checks for leaked CHV namespaces"
 
 grep -q 'invalid runner state: .* host routes' "${QUAL}/m4.4-network.sh" \
     && pass "m4.4 aborts on an ambiguous qualification route (no false policy failures)" \
@@ -748,18 +763,22 @@ grep -q 'invalid runner state: .* host routes' "${QUAL}/m4.4-network.sh" \
 
 # The helper list must track the candidate's hardcoded durable-state dirs. If a
 # future nwd stores a new journal root, a silent miss would recreate the exact
-# cross-deployment replay this fix exists to prevent.
-nwd_src="${REPO_ROOT}/crates/chv-nwd-core/src"
-declared_dirs="$(grep -ho '/var/lib/chv/nwd/[a-z_]*' \
-    "${nwd_src}/topology_store.rs" "${nwd_src}/policy_store.rs" \
-    "${nwd_src}/exposure_store.rs" "${nwd_src}/dhcp.rs" 2>/dev/null \
+# cross-deployment replay this fix exists to prevent. Scan every source file,
+# not a hand-picked list, so a new store file cannot hide.
+declared_dirs="$(grep -rho '/var/lib/chv/nwd/[a-z_]*' \
+    "${REPO_ROOT}/crates/chv-nwd-core/src" \
+    "${REPO_ROOT}/crates/chv-config/src" 2>/dev/null \
     | sed 's|.*/||' | sort -u | tr '\n' ' ')"
-lib_dirs="$(sed -n 's/^NWD_STATE_SUBDIRS="\(.*\)"$/\1/p' "${QUAL}/lib.sh" \
-    | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+lib_dirs="$(
+    {
+        sed -n 's/^NWD_STATE_SUBDIRS="\(.*\)"$/\1/p' "${QUAL}/lib.sh"
+        sed -n 's/^NWD_STATE_EXCLUDED_SUBDIRS="\(.*\)"$/\1/p' "${QUAL}/lib.sh"
+    } | tr ' ' '\n' | sort -u | tr '\n' ' '
+)"
 if [ -n "$declared_dirs" ] && [ "$declared_dirs" = "$lib_dirs" ]; then
-    pass "lib.sh journal subdirs match chv-nwd-core's durable-state constants"
+    pass "lib.sh journal subdirs + documented exclusions match nwd's durable-state roots"
 else
-    fail "lib.sh NWD_STATE_SUBDIRS ('${lib_dirs}') drifted from chv-nwd-core's state dirs ('${declared_dirs}')"
+    fail "lib.sh journal dirs ('${lib_dirs}') drifted from nwd's state roots ('${declared_dirs}')"
 fi
 grep -q '^NWD_STATE_ROOT="${CHV_NWD_STATE_ROOT:-/var/lib/chv/nwd}"$' "${QUAL}/lib.sh" \
     && pass "lib.sh journal root defaults to the candidate's /var/lib/chv/nwd" \
@@ -792,5 +811,64 @@ else
     fail "nwd journal helpers are not deployment-scoped"
 fi
 rm -rf "$journal_tmp"
+
+# Dangling symlinks count as entries for is_empty (ls -A) but are skipped by
+# `[ -e ]`; the helpers must still enumerate and clear them or the fail-closed
+# sweep can never empty the root.
+link_tmp="$(mktemp -d)"
+(
+    export CHV_NWD_STATE_ROOT="${link_tmp}/nwd"
+    # shellcheck disable=SC1090
+    source "${QUAL}/lib.sh"
+    mkdir -p "${CHV_NWD_STATE_ROOT}/topologies"
+    ln -s /nonexistent "${CHV_NWD_STATE_ROOT}/topologies/dangling.pb"
+    nwd_state_snapshot "${link_tmp}/before" || exit 1
+    [ "$(nwd_state_new_entries "${link_tmp}/before")" = "" ] || exit 1
+    nwd_state_remove_new "${link_tmp}/before" || exit 1
+    [ -L "${CHV_NWD_STATE_ROOT}/topologies/dangling.pb" ] || exit 1
+    nwd_state_clear || exit 1
+    nwd_state_is_empty || exit 1
+)
+if [ "$?" -eq 0 ]; then
+    pass "nwd journal helpers handle dangling symlinks without deadlocking the sweep"
+else
+    fail "a dangling symlink can permanently block the fail-closed journal sweep"
+fi
+rm -rf "$link_tmp"
+
+# Functional test of the namespace helpers with a fake `ip`: only CHV-owned
+# names are selected, and remove-new never touches a pre-existing namespace.
+netns_tmp="$(mktemp -d)"
+mkdir -p "${netns_tmp}/bin"
+cat > "${netns_tmp}/bin/ip" <<'FAKE_IP'
+#!/usr/bin/env bash
+if [ "$1 $2" = "netns list" ]; then
+    printf 'ns-31cdf066fe1cc0cb7d9807d66446f51e\nns-default\nns-notours\nlo\n'
+    exit 0
+fi
+if [ "$1 $2" = "netns del" ]; then
+    printf '%s\n' "$3" >> "${FAKE_NETNS_LOG:?}"
+    exit 0
+fi
+exit 1
+FAKE_IP
+chmod +x "${netns_tmp}/bin/ip"
+(
+    export PATH="${netns_tmp}/bin:${PATH}"
+    export FAKE_NETNS_LOG="${netns_tmp}/deleted.log"
+    # shellcheck disable=SC1090
+    source "${QUAL}/lib.sh"
+    [ "$(nwd_netns_list | tr '\n' ' ')" = "ns-31cdf066fe1cc0cb7d9807d66446f51e ns-default " ] || exit 1
+    printf 'ns-default\n' > "${netns_tmp}/before"
+    [ "$(nwd_netns_new "${netns_tmp}/before")" = "ns-31cdf066fe1cc0cb7d9807d66446f51e" ] || exit 1
+    nwd_netns_remove_new "${netns_tmp}/before" || exit 1
+    [ "$(cat "${FAKE_NETNS_LOG}")" = "ns-31cdf066fe1cc0cb7d9807d66446f51e" ] || exit 1
+)
+if [ "$?" -eq 0 ]; then
+    pass "nwd namespace helpers select CHV names and spare pre-existing namespaces"
+else
+    fail "nwd namespace helpers are not scoped to CHV-owned new namespaces"
+fi
+rm -rf "$netns_tmp"
 
 exit "$rc"
