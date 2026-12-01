@@ -1,0 +1,64 @@
+Stage C window open — pre-wipe CHV network residue
+==================================================
+
+Captured 2026-12-01T11:08:50Z, immediately before the window install's
+`install.sh --wipe`, on the drill deployment left by drill 04.
+
+nft tables before the wipe (10):
+
+    table ip nat
+    table ip filter
+    table ip mangle
+    table ip6 mangle
+    table ip6 nat
+    table ip6 filter
+    table ip raw
+    table inet chvtest                      # pre-existing, not CHV-managed
+    table inet chv-2b8469abd3efcfd4ea38aaf6a00013a7
+    table inet chv-8e0425e2edd7932c585c7642111de120
+
+Provenance of the two CHV tables:
+
+- `chv-8e0425e2...` was the drill deployment's live network. Drill 04 created
+  it as the rc.1 `default` network (`04-rc10-upgrade-drill.log`, write 4,
+  09:30:47Z), and the rc.10 nwd adopted it after the package upgrade (firewall
+  applied 09:31:16Z, `04c-timeline-reconciliation.txt`). Its teardown at
+  window open is the expected disposal of the drill deployment.
+- `chv-2b8469...` was **drill residue, not the rc.1 source network**. Drill 03's
+  second `--wipe` deployment created exactly this network
+  (`03-rc10-double-wipe.log`: `network_id=2b8469...`, bridge
+  `br-2b8469abfc18`, netns `ns-2b8469...`, VM `a8f7ccf4...`). Drill 04's manual
+  pre-clean removed that deployment's bridge, tap and netns
+  (`04-rc10-upgrade-drill.log` lines 15-17: `removing leftover link
+  br-2b8469abfc18`, `removing leftover link tap-8dffbed9`, `removing leftover
+  netns ns-2b8469...`) but not its nft table, and then removed
+  `/var/lib/chv`, which dropped the network's database row. rc.1's installer
+  has no nft-derived cleanup, so the table survived the rc.1 install and the
+  rc.10 package upgrade.
+
+The provenance matters for classification: this is operator-teardown residue
+from the drill sequence plus the older installer's weaker cleanup, **not**
+upgrade-path residue, and it is not an input to the upgrade-path residual list.
+
+After `install.sh --wipe` and the clean reinstall (9 tables):
+
+    table ip nat
+    table ip filter
+    table ip mangle
+    table ip6 mangle
+    table ip6 nat
+    table ip6 filter
+    table ip raw
+    table inet chvtest
+    table inet chv-3826f796fbba8bb78740013884374f70
+
+The orphan table is gone; `chvtest` and the seven base tables are untouched.
+`--wipe` removed it without a manual `nft delete`: the installer unions network
+ids from the database, CHV-owned nft tables and netns before deleting
+`table inet chv-<id>`.
+
+Also before the wipe: 1 CHV bridge, 2 taps, 1 CHV netns, 3 VM rows
+(`field-rc10-upgrade-vm`, `field-rc10-delete-probe` tombstone,
+`field-rc10-post-upgrade-vm`) and 2 live VMMs. The run script stopped the units
+and terminated the two VMM processes, then `--wipe` removed the persistent
+rows and network objects, as intended at the start of the window.

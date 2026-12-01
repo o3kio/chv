@@ -34,7 +34,8 @@ Or install a specific version (the current release candidate is
 the stable base but is not yet qualified — its exact-tag real-KVM lane passed
 6/6, its post-publication fresh-host lane passed 4/4, and its §6.4 pre-window
 drills passed on `field-host-1` on 2026-12-01; the Stage C 21–30 day field
-window has not started. rc.9 is
+window opened on 2026-12-01 (clean rc.10 install and day-1 baseline) and is
+running, not complete. rc.9 is
 disqualified by its own pre-window clean-install drill (the seeded default
 network was never materialized because the single-owner gate ran before the
 VM attach); it stays published and is not rewritten:
@@ -369,7 +370,8 @@ blocker report, rc.7 is disqualified by B8/B9, and rc.8 fixes B8/B9. rc.9 is
 disqualified by its own clean-install drill, and rc.10 (cut 2026-11-30)
 supersedes it as the newest candidate and the stable base; rc.10's exact-tag
 real-KVM lane (6/6), fresh-host lane (4/4) and §6.4 pre-window drills have
-since passed, with the Stage C window not started. **No rc.6, rc.7, or rc.8
+since passed, and the Stage C window opened on 2026-12-01 and is running.
+**No rc.6, rc.7, or rc.8
 post-publication lane has run.** This is the same gate shape as
 the container package-smoke leg
 that ran in #549 (2026-10-08). The scope is the container contract — not

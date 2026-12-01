@@ -19,8 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)),
 > its post-publication fresh-host lane passed 4/4
 > ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)),
-> and its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01; the
-> Stage C 21–30 day field window has not started. See the
+> and its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01. The
+> Stage C 21–30 day field window opened on 2026-12-01 (clean rc.10 install and
+> day-1 baseline in
+> [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md))
+> and is running; it is not complete and no field-window result is claimed yet.
+> See the
 > [field profile](docs/evidence/production-readiness/v0.4.0/field-qualification/00-profile-and-host.md).
 
 ### Fixed
