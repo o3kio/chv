@@ -1,0 +1,7 @@
+candidate_commit  2ed17803b02125c2be94ba02d0e0c4c3de0f1b48
+candidate_version 0.4.0
+2f68fdde03d0c14fdf1e8c1a96e6864fd34fcb21efcc506482eeeca1e1d64f7d  dist/chv-0.4.0-linux-amd64.tar.gz
+bc0c824572257dc65b147caac9aea7e782f7867439e9d9c0b5df9a53730113d5  ./chv-controlplane_0.4.0_amd64.deb
+c28273ed557f83b99ffbe07bafb10db5019993cb927875fcc5f32aef7c925f55  ./chv-monitor-agent_0.4.0_amd64.deb
+2c96fe0676e4c19e29a717efce35b97866ea66a491f466d6008afc55e8d5d431  ./chv-node_0.4.0_amd64.deb
+67a47b26537cbfc6015aa103bb9bddae873a9cf54104fe97a2d2abf39dee6fb3  ./chvctl_0.4.0_amd64.deb

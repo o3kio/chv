@@ -1,0 +1,50 @@
+time_utc=2026-12-01T09:19:41Z
+node_id=d0bfa82f-52bb-4b8a-9641-dcfb57507b8b
+node_row_version=0.4.0
+node_state=TenantReady
+db_users=1
+db_vms=1
+db_networks=1
+db_images=1
+users=admin:admin
+network_rows=842af0cec8c64f73dc5db24469e34832|Pending
+schema_version=71
+--- units ---
+active
+active
+active
+active
+--- fragment paths ---
+FragmentPath=/etc/systemd/system/chv-controlplane.service
+FragmentPath=/etc/systemd/system/chv-agent.service
+FragmentPath=/etc/systemd/system/chv-stord.service
+FragmentPath=/etc/systemd/system/chv-nwd.service
+--- agent DeviceAllow ---
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/kvm rw
+--- versions ---
+chv-controlplane: chv-controlplane 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-agent: chv-agent 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-stord: chv-stord 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chvctl: ./01-rc10-clean-install.sh: line 183: /usr/bin/chvctl: No such file or directory
+--- packages (tarball install: none expected) ---
+dpkg-query: no packages found matching chv*
+nft_tables_after=9
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-842af0cec8c64f73dc5db24469e34832
+--- dhcp reservations file ---
+total 4
+-rw-r--r-- 1 chv chv 29 Dec  1 09:19 dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts
+--- follow-up: chvctl availability in tarball mode (2026-12-01T09:19:55Z) ---
+-rwxr-xr-x 1 <local-account> <local-uid> 8568472 Nov 30 17:34 /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64/bin/chvctl
+chvctl_version=chvctl 0.4.0
+chvctl_on_path=no
+note: the rc.10 tarball ships bin/chvctl but install.sh in release-directory mode installs only the four service binaries; chvctl is packaged for /usr/bin by the .deb/.rpm only. Use the extracted release directory or the package install for CLI access.

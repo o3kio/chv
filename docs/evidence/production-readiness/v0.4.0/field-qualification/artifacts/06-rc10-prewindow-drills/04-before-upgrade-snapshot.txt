@@ -1,0 +1,38 @@
+time_utc=2026-12-01T09:31:10Z
+vm_id=15f95df06677b551e96ae75699caca8e
+image_id=eb124da5405037d461b8eed20bb76136
+network_id=8e0425e2edd7932c585c7642111de120
+vmm_pid=329925
+console_bytes=72831
+schema_version=71
+node_id=299d50b5-71eb-4c87-a916-9f0307ae98be
+node_row_version=0.4.0
+node_state=TenantReady
+db_users=2
+db_vms=1
+db_networks=1
+db_images=1
+users=admin:admin,field-rc10-probe:operator
+--- config hashes ---
+f775aa37f86a71d908af5b55badb6f0327c5353a15f98bd71bfa70d6bf5ca405  /etc/chv/agent.toml
+0359929e9d422a7661d936230828dab6ea3b80f4ae31758d06d39e8cf8ce2009  /etc/chv/controlplane.toml
+1b6e3c72883df3a4518088db2d9584328d638391492b37d0301510e71b993ba8  /etc/chv/nwd.toml
+3c6ed3029d1345f315abcb7d511e606695f9adba67a40d7fc9802f363ba1c825  /etc/chv/stord.toml
+57c1829e113ef30f7c3d3fd2bf97cd60f8138289a2af39a9dfd93618abb48955  /etc/chv/encryption.env
+--- cert hashes ---
+1edc8959de58ae10e80c0c4cbbb1ff6927975a804863d2fe2dacba41bf6613a4  /etc/chv/certs/agent-client.crt
+fb21f14ca22f44e1ee0bcb421d444aa8d39101d72c8d01123b2c80eb88d717d6  /etc/chv/certs/agent-client.key
+c8bd927a67f1b226dc8628ec712d5c664a6fd414ba55d8eaeb776f35392a30de  /etc/chv/certs/ca.crt
+b97e314bb5161433aae4a442789a7cdefed9f89e0ec3053ac2592fe4c3a834a6  /etc/chv/certs/ca.key
+50bf1403d7b3ccc330c492bb2eaf4c01fcd867fe69adcde9b14f2ee4211f8bf1  /etc/chv/certs/ca.srl
+2fafa7e4ae8a8f02ba5dcdfb56d0fed794c380581619f570c3948985818fd8fd  /etc/chv/certs/server.crt
+0fe530ab63a0b1ed4bd6a3035036eafcc27c3dec4fd9e6edc7e4fe1ee1cc22c3  /etc/chv/certs/server.key
+--- gateway owner ---
+2048: br-8e0425e267b8    inet 10.200.0.1/24 scope global br-8e0425e267b8\       valid_lft forever preferred_lft forever
+--- links ---
+br-8e0425e267b8  UP             1a:ec:54:32:99:26 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-dfd54dcb     UP             66:f8:79:8e:f7:b8 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+--- dnsmasq ---
+none
+--- vmm cmdline ---
+/usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/15f95df06677b551e96ae75699caca8e/vm.sock 

@@ -1,0 +1,64 @@
+=== rc.10 post-upgrade datapath + reservation — 2026-12-01T09:32:21Z ===
+network_id=8e0425e2edd7932c585c7642111de120 vm_id=15f95df06677b551e96ae75699caca8e vm_ip=10.200.0.105 vm_mac=02:28:8e:76:03:e9
+admin_login_http=200
+vm_power_state=Running
+vmm_pid=329925
+--- upgraded policy table ---
+table inet chv-8e0425e2edd7932c585c7642111de120 {
+	chain chv-policy-in {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 2 bytes 112 drop
+	}
+
+	chain chv-policy-fwd {
+		ct state established,related accept
+		meta l4proto icmp accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain chv-policy-out {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname { "tap-dfd54dcb", "tap-0f393f4f", "br-8e0425e267b8" } jump chv-policy-in
+	}
+policy_icmp_rule_lines=4
+--- host -> guest ICMP through the upgraded policy ---
+
+--- 10.200.0.105 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2071ms
+rtt min/avg/max/mdev = 0.239/0.265/0.296/0.023 ms
+ping_ok=yes
+--- retained rc.1 VM: reservation location across the upgrade ---
+rc1_reservation_path_was=/run/chv/nwd (rc.10 persists under /var/lib/chv/nwd/dhcp)
+retained_vm_reservation_present=no
+retained_vm_nic_row=02:28:8e:76:03:e9 10.200.0.105
+gap_note=pre-existing one-time upgrade gap (rc.7-era /run reservations are not migrated); guest addressing is static IPAM, so the VM is unaffected
+--- post-upgrade VM: persistent reservation survives an nwd restart ---
+{"accepted":true,"next_refresh_path":"/api/v1/tasks/5a3db64357eb01066a204aae7dfe35b2","summary":"Creating VM 'field-rc10-post-upgrade-vm'","task_id":"5a3db64357eb01066a204aae7dfe35b2","vm_id":"b600689ca7ca4f53af6fdcf14bd1a752"}
+post_upgrade_vm_id=b600689ca7ca4f53af6fdcf14bd1a752
+post_upgrade_reservation_after=7s
+post_upgrade_vm_mac=02:8d:26:ea:b2:87
+post_upgrade_reservation_line=02:8d:26:ea:b2:87,10.200.0.237
+hosts_sha_before_nwd_restart=59330c48b7d1407ef8ee8f0aa3523783db0c4e83036ee5d64a136c4b796bb973
+--- nwd-only restart ---
+nwd_restart_rc=0
+nwd_socket_after=2s
+gateway_back_after=1s
+nwd_active=active gateway_owner_count=1
+hosts_sha_after_nwd_restart=59330c48b7d1407ef8ee8f0aa3523783db0c4e83036ee5d64a136c4b796bb973
+reservation_unchanged=yes
+post_upgrade_reservation_after_restart=02:8d:26:ea:b2:87,10.200.0.237
+retained_vm_ping_after_nwd_restart=ok
+vmm_pid_after_nwd_restart=329925
+policy_icmp_rule_lines_after_nwd_restart=4
+--- B8 lease file on the writable /run path ---
+334460 dnsmasq --conf-file=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.conf --pid-file=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.pid --dhcp-leasefile=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.leases
+leasefile=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.leases writable=yes
+STEP4B_DONE

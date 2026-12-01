@@ -1,0 +1,66 @@
+=== rc.10 post-update settle check — 2026-12-01T09:26:13Z ===
+network_id=842af0cec8c64f73dc5db24469e34832 vm1_id=5cca4fe76f62192459bf1e63334d777d vm1_ip=10.200.0.9
+admin_login_http=200
+--- post-update tasks ---
+task_d71ea35577fe4b8840d2e810924947da={"task_id":"d71ea35577fe4b8840d2e810924947da","status":"Succeeded","operation":"UpdateNetworkPolicy","error_code":null}
+task_3705e9bd08049882420c0a365664f084={"task_id":"3705e9bd08049882420c0a365664f084","status":"Succeeded","operation":"UpdateNetworkPolicy","error_code":null}
+--- settled policy table ---
+table inet chv-842af0cec8c64f73dc5db24469e34832 {
+	chain chv-policy-in {
+		ct state established,related accept
+		meta l4proto icmp accept
+		udp dport 53 accept
+		counter packets 2 bytes 112 drop
+	}
+
+	chain chv-policy-fwd {
+		ct state established,related accept
+		meta l4proto icmp accept
+		meta l4proto icmp accept
+		udp dport 53 accept
+		counter packets 2 bytes 112 drop
+	}
+
+	chain chv-policy-out {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-in
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-fwd
+		oifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-fwd
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-out
+	}
+}
+nft_icmp_present=yes
+post_restart_update_task_present=Succeeded
+network_generation=3
+firewall_rules_json=[{"action":"accept","direction":"inbound","protocol":"icmp"},{"action":"accept","direction":"outbound","protocol":"icmp"},{"action":"accept","dest_port":"53","direction":"inbound","protocol":"udp"}]
+--- host -> guest ICMP on the settled policy ---
+
+--- 10.200.0.9 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2062ms
+rtt min/avg/max/mdev = 0.217/0.220/0.226/0.003 ms
+settled_ping_ok=yes
+--- reservations (same file as drill 02) ---
+9dc70db06cdafd6d13d439ec02a8e580c3c29a0e59a878eabf3e2d4582483f4d  /var/lib/chv/nwd/dhcp/dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts
+02:d7:63:4d:22:58,10.200.0.9
+02:1a:0b:14:dc:40,10.200.0.236
+02:99:61:d6:2d:d5,10.200.0.219
+drill02_hosts_sha=9dc70db06cdafd6d13d439ec02a8e580c3c29a0e59a878eabf3e2d4582483f4d
+hosts_sha_now=9dc70db06cdafd6d13d439ec02a8e580c3c29a0e59a878eabf3e2d4582483f4d
+--- nwd + dnsmasq after the restart ---
+nwd_active=active gateway_owner_count=1
+301941 dnsmasq --conf-file=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.conf --pid-file=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.pid --dhcp-leasefile=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.leases
+STEP2B_DONE

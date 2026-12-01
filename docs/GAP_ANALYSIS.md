@@ -55,8 +55,12 @@ status in the table above; no multi-host or Volvisor code exists.
 (the seeded default network was never materialized because the single-owner
 gate ran before the VM attach); it stays published and is not rewritten.
 rc.10 carries the rc.9 product changes plus the installer fix but is **not yet
-qualified**: its exact-tag real-KVM lane, post-publication fresh-host lane, and
-§6.4 pre-window drills have not run.
+qualified**: its exact-tag real-KVM lane passed 6/6 on the literal tag
+([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), its
+post-publication fresh-host lane passed 4/4
+([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438),
+container tier), and its §6.4 pre-window drills passed on `field-host-1` on
+2026-12-01, but the Stage C 21–30 day window has not started.
 There is **no stable `v0.4.0`**.
 
 **Current envelope:** single host only; Cloud Hypervisor v53.0; local-file and

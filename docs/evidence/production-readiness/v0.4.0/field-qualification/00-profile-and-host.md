@@ -3,8 +3,20 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-01 (rc.10 published and signed; rc.9 disqualified by its clean-install drill)
-**Status:** pre-flight, **blocked pending pre-window drills**. A clean
+**Updated:** 2026-12-01 (rc.10 published and signed; its exact-tag real-KVM lane passed 6/6 and its pre-window drills passed on `field-host-1`)
+**Status:** pre-flight, **blocked pending the Stage C 21-day window**. The
+rc.10 exact-tag real-KVM lane passed 6/6
+([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), the
+post-publication fresh-host lane passed 4/4
+([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)), and
+the rc.10 pre-window drills passed on
+2026-12-01 from the published CHV artifacts only (clean install, documented
+start, policy + nwd restart, two consecutive `--wipe` installs,
+published-package upgrade survival; the digest-pinned locally staged base
+image and the installer-supported firmware override are disclosed in §6.4);
+see
+["rc.10 §6.4 pre-window drills"](#rc10-64-pre-window-drills-on-field-host-1-2026-12-01)
+below. The window itself has not started. A clean
 `v0.4.0-rc.6` install reproduced blocker-class defects on 2026-11-06, and the
 published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
 (dnsmasq cannot bind UDP/67 without `CAP_NET_BIND_SERVICE`) and B9 (an nwd
@@ -22,7 +34,9 @@ start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
 pass. No field-window evidence is claimed before that point. **This rc.9
 re-pin is superseded by the 2026-11-30 and 2026-12-01 addenda below; the
-current target is rc.10.**
+current target is rc.10.** The 2026-12-01 static-IPAM amendment also redefines
+the "guest DHCP lease" check as the guest's static IPAM address plus the
+persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 
 > **Addendum 2026-11-29 — the target artifact moved to rc.9.** The stop-work
 > record above is preserved as written on 2026-11-06. A later re-check found
@@ -39,6 +53,11 @@ current target is rc.10.**
 > of this record below is preserved as written on 2026-11-06; its rc.8
 > target/pre-flight rows (including "Target: rc.8") are superseded by this
 > rc.9 re-pin.
+>
+> The 2026-12-01 static-IPAM amendment below supersedes the "guest DHCP
+> lease" wording here: the normal path is a static IPAM address plus a
+> persisted `MAC,IP` reservation, and an empty dnsmasq `.leases` file is
+> expected.
 
 > **Addendum 2026-11-30 — rc.9 disqualified by its own drill; re-pinned to
 > rc.10.** The rc.9 pre-window drill on `field-host-1` passed its upgrade leg
@@ -52,7 +71,12 @@ current target is rc.10.**
 > [PR #790](https://github.com/o3kio/chv/pull/790), and the candidate and
 > stable base is now `v0.4.0-rc.10`. rc.10's exact-tag lanes and its own §6.4
 > drills run after publication and are not claimed here. This record stays
-> blocked until they pass. See the 2026-11-30 rc.10 amendment in the
+> blocked until they pass; all three have since passed (real-KVM lane 6/6 and
+> fresh-host lane 4/4 on their tag-ref runs
+> [46612877066](https://github.com/o3kio/chv/actions/runs/46612877066) and
+> [46622413438](https://github.com/o3kio/chv/actions/runs/46622413438),
+> recorded in the lane section below; drills in §6.4 below). See the
+> 2026-11-30 rc.10 amendment in the
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-30--rc9-disqualified-by-its-own-clean-install-drill-rc10-is-the-final-rc).
 
 > **Addendum 2026-12-01 — rc.10 published and signed; D6 met.** The published
@@ -65,7 +89,13 @@ current target is rc.10.**
 > package-repository signing remain unconfigured. At this cut rc.10's
 > exact-tag lanes (`nightly-kvm-qualification` run 46612877066 on ref
 > `v0.4.0-rc.10`) and its §6.4 pre-window drills on `field-host-1` were still
-> running — this record stays blocked until they pass. The public key is
+> running — this record stays blocked until they pass. All three completed
+> later that day and passed: the real-KVM lane 6/6 and the fresh-host lane
+> 4/4 (see
+> ["rc.10 exact-tag lanes"](#rc10-exact-tag-lanes-2026-12-01))
+> and the drills (recorded in
+> ["rc.10 §6.4 pre-window drills"](#rc10-64-pre-window-drills-on-field-host-1-2026-12-01)).
+> The public key is
 > [`docs/release/CHV-RELEASE-KEY.asc`](../../../../release/CHV-RELEASE-KEY.asc);
 > custody is recorded in
 > [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md). See the
@@ -99,9 +129,12 @@ minimums, S3/object storage, or Volvisor.
 
 ### Disclosed residual: M2.5 delete retention
 
-`vm delete` removes the authority-side state, but the BFF/CP rows, the VM
-directory, the volume row, and the backing file persist after the delete
-returns success. The truthful delete signal is the task/operation result.
+`vm delete` removes the authority-side state, but the BFF/CP rows (including a
+`Deleted` tombstone row that `vms/get` still returns with HTTP 200), the VM
+directory, the volume row, the backing file, and the network's `MAC,IP`
+reservation in `dnsmasq-<net>.hosts` persist after the delete returns success.
+The truthful delete signal is the task/operation result. This is reproduced
+with evidence in drill 05 of the rc.10 §6.4 section below.
 This is a **pre-existing disclosed residual**, not part of the rc.6/rc.7/rc.8
 fixes, and it is acceptable for this campaign only because it is documented
 with that workaround (field plan §6.9). It does not involve isolation, data
@@ -123,7 +156,8 @@ corruption, authority split, or recovery, so it is not blocker-class.
 | OS image digest | **not available**: the host is a pre-installed cloud VM and no base-image artifact was supplied. This is recorded as a pre-flight limitation, not fabricated. |
 | Network | one management interface (`eth0`, addresses withheld); default single-host CHV bridge; nginx edge |
 | Existing CHV state | cleared before this run: no `chv-*` packages, no installed units, no `/opt/chv`, `/etc/chv`, `/var/lib/chv`, or `/run/chv`. The earlier legacy residue (`chv.yaml`, `jwt_secret`, `/var/lib/chv/qual`) was archived to `/root/chv-field/preserved/` and purged. |
-| nftables baseline | 7 pre-existing tables (`ip`/`ip6` nat/filter/mangle/raw) from the base image |
+| nftables baseline | The 2026-11-06 snapshot recorded 7 base-image `ip`/`ip6` nat/filter/mangle/raw tables. A pre-existing `inet chvtest` table that is not CHV-managed appeared on the host between that snapshot and the 2026-12-01 drills and was left untouched, so the drills start from 8 pre-existing tables and record 9 while the current `chv-<net>` table exists. |
+| Co-resident non-CHV state | libvirt's `virbr*` bridges, its `netns-<uuid>` namespaces and its dnsmasq are present and are never touched or counted as CHV residue; CHV residue checks scope to `br-<12 hex>`, `tap-<8 hex>` and `ns-<32 hex>`. |
 
 A machine-readable snapshot is in
 [`artifacts/00-host-snapshot.txt`](artifacts/00-host-snapshot.txt); the
@@ -179,8 +213,10 @@ configured.
 **Known gaps at this cut, recorded rather than glossed:**
 
 - at this cut rc.10's exact-tag lanes (`nightly-kvm-qualification` run
-  46612877066) and its §6.4 pre-window drills were still running; no field or
-  real-KVM result is claimed here.
+  46612877066) and its §6.4 pre-window drills were still running. All
+  completed later that day and passed: the real-KVM lane 6/6, the
+  post-publication fresh-host lane 4/4 (container tier), and the §6.4 drills
+  on `field-host-1` (see the sections above and below).
 - `publish-repo` still has no repository credentials, so rc.10 is available as
   GitHub release assets only.
 - The offline release-key recovery material was generated on `field-host-1`;
@@ -191,6 +227,206 @@ configured.
   `/usr/bin` only through the `.deb`/`.rpm`. On a tarball install, the CLI is
   the extracted `bin/chvctl` (verified: `chvctl 0.4.0`). This is a packaging
   limitation, not a data-plane defect.
+
+### rc.10 §6.4 pre-window drills on `field-host-1` (2026-12-01)
+
+Run from the published CHV artifacts only: the published tarball's
+`install.sh` (tarball `6a3e7156…`) for the clean and `--wipe` installs, and
+the published `.deb` set for the upgrade leg. No source build or local patch
+was used. Drill 01 prints `installer_sha256=e96fe281…`, the published
+installer digest, for the extracted release directory that drill 03 reuses;
+the tarball digest (`6a3e7156…`) is the one verified in the artifact-identity
+table above and in the release-verification record, not re-hashed by the drill
+script. Drill 04
+verifies the rc.1 tarball against its sidecar and the rc.10 `.deb` set against
+the signed `SHA256SUMS`. Two locally staged inputs are used and disclosed:
+the Ubuntu Noble base image `/root/ubuntu-noble-amd64.img`, passed to the
+installer with its digest `3264d65d…` via `INSTALL_CHV_BASE_IMAGE_SHA256`,
+and the installer-supported local firmware override `/root/CLOUDHV.fd`
+(sha256 `50e2c9c5…fdb5`), which equals the release's pinned firmware digest.
+The upgrade leg starts from the published `v0.4.0-rc.1` tarball
+(`94747b92…`), whose sidecar was verified and whose extracted installer is
+`881817d4…`, the same old-side start as the rc.9 drill. Guest addressing is
+static IPAM on this path (plan amendment 2026-12-01), so an empty dnsmasq
+`.leases` file is expected and is not a failed lease. The copied logs have
+bootstrap-password lines, the management address, and the host-local account
+name redacted (with its uid on the same line), terminal colour escapes
+stripped, and the internal hostname
+replaced with the `field-host-1` label on the journald lines of `01b`/`04c`;
+nothing else is altered.
+
+This section supersedes the "guest DHCP lease" pass criterion in the rc.9
+re-pin block, the 2026-11-29 addendum, and the 2026-11-06 pre-flight decision
+list above.
+
+The drill scripts are transcripts for this host, not portable tests: they
+assume no Docker (so the `br-<12 hex>`/`tap-<8 hex>` cleanup is safe), CHV's
+`/usr/bin/cloud-hypervisor` as the only such process, and the locally staged
+paths above. 02b also hardcodes the drill-02 task ids and reservation hash.
+
+| Drill | Result | Evidence |
+|---|---|---|
+| 01 seeded clean install | pass | [`artifacts/06-rc10-prewindow-drills/01-rc10-clean-install.log`](artifacts/06-rc10-prewindow-drills/01-rc10-clean-install.log), [`01-clean-install-baseline.txt`](artifacts/06-rc10-prewindow-drills/01-clean-install-baseline.txt) |
+| 01b earlier drill-2 create | recorded (retention) | [`01b-drill2-earlier-attempt.txt`](artifacts/06-rc10-prewindow-drills/01b-drill2-earlier-attempt.txt) |
+| 02 policy + reservation + nwd restart | pass | [`02-rc10-policy-reservation.log`](artifacts/06-rc10-prewindow-drills/02-rc10-policy-reservation.log), [`02-policy-reservation-final.txt`](artifacts/06-rc10-prewindow-drills/02-policy-reservation-final.txt), [`02b-post-update-settle.log`](artifacts/06-rc10-prewindow-drills/02b-post-update-settle.log) |
+| 03 two consecutive `--wipe` installs | pass | [`03-rc10-double-wipe.log`](artifacts/06-rc10-prewindow-drills/03-rc10-double-wipe.log), [`03-double-wipe-snapshots.txt`](artifacts/06-rc10-prewindow-drills/03-double-wipe-snapshots.txt) |
+| 04 published-package upgrade (rc.1 → rc.10) | pass | [`04-rc10-upgrade-drill.log`](artifacts/06-rc10-prewindow-drills/04-rc10-upgrade-drill.log), [`04-before-upgrade-snapshot.txt`](artifacts/06-rc10-prewindow-drills/04-before-upgrade-snapshot.txt), [`04b-post-upgrade-datapath.log`](artifacts/06-rc10-prewindow-drills/04b-post-upgrade-datapath.log) |
+| 04c drill-4 timeline reconciliation | reference | [`04c-timeline-reconciliation.txt`](artifacts/06-rc10-prewindow-drills/04c-timeline-reconciliation.txt) |
+| 05 delete-retention appendix | recorded | [`05-rc10-delete-retention.log`](artifacts/06-rc10-prewindow-drills/05-rc10-delete-retention.log) |
+
+**01 — seeded clean install.** `install.sh --wipe` exited 0; the installer's
+post-attach single-owner gate passed (`Verified exactly one owner of the
+default gateway 10.200.0.1 (br-842af0ce8c4e)`); the node reached
+`TenantReady`; the bootstrap password was rotated and re-login succeeded; the
+documented explicit `vms/mutate start` was accepted; the guest serial console
+showed `login:` after 23 s at `10.200.0.9`; the seed `network-config` carries
+`dhcp4: false` plus that static address; the matching `MAC,IP` reservation is
+persisted under `/var/lib/chv/nwd/dhcp/`; schema version 71.
+
+**02 — policy, reservation, restart.** A second VM was created and explicitly
+started (`10.200.0.219`, console `login:` after 25 s). The hosts file then
+carried three lines: VM1, VM2, and the reservation of an earlier
+`field-rc10-vm2` create (`f8d4bcee…`, MAC `02:1a:0b:14:dc:40` =
+`10.200.0.236`) that was deleted at 09:23:29Z, before the recorded run. That
+earlier create is also the third VM row in drill 03's pre-run snapshot; it is
+the same M2.5 retention (tombstone row plus reservation) seen again in drill
+05, not a duplicate live VM. See
+[`01b-drill2-earlier-attempt.txt`](artifacts/06-rc10-prewindow-drills/01b-drill2-earlier-attempt.txt).
+Before the policy
+change the host's ICMP to the guest was 0/3 and the `chv-<net>` table had no
+ICMP accept rule; `POST /v1/networks/update` applied in 3 s and the same
+check then passed 3/3. The guest→guest marker probe in VM2's console matched
+after 8 s (`guest_marker_after=8s`). After an `nwd` restart: socket back in 2 s, gateway back in 1 s,
+exactly one gateway owner, the reservation file byte-identical
+(`9dc70db0…`), VMM PIDs unchanged, and the policy still in place. A
+post-restart policy update was accepted and `Succeeded` (the B9 contract);
+the follow-up 02b sample after it settled shows both update tasks
+`Succeeded`, the ICMP accept rules present, 3/3 host→guest ICMP, and the same
+reservation hash.
+
+**03 — two consecutive `--wipe` installs.** Both runs exited 0 from the
+published tarball; each created a fresh network id, VM, bridge, nft table,
+netns and reservation, and reported exactly one gateway owner; the node
+returned to `TenantReady`. After run 2, none of run 1's bridge, nft table,
+netns, VM directory or VMM remained (`run1_*_left=0`), and the surviving
+install had one owner. The seeded VM is defined without being booted, and its
+static-IPAM seed plus reservation are recorded instead of a DHCP lease.
+
+**04 — published-package upgrade survival.** The published rc.1 tarball was
+digest-verified against the published sidecar and its extracted installer
+against the tarball before touching the host, and the rc.10 `.deb` set against
+the signed `SHA256SUMS`.
+The required old-side order was followed: clean rc.1 install (`NO_SEED`,
+`NO_BRIDGE`), **one control-plane restart before any identifiable write**
+(`users=1 images=0 networks=0 vms=0` after it, the rc.1 WAL-unlink boundary),
+then the disclosed `/dev/net/tun` unit allowance and a joint four-unit
+restart. Writes: admin rotation, operator account, image, network, VM and the
+documented explicit start (console `login:` after 19 s). `dpkg -i` of the
+published rc.10 package set succeeded (`0.4.0~rc.10`, binaries commit
+`2ed17803`), the rc.1 `/etc` unit shadows were reverted to `/usr/lib`, and
+the packaged agent unit carries `DeviceAllow=/dev/net/tun rw` and
+`/dev/kvm rw`. After the documented joint restart: `TenantReady` in 1 s, both
+accounts log in, node id, schema (71) and VMM PID (`329925`) unchanged, the
+serial console preserved (`72831` bytes immediately after the joint restart;
+the log's `console_grew=yes` is the script's `-ge`/not-shrunk check) and at
+`72913` bytes after the second restart, the standalone `br-` gateway with
+exactly one owner, `/etc/chv` config and certificate hashes unchanged, the
+dnsmasq lease file on the writable `/run/chv/nwd` path, the post-upgrade
+policy applied in 3 s, and a second control-plane restart preserved schema,
+rows, VMM PID and the console. 04b confirms 3/3 host→guest ICMP through the
+upgraded policy, and that a VM created after the upgrade gets a `/var/lib`
+reservation that survives an `nwd`-only restart byte-identically (one owner,
+ping still OK, policy intact). `04c` places the run on the host clock: the
+pre-upgrade snapshot was written at 09:31:10.38Z, the rc.10 packages installed
+09:31:10–11Z, the joint restart ran 09:31:13–14Z, the policy applied at
+09:31:16.37Z, the second control-plane restart started at 09:31:17.06Z, and
+the log's last write was 09:31:18.09Z; no clock step is recorded. This makes
+the log's 7.7 s post-snapshot window auditable rather than inferred.
+
+**Disclosed upgrade gap (pre-existing, not rc.10).** The rc.1-era VM's
+reservation was written by rc.1 under `/run/chv/nwd` and is not migrated into
+rc.10's persistent `/var/lib/chv/nwd/dhcp`; the VM itself is unaffected
+because its NIC has static IPAM data (`02:28:8e:76:03:e9` = `10.200.0.105`)
+and it stays reachable after the upgrade and after the nwd restart. This is
+the already-disclosed one-time `/run` reservation migration gap (rc.7-era
+wording in [#738](https://github.com/o3kio/chv/issues/738)), restated for the
+rc.1 → rc.10 path; no rc.10 regression is claimed or observed.
+
+**05 — delete-retention appendix.** With the upgraded deployment live, a new
+VM was created (reservation written in 7 s), then deleted through the
+documented action. The delete task `DeleteVm-…` reached `Succeeded` in 3 s
+and the VMM process was gone, but the observable state afterwards is the
+disclosed M2.5 retention: `vms/get` returns HTTP 200 with power state
+`Deleted`, the `vms` row remains with `desired_power_state=Deleted`, the
+`volume_desired_state` row remains attached to the VM, the VM directory and
+its 3.76 GB disk image remain, and the `MAC,IP` reservation stays in
+`dnsmasq-<net>.hosts`. The task/operation result is the truthful delete
+signal, as disclosed in §6.9. At that moment the `/var/lib` hosts file held
+only the drill-05 probe's line: the retained rc.1 VM has no `/var/lib`
+reservation (the migration gap above) and the post-upgrade VM did not exist
+yet; after 04b, both the probe's and that VM's lines are present.
+
+Drill 03's `--wipe` residue checks are the cleanup evidence: a `--wipe`
+install removes the whole state directory. Drill 04's `rm -rf /var/lib/chv …`
+is the drill's own manual reset before installing the old rc.1 tree, not a
+documented product cleanup path, and is not cited as one. Network delete was
+not exercised in this drill set; the transcript's closing `cleanup_note` line
+states the script's expected cleanup path, and only the `--wipe` path is
+evidenced here. This is not residue that survives documented cleanup; it is
+the accepted retention itself, now captured with reproduction evidence.
+
+### rc.10 exact-tag lanes (2026-12-01)
+
+`nightly-kvm-qualification` run
+[`46612877066`](https://github.com/o3kio/chv/actions/runs/46612877066) was
+dispatched on ref `v0.4.0-rc.10` and ran on the literal tag commit
+`2ed17803` from 09:04:29Z to 09:51:44Z on 2026-12-01. The preflight staged the
+candidate binaries from `2ed17803` (pass), recorded the Cloud Hypervisor
+digest, and passed the firmware and guest-image checks; the sequence then
+passed all six scenarios:
+
+| Scenario | Result | Duration (s) |
+|---|---|---|
+| m4.3 lifecycle | pass | 451 |
+| m4.4 network | pass | 385 |
+| m4.5 storage | pass | 617 |
+| m4.6 migration | pass | 161 |
+| m4.7 faults | pass | 367 |
+| m4.8 perf/soak | pass | 777 |
+
+The run's own `summary.md` and `results.tsv` are committed as
+[`artifacts/07-rc10-tag-lane/summary.md`](artifacts/07-rc10-tag-lane/summary.md)
+and
+[`artifacts/07-rc10-tag-lane/results.tsv`](artifacts/07-rc10-tag-lane/results.tsv).
+The job's qualification-artifact and required-results-marker uploads
+succeeded.
+
+This matters because rc.9's literal-tag full lane could not pass m4.4 when
+m4.3 ran first: the durable nwd journal survived the tag harness's teardown
+and was replayed. On rc.10 the same literal-tag ordering passed m4.3 → m4.4
+in one run. The reason is in the tag's harness, not the product: rc.10's
+`scripts/integration/qual/` removes the nwd journals each deployment created
+at teardown and refuses to start a deployment over non-empty durable state,
+and every scenario log in this run asserts
+`teardown: no new nwd journal entries remain`. The lane checked out the tag
+ref itself, so no separate harness branch or drift is involved.
+
+This is the exact-tag real-KVM lane, not field-window evidence. The
+post-publication `fresh-host-qualification` lane also ran on ref
+`v0.4.0-rc.10` and passed all four legs on candidate `2ed17803` between
+10:01:34Z and 10:10:40Z on 2026-12-01
+([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)):
+install-tarball in 70 s, install-packages in 12 s, upgrade from `v0.3.0` in
+92 s, and the published quick installer in 33 s. The tarball, package and
+upgrade legs build the candidate from the tag (`candidate-digests.txt` records
+those lane-built digests, which differ from the published rc.10 asset
+digests); the quick-install leg exercises the published release's installer
+(`0.4.0-rc.10`). Its `summary.md`,
+`results.tsv` and `candidate-digests.txt` are committed under
+[`artifacts/08-rc10-fresh-host-lane/`](artifacts/08-rc10-fresh-host-lane/).
+That lane is container-tier by design (debootstrap + systemd-nspawn, shared
+host kernel and network namespace, no `/dev/kvm`) and executes no VMs; VM
+execution is the real-KVM lane above. Neither lane is field-window evidence.
 
 ### Prior artifact: rc.9 (disqualified 2026-11-30; published, not rewritten)
 

@@ -1,0 +1,128 @@
+=== rc.10 policy change + reservation/nwd-restart drill — 2026-12-01T09:24:29Z ===
+network_id=842af0cec8c64f73dc5db24469e34832 vm1_id=5cca4fe76f62192459bf1e63334d777d vm1_ip=10.200.0.9 vm1_mac=02:d7:63:4d:22:58
+--- admin session (password rotated by drill 01 when required) ---
+rotated_login_http=200
+--- create VM2 (cloud-init retries a guest-to-guest ping to VM1) ---
+{"accepted":true,"next_refresh_path":"/api/v1/tasks/d6774ca554390347e490c42ab5e56874","summary":"Creating VM 'field-rc10-vm2'","task_id":"d6774ca554390347e490c42ab5e56874","vm_id":"4674ffc2464179c1829499bbf5e94ab8"}
+vm2_id=4674ffc2464179c1829499bbf5e94ab8
+--- wait for VM2 IPAM address, VMM and console ---
+vm2_ready_after=6s ip=10.200.0.219 mac=02:99:61:d6:2d:d5 vmm_pid=300866
+vm2_ip=10.200.0.219
+version: 2
+ethernets:
+  id0:
+    match:
+      macaddress: "02:99:61:d6:2d:d5"
+    dhcp4: false
+    addresses:
+      - 10.200.0.219/24
+    routes:
+      - to: default
+        via: 10.200.0.1
+vm2_create_console_bytes=0
+vm2_start_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-cd0edfa37d8e1923532f60586fc0b659","vm_id":"4674ffc2464179c1829499bbf5e94ab8"}
+vm2_power_state=Running after 1s
+vm2_power_state=Running
+vm2_console_login_after=25s bytes=72384
+vm2_console_bytes=72384
+--- before policy: host -> guest ICMP (baseline + default-deny) ---
+
+--- 10.200.0.9 ping statistics ---
+3 packets transmitted, 0 received, 100% packet loss, time 2044ms
+
+before_ping_ok=no
+before_nft_icmp_rule=absent
+--- live policy change: allow inbound+outbound ICMP ---
+update_request={"network_id":"842af0cec8c64f73dc5db24469e34832","firewall_rules":[{"direction":"inbound","protocol":"icmp","action":"accept"},{"direction":"outbound","protocol":"icmp","action":"accept"}]}
+update_response={"accepted":true,"network_id":"842af0cec8c64f73dc5db24469e34832","next_refresh_path":"/api/v1/tasks/d71ea35577fe4b8840d2e810924947da","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"d71ea35577fe4b8840d2e810924947da"}
+update_task=d71ea35577fe4b8840d2e810924947da
+policy_applied_after=3s
+after_nft_icmp_rule=present
+table inet chv-842af0cec8c64f73dc5db24469e34832 {
+	chain chv-policy-in {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain chv-policy-fwd {
+		ct state established,related accept
+		meta l4proto icmp accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain chv-policy-out {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-in
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-fwd
+		oifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-fwd
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname { "tap-1a28d13f", "tap-2ecfd78f", "br-842af0ce8c4e" } jump chv-policy-out
+	}
+}
+--- after policy: host -> guest ICMP ---
+
+--- 10.200.0.9 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2069ms
+rtt min/avg/max/mdev = 0.234/0.449/0.870/0.297 ms
+after_ping_ok=yes
+--- persistent DHCP reservations (before nwd restart) ---
+-rw-r--r-- 1 chv chv 91 Dec  1 09:24 /var/lib/chv/nwd/dhcp/dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts
+02:d7:63:4d:22:58,10.200.0.9
+02:1a:0b:14:dc:40,10.200.0.236
+02:99:61:d6:2d:d5,10.200.0.219
+hosts_sha_before=9dc70db06cdafd6d13d439ec02a8e580c3c29a0e59a878eabf3e2d4582483f4d
+reservation_entries=3
+vm1_reserved=yes
+vm2_reserved=yes
+total 8
+srw------- 1 chv chv   0 Dec  1 09:18 api.sock
+-rw-r--r-- 1 chv chv 264 Dec  1 09:19 dnsmasq-842af0cec8c64f73dc5db24469e34832.conf
+-rw-r--r-- 1 chv chv   0 Dec  1 09:19 dnsmasq-842af0cec8c64f73dc5db24469e34832.leases
+-rw-r--r-- 1 chv chv   7 Dec  1 09:19 dnsmasq-842af0cec8c64f73dc5db24469e34832.pid
+--- restart chv-nwd (B9 contract) ---
+vmm_pids_before=vm1:275966 vm2:300866
+nwd_api_socket_after=2s
+nwd_active=active
+gateway_back_after=1s
+gateway_owner_count=1
+bridges=1 taps=2
+301941 dnsmasq --conf-file=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.conf --pid-file=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.pid --dhcp-leasefile=/run/chv/nwd/dnsmasq-842af0cec8c64f73dc5db24469e34832.leases
+hosts_sha_after=9dc70db06cdafd6d13d439ec02a8e580c3c29a0e59a878eabf3e2d4582483f4d
+reservation_survived=yes
+nft_policy_after_restart=present
+vmm_pids_after=vm1:275966 vm2:300866
+after_restart_ping_ok=yes
+--- policy update AFTER the nwd restart (B9 used to fail here) ---
+post_restart_update_response={"accepted":true,"network_id":"842af0cec8c64f73dc5db24469e34832","next_refresh_path":"/api/v1/tasks/3705e9bd08049882420c0a365664f084","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"3705e9bd08049882420c0a365664f084"}
+post_restart_update_task=3705e9bd08049882420c0a365664f084
+--- guest2 -> guest1 marker (cloud-init on VM2) ---
+guest_marker_after=8s
+ld-rc10-vm2
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILprtbwUeDK19QgnICeK2bxqQtCe4U9TMhth1VVPH1nm root@field-rc10-vm2
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCKT3cTPpvGJBbHysD1ebgtZqMyv3k5KveXD7Xd+anQG5B5TGGBWkYqNAYffMuM3OzrQ5JN1Gj6v1oLjk/yVY/BPPVJubrLgcGyvLiKyYoCV+a9Q0fVa/PY5YV03nLOsNnxcrOfauoU3b0Kv31VkMuWVj5skaYZpalcgsGTeHiZa8VhMhd3Arr3rqFDO4QGbrznt7EhubHnruzMCaDpsjRKpA8FyYy4gl558mw6dJi6STeiNZXaqIliLfWjhJfwg4Za+Apw4XfHwPR/tl1K3aJDUf+uORdJYlktbZBxJ5ybvtvca3wQnPfJZQXKtMq4gGbYJDsOF2eEs7VDntbTNKdW+wdCdbDdGbLkyMzB6l+qRmN9ahCLxUcT3I8MLMxRpaQtNU8KkmOwHPmmNF/f0hqEthF60y3DucPX71xMeYtTMoD63WxT75vOU6vxnfF/mqA0vrozTUUax86L05XK583dOkr11BFoH4ZQ70mHNb7A3ILaA1hWg5vD+irU2iNp60k= root@field-rc10-vm2
+-----END SSH HOST KEY KEYS-----
+[   46.698053] cloud-init[807]: Cloud-init v. 26.1-0ubuntu1~24.04.1 finished at Tue, 01 Dec 2026 09:25:27 +0000. Datasource DataSourceNoCloud [seed=/dev/vdb].  Up 46.69 seconds
+--- final state ---
+time_utc=2026-12-01T09:25:28Z
+node_state=TenantReady
+vm1=5cca4fe76f62192459bf1e63334d777d(10.200.0.9) vm2=4674ffc2464179c1829499bbf5e94ab8(10.200.0.219)
+generation=3
+firewall_rules_json=[{"action":"accept","direction":"inbound","protocol":"icmp"},{"action":"accept","direction":"outbound","protocol":"icmp"},{"action":"accept","dest_port":"53","direction":"inbound","protocol":"udp"}]
+reservations=02:d7:63:4d:22:58,10.200.0.9;02:1a:0b:14:dc:40,10.200.0.236;02:99:61:d6:2d:d5,10.200.0.219;
+nft_icmp=absent
+STEP2_DONE

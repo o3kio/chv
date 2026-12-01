@@ -1,0 +1,5 @@
+leg	status	rc	duration_s	log	evidence
+install-tarball	pass	0	70	evidence/install-tarball-results.txt	evidence/install-tarball-results.txt
+install-packages	pass	0	12	evidence/install-packages-results.txt	evidence/install-packages-results.txt
+upgrade	pass	0	92	evidence/upgrade-results.txt	evidence/upgrade-results.txt
+quick-install	pass	0	33	evidence/quick-install-results.txt	evidence/quick-install-results.txt
