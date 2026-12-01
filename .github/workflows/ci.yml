@@ -171,7 +171,7 @@ jobs:
         # reports a per-test summary; it does not run doctests (see below).
         # Pin the tool version: the action otherwise installs the latest
         # release, which makes CI nondeterministic.
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.151
 
@@ -394,7 +394,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         # Pinned for the same reproducibility reason as cargo-nextest above.
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-llvm-cov@0.9.1
 
@@ -407,7 +407,7 @@ jobs:
         # Coverage uses `cargo llvm-cov nextest`, so install the same pinned
         # nextest as the Rust checks job. The dedicated `coverage` profile
         # carries the retry budget; the default profile (Rust checks) has 0.
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.151
 
