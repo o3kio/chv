@@ -1,0 +1,33 @@
+--- snapshot pre-run1 2026-12-01T09:26:35Z ---
+network_id=842af0cec8c64f73dc5db24469e34832
+vm_ids=4674ffc2464179c1829499bbf5e94ab8,5cca4fe76f62192459bf1e63334d777d,f8d4bcee7324cc549634aa783e310629
+node_id=d0bfa82f-52bb-4b8a-9641-dcfb57507b8b
+gateway_owner_count=1
+bridge=br-842af0ce8c4e 
+netns=ns-842af0cec8c64f73dc5db24469e34832 
+nft_chv_tables=table inet chv-842af0cec8c64f73dc5db24469e34832 
+vmm_pids=275966 300866 
+node_state=TenantReady
+reservation_files=dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts 
+--- snapshot post-run1 2026-12-01T09:27:14Z ---
+network_id=bff7f201253ec459e7131c62af21e628
+vm_ids=bd1fa5ee06596918f4adee8e712da8d0
+node_id=0cb915d9-b41c-44a2-ae49-0aed19846a44
+gateway_owner_count=1
+bridge=br-bff7f201caa8 
+netns=ns-bff7f201253ec459e7131c62af21e628 
+nft_chv_tables=table inet chv-bff7f201253ec459e7131c62af21e628 
+vmm_pids=306855 
+node_state=TenantReady
+reservation_files=dnsmasq-bff7f201253ec459e7131c62af21e628.hosts 
+--- snapshot post-run2 2026-12-01T09:27:52Z ---
+network_id=2b8469abd3efcfd4ea38aaf6a00013a7
+vm_ids=a8f7ccf4c58b46f95f4ec6c3642ef6a4
+node_id=f9f872c9-4b1c-4814-adb4-fcdc3f694064
+gateway_owner_count=1
+bridge=br-2b8469abfc18 
+netns=ns-2b8469abd3efcfd4ea38aaf6a00013a7 
+nft_chv_tables=table inet chv-2b8469abd3efcfd4ea38aaf6a00013a7 
+vmm_pids=309384 
+node_state=TenantReady
+reservation_files=dnsmasq-2b8469abd3efcfd4ea38aaf6a00013a7.hosts 

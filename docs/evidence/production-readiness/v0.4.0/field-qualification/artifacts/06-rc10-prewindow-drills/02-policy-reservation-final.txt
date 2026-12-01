@@ -1,0 +1,7 @@
+time_utc=2026-12-01T09:25:28Z
+node_state=TenantReady
+vm1=5cca4fe76f62192459bf1e63334d777d(10.200.0.9) vm2=4674ffc2464179c1829499bbf5e94ab8(10.200.0.219)
+generation=3
+firewall_rules_json=[{"action":"accept","direction":"inbound","protocol":"icmp"},{"action":"accept","direction":"outbound","protocol":"icmp"},{"action":"accept","dest_port":"53","direction":"inbound","protocol":"udp"}]
+reservations=02:d7:63:4d:22:58,10.200.0.9;02:1a:0b:14:dc:40,10.200.0.236;02:99:61:d6:2d:d5,10.200.0.219;
+nft_icmp=absent

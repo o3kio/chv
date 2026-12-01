@@ -1,0 +1,294 @@
+=== rc.10 two consecutive --wipe installs — 2026-12-01T09:26:35Z ===
+--- snapshot pre-run1 2026-12-01T09:26:35Z ---
+network_id=842af0cec8c64f73dc5db24469e34832
+vm_ids=4674ffc2464179c1829499bbf5e94ab8,5cca4fe76f62192459bf1e63334d777d,f8d4bcee7324cc549634aa783e310629
+node_id=d0bfa82f-52bb-4b8a-9641-dcfb57507b8b
+gateway_owner_count=1
+bridge=br-842af0ce8c4e 
+netns=ns-842af0cec8c64f73dc5db24469e34832 
+nft_chv_tables=table inet chv-842af0cec8c64f73dc5db24469e34832 
+vmm_pids=275966 300866 
+node_state=TenantReady
+reservation_files=dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts 
+===== wipe run 1 =====
+[INFO] Detected architecture: x86_64 (image suffix: amd64)
+[INFO] Detected local release directory mode (binaries next to install.sh)
+[INFO] Wiping previous CHV deployment (--wipe)...
+[WARN] Terminating leftover CHV VM processes: 275966 300866
+[INFO] No CHV runtime processes remain.
+[INFO] Wipe complete; agent authority state was removed so the fresh node identity starts coherent.
+[INFO] Installing system dependencies...
+[INFO] Setting up user and directories...
+[INFO] INSTALL_CHV_WIPE=1: persistent VM and control-plane database state will be wiped.
+[INFO] Cleaning previous installation...
+[INFO] No CHV runtime processes remain.
+[INFO] Validated no CHV processes or runtime socket listeners remain.
+[INFO] Previous installation cleaned.
+[INFO] Local tarball mode: using 0.4.0-rc.10 from the release directory name.
+[INFO] Installing CHV version: 0.4.0-rc.10
+[INFO] Using local release directory: /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64
+[WARN] Local release directory mode uses the files as-is; the installer
+[WARN] cannot establish their authenticity. Only use a directory you built
+[WARN] or verified yourself.
+[INFO] Installing CHV binaries...
+[INFO] Installing Web UI assets...
+[INFO] Installing database migrations...
+[INFO] Cloud Hypervisor already installed at the qualified pin (cloud-hypervisor v53.0
+Migration Protocol Versions: 0); keeping it.
+[INFO] ch-remote already installed at the qualified pin (ch-remote v53.0); keeping it.
+[INFO] Checking for base OS image...
+[INFO] Verified base image sha256: 3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+[INFO] Base image already exists at /var/lib/chv/images/ubuntu-noble-amd64.img, skipping download.
+[INFO] Using local firmware override /root/CLOUDHV.fd -> /var/lib/chv/hypervisor-fw
+[INFO] Checking for cloud-hypervisor firmware...
+[INFO] Firmware already exists at /var/lib/chv/hypervisor-fw, skipping download.
+[INFO] Generating TLS certificates...
+[INFO] Default network is seeded via the API: chv-nwd will own 10.200.0.1; skipping the legacy chvbr0 bridge/IP.
+# Warning: iptables-legacy tables present, use iptables-legacy-save to see them
+[INFO] Installing configuration files...
+[INFO] Node ID: 0cb915d9-b41c-44a2-ae49-0aed19846a44
+[INFO] Generating credential encryption key...
+[INFO] Creating bootstrap token...
+[INFO] Installing systemd services...
+[INFO] Installing systemd units from: /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64/systemd
+[INFO] Configuring nginx...
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+[INFO] Enabling and starting CHV services...
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-controlplane.service → /etc/systemd/system/chv-controlplane.service.
+[INFO] Waiting for control plane to apply database migrations (up to 30s)...
+[INFO] Control plane API is up (migrations applied).
+[INFO] Seeding bootstrap token via API...
+[INFO] Bootstrap token seeded via API successfully.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-stord.service → /etc/systemd/system/chv-stord.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-nwd.service → /etc/systemd/system/chv-nwd.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-agent.service → /etc/systemd/system/chv-agent.service.
+[INFO] Agent started.  Giving it a few seconds to begin enrollment...
+[INFO] Seeding bootstrap admin user...
+
+================================================================================
+  CHV Bootstrap Admin Credentials
+================================================================================
+  Username:      admin
+  Password:      <redacted; rotated during the run>
+  Stored at:     /etc/chv/initial_admin_password (mode 0600, root only)
+  Rotation:      Required on first login (must_change_password=1).
+
+  RECORD THIS PASSWORD NOW. It will not be displayed again.
+================================================================================
+
+[INFO] Temporarily clearing must_change_password for install-time API seeding...
+[INFO] Importing base image via API...
+[INFO] Base image imported via API (image_id: 6d7dd29b610a983c40b5ae96ca99bf0c).
+[INFO] Seeding dev resources via API...
+[INFO] Default network created via API (id=bff7f201253ec459e7131c62af21e628, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Waiting for node to reach TenantReady (up to 60s)...
+[INFO] Node is TenantReady, proceeding with VM creation.
+[INFO] Test VM created via API (id=bd1fa5ee06596918f4adee8e712da8d0, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-bff7f201caa8).
+
+===============================================
+  CHV All-in-One Installation Complete!
+===============================================
+
+Version:        0.4.0-rc.10
+Node ID:        0cb915d9-b41c-44a2-ae49-0aed19846a44
+Web UI:         http://<redacted-ip>/
+API:            http://127.0.0.1:8080/
+Database:       /var/lib/chv/controlplane.db
+Network:        default (10.200.0.1/24) on a chv-nwd br-<id>
+Upstream iface: ens19 (NAT enabled; legacy chvbr0 skipped)
+
+Services:
+  systemctl status chv-controlplane
+  systemctl status chv-agent
+  systemctl status nginx
+
+Logs:
+  journalctl -u chv-controlplane -f
+  journalctl -u chv-agent -f
+
+Defaults:
+  Admin login:   admin / (see /etc/chv/initial_admin_password)
+                 The bootstrap password is in that file (mode 0600 root).
+                 You will be required to rotate it on first login.
+  Bootstrap token valid for 1 hour from installation.
+
+wipe_1_install_rc=0
+[INFO] Wiping previous CHV deployment (--wipe)...
+[INFO] Default network created via API (id=bff7f201253ec459e7131c62af21e628, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Test VM created via API (id=bd1fa5ee06596918f4adee8e712da8d0, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-bff7f201caa8).
+  CHV All-in-One Installation Complete!
+wipe_1_gate_verified_lines=1
+wipe_1_expected_exactly_lines=0
+node_state=TenantReady after 1s
+--- snapshot post-run1 2026-12-01T09:27:14Z ---
+network_id=bff7f201253ec459e7131c62af21e628
+vm_ids=bd1fa5ee06596918f4adee8e712da8d0
+node_id=0cb915d9-b41c-44a2-ae49-0aed19846a44
+gateway_owner_count=1
+bridge=br-bff7f201caa8 
+netns=ns-bff7f201253ec459e7131c62af21e628 
+nft_chv_tables=table inet chv-bff7f201253ec459e7131c62af21e628 
+vmm_pids=306855 
+node_state=TenantReady
+reservation_files=dnsmasq-bff7f201253ec459e7131c62af21e628.hosts 
+run1_network=bff7f201253ec459e7131c62af21e628 run1_vms=bd1fa5ee06596918f4adee8e712da8d0 bridge=br-bff7f201caa8 nft=chv-bff7f201253ec459e7131c62af21e628 netns=ns-bff7f201253ec459e7131c62af21e628
+===== wipe run 2 =====
+[INFO] Detected architecture: x86_64 (image suffix: amd64)
+[INFO] Detected local release directory mode (binaries next to install.sh)
+[INFO] Wiping previous CHV deployment (--wipe)...
+[WARN] Terminating leftover CHV VM processes: 306855
+[INFO] No CHV runtime processes remain.
+[INFO] Wipe complete; agent authority state was removed so the fresh node identity starts coherent.
+[INFO] Installing system dependencies...
+[INFO] Setting up user and directories...
+[INFO] INSTALL_CHV_WIPE=1: persistent VM and control-plane database state will be wiped.
+[INFO] Cleaning previous installation...
+[INFO] No CHV runtime processes remain.
+[INFO] Validated no CHV processes or runtime socket listeners remain.
+[INFO] Previous installation cleaned.
+[INFO] Local tarball mode: using 0.4.0-rc.10 from the release directory name.
+[INFO] Installing CHV version: 0.4.0-rc.10
+[INFO] Using local release directory: /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64
+[WARN] Local release directory mode uses the files as-is; the installer
+[WARN] cannot establish their authenticity. Only use a directory you built
+[WARN] or verified yourself.
+[INFO] Installing CHV binaries...
+[INFO] Installing Web UI assets...
+[INFO] Installing database migrations...
+[INFO] Cloud Hypervisor already installed at the qualified pin (cloud-hypervisor v53.0
+Migration Protocol Versions: 0); keeping it.
+[INFO] ch-remote already installed at the qualified pin (ch-remote v53.0); keeping it.
+[INFO] Checking for base OS image...
+[INFO] Verified base image sha256: 3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+[INFO] Base image already exists at /var/lib/chv/images/ubuntu-noble-amd64.img, skipping download.
+[INFO] Using local firmware override /root/CLOUDHV.fd -> /var/lib/chv/hypervisor-fw
+[INFO] Checking for cloud-hypervisor firmware...
+[INFO] Firmware already exists at /var/lib/chv/hypervisor-fw, skipping download.
+[INFO] Generating TLS certificates...
+[INFO] Default network is seeded via the API: chv-nwd will own 10.200.0.1; skipping the legacy chvbr0 bridge/IP.
+# Warning: iptables-legacy tables present, use iptables-legacy-save to see them
+[INFO] Installing configuration files...
+[INFO] Node ID: f9f872c9-4b1c-4814-adb4-fcdc3f694064
+[INFO] Generating credential encryption key...
+[INFO] Creating bootstrap token...
+[INFO] Installing systemd services...
+[INFO] Installing systemd units from: /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64/systemd
+[INFO] Configuring nginx...
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+[INFO] Enabling and starting CHV services...
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-controlplane.service → /etc/systemd/system/chv-controlplane.service.
+[INFO] Waiting for control plane to apply database migrations (up to 30s)...
+[INFO] Control plane API is up (migrations applied).
+[INFO] Seeding bootstrap token via API...
+[INFO] Bootstrap token seeded via API successfully.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-stord.service → /etc/systemd/system/chv-stord.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-nwd.service → /etc/systemd/system/chv-nwd.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-agent.service → /etc/systemd/system/chv-agent.service.
+[INFO] Agent started.  Giving it a few seconds to begin enrollment...
+[INFO] Seeding bootstrap admin user...
+
+================================================================================
+  CHV Bootstrap Admin Credentials
+================================================================================
+  Username:      admin
+  Password:      <redacted; rotated during the run>
+  Stored at:     /etc/chv/initial_admin_password (mode 0600, root only)
+  Rotation:      Required on first login (must_change_password=1).
+
+  RECORD THIS PASSWORD NOW. It will not be displayed again.
+================================================================================
+
+[INFO] Temporarily clearing must_change_password for install-time API seeding...
+[INFO] Importing base image via API...
+[INFO] Base image imported via API (image_id: 3db0b20499d7c47b8d247d9f2594aaf3).
+[INFO] Seeding dev resources via API...
+[INFO] Default network created via API (id=2b8469abd3efcfd4ea38aaf6a00013a7, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Waiting for node to reach TenantReady (up to 60s)...
+[INFO] Node is TenantReady, proceeding with VM creation.
+[INFO] Test VM created via API (id=a8f7ccf4c58b46f95f4ec6c3642ef6a4, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-2b8469abfc18).
+
+===============================================
+  CHV All-in-One Installation Complete!
+===============================================
+
+Version:        0.4.0-rc.10
+Node ID:        f9f872c9-4b1c-4814-adb4-fcdc3f694064
+Web UI:         http://<redacted-ip>/
+API:            http://127.0.0.1:8080/
+Database:       /var/lib/chv/controlplane.db
+Network:        default (10.200.0.1/24) on a chv-nwd br-<id>
+Upstream iface: ens19 (NAT enabled; legacy chvbr0 skipped)
+
+Services:
+  systemctl status chv-controlplane
+  systemctl status chv-agent
+  systemctl status nginx
+
+Logs:
+  journalctl -u chv-controlplane -f
+  journalctl -u chv-agent -f
+
+Defaults:
+  Admin login:   admin / (see /etc/chv/initial_admin_password)
+                 The bootstrap password is in that file (mode 0600 root).
+                 You will be required to rotate it on first login.
+  Bootstrap token valid for 1 hour from installation.
+
+wipe_2_install_rc=0
+[INFO] Wiping previous CHV deployment (--wipe)...
+[INFO] Default network created via API (id=2b8469abd3efcfd4ea38aaf6a00013a7, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Test VM created via API (id=a8f7ccf4c58b46f95f4ec6c3642ef6a4, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-2b8469abfc18).
+  CHV All-in-One Installation Complete!
+wipe_2_gate_verified_lines=1
+wipe_2_expected_exactly_lines=0
+node_state=TenantReady after 1s
+--- snapshot post-run2 2026-12-01T09:27:52Z ---
+network_id=2b8469abd3efcfd4ea38aaf6a00013a7
+vm_ids=a8f7ccf4c58b46f95f4ec6c3642ef6a4
+node_id=f9f872c9-4b1c-4814-adb4-fcdc3f694064
+gateway_owner_count=1
+bridge=br-2b8469abfc18 
+netns=ns-2b8469abd3efcfd4ea38aaf6a00013a7 
+nft_chv_tables=table inet chv-2b8469abd3efcfd4ea38aaf6a00013a7 
+vmm_pids=309384 
+node_state=TenantReady
+reservation_files=dnsmasq-2b8469abd3efcfd4ea38aaf6a00013a7.hosts 
+run2_network=2b8469abd3efcfd4ea38aaf6a00013a7 run2_vms=a8f7ccf4c58b46f95f4ec6c3642ef6a4
+--- residue checks: run 1 state must be gone ---
+network_replaced=yes
+run1_bridge_left=0
+run1_nft_left=0
+run1_netns_left=0
+run1_vm_dirs_left=0
+run1_vmm_left=0
+gateway_owner_count=1
+nft_chv_tables=1
+netns_chv=1
+--- second install functional spot check ---
+seed_and_reservation_after=1s
+seed_network_config:
+version: 2
+ethernets:
+  id0:
+    match:
+      macaddress: "02:25:e6:f1:5c:e1"
+    dhcp4: false
+    addresses:
+      - 10.200.0.97/24
+    routes:
+      - to: default
+        via: 10.200.0.1
+guest_ip=10.200.0.97 guest_mac=02:25:e6:f1:5c:e1
+reservation_present=yes
+reservation_entries=1
+dnsmasq_leasefile=/run/chv/nwd/dnsmasq-2b8469abd3efcfd4ea38aaf6a00013a7.leases bytes=0
+vmm_pid_present=yes console_bytes=0
+--- point the drill state at the surviving install ---
+state_updated network_id=2b8469abd3efcfd4ea38aaf6a00013a7 vm1_id=a8f7ccf4c58b46f95f4ec6c3642ef6a4 admin_password_cleared=yes
+STEP3_DONE

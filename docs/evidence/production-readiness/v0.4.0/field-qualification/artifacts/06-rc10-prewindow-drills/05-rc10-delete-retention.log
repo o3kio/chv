@@ -1,0 +1,44 @@
+=== rc.10 delete-retention appendix — 2026-12-01T09:31:21Z ===
+network_id=8e0425e2edd7932c585c7642111de120 image_id=eb124da5405037d461b8eed20bb76136
+admin_login_http=200
+--- create the delete-probe VM ---
+{"accepted":true,"next_refresh_path":"/api/v1/tasks/954032b69bd0757aaa5daac1aded77e3","summary":"Creating VM 'field-rc10-delete-probe'","task_id":"954032b69bd0757aaa5daac1aded77e3","vm_id":"8a2e113c645aa0c42544d587ee751556"}
+probe_vm_id=8a2e113c645aa0c42544d587ee751556
+reservation_after=7s
+probe_mac=02:b6:61:be:ee:fc
+reservation_before_delete=02:b6:61:be:ee:fc,10.200.0.187
+--- x-ray before delete ---
+vm_id                             display_name             desired_power_state  desired_status
+--------------------------------  -----------------------  -------------------  --------------
+8a2e113c645aa0c42544d587ee751556  field-rc10-delete-probe  Running              Pending       
+volume_id                         desired_status  attached_vm_id                  
+--------------------------------  --------------  --------------------------------
+734ec9e8c35636e78d6fb3a21cdde9b3  Pending         8a2e113c645aa0c42544d587ee751556
+vm_dir_bytes=3758474357
+disk_bytes=3758096384
+vmm_pid_before=332264
+--- delete via the documented action ---
+delete_response={"accepted":true,"summary":"delete vm accepted","task_id":"DeleteVm-1cf031001227d9d26a188205fe5ca2e0","vm_id":"8a2e113c645aa0c42544d587ee751556"}
+delete_task_id=DeleteVm-1cf031001227d9d26a188205fe5ca2e0
+delete_task_status=Succeeded after 3s
+delete_task_status=Succeeded
+--- x-ray after a successful delete ---
+bff_vms_get_http=200
+{"vm_id":"8a2e113c645aa0c42544d587ee751556","name":"field-rc10-delete-probe","power_state":"Deleted"}
+
+vm_id                             display_name             desired_power_state  desired_status
+--------------------------------  -----------------------  -------------------  --------------
+8a2e113c645aa0c42544d587ee751556  field-rc10-delete-probe  Deleted                            
+volume_id                         desired_status  attached_vm_id                  
+--------------------------------  --------------  --------------------------------
+734ec9e8c35636e78d6fb3a21cdde9b3  Pending         8a2e113c645aa0c42544d587ee751556
+vm_dir_present=yes vm_dir_bytes=3758473553
+disk_present=1 disk_bytes=3758096384
+vmm_pid_after=none vmm_alive=no
+reservation_after_delete=02:b6:61:be:ee:fc,10.200.0.187
+reservation_lines=1
+vm_row_count=1
+volume_rows_still_attached=1
+--- documented cleanup that does remove it ---
+cleanup_note=network delete or a --wipe install removes the retained row, VM dir, disk, and reservation; ordinary vm delete does not.
+STEP5_DONE

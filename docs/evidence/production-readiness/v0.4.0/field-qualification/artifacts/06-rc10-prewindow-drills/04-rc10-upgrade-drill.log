@@ -1,0 +1,310 @@
+=== rc.1 -> rc.10 published-package upgrade drill — 2026-12-01T09:30:16Z ===
+--- verify the published rc.10 .deb assets before touching the host ---
+chv-controlplane_0.4.0.rc.10_amd64.deb: OK
+chv-monitor-agent_0.4.0.rc.10_amd64.deb: OK
+chv-node_0.4.0.rc.10_amd64.deb: OK
+chvctl_0.4.0.rc.10_amd64.deb: OK
+rc10_debs_verified=4
+--- verify the published rc.1 tarball and the extracted installer ---
+chv-0.4.0-rc.1-linux-amd64.tar.gz: OK
+rc1_tarball_sha256=94747b922ff9249674349171af918c1a6de8b6a3943c3983a2128713456db70c
+rc1_extracted_installer_sha256=881817d4bf36e59e500fd1849ccce24f5f884c3fc80323fd037c3371b116d845
+rc1_installer_matches_published_tarball=yes
+--- stop and fully remove the current rc.10 tarball deployment ---
+no CHV processes
+removing leftover link br-2b8469abfc18
+removing leftover link tap-8dffbed9
+removing leftover netns ns-2b8469abd3efcfd4ea38aaf6a00013a7
+pre_install_gateway_owner_count=0
+pre_install_chv_links=0
+pre_install_removed=yes
+--- install the published rc.1 tree (NO_SEED, NO_BRIDGE) ---
+[INFO] Detected architecture: x86_64 (image suffix: amd64)
+[INFO] Detected local release directory mode (binaries next to install.sh)
+[INFO] Installing system dependencies...
+[INFO] Setting up user and directories...
+[INFO] Cleaning previous installation...
+[INFO] No CHV runtime processes remain.
+[INFO] Validated no CHV processes or runtime socket listeners remain.
+[INFO] Previous installation cleaned.
+[INFO] Local tarball mode with no explicit version — using 0.3.0 for the extracted directory name.
+[INFO] Installing CHV version: 0.3.0
+[INFO] Using local release directory: /tmp/opencode/rc1-src/chv-0.4.0-rc.1-linux-amd64
+[WARN] Local release directory mode uses the files as-is; the installer
+[WARN] cannot establish their authenticity. Only use a directory you built
+[WARN] or verified yourself.
+[INFO] Installing CHV binaries...
+[INFO] Installing Web UI assets...
+[INFO] Installing database migrations...
+[INFO] Cloud Hypervisor already installed at the qualified pin (cloud-hypervisor v53.0
+Migration Protocol Versions: 0); keeping it.
+[INFO] ch-remote already installed at the qualified pin (ch-remote v53.0); keeping it.
+[INFO] Checking for base OS image...
+[INFO] Verified base image sha256: 3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+[INFO] Base image already exists at /var/lib/chv/images/ubuntu-noble-amd64.img, skipping download.
+[INFO] Using local firmware override /root/CLOUDHV.fd -> /var/lib/chv/hypervisor-fw
+[INFO] Checking for cloud-hypervisor firmware...
+[INFO] Firmware already exists at /var/lib/chv/hypervisor-fw, skipping download.
+[INFO] Generating TLS certificates...
+[WARN] Skipping legacy bridge/NAT bootstrap (INSTALL_CHV_NO_BRIDGE=1).
+[INFO] Installing configuration files...
+[INFO] Node ID: 299d50b5-71eb-4c87-a916-9f0307ae98be
+[INFO] Generating credential encryption key...
+[INFO] Creating bootstrap token...
+[INFO] Installing systemd services...
+[INFO] Installing systemd units from: /tmp/opencode/rc1-src/chv-0.4.0-rc.1-linux-amd64/systemd
+[INFO] Configuring nginx...
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+[INFO] Enabling and starting CHV services...
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-controlplane.service → /etc/systemd/system/chv-controlplane.service.
+[INFO] Waiting for control plane to apply database migrations (up to 30s)...
+[INFO] Control plane API is up (migrations applied).
+[INFO] Seeding bootstrap token via API...
+[INFO] Bootstrap token seeded via API successfully.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-stord.service → /etc/systemd/system/chv-stord.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-nwd.service → /etc/systemd/system/chv-nwd.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-agent.service → /etc/systemd/system/chv-agent.service.
+[INFO] Agent started.  Giving it a few seconds to begin enrollment...
+[INFO] Seeding bootstrap admin user...
+
+================================================================================
+  CHV Bootstrap Admin Credentials
+================================================================================
+  Username:      admin
+  Password:      <redacted; rotated during the run>
+  Stored at:     /etc/chv/initial_admin_password (mode 0600, root only)
+  Rotation:      Required on first login (must_change_password=1).
+
+  RECORD THIS PASSWORD NOW. It will not be displayed again.
+================================================================================
+
+[INFO] Temporarily clearing must_change_password for install-time API seeding...
+[INFO] Importing base image via API...
+[INFO] Base image imported via API (image_id: c226da7bc6a68fec64cd21a6a2390f5b).
+
+===============================================
+  CHV All-in-One Installation Complete!
+===============================================
+
+Version:        0.3.0
+Node ID:        299d50b5-71eb-4c87-a916-9f0307ae98be
+Web UI:         http://<redacted-ip>/
+API:            http://127.0.0.1:8080/
+Database:       /var/lib/chv/controlplane.db
+Bridge:         skipped (INSTALL_CHV_NO_BRIDGE=1; networks are created via
+                the API and managed by chv-nwd)
+
+Services:
+  systemctl status chv-controlplane
+  systemctl status chv-agent
+  systemctl status nginx
+
+Logs:
+  journalctl -u chv-controlplane -f
+  journalctl -u chv-agent -f
+
+Defaults:
+  Admin login:   admin / (see /etc/chv/initial_admin_password)
+                 The bootstrap password is in that file (mode 0600 root).
+                 You will be required to rotate it on first login.
+  Bootstrap token valid for 1 hour from installation.
+
+rc1_install_rc=0
+chv-controlplane: chv-controlplane 0.4.0 (commit c25360a, build 2026-11-05, channel stable)
+chv-agent: chv-agent 0.4.0 (commit c25360a, build 2026-11-05, channel stable)
+chv-stord: chv-stord 0.4.0 (commit c25360a, build 2026-11-05, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit c25360a, build 2026-11-05, channel stable)
+--- REQUIRED ORDER: restart the old control plane before any write ---
+rc1_cp_health=ok
+rc1_rows_after_restart users=1 images=0 networks=0 vms=0
+rc1_schema=71
+--- disclosed rc.1 tun allowance (rc.1's agent unit allows only /dev/kvm) ---
+--- restart all four together (rc.1 defect workaround: not agent-only) ---
+rc1_joint_restart_rc=0
+rc1_cp_health_after_joint=ok
+rc1_node_state=TenantReady after 2s
+--- write 1: rotate the bootstrap admin password ---
+bootstrap_login_http=200
+{"must_change_password":true,"user":{"role":"admin","username":"admin"}}
+change_password_http=200
+relogin_http=200
+{"must_change_password":false,"user":{"role":"admin","username":"admin"}}
+--- write 2: operator account ---
+{"role":"operator","user_id":"058ba04b162ee1f115d6bbdf3222537e","username":"field-rc10-probe"}
+users=admin:admin,field-rc10-probe:operator
+probe_login_http=200
+--- write 3: base image (rc.1's install-time import row does not survive the boundary) ---
+{"format":"raw","image_id":"eb124da5405037d461b8eed20bb76136","name":"ubuntu-noble","source_url":"/var/lib/chv/images/ubuntu-noble-amd64.img","status":"available"}
+image_id=eb124da5405037d461b8eed20bb76136
+--- write 4: default network ---
+{"accepted":true,"network_id":"8e0425e2edd7932c585c7642111de120","summary":"Creating network 'default'","task_id":null}
+network_id=8e0425e2edd7932c585c7642111de120
+--- write 5: VM that must survive the upgrade (also materializes the rc.1 network) ---
+{"accepted":true,"next_refresh_path":"/api/v1/tasks/fe5ba77003b1566dcf542846c47f0b2a","summary":"Creating VM 'field-rc10-upgrade-vm'","task_id":"fe5ba77003b1566dcf542846c47f0b2a","vm_id":"15f95df06677b551e96ae75699caca8e"}
+vm_id=15f95df06677b551e96ae75699caca8e
+--- wait for nwd topology + the created VMM ---
+topology_and_vmm_after=6s
+gateway_owner=2048: br-8e0425e267b8    inet 10.200.0.1/24 scope global br-8e0425e267b8\       valid_lft forever preferred_lft forever
+vmm_pid=329925
+--- documented explicit start (rc.1 create only spawns the VMM) ---
+start_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-a1ca32de14b826904d8b3ca9cf91a632","vm_id":"15f95df06677b551e96ae75699caca8e"}
+vmm_state=Running after 3s
+vmm_state=Running
+console_login_prompt_after=19s console_bytes=72831
+console_bytes=72831
+vm_power_state=Running
+connectivity_icmp=no
+--- pre-upgrade persistence snapshot ---
+time_utc=2026-12-01T09:31:10Z
+vm_id=15f95df06677b551e96ae75699caca8e
+image_id=eb124da5405037d461b8eed20bb76136
+network_id=8e0425e2edd7932c585c7642111de120
+vmm_pid=329925
+console_bytes=72831
+schema_version=71
+node_id=299d50b5-71eb-4c87-a916-9f0307ae98be
+node_row_version=0.4.0
+node_state=TenantReady
+db_users=2
+db_vms=1
+db_networks=1
+db_images=1
+users=admin:admin,field-rc10-probe:operator
+--- config hashes ---
+f775aa37f86a71d908af5b55badb6f0327c5353a15f98bd71bfa70d6bf5ca405  /etc/chv/agent.toml
+0359929e9d422a7661d936230828dab6ea3b80f4ae31758d06d39e8cf8ce2009  /etc/chv/controlplane.toml
+1b6e3c72883df3a4518088db2d9584328d638391492b37d0301510e71b993ba8  /etc/chv/nwd.toml
+3c6ed3029d1345f315abcb7d511e606695f9adba67a40d7fc9802f363ba1c825  /etc/chv/stord.toml
+57c1829e113ef30f7c3d3fd2bf97cd60f8138289a2af39a9dfd93618abb48955  /etc/chv/encryption.env
+--- cert hashes ---
+1edc8959de58ae10e80c0c4cbbb1ff6927975a804863d2fe2dacba41bf6613a4  /etc/chv/certs/agent-client.crt
+fb21f14ca22f44e1ee0bcb421d444aa8d39101d72c8d01123b2c80eb88d717d6  /etc/chv/certs/agent-client.key
+c8bd927a67f1b226dc8628ec712d5c664a6fd414ba55d8eaeb776f35392a30de  /etc/chv/certs/ca.crt
+b97e314bb5161433aae4a442789a7cdefed9f89e0ec3053ac2592fe4c3a834a6  /etc/chv/certs/ca.key
+50bf1403d7b3ccc330c492bb2eaf4c01fcd867fe69adcde9b14f2ee4211f8bf1  /etc/chv/certs/ca.srl
+2fafa7e4ae8a8f02ba5dcdfb56d0fed794c380581619f570c3948985818fd8fd  /etc/chv/certs/server.crt
+0fe530ab63a0b1ed4bd6a3035036eafcc27c3dec4fd9e6edc7e4fe1ee1cc22c3  /etc/chv/certs/server.key
+--- gateway owner ---
+2048: br-8e0425e267b8    inet 10.200.0.1/24 scope global br-8e0425e267b8\       valid_lft forever preferred_lft forever
+--- links ---
+br-8e0425e267b8  UP             1a:ec:54:32:99:26 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-dfd54dcb     UP             66:f8:79:8e:f7:b8 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+--- dnsmasq ---
+none
+--- vmm cmdline ---
+/usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/15f95df06677b551e96ae75699caca8e/vm.sock 
+--- upgrade: dpkg -i the published rc.10 package set ---
+Selecting previously unselected package chv-controlplane.
+(Reading database ... 145169 files and directories currently installed.)
+Preparing to unpack .../chv-controlplane_0.4.0.rc.10_amd64.deb ...
+Unpacking chv-controlplane (0.4.0~rc.10) ...
+Selecting previously unselected package chv-monitor-agent.
+Preparing to unpack .../chv-monitor-agent_0.4.0.rc.10_amd64.deb ...
+Unpacking chv-monitor-agent (0.4.0~rc.10) ...
+Selecting previously unselected package chv-node.
+Preparing to unpack .../chv-node_0.4.0.rc.10_amd64.deb ...
+Unpacking chv-node (0.4.0~rc.10) ...
+Selecting previously unselected package chvctl.
+Preparing to unpack .../chvctl_0.4.0.rc.10_amd64.deb ...
+Unpacking chvctl (0.4.0~rc.10) ...
+Setting up chv-controlplane (0.4.0~rc.10) ...
+
+Configuration file '/etc/chv/controlplane.toml'
+ ==> File on system created by you or by a script.
+ ==> File also in package provided by package maintainer.
+ ==> Using current old file as you requested.
+Setting up chv-monitor-agent (0.4.0~rc.10) ...
+chv-monitor-agent: installed (disabled by default).
+chv-monitor-agent: set server_url and manager_ca_path in /etc/chv-monitor/agent.toml,
+chv-monitor-agent: place a one-time claim at /var/lib/chv-monitor/claim (owner chv-monitor, 0600), then:
+chv-monitor-agent:   systemctl enable --now chv-monitor-agent
+Setting up chv-node (0.4.0~rc.10) ...
+
+Configuration file '/etc/chv/agent.toml'
+ ==> File on system created by you or by a script.
+ ==> File also in package provided by package maintainer.
+ ==> Using current old file as you requested.
+
+Configuration file '/etc/chv/nwd.toml'
+ ==> File on system created by you or by a script.
+ ==> File also in package provided by package maintainer.
+ ==> Using current old file as you requested.
+
+Configuration file '/etc/chv/stord.toml'
+ ==> File on system created by you or by a script.
+ ==> File also in package provided by package maintainer.
+ ==> Using current old file as you requested.
+Setting up chvctl (0.4.0~rc.10) ...
+dpkg_rc=0
+configure_rc=0
+chv-controlplane 0.4.0~rc.10 install ok installed
+chv-monitor-agent 0.4.0~rc.10 install ok installed
+chv-node 0.4.0~rc.10 install ok installed
+chvctl 0.4.0~rc.10 install ok installed
+chv-controlplane: chv-controlplane 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-agent: chv-agent 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-stord: chv-stord 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chvctl: chvctl 0.4.0
+--- unit-shadow remediation (the rc.1 installer wrote /etc shadows) ---
+revert_chv-controlplane_rc=0
+revert_chv-agent_rc=0
+revert_chv-stord_rc=0
+revert_chv-nwd_rc=0
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-controlplane.service → /usr/lib/systemd/system/chv-controlplane.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-agent.service → /usr/lib/systemd/system/chv-agent.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-stord.service → /usr/lib/systemd/system/chv-stord.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-nwd.service → /usr/lib/systemd/system/chv-nwd.service.
+FragmentPath=/usr/lib/systemd/system/chv-controlplane.service
+FragmentPath=/usr/lib/systemd/system/chv-agent.service
+FragmentPath=/usr/lib/systemd/system/chv-stord.service
+FragmentPath=/usr/lib/systemd/system/chv-nwd.service
+--- packaged agent DeviceAllow ---
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/kvm rw
+--- documented post-upgrade restart: all four together ---
+restart_rc=0
+post_upgrade_cp_health=ok
+post_upgrade_node_state=TenantReady after 1s
+--- survival verification ---
+admin_login_http=200
+{"must_change_password":false,"user":{"role":"admin","username":"admin"}}
+operator_login_http=200
+{"must_change_password":false,"user":{"role":"operator","username":"field-rc10-probe"}}
+node_id_unchanged=yes
+schema_version=71 pre_schema=71
+node_row_version=0.4.0
+node_state=TenantReady
+db_users=2
+db_vms=1
+db_networks=1
+db_images=1
+users=admin:admin,field-rc10-probe:operator
+vm_power_state=Running
+vmm_pid_before=329925 vmm_pid_after=329925
+vmm_pid_unchanged=yes
+console_bytes_before=72831 console_bytes_after=72831 console_grew=yes
+console_login_present=yes
+gateway_owner_count=1
+br-8e0425e267b8  UP             1a:ec:54:32:99:26 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-dfd54dcb     UP             66:f8:79:8e:f7:b8 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+331640 dnsmasq --conf-file=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.conf --pid-file=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.pid --dhcp-leasefile=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.leases
+leasefile=/run/chv/nwd/dnsmasq-8e0425e2edd7932c585c7642111de120.leases writable=yes
+cert_hashes_unchanged=yes
+config_hashes_unchanged=yes
+--- post-upgrade policy update (the B9 contract on the upgraded control plane) ---
+policy_update_response={"accepted":true,"network_id":"8e0425e2edd7932c585c7642111de120","next_refresh_path":"/api/v1/tasks/953cf54ba3e2811a7cb37eb6a7d09968","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"953cf54ba3e2811a7cb37eb6a7d09968"}
+policy_present_after=3s
+policy_rule_present=yes
+policy_icmp_rule_lines=4
+--- second restart (control plane only): schema and rows stay put ---
+cp_health_after_second_restart=ok
+schema_after_second_restart=71
+node_id_after_second_restart=299d50b5-71eb-4c87-a916-9f0307ae98be
+db_vms_after_second_restart=1
+vmm_pid_after_second_restart=329925
+console_bytes_after_second_restart=72913
+--- point the drill state at the upgraded deployment ---
+state_updated network_id=8e0425e2edd7932c585c7642111de120 vm1_id=15f95df06677b551e96ae75699caca8e
+STEP4_DONE
