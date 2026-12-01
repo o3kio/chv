@@ -1,0 +1,142 @@
+=== Stage C pre-flight — 2026-12-01T11:08:17Z ===
+window_open_utc=2026-12-01T11:08:17Z
+planned_min_close_utc=2026-12-22T11:08:17Z
+planned_max_close_utc=2026-12-31T11:08:17Z
+tag=v0.4.0-rc.10
+tag_object=72e528670bcd83ce3f17a2792529b549d5af248f
+tag_commit=2ed17803b02125c2be94ba02d0e0c4c3de0f1b48
+version_file=0.4.0
+--- published asset identity (downloads/rc.10) ---
+sha256_ok_count=8
+all_listed_assets_ok
+gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [ultimate]
+asset_6a3e7156d0e104f3444901abc978a773561d87a485a0f353448666d17fae81bf  chv-0.4.0-rc.10-linux-amd64.tar.gz
+asset_ffb3e7774f52d6b5f025ef0e466d3ae4455fc49afc693a975994d93cabc648a1  SHA256SUMS
+asset_c1815cdfa84560f3ea72a557e32d6b658dd21015d9599140156387325faefed5  SHA256SUMS.sig
+--- host identity ---
+hostname_raw=<redacted>
+machine_id_raw=<redacted>
+os=Ubuntu 24.04.5 LTS
+kernel=6.8.0-142-generic
+architecture=x86_64
+cpu_model=AMD EPYC 9554P 64-Core Processor
+cpu_count=16
+cpu_flags_virt=svm
+kvm_device=present
+kvm_access=rw
+memory_total=33650970624
+swap_total=0
+--- disk layout ---
+NAME        SIZE TYPE FSTYPE  MOUNTPOINT
+sda       528.5G disk
+├─sda1    527.5G part ext4    /
+├─sda14       4M part
+├─sda15     106M part vfat
+└─sda16     913M part ext4
+sdb         100G disk ext4    /var/lib/libvirt/images
+sdc         100G disk
+sr0           4M rom  iso9660
+nbd0        3.5G disk
+├─nbd0p1    2.5G part ext4    /tmp/opencode/g5/imgroot
+├─nbd0p14     4M part
+├─nbd0p15   106M part vfat    /boot/efi
+└─nbd0p16   913M part ext4
+nbd1          0B disk
+nbd2          0B disk
+nbd3          0B disk
+nbd4          0B disk
+nbd5          0B disk
+nbd6          0B disk
+nbd7          0B disk
+nbd8          0B disk
+nbd9          0B disk
+nbd10         0B disk
+nbd11         0B disk
+nbd12         0B disk
+nbd13         0B disk
+nbd14         0B disk
+nbd15         0B disk
+Filesystem        1B-blocks         Used    Available Use% Mounted on
+/dev/sda1      548577153024 150829785088 397730590720  28% /
+/dev/sda1      548577153024 150829785088 397730590720  28% /
+--- firmware ---
+-rw-r--r-- 1 root root 134536 Nov  6 14:20 /root/CLOUDHV.fd
+50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5  /root/CLOUDHV.fd
+firmware_pin_in_installer=
+--- base image ---
+-rw-r--r-- 1 chv chv 1879179264 Nov  6 14:51 /root/ubuntu-noble-amd64.img
+3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362  /root/ubuntu-noble-amd64.img
+--- network topology (pre-window) ---
+br-8e0425e267b8  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+tap-dfd54dcb     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+lo               UNKNOWN        <mac> <LOOPBACK,UP,LOWER_UP>
+eth0             UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+tap-acd523c4     DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP>
+ens19            UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+podman0          UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+veth0@if2        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+cni-podman0      DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP>
+virbr0           DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP>
+podman1          UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+veth1@if2        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+veth2@if3        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP>
+br-8e0425e267b8 10.200.0.1/24
+lo 127.0.0.1/8
+eth0 <management-ip>/24
+podman0 10.88.0.1/16
+cni-podman0 10.88.0.1/16
+virbr0 192.168.122.1/24
+podman1 10.89.0.1/24
+default via <management-gateway> dev eth0 proto static
+<management-subnet> dev eth0 proto kernel scope link src <management-ip>
+10.88.0.0/16 dev cni-podman0 proto kernel scope link src 10.88.0.1 linkdown
+10.88.0.0/16 dev podman0 proto kernel scope link src 10.88.0.1
+10.89.0.0/24 dev podman1 proto kernel scope link src 10.89.0.1
+10.200.0.0/24 dev br-8e0425e267b8 proto kernel scope link src 10.200.0.1
+192.168.122.0/24 dev virbr0 proto kernel scope link src 192.168.122.1 linkdown
+chv_bridges=1
+chv_taps=2
+chv_netns=1
+--- nftables ---
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-2b8469abd3efcfd4ea38aaf6a00013a7
+table inet chv-8e0425e2edd7932c585c7642111de120
+nft_table_count=10
+--- co-resident libvirt (must not be touched) ---
+virbr0           DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP>
+2814357 /usr/sbin/dnsmasq --conf-file=/var/lib/libvirt/dnsmasq/default.conf --leasefile-ro --dhcp-script=/usr/lib/libvirt/libvirt_leaseshelper
+2814358 /usr/sbin/dnsmasq --conf-file=/var/lib/libvirt/dnsmasq/default.conf --leasefile-ro --dhcp-script=/usr/lib/libvirt/libvirt_leaseshelper
+ Id   Name   State
+--------------------
+
+--- pre-window deployment being replaced (drill-upgraded rc.10) ---
+15f95df06677b551e96ae75699caca8e|field-rc10-upgrade-vm
+8a2e113c645aa0c42544d587ee751556|field-rc10-delete-probe
+b600689ca7ca4f53af6fdcf14bd1a752|field-rc10-post-upgrade-vm
+--- vmm processes ---
+329925 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/15f95df06677b551e96ae75699caca8e/vm.sock
+334289 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/b600689ca7ca4f53af6fdcf14bd1a752/vm.sock
+--- installed version banners ---
+chv-controlplane: chv-controlplane 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-agent: chv-agent 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-stord: chv-stord 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+--- stord/network state ---
+8e0425e2edd7932c585c7642111de120|Pending
+total 4
+-rw-r--r-- 1 chv chv 62 Dec  1 09:32 dnsmasq-8e0425e2edd7932c585c7642111de120.hosts
+<mac>,10.200.0.187
+<mac>,10.200.0.237
+--- DB size ---
+-rw------- 1 chv chv 1634304 Dec  1 11:04 /var/lib/chv/controlplane.db
+-rw------- 1 chv chv   32768 Dec  1 11:08 /var/lib/chv/controlplane.db-shm
+-rw------- 1 chv chv 4140632 Dec  1 11:08 /var/lib/chv/controlplane.db-wal
+PREFLIGHT_DONE

@@ -3,8 +3,11 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-01 (rc.10 published and signed; its exact-tag real-KVM lane passed 6/6 and its pre-window drills passed on `field-host-1`)
-**Status:** pre-flight, **blocked pending the Stage C 21-day window**. The
+**Updated:** 2026-12-01 (rc.10 published and signed; its exact-tag real-KVM lane passed 6/6, its pre-window drills passed on `field-host-1`, and the Stage C window opened)
+**Status:** **Stage C window open since 2026-12-01T11:08:50Z** — day 1 is
+the clean install from the published rc.10 tarball plus the baseline, recorded
+in [`01-deployment.md`](01-deployment.md). Planned close between 2026-12-22
+and 2026-12-31; no field-window result is claimed until the window closes. The
 rc.10 exact-tag real-KVM lane passed 6/6
 ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), the
 post-publication fresh-host lane passed 4/4
@@ -16,7 +19,8 @@ published-package upgrade survival; the digest-pinned locally staged base
 image and the installer-supported firmware override are disclosed in §6.4);
 see
 ["rc.10 §6.4 pre-window drills"](#rc10-64-pre-window-drills-on-field-host-1-2026-12-01)
-below. The window itself has not started. A clean
+below. The window opened later that day (see
+[`01-deployment.md`](01-deployment.md)). A clean
 `v0.4.0-rc.6` install reproduced blocker-class defects on 2026-11-06, and the
 published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
 (dnsmasq cannot bind UDP/67 without `CAP_NET_BIND_SERVICE`) and B9 (an nwd
@@ -28,8 +32,9 @@ sidecar, eight package digests, SLSA provenance; identity below); it supersedes
 rc.8, which
 is no longer the stable base (2026-11-29 amendment). See
 [`01-rc6-blockers.md`](01-rc6-blockers.md). The field window
-has not started. This profile is re-pinned to rc.9; keep this status blocked
-until the rc.9 upgrade/purge drill, the clean rc.9 install, the documented
+had not started at that rc.9 re-pin. This profile was re-pinned to rc.9; the
+blocking conditions below were satisfied later and the rc.9 re-pin itself is
+superseded by rc.10 (see the amendments). They were: the rc.9 upgrade/purge drill, the clean rc.9 install, the documented
 start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
 pass. No field-window evidence is claimed before that point. **This rc.9

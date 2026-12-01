@@ -18,7 +18,9 @@
 >   stays published and is not rewritten. rc.10 is **not yet qualified**: its
 >   exact-tag real-KVM lane passed 6/6, its post-publication fresh-host lane
 >   passed 4/4, and its §6.4 pre-window drills passed on `field-host-1` on
->   2026-12-01; the Stage C 21–30 day field window has not started.
+>   2026-12-01; the Stage C 21–30 day field window opened on 2026-12-01
+>   (clean rc.10 install and day-1 baseline) and is running. It is not
+>   complete, and no field-window result is claimed yet.
 >   **No stable `v0.4.0` has been published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
