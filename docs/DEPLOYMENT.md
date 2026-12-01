@@ -367,8 +367,9 @@ was fixed. That run is installer evidence only. rc.5 was superseded by rc.6
 for the agent-restart defect; rc.6 is disqualified by its clean-install
 blocker report, rc.7 is disqualified by B8/B9, and rc.8 fixes B8/B9. rc.9 is
 disqualified by its own clean-install drill, and rc.10 (cut 2026-11-30)
-supersedes it as the newest candidate and the stable base, with its own lanes
-still pending. **No rc.6, rc.7, or rc.8
+supersedes it as the newest candidate and the stable base; rc.10's exact-tag
+real-KVM lane (6/6), fresh-host lane (4/4) and §6.4 pre-window drills have
+since passed, with the Stage C window not started. **No rc.6, rc.7, or rc.8
 post-publication lane has run.** This is the same gate shape as
 the container package-smoke leg
 that ran in #549 (2026-10-08). The scope is the container contract — not

@@ -14,8 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > enabled created the default network and then aborted at the rc.6 B3
 > single-owner gateway gate, because the gate ran before any VM attach could
 > materialize the network. rc.9 stays published and is not rewritten. This
-> section claims the installer fix and the first signed release; rc.10's lanes
-> and field drills run after publication.
+> section claims the installer fix and the first signed release. After
+> publication, rc.10's exact-tag real-KVM lane passed 6/6
+> ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)),
+> its post-publication fresh-host lane passed 4/4
+> ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)),
+> and its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01; the
+> Stage C 21–30 day field window has not started. See the
+> [field profile](docs/evidence/production-readiness/v0.4.0/field-qualification/00-profile-and-host.md).
 
 ### Fixed
 - **Fresh-host `install.sh` no longer aborts on the seeded default network.**
