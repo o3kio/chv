@@ -23,10 +23,16 @@
 > by #510/#511/#512. The full real-KVM lane (m4.3–m4.8) is green on
 > [run 41938443045](https://github.com/o3kio/chv/actions/runs/41938443045)
 > (`e82d49a1`; at the time of that run `main` was `406b7d08`, and the two trees
-> were code-identical on the qualified Rust/proto/packaging paths), recorded in the
-> [nightly evidence note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md).
-> Prompt 06 (reference deployment / field qualification) is still pending and
-> is not pre-claimed.
+> were code-identical on the qualified Rust/proto/packaging paths), and the
+> rc.10 literal tag passes all six scenarios on
+> [run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)
+> (`2ed17803`), recorded in the
+> [nightly evidence note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md)
+> and §5 below.
+> Prompt 06 (reference deployment / field qualification) is still pending at
+> the campaign level: its Stage C 21–30 day window has not started, while its
+> rc.10 pre-window drills and tag lanes are recorded in §5 and are not
+> pre-claimed as field-window evidence.
 
 ---
 
