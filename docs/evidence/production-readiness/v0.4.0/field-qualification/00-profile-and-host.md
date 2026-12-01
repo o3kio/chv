@@ -3,7 +3,7 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-11-30 (rc.9 disqualified by its clean-install drill; rc.10 is the candidate)
+**Updated:** 2026-12-01 (rc.10 published and signed; rc.9 disqualified by its clean-install drill)
 **Status:** pre-flight, **blocked pending pre-window drills**. A clean
 `v0.4.0-rc.6` install reproduced blocker-class defects on 2026-11-06, and the
 published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
@@ -20,7 +20,9 @@ has not started. This profile is re-pinned to rc.9; keep this status blocked
 until the rc.9 upgrade/purge drill, the clean rc.9 install, the documented
 start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
-pass. No field-window evidence is claimed before that point.
+pass. No field-window evidence is claimed before that point. **This rc.9
+re-pin is superseded by the 2026-11-30 and 2026-12-01 addenda below; the
+current target is rc.10.**
 
 > **Addendum 2026-11-29 — the target artifact moved to rc.9.** The stop-work
 > record above is preserved as written on 2026-11-06. A later re-check found
@@ -52,6 +54,23 @@ pass. No field-window evidence is claimed before that point.
 > drills run after publication and are not claimed here. This record stays
 > blocked until they pass. See the 2026-11-30 rc.10 amendment in the
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-30--rc9-disqualified-by-its-own-clean-install-drill-rc10-is-the-final-rc).
+
+> **Addendum 2026-12-01 — rc.10 published and signed; D6 met.** The published
+> `v0.4.0-rc.10` artifact is the candidate and stable base (identity below).
+> It is the first signed CHV release: the `sign` job ran with
+> `require_signing=1` and published `SHA256SUMS.sig` and the tarball sidecar
+> signature, both verified against the new CHV release key
+> (`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`). That satisfies D6's
+> requirement that the signing path be configured and proven; cosign and
+> package-repository signing remain unconfigured. At this cut rc.10's
+> exact-tag lanes (`nightly-kvm-qualification` run 46612877066 on ref
+> `v0.4.0-rc.10`) and its §6.4 pre-window drills on `field-host-1` were still
+> running — this record stays blocked until they pass. The public key is
+> [`docs/release/CHV-RELEASE-KEY.asc`](../../../../release/CHV-RELEASE-KEY.asc);
+> custody is recorded in
+> [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md). See the
+> 2026-12-01 amendment in the
+> [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-01--d6-signing-configured-and-proven-on-rc10).
 
 ## Approved profile
 
@@ -113,7 +132,71 @@ residue purge transcript is in
 
 ## Artifact identity
 
-### Target: rc.9 (published 2026-11-30)
+### Target: rc.10 (published 2026-12-01)
+
+Published from the `Release` workflow run
+[`46471262367`](https://github.com/o3kio/chv/actions/runs/46471262367) on tag
+push, as a GitHub **pre-release** (`releases/latest` still resolves
+`v0.3.0`). It is the first signed CHV release. The tarball and all eight
+package digests were re-verified by downloading the release assets and running
+`sha256sum -c`; `SHA256SUMS.sig` and the tarball sidecar signature verify
+against the CHV release key; the tag object verifies locally and on GitHub.
+
+| Artifact | Digest / identity |
+|---|---|
+| rc.10 tag | annotated tag object `72e528670bcd83ce3f17a2792529b549d5af248f`, commit `2ed17803b02125c2be94ba02d0e0c4c3de0f1b48`; tag signature verified |
+| rc.10 tarball | `chv-0.4.0-rc.10-linux-amd64.tar.gz` = `6a3e7156d0e104f3444901abc978a773561d87a485a0f353448666d17fae81bf` |
+| rc.10 tarball sidecar | `chv-0.4.0-rc.10-linux-amd64.tar.gz.sha256` file digest `8589ae65b35bc346cfa666fa22cb285e6352d1fec9c46acf5d21eb52e5159dad` (verifies the tarball) |
+| rc.10 tarball sidecar signature | `.sha256.sig` = `e52523e1b59c014f200b7d1b26b4e150945e8d61e850c77722b8176ec3685ad7`; good signature |
+| rc.10 `SHA256SUMS` | `ffb3e7774f52d6b5f025ef0e466d3ae4455fc49afc693a975994d93cabc648a1` (8 package lines) |
+| rc.10 `SHA256SUMS.sig` | `c1815cdfa84560f3ea72a557e32d6b658dd21015d9599140156387325faefed5`; good signature |
+| rc.10 control plane deb | `2c5d7b0f680231108b4873dc53aa3db2966b0f6b375fbc7202ebb50f4a4ab8bd` |
+| rc.10 monitor-agent deb | `58a13671bead11affdf198d7f0c8209102f2262756fbc515d5fa14077f541a94` |
+| rc.10 node deb | `5ef56ea9aefe66066bd54bdccef4e6b6b2a216e3f79e37a2f630be9c78cf9814` |
+| rc.10 chvctl deb | `d3965f483b6fc719c4e3c6752d051cc93c55b669d0d71cd44e29afbee1a65c17` |
+| rc.10 control plane rpm | `8fbcc37614f74553169c5ab697a2d9c9d2deef05802b1e541a5946874c848919` |
+| rc.10 monitor-agent rpm | `2704664f8dfb8536131bfa8e84726013a0b45f48b0f0d5b4d315e710893a44a3` |
+| rc.10 node rpm | `52f6df351633706d3dc57bf680f86eb10a5610553fe47de143b25a54a84a1f97` |
+| rc.10 chvctl rpm | `34087f48c770ac0c068e55a1bd4cfaa19778bf066bc95c2f6233de61a4cb8b57` |
+| v0.3.0 tarball (upgrade start) | `chv-0.3.0-linux-amd64.tar.gz` = `45990c38f9ba0a1ca573e0c7549479464ff6a0eb763da6ecec4bf1eb376eea0d` |
+
+SLSA v1 build provenance is present for the tarball (GitHub attestations API):
+subject digest `sha256:6a3e7156d0e104f3444901abc978a773561d87a485a0f353448666d17fae81bf`,
+workflow `.github/workflows/release.yml @ refs/tags/v0.4.0-rc.10`, one sigstore
+bundle with transparency-log entry `4199986082` and a certificate SAN for that
+workflow ref. The same attestation mechanism covers the sidecar and packages;
+`SHA256SUMS` is not an attestation subject by design.
+
+**Signing at this cut.** `require_signing=1` applied to rc.10 (repository
+variable) and the `sign` job signed in the protected `rc` environment. The key
+is `CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>`,
+fingerprint `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`; the public
+key is [`../../../../release/CHV-RELEASE-KEY.asc`](../../../../release/CHV-RELEASE-KEY.asc)
+(committed to `main` after the tag as a docs-only addition, so it is not in the
+rc.10 tag tree). Cosign and package-repository metadata signing are not
+configured.
+
+**Known gaps at this cut, recorded rather than glossed:**
+
+- at this cut rc.10's exact-tag lanes (`nightly-kvm-qualification` run
+  46612877066) and its §6.4 pre-window drills were still running; no field or
+  real-KVM result is claimed here.
+- `publish-repo` still has no repository credentials, so rc.10 is available as
+  GitHub release assets only.
+- The offline release-key recovery material was generated on `field-host-1`;
+  the second custodian does not yet have an independent copy (disclosed in
+  [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md)).
+- The rc.10 tarball ships `bin/chvctl`, but `install.sh` in release-directory
+  mode installs only the four service binaries to `/usr/bin`; `chvctl` reaches
+  `/usr/bin` only through the `.deb`/`.rpm`. On a tarball install, the CLI is
+  the extracted `bin/chvctl` (verified: `chvctl 0.4.0`). This is a packaging
+  limitation, not a data-plane defect.
+
+### Prior artifact: rc.9 (disqualified 2026-11-30; published, not rewritten)
+
+The rc.9 artifact is disqualified as the stable base by its own clean-install
+drill (see the 2026-11-30 addendum above). Its identity and the unsigned
+status recorded below are historical and remain valid for rc.9.
 
 Published from the `Release` workflow run
 [`46386874385`](https://github.com/o3kio/chv/actions/runs/46386874385) on tag
@@ -155,7 +238,8 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   `release.yml` and is held fail-closed by the repository variable
   `CHV_REQUIRE_SIGNING=1` (set 2026-11-30). An unsigned stable cannot publish
   silently; the remaining work is key provisioning and proof on a signed run
-  ([#786](https://github.com/o3kio/chv/issues/786)).
+  ([#786](https://github.com/o3kio/chv/issues/786)). This was rc.9's state at
+  its cut; D6 was met later by rc.10 (see the 2026-12-01 addendum above).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.

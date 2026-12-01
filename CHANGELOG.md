@@ -7,15 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0-rc.10] - 2026-11-30
+## [0.4.0-rc.10] - 2026-12-01
 
 > **Candidate superseding rc.9 as the stable base.** The rc.9 §6.4 pre-window
 > drill disqualified rc.9: the documented fresh-host `install.sh` with seeding
 > enabled created the default network and then aborted at the rc.6 B3
 > single-owner gateway gate, because the gate ran before any VM attach could
 > materialize the network. rc.9 stays published and is not rewritten. This
-> section claims the installer fix only; rc.10's lanes and field drills run
-> after publication.
+> section claims the installer fix and the first signed release; rc.10's lanes
+> and field drills run after publication.
 
 ### Fixed
 - **Fresh-host `install.sh` no longer aborts on the seeded default network.**
@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the CIDRs coincided.
 - The seed path had no automated coverage (every install lane sets
   `INSTALL_CHV_NO_SEED=1`), which is how the mis-order survived rc.7–rc.9.
+
+### Release engineering
+- **First signed release.** rc.10 published on 2026-12-01 with
+  `require_signing=1` and the new CHV release GPG key
+  (`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`). `SHA256SUMS.sig` and
+  `chv-0.4.0-rc.10-linux-amd64.tar.gz.sha256.sig` are attached and verify
+  against `docs/release/CHV-RELEASE-KEY.asc`; this is the run that proves
+  field-plan decision D6. The private key is stored only as
+  `rc`/`production` environment secrets. Cosign and package-repository signing
+  remain unconfigured.
 
 ## [0.4.0-rc.9] - 2026-11-30
 

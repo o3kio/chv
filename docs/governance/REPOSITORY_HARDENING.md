@@ -55,11 +55,11 @@ All controls from 1.2 to 1.10 are enforced by the active `protect-main` ruleset 
 |---|---------|--------|-----|
 | 3.1 | Only tags trigger releases | ✅ | `release.yml` triggers on `push: tags:`; manual `workflow_dispatch` without a version builds without releasing |
 | 3.2 | Version tags (`v*`) are protected | ✅ | Active `protect-tags` ruleset restricts creation, update, and deletion of `refs/tags/v*` with zero bypass actors; cutting a release therefore requires an admin to grant bypass or pause the ruleset (recorded in `GOVERNANCE.md`). Verify with `apply-tag-protection.sh --audit`. |
-| 3.3 | Release publishing requires environment approval | **(admin)** | The `release`/`sign` jobs declare `environment: production`/`rc` (✅), but no environment has a required-reviewer `protection_rule` yet (`protection_rules: []`). Configure reviewers in Settings → Environments; see `docs/release/release-process.md`. Until then the environment gates by name only. |
+| 3.3 | Release publishing requires environment approval | ✅ | The `release`/`sign` jobs declare `environment: production`/`rc`, and every release environment (`rc`, `production`, `rc-repo`, `production-repo`) has a required-reviewer `protection_rule` with both maintainers as reviewers (verified 2026-12-01; see `docs/release/release-process.md`). |
 | 3.4 | Package repo publishing requires separate environment | ✅ | `publish-repo` job uses `production-repo` or `rc-repo` |
 | 3.5 | Changelog is required for stable releases | ✅ | `release.yml` validates CHANGELOG.md before building |
 | 3.6 | Smoke and lifecycle tests gate publishing | ✅ | `release.yml` package job runs smoke/lifecycle tests before release job starts |
-| 3.7 | Artifacts are checksummed and signed | ✅ | `SHA256SUMS` + GPG + Cosign (gracefully degrades if secrets absent) |
+| 3.7 | Artifacts are checksummed and signed | ✅ | `SHA256SUMS` + GPG (configured 2026-12-01) + Cosign (not configured). A stable tag always requires a signature; RCs require one while `CHV_REQUIRE_SIGNING=1`, as it is today. |
 | 3.8 | SBOM and provenance attestations are generated | ✅ | `anchore/sbom-action` + `actions/attest-build-provenance` |
 
 ---

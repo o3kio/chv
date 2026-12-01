@@ -1,18 +1,20 @@
 # Release signing key rotation
 
-Last reviewed: 2026-11-30.
+Last reviewed: 2026-12-01.
 
 This document defines custody, rotation, and offboarding for the keys used to
 sign CHV release artifacts and package-repository metadata. It cites the actual
 workflow secrets and signing mechanism; it does not invent a key that is not
 configured.
 
-> **Current status:** release artifact signing is not fully configured. The
-> `sign` job in `.github/workflows/release.yml` runs, but it degrades to an
-> unsigned release when no key is present. The current gap is recorded in
-> [`docs/release/verify-release-artifacts.md`](../release/verify-release-artifacts.md).
-> This document is the procedure for provisioning and rotating the keys when
-> they are enabled.
+> **Current status:** GPG release-artifact signing is configured and proven.
+> The first signed release is `v0.4.0-rc.10` (run
+> [46471262367](https://github.com/o3kio/chv/actions/runs/46471262367)); the
+> key fingerprint is
+> `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`. Cosign signing and
+> package-repository metadata signing are **not** configured. The secrets are
+> environment-scoped to `rc` and `production`; `CHV_REQUIRE_SIGNING=1` is set.
+> See [`docs/release/verify-release-artifacts.md`](../release/verify-release-artifacts.md).
 
 ## Key types and pipeline wiring
 
@@ -44,15 +46,42 @@ artifacts to that job.
 ## Key custodians
 
 The pipeline supports one active GPG release key and one active cosign release
-key at a time. No such key is configured as of 2026-11-30 (`v0.4.0-rc.9` was
-published unsigned). Both maintainers are designated
-custodians so that neither is a single point of failure. A custodian must be an
-active maintainer in [`MAINTAINERS.md`](../../MAINTAINERS.md).
+key at a time. A GPG release key is configured as of 2026-12-01; the cosign
+and package-repository keys are not configured. Both maintainers are
+designated custodians so that neither is a single point of failure. A
+custodian must be an active maintainer in [`MAINTAINERS.md`](../../MAINTAINERS.md).
 
 | Custodian | GitHub | Release GPG | Release cosign | Package-repository GPG | Current key status |
 | --------- | ------ | ----------- | -------------- | ---------------------- | ------------------ |
-| Primary custodian | @zoorpha | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-30 |
-| Backup custodian | @senolcolak | Designated | Designated | Designated | No release or package-repository signing key is configured as of 2026-11-30 |
+| Primary custodian | @zoorpha | Active | Designated | Designated | Holds the only recovery copy of release GPG key `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` (provisioned 2026-12-01); cosign and repository keys not configured |
+| Backup custodian | @senolcolak | Designated | Designated | Designated | Holds no independent recovery copy yet (see custody gap below); cosign and repository keys not configured |
+
+### Active release key (2026-12-01)
+
+| Field | Value |
+|-------|-------|
+| User ID | `CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>` |
+| Fingerprint | `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` |
+| Key ID | `D5AEB88E373E9107` |
+| Algorithm / expiry | Ed25519, signing only; no expiry |
+| Private key + passphrase | Environment secrets `CHV_RELEASE_GPG_KEY` / `CHV_RELEASE_GPG_PASSPHRASE` on `rc` and `production` |
+| Public key | [`docs/release/CHV-RELEASE-KEY.asc`](../release/CHV-RELEASE-KEY.asc) |
+| First signed release | `v0.4.0-rc.10` (2026-12-01) |
+| Revocation certificate | Generated at creation; held offline by the release operator, not committed |
+
+**Custody gap (disclosed 2026-12-01).** The key was generated on
+`field-host-1`, the host used for the `v0.4.0` field campaign, because the
+rc.10 cut was blocked on signing and no release key existed. That is a
+deviation from the "generate the new key on a trusted machine" rule below, and
+it is recorded rather than glossed. The offline recovery material (private key,
+passphrase, revocation certificate) currently exists only in the release
+operator's offline store on that host; the backup custodian does not yet hold
+an independent recovery copy in the approved secret store. This does not
+weaken the CI signing gate (the secrets are environment-scoped and the `rc` /
+`production` environments now have required reviewers), but it is a
+single-copy custody risk and must be closed before the stable tag: copy the
+recovery material to both custodians' approved secret stores, then record the
+hand-off here. Do not commit or paste key material.
 
 "Designated" means the person is expected to hold a recovery copy in the
 approved secret store and to be able to perform rotation. It does not mean that
@@ -199,7 +228,7 @@ For a rotation, verify all of the following:
 
 | Date | Key type | Fingerprint | Reason | Custodians |
 | ---- | -------- | ----------- | ------ | ---------- |
-| — | — | — | No rotation recorded; no release signing key is configured as of 2026-11-30 | @zoorpha, @senolcolak |
+| 2026-12-01 | Release GPG | `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` | Initial provisioning (no prior release key); proven by `v0.4.0-rc.10` | @zoorpha, @senolcolak |
 
 Add one row per rotation. Do not include private key material or passphrases.
 
