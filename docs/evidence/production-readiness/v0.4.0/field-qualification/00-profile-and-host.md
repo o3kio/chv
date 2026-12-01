@@ -144,7 +144,7 @@ corruption, authority split, or recovery, so it is not blocker-class.
 | OS image digest | **not available**: the host is a pre-installed cloud VM and no base-image artifact was supplied. This is recorded as a pre-flight limitation, not fabricated. |
 | Network | one management interface (`eth0`, addresses withheld); default single-host CHV bridge; nginx edge |
 | Existing CHV state | cleared before this run: no `chv-*` packages, no installed units, no `/opt/chv`, `/etc/chv`, `/var/lib/chv`, or `/run/chv`. The earlier legacy residue (`chv.yaml`, `jwt_secret`, `/var/lib/chv/qual`) was archived to `/root/chv-field/preserved/` and purged. |
-| nftables baseline | 8 pre-existing tables: the 7 base-image `ip`/`ip6` nat/filter/mangle/raw families plus a pre-existing `inet chvtest` table that is not CHV-managed and was left untouched. The drills therefore record 9 tables while the current `chv-<net>` table exists. |
+| nftables baseline | The 2026-11-06 snapshot recorded 7 base-image `ip`/`ip6` nat/filter/mangle/raw tables. A pre-existing `inet chvtest` table that is not CHV-managed appeared on the host between that snapshot and the 2026-12-01 drills and was left untouched, so the drills start from 8 pre-existing tables and record 9 while the current `chv-<net>` table exists. |
 | Co-resident non-CHV state | libvirt's `virbr*` bridges, its `netns-<uuid>` namespaces and its dnsmasq are present and are never touched or counted as CHV residue; CHV residue checks scope to `br-<12 hex>`, `tap-<8 hex>` and `ns-<32 hex>`. |
 
 A machine-readable snapshot is in
@@ -232,12 +232,14 @@ installer with its digest `3264d65d…` via `INSTALL_CHV_BASE_IMAGE_SHA256`,
 and the installer-supported local firmware override `/root/CLOUDHV.fd`
 (sha256 `50e2c9c5…fdb5`), which equals the release's pinned firmware digest.
 The upgrade leg starts from the published `v0.4.0-rc.1` tarball
-(`94747b92…`, extracted installer `881817d4…` verified against the published
-sidecar), the same old-side start as the rc.9 drill. Guest addressing is
+(`94747b92…`), whose sidecar was verified and whose extracted installer is
+`881817d4…`, the same old-side start as the rc.9 drill. Guest addressing is
 static IPAM on this path (plan amendment 2026-12-01), so an empty dnsmasq
 `.leases` file is expected and is not a failed lease. The copied logs have
 bootstrap-password lines, the management address, and the host-local account
-name redacted, and terminal colour escapes stripped; nothing else is altered.
+name redacted, terminal colour escapes stripped, and the internal hostname
+replaced with the `field-host-1` label on the journald lines of `01b`/`04c`;
+nothing else is altered.
 
 This section supersedes the "guest DHCP lease" pass criterion in the rc.9
 re-pin block, the 2026-11-29 addendum, and the 2026-11-06 pre-flight decision
