@@ -1,0 +1,73 @@
+=== drill 4 timeline reconciliation — host timestamps ===
+generated_utc=2026-12-01T09:46:43Z
+
+The drill log has no per-line timestamps. This file places every phase with dpkg.log and
+journald so the 09:30:16Z-09:31:18Z record can be audited. The log's last write (mtime) is
+09:31:18.085Z and the next drill (05) starts at 09:31:21Z, so this is one sequential run.
+
+File mtimes (UTC)
+-----------------
+2026-12-01 09:31:10.384334549 +0000  04-before-upgrade-snapshot.txt
+2026-12-01 09:31:18.085327009 +0000  04-rc10-upgrade-drill.log
+2026-12-01 09:31:34.520310911 +0000  05-rc10-delete-retention.log
+
+Phase 1 — rc.1 install, required old-side restart, joint restart, writes (journald)
+-----------------------------------------------------------------------------------
+Dec 01 09:30:30 field-host-1 systemd[1]: Started chv-controlplane.service - CHV Control Plane.
+Dec 01 09:30:31 field-host-1 chv-controlplane[328776]: 2026-12-01T09:30:31.012088Z  INFO chv_controlplane: chv-controlplane starting (version 0.4.0, commit c25360a, channel stable)
+Dec 01 09:30:32 field-host-1 systemd[1]: Started chv-nwd.service - CHV Network Daemon.
+Dec 01 09:30:32 field-host-1 systemd[1]: Started chv-stord.service - CHV Storage Daemon.
+Dec 01 09:30:32 field-host-1 systemd[1]: Started chv-agent.service - CHV Node Agent.
+Dec 01 09:30:38 field-host-1 systemd[1]: Started chv-controlplane.service - CHV Control Plane.
+Dec 01 09:30:38 field-host-1 chv-controlplane[329333]: 2026-12-01T09:30:38.260479Z  INFO chv_controlplane: chv-controlplane starting (version 0.4.0, commit c25360a, channel stable)
+Dec 01 09:30:40 field-host-1 systemd[1]: Started chv-nwd.service - CHV Network Daemon.
+Dec 01 09:30:40 field-host-1 systemd[1]: Started chv-controlplane.service - CHV Control Plane.
+Dec 01 09:30:40 field-host-1 systemd[1]: Started chv-stord.service - CHV Storage Daemon.
+Dec 01 09:30:40 field-host-1 chv-controlplane[329485]: 2026-12-01T09:30:40.061962Z  INFO chv_controlplane: chv-controlplane starting (version 0.4.0, commit c25360a, channel stable)
+Dec 01 09:30:40 field-host-1 systemd[1]: Started chv-agent.service - CHV Node Agent.
+Dec 01 09:30:47 field-host-1 chv-nwd[329482]: 2026-12-01T09:30:47.570650Z  INFO chv_nwd_core::executor: attached VM NIC network_id=8e0425e2edd7932c585c7642111de120 nic_id=15f95df06677b551e96ae75699caca8e-8e0425e2edd7932c585c7642111de120 tap=tap-dfd54dcb
+Dec 01 09:30:47 field-host-1 chv-agent[329530]: 2026-12-01T09:30:47.853980Z  INFO chv_agent_runtime_ch::process: spawning cloud-hypervisor vm_id=15f95df06677b551e96ae75699caca8e socket=/var/lib/chv/agent/vms/15f95df06677b551e96ae75699caca8e/vm.sock binary=/usr/bin/cloud-hypervisor op="legacy:control-plane-node.v1:node:36:299d50b5-71eb-4c87-a916-9f0307ae98be:vm:32:15f95df06677b551e96ae75699caca8e:operation:32:fe5ba77003b1566dcf542846c47f0b2a"
+Dec 01 09:30:50 field-host-1 chv-controlplane[329485]: 2026-12-01T09:30:50.081739Z  INFO chv_controlplane_service::orchestrator: dispatch succeeded operation_id=StartVm-a1ca32de14b826904d8b3ca9cf91a632 operation_type=StartVm node_id=299d50b5-71eb-4c87-a916-9f0307ae98be
+Dec 01 09:30:50 field-host-1 chv-agent[329530]: 2026-12-01T09:30:50.144496Z  INFO chv_agent_runtime_ch::process: booting vm via ch api vm_id=15f95df06677b551e96ae75699caca8e op="legacy:control-plane-node.v1:node:36:299d50b5-71eb-4c87-a916-9f0307ae98be:vm:32:15f95df06677b551e96ae75699caca8e:operation:40:StartVm-a1ca32de14b826904d8b3ca9cf91a632"
+
+Phase 2 — pre-upgrade snapshot, upgrade, restarts (dpkg.log + journald)
+----------------------------------------------------------------------
+file_mtime_pre_upgrade_snapshot=2026-12-01 09:31:10.384 (snapshot is written before dpkg starts)
+2026-12-01 09:31:10 install chv-controlplane:amd64 <none> 0.4.0~rc.10
+2026-12-01 09:31:10 install chv-monitor-agent:amd64 <none> 0.4.0~rc.10
+2026-12-01 09:31:10 install chv-node:amd64 <none> 0.4.0~rc.10
+2026-12-01 09:31:11 status installed chv-controlplane:amd64 0.4.0~rc.10
+2026-12-01 09:31:11 status installed chv-monitor-agent:amd64 0.4.0~rc.10
+2026-12-01 09:31:11 status installed chv-node:amd64 0.4.0~rc.10
+2026-12-01 09:31:11 status installed chvctl:amd64 0.4.0~rc.10
+2026-12-01 09:31:11 startup packages configure
+Dec 01 09:31:13 field-host-1 systemd[1]: Stopping chv-controlplane.service - CHV Control Plane...
+Dec 01 09:31:13 field-host-1 systemd[1]: Stopping chv-agent.service - CHV Node Agent...
+Dec 01 09:31:14 field-host-1 systemd[1]: Started chv-controlplane.service - CHV Control Plane.
+Dec 01 09:31:14 field-host-1 systemd[1]: Stopping chv-nwd.service - CHV Network Daemon...
+Dec 01 09:31:14 field-host-1 systemd[1]: Stopping chv-stord.service - CHV Storage Daemon...
+Dec 01 09:31:14 field-host-1 systemd[1]: Started chv-nwd.service - CHV Network Daemon.
+Dec 01 09:31:14 field-host-1 chv-controlplane[331532]: 2026-12-01T09:31:14.083639Z  INFO chv_controlplane: chv-controlplane starting (version 0.4.0, commit 2ed17803, channel stable)
+Dec 01 09:31:14 field-host-1 systemd[1]: Started chv-stord.service - CHV Storage Daemon.
+Dec 01 09:31:14 field-host-1 chv-nwd[331539]: 2026-12-01T09:31:14.100161Z  INFO chv_nwd: chv-nwd starting (version 0.4.0, commit 2ed17803, channel stable)
+Dec 01 09:31:14 field-host-1 systemd[1]: Started chv-agent.service - CHV Node Agent.
+Dec 01 09:31:14 field-host-1 chv-stord[331561]: 2026-12-01T09:31:14.109343Z  INFO chv_stord: chv-stord starting (version 0.4.0, commit 2ed17803, channel stable)
+Dec 01 09:31:14 field-host-1 chv-agent[331584]: 2026-12-01T09:31:14.122166Z  INFO chv_agent: chv-agent starting (version 0.4.0, commit 2ed17803, channel stable)
+Dec 01 09:31:16 field-host-1 chv-nwd[331539]: 2026-12-01T09:31:16.366642Z  INFO chv_nwd_core::firewall: firewall rules applied (CHV-owned boundary) table=chv-8e0425e2edd7932c585c7642111de120 rule_count=2
+Dec 01 09:31:17 field-host-1 systemd[1]: Stopping chv-controlplane.service - CHV Control Plane...
+Dec 01 09:31:17 field-host-1 systemd[1]: Started chv-controlplane.service - CHV Control Plane.
+Dec 01 09:31:17 field-host-1 chv-controlplane[331821]: 2026-12-01T09:31:17.058384Z  INFO chv_controlplane: chv-controlplane starting (version 0.4.0, commit 2ed17803, channel stable)
+
+Clock check
+-----------
+clock_step_lines_09_15_to_09_35=0
+
+Reconciliation
+--------------
+Post-snapshot phase: 09:31:10.384 (snapshot mtime) -> 09:31:18.085 (log mtime) = 7.7 s.
+Each step is independently timestamped: dpkg install/unpack/configure 09:31:10-11, joint
+four-unit restart 09:31:13-14 (rc.10 commit 2ed17803), nwd firewall apply 09:31:16.366,
+second control-plane restart 09:31:17.058. No clock step is recorded in the window.
+The pre-snapshot phase (09:30:16 header -> 09:31:10 snapshot) is likewise accounted for:
+rc.1 control plane up 09:30:30, required restart 09:30:38, joint restart 09:30:40,
+upgrade VM create/NIC/VMM 09:30:47, explicit start 09:30:50, and the 19 s console wait.

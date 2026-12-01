@@ -44,7 +44,7 @@ table inet chv-842af0cec8c64f73dc5db24469e34832
 total 4
 -rw-r--r-- 1 chv chv 29 Dec  1 09:19 dnsmasq-842af0cec8c64f73dc5db24469e34832.hosts
 --- follow-up: chvctl availability in tarball mode (2026-12-01T09:19:55Z) ---
--rwxr-xr-x 1 teststord 1001 8568472 Nov 30 17:34 /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64/bin/chvctl
+-rwxr-xr-x 1 <local-account> <local-uid> 8568472 Nov 30 17:34 /tmp/opencode/rc10-src/chv-0.4.0-rc.10-linux-amd64/bin/chvctl
 chvctl_version=chvctl 0.4.0
 chvctl_on_path=no
 note: the rc.10 tarball ships bin/chvctl but install.sh in release-directory mode installs only the four service binaries; chvctl is packaged for /usr/bin by the .deb/.rpm only. Use the extracted release directory or the package install for CLI access.

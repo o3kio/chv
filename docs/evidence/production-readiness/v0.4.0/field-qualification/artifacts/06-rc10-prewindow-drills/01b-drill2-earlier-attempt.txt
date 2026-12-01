@@ -1,0 +1,51 @@
+=== drill 2 earlier create attempt — journal + recorded-log cross-references ===
+generated_utc=2026-12-01T09:46:43Z
+
+Why this file exists
+--------------------
+The recorded drill-2 transcript creates exactly one VM (4674ffc2..., display name
+field-rc10-vm2) at 09:24:29Z, but its hosts file carries three reservations and drill 3's
+pre-run snapshot lists three VM rows. The third row/reservation is the earlier
+field-rc10-vm2 create below: created 09:19:55Z (after drill 1 ended, before the recorded
+drill-2 run), deleted 09:23:29Z. The create spawned the VMM; no start/power transition is
+recorded for it. Its tombstone row and its reservation survived the delete — the same M2.5
+retention shape that drill 5 records later, seen once before the upgrade.
+
+Journal extract, create 09:19:55Z
+---------------------------------
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.417891Z  INFO chv_webui_bff::handlers::vms: create_vm handler started
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.417918Z  INFO chv_webui_bff::handlers::vms: create_vm: parsed display_name display_name=field-rc10-vm2
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.417924Z  INFO chv_webui_bff::handlers::vms: create_vm: looking up default node
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.418113Z  INFO chv_webui_bff::handlers::vms: create_vm: selected node node_id=d0bfa82f-52bb-4b8a-9641-dcfb57507b8b
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.418127Z  INFO chv_webui_bff::handlers::vms: create_vm: initial image_ref image_ref=/var/lib/chv/images/ubuntu-noble-amd64.img
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.418131Z  INFO chv_webui_bff::handlers::vms: create_vm: looking up image in DB image_ref=/var/lib/chv/images/ubuntu-noble-amd64.img
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.418466Z  WARN chv_webui_bff::handlers::vms: create_vm: image not found in DB, keeping original image_ref image_ref=/var/lib/chv/images/ubuntu-noble-amd64.img
+Dec 01 09:19:55 field-host-1 chv-controlplane[275877]: 2026-12-01T09:19:55.418778Z  INFO chv_webui_bff::handlers::vms: create_vm: generated IDs, continuing transaction vm_id=f8d4bcee7324cc549634aa783e310629 volume_id=97896d7f4e8f98dd9133a5117e8afe25 operation_id=47ab78b9a835612a032640144ea70fd5
+
+Journal extract, volume/NIC/VMM 09:19:56-09:20:01Z
+--------------------------------------------------
+Dec 01 09:19:56 field-host-1 chv-stord[275098]: 2026-12-01T09:19:56.181228Z  INFO chv_stord_backends::local: opening local volume volume_id="97896d7f4e8f98dd9133a5117e8afe25" path=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img
+Dec 01 09:19:59 field-host-1 chv-stord[275098]: 2026-12-01T09:19:59.702119Z  INFO chv_stord_backends::local: converted qcow2 seed image to raw path=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img
+Dec 01 09:19:59 field-host-1 chv-stord[275098]: 2026-12-01T09:19:59.702174Z  INFO chv_stord_backends::local: seeded local volume from image volume_id=97896d7f4e8f98dd9133a5117e8afe25 path=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img seed=/var/lib/chv/images/ubuntu-noble-amd64.img size_bytes=10737418240
+Dec 01 09:19:59 field-host-1 chv-stord[275098]: 2026-12-01T09:19:59.704578Z  INFO chv_stord_backends::local: attaching local volume volume_id="97896d7f4e8f98dd9133a5117e8afe25" vm_id="f8d4bcee7324cc549634aa783e310629" handle="local-97896d7f4e8f98dd9133a5117e8afe25-/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img" path=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img
+Dec 01 09:19:59 field-host-1 chv-nwd[275095]: 2026-12-01T09:19:59.991376Z  INFO chv_nwd_core::executor: attached VM NIC network_id=842af0cec8c64f73dc5db24469e34832 nic_id=f8d4bcee7324cc549634aa783e310629-842af0cec8c64f73dc5db24469e34832 tap=tap-8b7a1bb3
+Dec 01 09:20:00 field-host-1 chv-agent[275197]: 2026-12-01T09:20:00.265574Z  INFO chv_agent_runtime_ch::process: spawning cloud-hypervisor vm_id=f8d4bcee7324cc549634aa783e310629 socket=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/vm.sock binary=/usr/bin/cloud-hypervisor op="legacy:control-plane-node.v1:node:36:d0bfa82f-52bb-4b8a-9641-dcfb57507b8b:vm:32:f8d4bcee7324cc549634aa783e310629:operation:32:47ab78b9a835612a032640144ea70fd5"
+Dec 01 09:20:00 field-host-1 chv-agent[275197]: 2026-12-01T09:20:00.317527Z  INFO chv_agent_runtime_ch::process: chv serial socket connected vm_id="f8d4bcee7324cc549634aa783e310629" socket=/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/serial.sock op="legacy:control-plane-node.v1:node:36:d0bfa82f-52bb-4b8a-9641-dcfb57507b8b:vm:32:f8d4bcee7324cc549634aa783e310629:operation:32:47ab78b9a835612a032640144ea70fd5"
+
+Journal extract, delete 09:23:29-09:23:31Z
+------------------------------------------
+Dec 01 09:23:29 field-host-1 chv-controlplane[275877]: 2026-12-01T09:23:29.136158Z  INFO audit: mutation user=00000000-0000-0000-0000-000000000001 action=delete resource_kind=vm resource_id=f8d4bcee7324cc549634aa783e310629
+Dec 01 09:23:30 field-host-1 chv-agent[275197]: 2026-12-01T09:23:30.255129Z  INFO chv_agent_runtime_ch::process: deleting vm vm_id=f8d4bcee7324cc549634aa783e310629 op="legacy:control-plane-node.v1:node:36:d0bfa82f-52bb-4b8a-9641-dcfb57507b8b:vm:32:f8d4bcee7324cc549634aa783e310629:operation:41:DeleteVm-f08870a8360c466f5be821bcdd29f5cb"
+Dec 01 09:23:30 field-host-1 chv-stord[275098]: 2026-12-01T09:23:30.306960Z  INFO chv_stord_backends::local: detaching local volume volume_id="97896d7f4e8f98dd9133a5117e8afe25" vm_id="f8d4bcee7324cc549634aa783e310629" handle="local-97896d7f4e8f98dd9133a5117e8afe25-/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img"
+Dec 01 09:23:30 field-host-1 chv-stord[275098]: 2026-12-01T09:23:30.309257Z  INFO chv_stord_backends::local: closing local volume volume_id="97896d7f4e8f98dd9133a5117e8afe25" handle="local-97896d7f4e8f98dd9133a5117e8afe25-/var/lib/chv/agent/vms/f8d4bcee7324cc549634aa783e310629/97896d7f4e8f98dd9133a5117e8afe25.img"
+
+Start/power check
+-----------------
+start_or_power_lines_for_probe=0
+
+Recorded-log cross-references
+-----------------------------
+drill02_reservations=02:d7:63:4d:22:58,10.200.0.9;02:1a:0b:14:dc:40,10.200.0.236;02:99:61:d6:2d:d5,10.200.0.219;
+drill02_reservation_entries=3
+drill03_pre_run_vm_ids=4674ffc2464179c1829499bbf5e94ab8,5cca4fe76f62192459bf1e63334d777d,f8d4bcee7324cc549634aa783e310629
+note=neither live drill-2 VM owns 02:1a:0b:14:dc:40; the only VM created and deleted in that window is f8d4bcee (journal above).
