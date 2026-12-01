@@ -529,8 +529,10 @@ stable base:** `main` received product changes that no rc lane had exercised,
 so `v0.4.0-rc.9` was cut from `main` on 2026-11-30 to supersede it; rc.9 was
 then disqualified by its own pre-window clean-install drill (the seeded default
 network was never materialized because the single-owner gate ran before the VM
-attach), so `v0.4.0-rc.10` is now the stable-base candidate and its own
-qualification is pending (see the 2026-11-30 amendment in the
+attach), so `v0.4.0-rc.10` is now the stable-base candidate; its exact-tag
+real-KVM lane (6/6), post-publication fresh-host lane (4/4) and §6.4
+pre-window drills have since passed, while the Stage C field window has not
+started (see the 2026-11-30 amendment in the
 [field qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md)).
 `v0.4.0-rc.2` is retained only
 as a historical, disclosed-defective build; the rc.3 quick installer is

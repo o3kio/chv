@@ -16,8 +16,10 @@
 >   §6.4 clean-install drill (the seeded default network was never
 >   materialized because the single-owner gate ran before the VM attach); it
 >   stays published and is not rewritten. rc.10 is **not yet qualified**: its
->   exact-tag lane, post-publication lane, and §6.4 pre-window drills are
->   pending. **No stable `v0.4.0` has been published.**
+>   exact-tag real-KVM lane passed 6/6, its post-publication fresh-host lane
+>   passed 4/4, and its §6.4 pre-window drills passed on `field-host-1` on
+>   2026-12-01; the Stage C 21–30 day field window has not started.
+>   **No stable `v0.4.0` has been published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
 > - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM

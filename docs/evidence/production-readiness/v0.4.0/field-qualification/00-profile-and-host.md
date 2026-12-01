@@ -71,9 +71,11 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > [PR #790](https://github.com/o3kio/chv/pull/790), and the candidate and
 > stable base is now `v0.4.0-rc.10`. rc.10's exact-tag lanes and its own §6.4
 > drills run after publication and are not claimed here. This record stays
-> blocked until they pass; both have since passed (lane 6/6 on
-> [46612877066](https://github.com/o3kio/chv/actions/runs/46612877066),
-> recorded in the tag-lane section below; drills in §6.4 below). See the
+> blocked until they pass; all three have since passed (real-KVM lane 6/6 and
+> fresh-host lane 4/4 on their tag-ref runs
+> [46612877066](https://github.com/o3kio/chv/actions/runs/46612877066) and
+> [46622413438](https://github.com/o3kio/chv/actions/runs/46622413438),
+> recorded in the lane section below; drills in §6.4 below). See the
 > 2026-11-30 rc.10 amendment in the
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-30--rc9-disqualified-by-its-own-clean-install-drill-rc10-is-the-final-rc).
 
@@ -379,8 +381,9 @@ the accepted retention itself, now captured with reproduction evidence.
 [`46612877066`](https://github.com/o3kio/chv/actions/runs/46612877066) was
 dispatched on ref `v0.4.0-rc.10` and ran on the literal tag commit
 `2ed17803` from 09:04:29Z to 09:51:44Z on 2026-12-01. The preflight staged the
-candidate binaries from `2ed17803` and passed the hypervisor, firmware and
-guest-image checks; the sequence then passed all six scenarios:
+candidate binaries from `2ed17803` (pass), recorded the Cloud Hypervisor
+digest, and passed the firmware and guest-image checks; the sequence then
+passed all six scenarios:
 
 | Scenario | Result | Duration (s) |
 |---|---|---|
@@ -401,9 +404,12 @@ succeeded.
 This matters because rc.9's literal-tag full lane could not pass m4.4 when
 m4.3 ran first: the durable nwd journal survived the tag harness's teardown
 and was replayed. On rc.10 the same literal-tag ordering passed m4.3 → m4.4
-in one run, so that harness-ordering failure did not reproduce with the rc.10
-tag tree. The lane checked out the tag ref itself, so no separate harness
-branch or drift is involved.
+in one run. The reason is in the tag's harness, not the product: rc.10's
+`scripts/integration/qual/` removes the nwd journals each deployment created
+at teardown and refuses to start a deployment over non-empty durable state,
+and every scenario log in this run asserts
+`teardown: no new nwd journal entries remain`. The lane checked out the tag
+ref itself, so no separate harness branch or drift is involved.
 
 This is the exact-tag real-KVM lane, not field-window evidence. The
 post-publication `fresh-host-qualification` lane also ran on ref
@@ -411,7 +417,11 @@ post-publication `fresh-host-qualification` lane also ran on ref
 10:01:34Z and 10:10:40Z on 2026-12-01
 ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)):
 install-tarball in 70 s, install-packages in 12 s, upgrade from `v0.3.0` in
-92 s, and the published quick installer in 33 s. Its `summary.md`,
+92 s, and the published quick installer in 33 s. The tarball, package and
+upgrade legs build the candidate from the tag (`candidate-digests.txt` records
+those lane-built digests, which differ from the published rc.10 asset
+digests); the quick-install leg exercises the published release's installer
+(`0.4.0-rc.10`). Its `summary.md`,
 `results.tsv` and `candidate-digests.txt` are committed under
 [`artifacts/08-rc10-fresh-host-lane/`](artifacts/08-rc10-fresh-host-lane/).
 That lane is container-tier by design (debootstrap + systemd-nspawn, shared
