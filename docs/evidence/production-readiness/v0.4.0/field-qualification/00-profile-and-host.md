@@ -62,9 +62,10 @@ current target is rc.10.**
 > signature, both verified against the new CHV release key
 > (`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`). That satisfies D6's
 > requirement that the signing path be configured and proven; cosign and
-> package-repository signing remain unconfigured. rc.10's exact-tag lanes and
-> its §6.4 pre-window drills have not run yet — this record stays blocked
-> until they pass. The public key is
+> package-repository signing remain unconfigured. At this cut rc.10's
+> exact-tag lanes (`nightly-kvm-qualification` run 46612877066 on ref
+> `v0.4.0-rc.10`) and its §6.4 pre-window drills on `field-host-1` were still
+> running — this record stays blocked until they pass. The public key is
 > [`docs/release/CHV-RELEASE-KEY.asc`](../../../../release/CHV-RELEASE-KEY.asc);
 > custody is recorded in
 > [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md). See the
@@ -177,13 +178,19 @@ configured.
 
 **Known gaps at this cut, recorded rather than glossed:**
 
-- rc.10's exact-tag lanes and its §6.4 pre-window drills have not run yet; no
-  field evidence is claimed.
+- at this cut rc.10's exact-tag lanes (`nightly-kvm-qualification` run
+  46612877066) and its §6.4 pre-window drills were still running; no field or
+  real-KVM result is claimed here.
 - `publish-repo` still has no repository credentials, so rc.10 is available as
   GitHub release assets only.
 - The offline release-key recovery material was generated on `field-host-1`;
   the second custodian does not yet have an independent copy (disclosed in
   [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md)).
+- The rc.10 tarball ships `bin/chvctl`, but `install.sh` in release-directory
+  mode installs only the four service binaries to `/usr/bin`; `chvctl` reaches
+  `/usr/bin` only through the `.deb`/`.rpm`. On a tarball install, the CLI is
+  the extracted `bin/chvctl` (verified: `chvctl 0.4.0`). This is a packaging
+  limitation, not a data-plane defect.
 
 ### Prior artifact: rc.9 (disqualified 2026-11-30; published, not rewritten)
 
