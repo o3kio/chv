@@ -3,9 +3,13 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-01 (rc.10 published and signed; rc.10 pre-window drills passed on `field-host-1`)
-**Status:** pre-flight, **blocked pending the exact-tag rc.10 real-KVM lane
-and the Stage C 21-day window**. The rc.10 pre-window drills passed on
+**Updated:** 2026-12-01 (rc.10 published and signed; its exact-tag real-KVM lane passed 6/6 and its pre-window drills passed on `field-host-1`)
+**Status:** pre-flight, **blocked pending the Stage C 21-day window**. The
+rc.10 exact-tag real-KVM lane passed 6/6
+([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), the
+post-publication fresh-host lane passed 4/4
+([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)), and
+the rc.10 pre-window drills passed on
 2026-12-01 from the published CHV artifacts only (clean install, documented
 start, policy + nwd restart, two consecutive `--wipe` installs,
 published-package upgrade survival; the digest-pinned locally staged base
@@ -67,7 +71,10 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > [PR #790](https://github.com/o3kio/chv/pull/790), and the candidate and
 > stable base is now `v0.4.0-rc.10`. rc.10's exact-tag lanes and its own §6.4
 > drills run after publication and are not claimed here. This record stays
-> blocked until they pass. See the 2026-11-30 rc.10 amendment in the
+> blocked until they pass; both have since passed (lane 6/6 on
+> [46612877066](https://github.com/o3kio/chv/actions/runs/46612877066),
+> recorded in the tag-lane section below; drills in §6.4 below). See the
+> 2026-11-30 rc.10 amendment in the
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-11-30--rc9-disqualified-by-its-own-clean-install-drill-rc10-is-the-final-rc).
 
 > **Addendum 2026-12-01 — rc.10 published and signed; D6 met.** The published
@@ -80,10 +87,13 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > package-repository signing remain unconfigured. At this cut rc.10's
 > exact-tag lanes (`nightly-kvm-qualification` run 46612877066 on ref
 > `v0.4.0-rc.10`) and its §6.4 pre-window drills on `field-host-1` were still
-> running — this record stays blocked until they pass. The drills completed
-> later that day and passed; the recorded results are in
-> ["rc.10 §6.4 pre-window drills"](#rc10-64-pre-window-drills-on-field-host-1-2026-12-01)
-> below. The public key is
+> running — this record stays blocked until they pass. All three completed
+> later that day and passed: the real-KVM lane 6/6 and the fresh-host lane
+> 4/4 (see
+> ["rc.10 exact-tag lanes"](#rc10-exact-tag-lanes-2026-12-01))
+> and the drills (recorded in
+> ["rc.10 §6.4 pre-window drills"](#rc10-64-pre-window-drills-on-field-host-1-2026-12-01)).
+> The public key is
 > [`docs/release/CHV-RELEASE-KEY.asc`](../../../../release/CHV-RELEASE-KEY.asc);
 > custody is recorded in
 > [`KEY_ROTATION.md`](../../../../governance/KEY_ROTATION.md). See the
@@ -201,9 +211,10 @@ configured.
 **Known gaps at this cut, recorded rather than glossed:**
 
 - at this cut rc.10's exact-tag lanes (`nightly-kvm-qualification` run
-  46612877066) and its §6.4 pre-window drills were still running. The §6.4
-  drills completed later that day and passed (see the section below); the
-  exact-tag lane result is tracked separately and is not claimed here.
+  46612877066) and its §6.4 pre-window drills were still running. All
+  completed later that day and passed: the real-KVM lane 6/6, the
+  post-publication fresh-host lane 4/4 (container tier), and the §6.4 drills
+  on `field-host-1` (see the sections above and below).
 - `publish-repo` still has no repository credentials, so rc.10 is available as
   GitHub release assets only.
 - The offline release-key recovery material was generated on `field-host-1`;
@@ -237,7 +248,8 @@ The upgrade leg starts from the published `v0.4.0-rc.1` tarball
 static IPAM on this path (plan amendment 2026-12-01), so an empty dnsmasq
 `.leases` file is expected and is not a failed lease. The copied logs have
 bootstrap-password lines, the management address, and the host-local account
-name redacted, terminal colour escapes stripped, and the internal hostname
+name redacted (with its uid on the same line), terminal colour escapes
+stripped, and the internal hostname
 replaced with the `field-host-1` label on the journald lines of `01b`/`04c`;
 nothing else is altered.
 
@@ -298,9 +310,10 @@ netns, VM directory or VMM remained (`run1_*_left=0`), and the surviving
 install had one owner. The seeded VM is defined without being booted, and its
 static-IPAM seed plus reservation are recorded instead of a DHCP lease.
 
-**04 — published-package upgrade survival.** The published rc.1 tarball and
-its installer were digest-verified against the published sidecar before
-touching the host, and the rc.10 `.deb` set against the signed `SHA256SUMS`.
+**04 — published-package upgrade survival.** The published rc.1 tarball was
+digest-verified against the published sidecar and its extracted installer
+against the tarball before touching the host, and the rc.10 `.deb` set against
+the signed `SHA256SUMS`.
 The required old-side order was followed: clean rc.1 install (`NO_SEED`,
 `NO_BRIDGE`), **one control-plane restart before any identifiable write**
 (`users=1 images=0 networks=0 vms=0` after it, the rc.1 WAL-unlink boundary),
@@ -359,6 +372,51 @@ not exercised in this drill set; the transcript's closing `cleanup_note` line
 states the script's expected cleanup path, and only the `--wipe` path is
 evidenced here. This is not residue that survives documented cleanup; it is
 the accepted retention itself, now captured with reproduction evidence.
+
+### rc.10 exact-tag lanes (2026-12-01)
+
+`nightly-kvm-qualification` run
+[`46612877066`](https://github.com/o3kio/chv/actions/runs/46612877066) was
+dispatched on ref `v0.4.0-rc.10` and ran on the literal tag commit
+`2ed17803` from 09:04:29Z to 09:51:44Z on 2026-12-01. The preflight staged the
+candidate binaries from `2ed17803` and passed the hypervisor, firmware and
+guest-image checks; the sequence then passed all six scenarios:
+
+| Scenario | Result | Duration (s) |
+|---|---|---|
+| m4.3 lifecycle | pass | 451 |
+| m4.4 network | pass | 385 |
+| m4.5 storage | pass | 617 |
+| m4.6 migration | pass | 161 |
+| m4.7 faults | pass | 367 |
+| m4.8 perf/soak | pass | 777 |
+
+The run's own `summary.md` and `results.tsv` are committed as
+[`artifacts/07-rc10-tag-lane/summary.md`](artifacts/07-rc10-tag-lane/summary.md)
+and
+[`artifacts/07-rc10-tag-lane/results.tsv`](artifacts/07-rc10-tag-lane/results.tsv).
+The job's qualification-artifact and required-results-marker uploads
+succeeded.
+
+This matters because rc.9's literal-tag full lane could not pass m4.4 when
+m4.3 ran first: the durable nwd journal survived the tag harness's teardown
+and was replayed. On rc.10 the same literal-tag ordering passed m4.3 → m4.4
+in one run, so that harness-ordering failure did not reproduce with the rc.10
+tag tree. The lane checked out the tag ref itself, so no separate harness
+branch or drift is involved.
+
+This is the exact-tag real-KVM lane, not field-window evidence. The
+post-publication `fresh-host-qualification` lane also ran on ref
+`v0.4.0-rc.10` and passed all four legs on candidate `2ed17803` between
+10:01:34Z and 10:10:40Z on 2026-12-01
+([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)):
+install-tarball in 70 s, install-packages in 12 s, upgrade from `v0.3.0` in
+92 s, and the published quick installer in 33 s. Its `summary.md`,
+`results.tsv` and `candidate-digests.txt` are committed under
+[`artifacts/08-rc10-fresh-host-lane/`](artifacts/08-rc10-fresh-host-lane/).
+That lane is container-tier by design (debootstrap + systemd-nspawn, shared
+host kernel and network namespace, no `/dev/kvm`) and executes no VMs; VM
+execution is the real-KVM lane above. Neither lane is field-window evidence.
 
 ### Prior artifact: rc.9 (disqualified 2026-11-30; published, not rewritten)
 
