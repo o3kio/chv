@@ -231,7 +231,8 @@ bundle per artifact; `SHA256SUMS` is not an attestation subject by design).
   `release.yml` and is held fail-closed by the repository variable
   `CHV_REQUIRE_SIGNING=1` (set 2026-11-30). An unsigned stable cannot publish
   silently; the remaining work is key provisioning and proof on a signed run
-  ([#786](https://github.com/o3kio/chv/issues/786)).
+  ([#786](https://github.com/o3kio/chv/issues/786)). This was rc.9's state at
+  its cut; D6 was met later by rc.10 (see the 2026-12-01 addendum above).
 - **No package repository upload.** `publish-repo` ran in dry-run mode
   (no repository credentials), so rc.9 is available as GitHub release assets
   only.

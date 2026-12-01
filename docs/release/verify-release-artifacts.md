@@ -13,12 +13,16 @@ For every release, the following artifacts are attached to the GitHub Release:
 | `chv-node_*.deb` / `*.rpm` | Node services package |
 | `chvctl_*.deb` / `*.rpm` | CLI package |
 | `SHA256SUMS` | SHA-256 checksums for all packages |
-| `SHA256SUMS.sig` *(if signing is configured)* | GPG detached signature for SHA256SUMS |
+| `SHA256SUMS.sig` | GPG detached signature for `SHA256SUMS` (published from `v0.4.0-rc.10`) |
 | `SHA256SUMS.cosign.sig` *(if cosign is configured)* | Cosign signature for SHA256SUMS |
+| `chv-<VERSION>-linux-amd64.tar.gz.sha256` + `.sha256.sig` | Tarball checksum sidecar and its GPG signature (published from `v0.4.0-rc.10`) |
 | `sbom.spdx.json` | Software Bill of Materials (SPDX format) |
 | `sbom.cyclonedx.json` | Software Bill of Materials (CycloneDX format) |
 
-> **Note:** Signing is not yet configured for all releases. If `SHA256SUMS.sig` or `SHA256SUMS.cosign.sig` is absent, you can still verify integrity using SHA-256 checksums.
+> **Note:** GPG signing is configured from `v0.4.0-rc.10` onward. Earlier
+> releases, and any release whose `sign` job reports `SIGNING NOT CONFIGURED`,
+> are unsigned. Cosign is not configured. If the `.sig` assets are absent you
+> can still verify integrity with SHA-256 checksums, but not authenticity.
 
 ## 1. Download artifacts
 
@@ -35,6 +39,11 @@ curl -sLO "${RELEASE_URL}/chv-controlplane_${ASSET_VERSION}_amd64.deb"
 curl -sLO "${RELEASE_URL}/chv-node_${ASSET_VERSION}_amd64.deb"
 curl -sLO "${RELEASE_URL}/chvctl_${ASSET_VERSION}_amd64.deb"
 curl -sLO "${RELEASE_URL}/SHA256SUMS"
+
+# Download the tarball and its signed checksum sidecar
+curl -sLO "${RELEASE_URL}/chv-${VERSION}-linux-amd64.tar.gz"
+curl -sLO "${RELEASE_URL}/chv-${VERSION}-linux-amd64.tar.gz.sha256"
+curl -sLO "${RELEASE_URL}/chv-${VERSION}-linux-amd64.tar.gz.sha256.sig" || true
 
 # Download signature if available
 curl -sLO "${RELEASE_URL}/SHA256SUMS.sig" || true
@@ -83,15 +92,20 @@ gpg --import CHV-RELEASE-KEY.asc
 gpg --verify SHA256SUMS.sig SHA256SUMS
 gpg --verify "chv-${VERSION}-linux-amd64.tar.gz.sha256.sig" \
              "chv-${VERSION}-linux-amd64.tar.gz.sha256"
+sha256sum -c "chv-${VERSION}-linux-amd64.tar.gz.sha256"
 ```
 
-Expected output (the `[unknown]` trust line is normal for a freshly imported
-key; the fingerprint is the identity check):
+Expected output (the `[unknown]` trust line and the two "not certified" warnings
+are normal for a freshly imported key; the fingerprint is the identity check):
 
 ```text
+gpg: Signature made Tue Dec  1 09:15:00 2026 UTC
 gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
 gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [unknown]
+gpg: WARNING: This key is not certified with a trusted signature!
+gpg:          There is no indication that the signature belongs to the owner.
 Primary key fingerprint: 0F0F 4FC4 30EE 3A2D 5D32  33A8 D5AE B88E 373E 9107
+chv-0.4.0-rc.10-linux-amd64.tar.gz: OK
 ```
 
 `v0.4.0-rc.9` and earlier were published unsigned; the absence of a `.sig`
@@ -196,7 +210,7 @@ trivy sbom --input sbom.spdx.json
 | SHA256 mismatch | Re-download the artifact. If it still fails, report a security issue. |
 | GPG signature invalid | Do not install. The release may be compromised. Report immediately. |
 | `gh attestation verify` fails | Ensure you have the latest `gh` CLI. If it still fails, the artifact may not be from the official build. |
-| Missing `SHA256SUMS.sig` | Check if this release was configured for signing. Nightly builds may not be signed. |
+| Missing `SHA256SUMS.sig` | Releases before `v0.4.0-rc.10` were unsigned; from rc.10 onward a missing signature means the release did not satisfy its signing gate. Do not treat it as authentic: verify the checksums and the build attestation, then report it. |
 
 ## Trust model
 
@@ -204,7 +218,7 @@ CHV uses a layered trust model:
 
 1. **SHA-256 checksums** — always available. Verifies file integrity (not authenticity).
 2. **GitHub artifact attestations** — available for stable and RC releases. Verifies the artifact was built by the official CI pipeline from the tagged source.
-3. **GPG signatures** — available once configured. Verifies the release was approved by a project maintainer.
+3. **GPG signatures** — published from `v0.4.0-rc.10` onward (configured 2026-12-01). Verifies the release was signed with the CHV release key.
 4. **Cosign signatures** — available once configured. Provides Sigstore-based transparency.
 
 For production use, verify at minimum:

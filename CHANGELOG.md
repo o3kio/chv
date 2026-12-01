@@ -7,15 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0-rc.10] - 2026-11-30
+## [0.4.0-rc.10] - 2026-12-01
 
 > **Candidate superseding rc.9 as the stable base.** The rc.9 §6.4 pre-window
 > drill disqualified rc.9: the documented fresh-host `install.sh` with seeding
 > enabled created the default network and then aborted at the rc.6 B3
 > single-owner gateway gate, because the gate ran before any VM attach could
 > materialize the network. rc.9 stays published and is not rewritten. This
-> section claims the installer fix only; rc.10's lanes and field drills run
-> after publication.
+> section claims the installer fix and the first signed release; rc.10's lanes
+> and field drills run after publication.
 
 ### Fixed
 - **Fresh-host `install.sh` no longer aborts on the seeded default network.**

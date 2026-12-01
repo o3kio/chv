@@ -53,8 +53,8 @@ custodian must be an active maintainer in [`MAINTAINERS.md`](../../MAINTAINERS.m
 
 | Custodian | GitHub | Release GPG | Release cosign | Package-repository GPG | Current key status |
 | --------- | ------ | ----------- | -------------- | ---------------------- | ------------------ |
-| Primary custodian | @senolcolak | Active | Designated | Designated | Release GPG key `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` provisioned 2026-12-01; cosign and repository keys not configured |
-| Backup custodian | @zoorpha | Designated | Designated | Designated | Holds no independent recovery copy yet (see custody gap below); cosign and repository keys not configured |
+| Primary custodian | @zoorpha | Active | Designated | Designated | Holds the only recovery copy of release GPG key `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` (provisioned 2026-12-01); cosign and repository keys not configured |
+| Backup custodian | @senolcolak | Designated | Designated | Designated | Holds no independent recovery copy yet (see custody gap below); cosign and repository keys not configured |
 
 ### Active release key (2026-12-01)
 
@@ -70,14 +70,18 @@ custodian must be an active maintainer in [`MAINTAINERS.md`](../../MAINTAINERS.m
 | Revocation certificate | Generated at creation; held offline by the release operator, not committed |
 
 **Custody gap (disclosed 2026-12-01).** The key was generated on
-`field-host-1` during the `v0.4.0` field campaign and the offline recovery
-material (private key, passphrase, revocation certificate) is held there by
-the release operator. The second designated custodian does not yet hold an
-independent recovery copy in the approved secret store. This does not weaken
-the signing gate (the CI secrets are environment-scoped and reviewer-gated),
-but it is a single-copy custody risk and must be closed before the stable tag:
-copy the recovery material to both custodians' approved secret stores, then
-record the hand-off here. Do not commit or paste key material.
+`field-host-1`, the host used for the `v0.4.0` field campaign, because the
+rc.10 cut was blocked on signing and no release key existed. That is a
+deviation from the "generate the new key on a trusted machine" rule below, and
+it is recorded rather than glossed. The offline recovery material (private key,
+passphrase, revocation certificate) currently exists only in the release
+operator's offline store on that host; the backup custodian does not yet hold
+an independent recovery copy in the approved secret store. This does not
+weaken the CI signing gate (the secrets are environment-scoped and the `rc` /
+`production` environments now have required reviewers), but it is a
+single-copy custody risk and must be closed before the stable tag: copy the
+recovery material to both custodians' approved secret stores, then record the
+hand-off here. Do not commit or paste key material.
 
 "Designated" means the person is expected to hold a recovery copy in the
 approved secret store and to be able to perform rotation. It does not mean that
@@ -224,7 +228,7 @@ For a rotation, verify all of the following:
 
 | Date | Key type | Fingerprint | Reason | Custodians |
 | ---- | -------- | ----------- | ------ | ---------- |
-| 2026-12-01 | Release GPG | `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` | Initial provisioning (no prior release key); proven by `v0.4.0-rc.10` | @senolcolak, @zoorpha |
+| 2026-12-01 | Release GPG | `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` | Initial provisioning (no prior release key); proven by `v0.4.0-rc.10` | @zoorpha, @senolcolak |
 
 Add one row per rotation. Do not include private key material or passphrases.
 

@@ -226,12 +226,15 @@ dist/chv-<version>-linux-amd64.tar.gz.sha256 ─▶ release.yml:sign
   after downloading the signature artifact and refuses to create the GitHub
   Release when the expected signature assets are missing; its behavior and
   the workflow wiring are covered by `tests/test_release_signing.py`.
-- **Operational prerequisite (not configured in this repository):** the
-  maintainer must add `CHV_RELEASE_GPG_KEY` (and optional passphrase) or
-  `CHV_RELEASE_COSIGN_KEY` (and optional password) as secrets on the protected
-  `rc` / `production` environments. Until then a stable tag fails at `sign` by
+- **Operational status (2026-12-01):** the GPG pair
+  `CHV_RELEASE_GPG_KEY` + `CHV_RELEASE_GPG_PASSPHRASE` is set as
+  environment-scoped secrets on the protected `rc` / `production`
+  environments and is proven by `v0.4.0-rc.10`. Cosign
+  (`CHV_RELEASE_COSIGN_KEY` / `CHV_RELEASE_COSIGN_PASSWORD`) is not
+  configured. Without a configured key a stable tag still fails at `sign` by
   design: do not add a bypass to publish an unsigned stable. No keys are
-  committed or invented by the pipeline.
+  committed or invented by the pipeline; the public half is
+  [`docs/release/CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc).
 
 ```
 SBOM:
@@ -367,7 +370,7 @@ new `rc.N` and re-qualify it instead of tagging stable.
 | `rpm` command not found (on Debian) | Can't inspect RPM metadata locally | Use CI, or install `rpm` package |
 | `systemd-analyze verify` fails locally | Binaries not in `/usr/bin/` during build | Expected in build container; verified in smoke tests instead |
 | Release workflow fails at "Create GitHub Release" | Missing `contents: write` permission | Check workflow `permissions` block |
-| `Sign artifacts` job shows "SIGNING NOT CONFIGURED" | Secrets not set (RC) | Add `CHV_RELEASE_GPG_KEY` or `CHV_RELEASE_COSIGN_KEY` to the protected `rc`/`production` environment. An RC may continue unsigned; a stable tag will fail at this job |
+| `Sign artifacts` job shows "SIGNING NOT CONFIGURED" | Secrets not set on an environment | Add `CHV_RELEASE_GPG_KEY` or `CHV_RELEASE_COSIGN_KEY` to the protected `rc`/`production` environment. A stable tag always fails at this job; with `CHV_REQUIRE_SIGNING=1` (set today) an RC fails too |
 | `sign` job fails with "CHV_REQUIRE_SIGNING=1" | Required signing enabled but no keys/valid signature (stable tags are always required; RCs only with the variable) | Configure the signing secrets; do not bypass by publishing unsigned |
 | `release` job fails at "Enforce the signature contract" | The signature artifact is missing, empty, or renamed | Check the `sign` job output and `SIGNING-STATUS.txt`; the expected assets are `packages/SHA256SUMS[.cosign].sig` and `chv-<version>-linux-amd64.tar.gz.sha256[.cosign].sig` |
 | `local: can only be used in a function` | Bash `local` outside function | Fix: remove `local` keyword from top-level code |
