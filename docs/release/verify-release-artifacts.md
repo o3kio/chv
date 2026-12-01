@@ -58,27 +58,46 @@ chvctl_<version>_amd64.deb: OK
 
 If any file fails the check, **do not install it**. Re-download from the official release page.
 
-## 3. Verify GPG signatures (if available)
+## 3. Verify GPG signatures
 
-If `SHA256SUMS.sig` is present and the project has published a GPG public key:
+Releases from `v0.4.0-rc.10` onward publish `SHA256SUMS.sig` and
+`chv-<version>-linux-amd64.tar.gz.sha256.sig`, both signed with the CHV
+release key:
+
+| Field | Value |
+|-------|-------|
+| User ID | `CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>` |
+| Fingerprint | `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107` |
+| Key ID | `D5AEB88E373E9107` |
+| Algorithm | Ed25519 (signing only), created 2026-12-01, no expiry |
+| Public key | [`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc) in this repository |
+
+Verify the fingerprint against an independent channel before trusting the
+key. Importing the key only from the same release proves the files were
+signed together, not who signed them.
 
 ```bash
-# Import the CHV release signing key once it is published (TODO: GPG signing
-# is not configured yet; there is no key URL to fetch today).
-gpg --import /path/to/CHV-RELEASE-KEY.asc
+curl -fsSLO https://raw.githubusercontent.com/o3kio/chv/main/docs/release/CHV-RELEASE-KEY.asc
+gpg --import CHV-RELEASE-KEY.asc
 
-# Verify the signature
 gpg --verify SHA256SUMS.sig SHA256SUMS
+gpg --verify "chv-${VERSION}-linux-amd64.tar.gz.sha256.sig" \
+             "chv-${VERSION}-linux-amd64.tar.gz.sha256"
 ```
 
-Expected output:
+Expected output (the `[unknown]` trust line is normal for a freshly imported
+key; the fingerprint is the identity check):
+
 ```text
-gpg: Signature made ...
-gpg:                using RSA KEY_ID
-gpg: Good signature from "CHV Release Signing Key <security@kubedo.io>"
+gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [unknown]
+Primary key fingerprint: 0F0F 4FC4 30EE 3A2D 5D32  33A8 D5AE B88E 373E 9107
 ```
 
-> **TODO:** GPG signing is not yet configured. Once a release signing key is generated and published, this section will be updated with the key fingerprint and import URL.
+`v0.4.0-rc.9` and earlier were published unsigned; the absence of a `.sig`
+asset on those tags is expected and does not indicate a corrupted download.
+See [`docs/governance/KEY_ROTATION.md`](../governance/KEY_ROTATION.md) for
+custody and rotation.
 
 ## 4. Verify Cosign signatures (if available)
 
@@ -192,17 +211,18 @@ For production use, verify at minimum:
 - SHA-256 checksums
 - GitHub artifact attestations
 
-Once signing is configured, also verify:
-- GPG or Cosign signatures
+CHV publishes GPG signatures for `SHA256SUMS` and the tarball checksum
+sidecar. Cosign signatures are supported by the pipeline but are not
+configured yet.
 
 ## Current gaps
 
 | Capability | Status | Plan |
 |------------|--------|------|
-| GPG signing key | Not configured | Generate a project signing key and publish public key |
+| GPG signing key | **Configured 2026-12-01** — fingerprint `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`; first signed release is `v0.4.0-rc.10` | Rotate per [KEY_ROTATION.md](../governance/KEY_ROTATION.md) |
 | Cosign signing | Not configured | Set up Sigstore/cosign for keyless or key-based signing |
 | Signed package repository metadata | Not configured | Sign apt Release and yum repomd.xml files |
-| Public key distribution | Not configured | Host public key on project website and in repository |
+| Public key distribution | **Published** in this repository as [`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc) and in the rc.10 release notes | Also publish the fingerprint on the project website; the repository file is authoritative |
 
 ## References
 

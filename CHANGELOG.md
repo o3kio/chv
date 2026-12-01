@@ -46,6 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The seed path had no automated coverage (every install lane sets
   `INSTALL_CHV_NO_SEED=1`), which is how the mis-order survived rc.7–rc.9.
 
+### Release engineering
+- **First signed release.** rc.10 published on 2026-12-01 with
+  `require_signing=1` and the new CHV release GPG key
+  (`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`). `SHA256SUMS.sig` and
+  `chv-0.4.0-rc.10-linux-amd64.tar.gz.sha256.sig` are attached and verify
+  against `docs/release/CHV-RELEASE-KEY.asc`; this is the run that proves
+  field-plan decision D6. The private key is stored only as
+  `rc`/`production` environment secrets. Cosign and package-repository signing
+  remain unconfigured.
+
 ## [0.4.0-rc.9] - 2026-11-30
 
 > **Stable base under the 2026-11-29 amendment.** `main` advanced 25 commits /

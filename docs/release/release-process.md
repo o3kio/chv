@@ -193,13 +193,27 @@ repaired in place (`gh release upload <tag> <file> --clobber`) or superseded by
 a new `rc.N`; a rebuild through the workflow is not supported for those tags.
 
 **Signing gate for `v0.4.0`.** The 2026-11-30 release-engineering change that
-computes `require_signing=1` for stable tags is not part of the
-`v0.4.0-rc.9` tree (rc.9 was disqualified before promotion), but it is part of
-`v0.4.0-rc.10`, which is the stable base. The `v0.4.0` tag therefore runs the
-rc.10 `release.yml`, which computes `require_signing=1` for the stable tag and
-fails closed on missing signatures, so it does not depend on the repository
-variable. The variable `CHV_REQUIRE_SIGNING=1` is also still set; do not unset
-it before the tag.
+computes `require_signing=1` for stable tags is part of the
+`v0.4.0-rc.10` tree (rc.9 was disqualified before promotion, and its tree
+predates the change), so rc.10 is the stable base. The `v0.4.0` tag therefore
+runs the rc.10 `release.yml`, which computes `require_signing=1` for the stable
+tag and fails closed on missing signatures; it does not depend on the
+repository variable. The variable `CHV_REQUIRE_SIGNING=1` is also still set;
+do not unset it before the tag.
+
+**Signing is configured and proven.** The GPG release key
+`CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>`,
+fingerprint `0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`, is stored in
+the `rc` and `production` environments. `v0.4.0-rc.10` is the first signed
+release: run
+[46471262367](https://github.com/o3kio/chv/actions/runs/46471262367)
+published `SHA256SUMS.sig` and
+`chv-0.4.0-rc.10-linux-amd64.tar.gz.sha256.sig`, and both verify against the
+published public key. That satisfies D6's configured-and-proven requirement.
+Cosign signing and package-repository metadata signing remain unconfigured;
+neither gates the stable tag. The public key and verification commands are in
+[`verify-release-artifacts.md`](verify-release-artifacts.md), and custody is in
+[`docs/governance/KEY_ROTATION.md`](../governance/KEY_ROTATION.md).
 
 The base is the **highest** `v<version>-rc.N` tag in version order, so promotion
 assumes the final qualified candidate *is* the highest RC. If a later RC is
@@ -359,7 +373,9 @@ two of them). The conditions table in
 - A stable tag is always fail-closed: `build` computes `require_signing=1`
   for every non-prerelease tag, so a missing or broken signature fails the
   release instead of degrading gracefully. `CHV_REQUIRE_SIGNING=1` extends the
-  same behavior to release candidates
+  same behavior to release candidates (it is set)
+- GPG release signing is configured since 2026-12-01 and proven on
+  `v0.4.0-rc.10`; cosign signing is not configured
 - Runs in the `production` environment for a stable tag and `rc` for a
   candidate (see [Required environments](#required-environments))
 
@@ -439,10 +455,13 @@ Configure these environments in **Settings → Environments** with required revi
 | `CHV_RELEASE_COSIGN_PASSWORD` | cosign key password |
 | `CHV_REQUIRE_SIGNING` | Repository **variable** (not a secret): set to `1` to make a missing or broken signature fail an RC release. Stable tags are always required regardless of this value |
 
-Without these keys a release candidate records a "signing not configured"
-status and ships unsigned; a **stable tag fails at `sign` by design**. Thus
-field-plan decision D6 requires the signing path to be configured and proven
-before the stable tag. See
+Without these keys a release candidate fails when `CHV_REQUIRE_SIGNING=1`
+(as it is today) and otherwise records a "signing not configured" status and
+ships unsigned; a **stable tag fails at `sign` by design**. Thus field-plan
+decision D6 requires the signing path to be configured and proven before the
+stable tag. **Status 2026-12-01:** the GPG pair
+(`CHV_RELEASE_GPG_KEY` + `CHV_RELEASE_GPG_PASSPHRASE`) is set on `rc` and
+`production` and proven on `v0.4.0-rc.10`; cosign is not configured. See
 [PIPELINE.md](PIPELINE.md#signing-and-trust-artifacts) for the same list in the
 pipeline reference.
 
