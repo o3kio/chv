@@ -11,9 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Candidate superseding rc.10 after the Stage C window was terminated on
 > day 2.** rc.10 stays published and is not rewritten. This section describes
-> the fix only: rc.11's exact-tag lanes, pre-window drills and the restarted
-> 21–30 day field window run after publication and are not claimed here. See
-> the 2026-12-02 amendment in
+> the fix; the post-publication qualification results are recorded under
+> “Field qualification” below. See the 2026-12-02 amendment in
 > [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md).
 
 ### Fixed
@@ -40,6 +39,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generations, and non-lifecycle rows.
 
 ### Field qualification
+- **rc.11 was published and its Stage C window reopened on 2026-12-02.** The
+  exact-tag real-KVM lane passed 6/6
+  ([run 46926725214](https://github.com/o3kio/chv/actions/runs/46926725214),
+  including the LVM leg) and the post-publication fresh-host lane passed 4/4
+  ([run 46930469872](https://github.com/o3kio/chv/actions/runs/46930469872)).
+  A clean install on `field-host-1` opened the 21–30 day field window at
+  2026-12-02T17:32:33Z. The #798 fix was verified live on that deployment:
+  10/10 stop→start races left the overtaken stop `Stale`/`SUPERSEDED`, the
+  newer start `Succeeded`, and the guest Running; all six §6.4 drills and a
+  bounded create/start/stop/restart/policy/delete workload completed with 0
+  failed operations. The window is still running and no completion result is
+  claimed; `v0.4.0` remains untagged. Evidence:
+  [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md)
+  and
+  [`02-operations-log.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/02-operations-log.md).
 - **The rc.10 Stage C window was terminated on 2026-12-02** under plan
   §6.9/§6.10 by #798. The day-1/day-2 captures remain evidence of the
   disqualifying defect and are not transferred to rc.11; the 21-day clock

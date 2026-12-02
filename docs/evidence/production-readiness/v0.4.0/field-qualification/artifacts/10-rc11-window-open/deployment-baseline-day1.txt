@@ -1,0 +1,46 @@
+time_utc=2026-12-02T17:33:49Z
+--- units: state, restarts, memory, cpu ---
+NRestarts=0 MemoryCurrent=13914112 CPUUsageNSec=1102652000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=513531904 CPUUsageNSec=16917808000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=1926520832 CPUUsageNSec=4891983000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=4485120 CPUUsageNSec=400095000 ActiveState=active SubState=running
+--- open fds ---
+chv-controlplane pid=3521889 fds=30
+chv-agent pid=3521027 fds=27
+chv-stord pid=3520929 fds=12
+chv-nwd pid=3520926 fds=11
+--- db ---
+-rw------- 1 chv chv 1060864 Dec  2 17:33 /var/lib/chv/controlplane.db
+-rw------- 1 chv chv   32768 Dec  2 17:33 /var/lib/chv/controlplane.db-shm
+-rw------- 1 chv chv  350232 Dec  2 17:33 /var/lib/chv/controlplane.db-wal
+vms|1
+volumes|1
+networks|1
+users|1
+agent_attachments=2
+agent_operations=2
+--- processes ---
+3520926 /usr/bin/chv-nwd /etc/chv/nwd.toml
+3520929 /usr/bin/chv-stord /etc/chv/stord.toml
+3521027 /usr/bin/chv-agent /etc/chv/agent.toml
+3521859 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/65ad26673eef62735dbafbff3a5eba33/vm.sock
+3521889 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+--- network objects ---
+chv_bridges=1
+chv_taps=1
+chv_netns=1
+br-31417a2fd894  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-e195c79e     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+nft_table_count=9
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-31417a2f6f911425b9febb68f2ebc754
+--- disk ---
+/dev/sda1      548577153024 212531908608 336028467200  39% /
+12619597410	/var/lib/chv

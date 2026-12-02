@@ -1,0 +1,15 @@
+drill=agent restart
+started_utc=2026-12-02T17:40:13Z
+before_agent_pid=3537673
+before_vmm=3558375 before_console=143811
+agent_recovery_s=59
+after_agent_pid=3569943
+after_vmm=3569923 after_console=51940
+probe_power=Running desired=Running observed=Running
+detached_open_sessions=0
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-52cd4366b600bd51c026ad8dfad084a2","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+stop_row=StopVm-52cd4366b600bd51c026ad8dfad084a2|StopVm|Succeeded||
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-a0638e3cab2fa8e267e974c8e8538ae8","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+start_row=StartVm-a0638e3cab2fa8e267e974c8e8538ae8|StartVm|Succeeded||
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:42:28Z

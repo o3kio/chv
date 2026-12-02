@@ -1,31 +1,41 @@
-# 02 — Operations log (Stage C window)
+# 02 — Operations log (Stage C windows)
 
-**Window:** opened 2026-12-01T11:08:50Z on `field-host-1`; **terminated
+**Current window:** opened 2026-12-02T17:32:33Z on `field-host-1` on
+`v0.4.0-rc.11`; planned close 2026-12-23T17:32:33Z (21 days) through
+2027-01-01T17:32:33Z (30 days).
+**Previous window:** rc.10 opened 2026-12-01T11:08:50Z and was **terminated
 2026-12-02 by #798** (state divergence that does not self-heal, §6.9/§6.10).
-Artifact: `v0.4.0-rc.10` (stays published; not the stable base). The next
-candidate is `v0.4.0-rc.11`; its window restarts the 21–30 day clock.
+rc.10 stays published; its day-1/day-2 entries below are disqualification
+evidence, not window days for rc.11.
 **Owner:** `@senolcolak` (operator), `@zoorpha` (maintainer).
 
 One section per day. Each day records the §6.7 checks that actually ran, the
 result, and anything the operator could not answer from supported tools. Raw
-snapshots are appended by `scripts/daily-health-check.sh` to
-`artifacts/stage-c/logs/daily-<date>.txt` on the host; the curated copy is
-committed here as `artifacts/09-stage-c-window-open/daily-<date>.txt`.
+snapshots are appended by `scripts/08-rc11-daily-health.sh` to
+`artifacts/rc11-window/daily-<date>.txt` on the host; the curated copy is
+committed here as `artifacts/10-rc11-window-open/daily-<date>.txt`.
 
 ## Cadence
 
 | Frequency | Check | Where |
 |---|---|---|
-| Daily | Unit health/restarts, node state + version, VM states, failed operations (24 h), `/overview` via API, disk/inode growth, `/var/lib/chv` size, orphan scan (bridges/taps/netns/nft/processes), CHV unit `ERROR`/`panic` count | `daily-health-check.sh` → committed daily log |
+| Daily | Unit health/restarts, node state + version, VM states, failed operations (24 h), `/overview` via API, disk/inode growth, `/var/lib/chv` size, orphan scan (bridges/taps/netns/nft/processes), CHV unit `ERROR`/`panic` count | `08-rc11-daily-health.sh` → committed daily log |
 | Weekly | Create/delete batch (3–5 VMs), start/stop/reboot cycle, console check, policy change with before/after connectivity, LVM attach/use/detach with a delete that closes the session, log review | `02-operations-log.md` + `03-drills.md`/`06-resource-leaks.md` as they are produced |
 | Drill days | §6.4 destructive drills, early in the week so recovery and steady state are observed before the weekend | `03-drills.md` |
 | End of window | Final leak scan, rollback-boundary check, support decision | `06-resource-leaks.md`, `07-support-decision.md` |
 
 The host runs a read-only `chv-field-evidence-daily.timer` (07:17 UTC,
-persistent) that executes `daily-health-check.sh` and appends the raw block. It
-is operator tooling outside the CHV units and never mutates deployment state.
+persistent) that executes `08-rc11-daily-health.sh` and appends the raw block.
+The timer and service units are installed under `/etc/systemd/system/`
+(`chv-field-evidence-daily.{timer,service}`), not as transient units; the
+service now runs `/usr/local/bin/chv-field-evidence-daily`, whose sha256
+matches the committed script. Unit state and the next scheduled run are
+captured in
+[`daily-timer/timer-install.txt`](artifacts/10-rc11-window-open/daily-timer/timer-install.txt).
+It is operator tooling outside the CHV units and never mutates deployment
+state.
 
-## Day 1 — 2026-12-01 (window open, clean install, baseline)
+## Day 1 — 2026-12-01 (rc.10 window open, clean install, baseline)
 
 **Actions**
 
@@ -89,7 +99,7 @@ one live policy change with before/after connectivity, and an LVM
 attach/use/detach that ends with a delete closing its session. Results go to
 `02-operations-log.md` (day 2) and, for the lifecycle/policy parts, `03-drills.md`.
 
-## Day 2 — 2026-12-02
+## Day 2 — 2026-12-02 (rc.10 window; terminated)
 
 **Outcome: window terminated by finding #798.** The first weekly-style workload
 batch ran once and was aborted at its designed stop (standalone volume create
@@ -220,3 +230,144 @@ state, not the divergence window.
 **Evidence qualification:** the day-1 and day-2 results are rc.10
 artifact-qualification evidence and the record of the disqualifying defect.
 They are not Stage C window days for rc.11 and are not transferred to it.
+
+---
+
+# rc.11 window — reopened 2026-12-02 (day 1)
+
+**Artifact:** `v0.4.0-rc.11`, tag object
+`2b2f8d976f2ec6cd63665223cc9e3dbf30e68834` → commit `60ec14b3` (the #798
+supersession fix, PR #800). Published 2026-12-02T16:45:59Z.
+**Window opened:** 2026-12-02T17:32:33Z after a clean `install.sh --wipe`.
+**Planned close:** earliest 2026-12-23T17:32:33Z, latest
+2027-01-01T17:32:33Z.
+
+The deployment identity, install transcript and baseline are in
+[`01-deployment.md`](01-deployment.md) and
+[`artifacts/10-rc11-window-open/`](artifacts/10-rc11-window-open/). This
+section records what was run on that deployment on day 1.
+
+## #798 live verification — 10/10 superseded stops
+
+Script: [`03-rc11-lifecycle-order.sh`](artifacts/10-rc11-window-open/scripts/03-rc11-lifecycle-order.sh).
+A fresh probe VM (`field-rc11-race`) was booted to a guest `login:` prompt,
+then stopped and started 10 times with the start issued **31 ms after** the
+stop was accepted — the rc.10 disqualifying shape.
+
+| Result | Value |
+|---|---|
+| Iterations | 10 |
+| `stop` HTTP / `start` HTTP | 200 / 200 in every iteration |
+| Overtaken stop | `Stale` / `SUPERSEDED` in **10/10** |
+| Newer start | `Succeeded` in **10/10** |
+| Final power / observed / desired | `Running` / `Running` / `Running` in **10/10** |
+| Guest console | survived; `login:` still present at the end |
+| Failed operations (24 h) | 0 |
+| Superseded operations during the race | 10 (all ten overtaken stops; 14 by end of day including drill-induced rows) |
+
+The superseded row carries the expected shape, e.g.:
+
+```
+StopVm-578ce447…  StopVm  Stale  SUPERSEDED  desired_generation=1796232885116
+error_message="superseded by newer lifecycle operation StartVm-7debcc24…"
+```
+
+This is the direct live confirmation of the rc.11 fix: the overtaken stop no
+longer dispatches or retries, so it cannot stop the guest after the newer
+start. Details:
+[`03-lifecycle-order/iterations.tsv`](artifacts/10-rc11-window-open/03-lifecycle-order/iterations.tsv),
+[`op-status.tsv`](artifacts/10-rc11-window-open/03-lifecycle-order/op-status.tsv),
+[`superseded-rows.txt`](artifacts/10-rc11-window-open/03-lifecycle-order/superseded-rows.txt).
+
+## §6.4 drills on rc.11
+
+The canonical run is the clean sequential set
+([`05-rc11-drills-clean.sh`](artifacts/10-rc11-window-open/scripts/05-rc11-drills-clean.sh),
+outputs under [`04-drills/`](artifacts/10-rc11-window-open/04-drills/)): each
+mutation was allowed to reach a terminal operation state before the next one
+was issued, so the drill proves daemon behavior rather than the
+last-writer-wins path already covered by the 10/10 race check.
+
+| Drill | Result |
+|---|---|
+| **1. Control-plane restart** | Health back in 1–2 s; node `TenantReady`; the drill VM's VMM PID and console bytes were unchanged; `stop` and `start` then `Succeeded`. |
+| **2. Control-plane outage (SIGKILL)** | Health `down` during the kill; auto-restart in 6 s; exactly one control-plane process and one node row; the accepted stop completed `Succeeded` in 1 s after restart; the probe returned to `Running`. |
+| **3. Agent restart** | In the canonical clean run the restart overlapped an in-flight start, so the agent force-stopped and re-spawned the guest (VMM PID `3558375` → `3569923`, console rotated); recovery took 59 s and the probe returned to `Running`. A follow-up quiescent restart outside the drill run recovered in 1 s with the VMM PID and console preserved ([`05-agent-restart-focused/`](artifacts/10-rc11-window-open/05-agent-restart-focused/)). A tight restart at the start terminal (guest past early boot) preserved the VMM but took 61 s to shut down while the in-flight start drained ([`06-agent-restart-trigger/`](artifacts/10-rc11-window-open/06-agent-restart-trigger/)). No wedge, no failed operation. |
+| **4. stord restart during a stop** | Stop `Succeeded` in 2 s; `chv-stord` restarted cleanly; the probe returned to `Running`; no storage residue. |
+| **5. nwd restart + live policy** | 1 bridge / 2 taps / 1 netns / 9 nft tables unchanged across the restart; allow → deny → restore applied in 1–3 s; guest ping `yes` → `no` → `yes`; nft ICMP rule count `4` → `0` → `4`. |
+| **6. Delete after agent restart** | Agent restarted, then stop + `DeleteVm`: `DeleteVm` `Succeeded` in 0 s, VMM gone in 1 s. The control-plane/agent tombstone rows and the deleted VM's attachments/volume rows persist (known M2.5 delete-retention residual [#792](https://github.com/o3kio/chv/issues/792)); host teardown and the stord session close are correct (verified in the workload below). |
+
+The superseded first-run transcript
+([`04-rc11-drills-firstrun.log`](artifacts/10-rc11-window-open/04-drills/04-rc11-drills-firstrun.log))
+is kept for transparency: its drill-1 `DRILL1_DEV_VMM_PRESERVED=NO` line was a
+harness bug (the check's `sed` captured two fields from one log line), not a
+lost VMM — the clean run records `before_vmm`/`after_vmm` separately and they
+match. In that first run the control-plane outage's queued stop also became
+`Stale`/`SUPERSEDED` when the recovery start raced it, which is the #798 guard
+working during a crash.
+
+## Bounded workload batch
+
+Script: [`07-rc11-workload.sh`](artifacts/10-rc11-window-open/scripts/07-rc11-workload.sh),
+output [`07-workload/07-rc11-workload.log`](artifacts/10-rc11-window-open/07-workload/07-rc11-workload.log).
+
+- Created and started `field-rc11-a` and `field-rc11-b` (1 vCPU / 512 MiB /
+  4 GiB local boot volume); both reached a guest `login:` prompt and held
+  static reservations (`10.200.0.95` and `10.200.0.96`; MACs redacted in the
+  committed copies).
+- A: `stop` `Succeeded` in 2 s, `start` `Succeeded` in 3 s, converged
+  `Stopped` → `Running`.
+- B: `restart` (`RebootVm`) `Succeeded` in 2 s; the VMM PID was unchanged
+  and the guest `login:` prompt reappeared in 1 s. (`reboot` is not a valid
+  action; `restart` is the supported API verb, as recorded on rc.10.)
+- Live policy change: updates applied in 1–4 s and the nft ICMP accept count
+  moved `4 → 4 → 0 → 4` (baseline / allow / deny / restore). The batch's ICMP
+  probe was `no` at baseline and stayed `no` through allow and deny, turning
+  `yes` only after restore; because the pre-change baseline was already
+  negative, this batch is **not** an independent connectivity proof. The
+  authoritative allow→deny→restore connectivity result is drill 5 above
+  (`yes → no → yes`). The focused re-run is kept verbatim in
+  [`policy-focused.txt`](artifacts/10-rc11-window-open/07-workload/policy-focused.txt);
+  its `ip_a` was empty when it started (so those ping probes are not usable)
+  and a second restore probe at the end returned `yes`.
+- Deleted B: `DeleteVm` `Succeeded`; VMM gone; stord sessions `3 → 2` and `0`
+  for B, proving the delete closes the storage session. The VM row remains as
+  a `desired_status='Deleting'` tombstone and the read surfaces still return
+  it (the known #792 retention; the BFF renders the tombstone as `Stopped`,
+  not `Deleted`).
+- Post-batch: 0 failed operations; 14 superseded operations by end of day
+  (10 during the #798 race, the rest from drill recovery races); 1 bridge,
+  2 taps, 1 netns, 9 nft tables; both running guests alive.
+- `/overview` still reports `vms_running: 0` with `vms_total: 5` while two
+  guests are running (#799); the daily capture records the same shape.
+
+## Daily capture
+
+The durable `chv-field-evidence-daily.timer` (07:17 UTC, persistent) runs
+[`08-rc11-daily-health.sh`](artifacts/10-rc11-window-open/scripts/08-rc11-daily-health.sh)
+and appends to `artifacts/rc11-window/daily-<date>.txt` on the host. Unit
+state, script digest and the next scheduled run are captured in
+[`daily-timer/timer-install.txt`](artifacts/10-rc11-window-open/daily-timer/timer-install.txt).
+Day 1 was captured by a manual service start at 2026-12-02T17:50:23Z
+([`daily-2026-12-02.txt`](artifacts/10-rc11-window-open/daily-2026-12-02.txt)):
+units active, node `TenantReady`, 0 failed operations, 0 `ERROR`/`panic`
+lines, 1 bridge / 2 taps / 1 netns / 9 nft tables. The timer's previous
+scheduled run (2026-12-02T07:19:45Z) predates the rc.11 install; the first
+scheduled rc.11 capture is 2026-12-03T07:18:43Z.
+
+## rc.11 day-1 disposition
+
+- The #798 fix is confirmed live: 10/10 overtaken stops are `Stale` and the
+  guest stays Running; 0 failed operations.
+- All six §6.4 drills completed with recovery and no residual host state.
+- The bounded workload completed create/start/stop/restart/policy/delete with
+  observed-state convergence; the delete closes the stord session.
+- Known residuals remain as disclosed, not new blockers: #792 (delete
+  retention/tombstone read surfaces), #799 (`/overview` running count),
+  #794 (network observed state), #796 (monitoring lock contention), #797
+  (`--wipe` monitoring store; worked around before this install), and #801
+  (residual in-flight overlap; not observed in the 10/10 race, and the
+  supersession guard is the accepted rc.11 mitigation).
+- The window stays open. Earliest close is 2026-12-23T17:32:33Z; `v0.4.0`
+  remains untagged and still requires the completed window plus the second
+  custodian's key recovery.

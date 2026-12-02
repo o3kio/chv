@@ -1,0 +1,13 @@
+policy_focus_started_utc=2026-12-02T17:48:24Z vm_a=3a355eea084ca5b432163df685fd9a42 ip_a=
+baseline_nft_icmp=4 baseline_ping=no
+allow_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/7f4f4e7dadb612e5979069d511057a2c","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"7f4f4e7dadb612e5979069d511057a2c"}
+allow_applied_s=1
+allow_nft_icmp=4 allow_ping=no
+deny_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/64958b098d57bec392fc87624068e790","summary":"Firewall policy cleared to the baseline (DHCP/DNS/conntrack allowed, default-deny otherwise); applies on every node with an attached VM on this network","task_id":"64958b098d57bec392fc87624068e790"}
+deny_applied_s=2
+deny_nft_icmp=0 deny_ping=no
+restore_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/b46fe24cfea7548884b0b82f3d31f9f9","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"b46fe24cfea7548884b0b82f3d31f9f9"}
+restore_applied_s=3
+restore_nft_icmp=4 restore_ping=no
+policy_focus_finished_utc=2026-12-02T17:48:27Z
+restore_nft=4 restore_ping=yes

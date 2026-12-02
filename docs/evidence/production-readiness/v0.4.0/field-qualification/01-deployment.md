@@ -1,19 +1,20 @@
-# 01 — Deployment (Stage C window start)
+# 01 — Deployment (Stage C windows)
 
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1`
-**Artifact:** `v0.4.0-rc.10` (published; window terminated 2026-12-02, see
-below)
-**Window opened:** 2026-12-01T11:08:50Z (start of the clean install; pre-flight
-began 33 s earlier)
-**Window terminated:** 2026-12-02 by finding
-[#798](https://github.com/o3kio/chv/issues/798) (§6.9 state divergence that
-does not self-heal). The 21-day clock restarts on the `v0.4.0-rc.11` clean
-install.
+**Current artifact:** `v0.4.0-rc.11` (published 2026-12-02T16:45:59Z)
+**Current window opened:** 2026-12-02T17:32:33Z
+**Planned close window:** 2026-12-23T17:32:33Z (21 days) through
+2027-01-01T17:32:33Z (30 days), measured from the rc.11 clean install.
 
-This is the deployment the 21–30 day Stage C window runs on. It was installed
-from the published rc.10 artifacts only; there were no source builds, local
-patches, or unreleased images.
+The **rc.10** window below was terminated on 2026-12-02 by finding
+[#798](https://github.com/o3kio/chv/issues/798) (§6.9 state divergence that
+does not self-heal); it is retained as disqualification evidence, not as
+window days. The 21–30 day clock restarted on the `v0.4.0-rc.11` clean install
+documented in [“Current window — rc.11 clean install”](#current-window--rc11-clean-install-2026-12-02).
+
+Both deployments were installed from published release artifacts only; there
+were no source builds, local patches, or unreleased images.
 
 ## Entry-gate checklist
 
@@ -224,7 +225,95 @@ Captured at 2026-12-01T11:10:03Z:
 - **Timer/clock:** all evidence timestamps are UTC from the same host clock;
   no clock step was applied during the install.
 
-## Evidence files
+## Current window — rc.11 clean install (2026-12-02)
+
+The rc.11 deployment is a fresh `install.sh --wipe` on the same field host,
+from the published rc.11 tarball. The rc.10 monitoring store was removed
+manually before the install so the new window baseline carries no
+retired-node telemetry (the documented workaround for #797).
+
+### Published artifact identity
+
+| Item | Value |
+|---|---|
+| Tag | `v0.4.0-rc.11` (annotated tag object `2b2f8d976f2ec6cd63665223cc9e3dbf30e68834`) |
+| Tag commit | `60ec14b3cc07ed7f61832206bee669e42a3d430b` (the #798 supersession fix, PR #800) |
+| `VERSION` | `0.4.0` |
+| Release published | 2026-12-02T16:45:59Z, 15 assets |
+| Tarball | `chv-0.4.0-rc.11-linux-amd64.tar.gz` sha256 `31cab150236949b34a43dd1d8eb5ca8dacc1e8f95f5da3bfae90597543e30055` |
+| Tarball sidecar | GPG signature by `0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107` verified |
+| `SHA256SUMS` | `0543d0c5a0ff349c13ba24631f611a4aee687dec2eb6d538c09e6a0ac03dc116`; 8/8 listed package assets verified; detached signature `SHA256SUMS.sig` verified |
+| Installer | `install.sh` from the tarball, sha256 `e96fe28163edf4e834b24b3460703839ca78b64b2aac3013a5f0f732cce1c422` (same installer as rc.10) |
+| Provenance | `attestation.jsonl` fetched for the tarball subject; `cosign` is not installed on the field host, so the attestation was not independently verified |
+
+The install/identity capture re-verified the runtime pins: Cloud Hypervisor
+v53.0 sha256 `448af3d4…9ecc`, firmware `50e2c9c5…fdb5`, base image
+`3264d65d…e19362`. The preflight independently recorded the firmware and
+base-image pins.
+
+### Install result
+
+- `install_rc=0`; `pre_install_utc=2026-12-02T17:32:28Z`; canonical window
+  open `2026-12-02T17:32:33Z`.
+- Default network seeded through the API (`31417a2f…`, `10.200.0.0/24`,
+  gateway `10.200.0.1`); the installer's single-owner gate passed
+  (`br-31417a2fd894`), so the rc.9 ordering defect stays fixed.
+- `cp_health=ok`; node `TenantReady` after 1 s; schema version 71; no `chv*`
+  dpkg packages (tarball install).
+- Exactly 1 CHV bridge, 1 tap, 1 netns; 9 nft tables (7 base + `chvtest` +
+  `chv-31417a2f…`).
+- `dev-vm-1` was created by seeding and started with the documented explicit
+  `vms/mutate start`; guest address `10.200.0.17` with reservation
+  `<mac>,10.200.0.17` in `dnsmasq-31417a2f….hosts`. MAC is redacted in the
+  committed copies.
+- Installed binaries: `0.4.0 (commit 60ec14b3, build 2026-12-02, channel
+  stable)`; node row version `0.4.0`; Cloud Hypervisor v53.0.
+- The monitoring store was recreated after the wipe (`monitoring_db_born=2026-12-02
+  17:33:26Z`), so the #797 retired-node telemetry is absent from this baseline.
+- `chvctl` is still absent from `/usr/bin` on the tarball path (known
+  packaging limitation, unchanged from rc.10).
+
+### Baseline resource snapshot (rc.11 window day 1)
+
+Captured at 2026-12-02T17:33:49Z:
+[`deployment-baseline-day1.txt`](artifacts/10-rc11-window-open/deployment-baseline-day1.txt).
+
+| Metric | Baseline |
+|---|---|
+| Unit restarts | 0 / 0 / 0 / 0 |
+| Memory (CP / agent / stord / nwd) | 13.9 MB / 513.5 MB / 1.93 GB / 4.5 MB |
+| Open fds (CP / agent / stord / nwd) | 30 / 27 / 12 / 11 |
+| DB + WAL | 1,060,864 B + 350,232 B |
+| Rows | 1 VM, 1 volume, 1 network, 1 user; agent 2 attachments, 2 operations |
+| Processes | four daemons + one `cloud-hypervisor` (PID 3521859) |
+| Network objects | 1 bridge, 1 tap, 1 netns, 9 nft tables |
+| `/var/lib/chv` | 12,619,597,410 B |
+| Root disk | 212.5 GB used of 548.6 GB (39%) |
+
+Day-1 verification on this deployment (the #798 live race check, the §6.4
+drills, and the bounded workload) is recorded in
+[`02-operations-log.md`](02-operations-log.md).
+
+## Evidence files — rc.11 (current window)
+
+| File | Contents |
+|---|---|
+| [`README.md`](artifacts/10-rc11-window-open/README.md) | Index and reader notes for this evidence set |
+| [`01-rc11-preflight.log`](artifacts/10-rc11-window-open/01-rc11-preflight.log) | Host/artifact pre-flight capture (redacted) |
+| [`02-rc11-window-install.log`](artifacts/10-rc11-window-open/02-rc11-window-install.log) | Full rc.11 clean-install, bring-up, rotation, start and guest-addressing transcript |
+| [`deployment-identity-day1.txt`](artifacts/10-rc11-window-open/deployment-identity-day1.txt) | Installed binary/hypervisor/firmware/image identity |
+| [`deployment-baseline-day1.txt`](artifacts/10-rc11-window-open/deployment-baseline-day1.txt) | Baseline resource and topology snapshot |
+| [`window-open-utc.txt`](artifacts/10-rc11-window-open/window-open-utc.txt) | Canonical window-open timestamp |
+| [`daily-2026-12-02.txt`](artifacts/10-rc11-window-open/daily-2026-12-02.txt) | Day-1 daily health capture (manual service start) |
+| [`daily-timer/timer-install.txt`](artifacts/10-rc11-window-open/daily-timer/timer-install.txt) | Durable timer/service units, installed-script digest, next scheduled run |
+| [`03-lifecycle-order/`](artifacts/10-rc11-window-open/03-lifecycle-order/) | #798 live race check: iterations, operation status distribution, superseded rows |
+| [`04-drills/`](artifacts/10-rc11-window-open/04-drills/) | §6.4 clean sequential drills, plus the superseded first-run transcript |
+| [`05-agent-restart-focused/`](artifacts/10-rc11-window-open/05-agent-restart-focused/) | Quiescent agent-restart check (VMM preserved) |
+| [`06-agent-restart-trigger/`](artifacts/10-rc11-window-open/06-agent-restart-trigger/) | Restart issued immediately after a start terminal, and at the start terminal edge, with before/after VMM PID and console sizes |
+| [`07-workload/`](artifacts/10-rc11-window-open/07-workload/) | Bounded workload batch and focused policy/connectivity proof |
+| [`scripts/`](artifacts/10-rc11-window-open/scripts/) | The exact scripts used |
+
+## Evidence files — rc.10 (terminated window)
 
 | File | Contents |
 |---|---|

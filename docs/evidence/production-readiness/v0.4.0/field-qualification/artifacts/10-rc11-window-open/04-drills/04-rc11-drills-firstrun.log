@@ -1,0 +1,150 @@
+=== rc.11 §6.4 drills — 2026-12-02T17:35:49Z ===
+node_id=84e16192-d17e-49f7-9640-a81971797d71 network_id=31417a2f6f911425b9febb68f2ebc754 dev_vm=65ad26673eef62735dbafbff3a5eba33 probe_vm=8a50fedd326fb212f9e5526b053a14fc
+--- login ---
+login_http=200
+=== Drill 1 — control-plane restart ===
+drill=control-plane restart
+started_utc=2026-12-02T17:35:49Z
+before_vmm_dev=3521859 before_vmm_probe=3524350
+before_console_dev=74675 before_console_probe=74298
+before_ops_probe=22
+before_units: MainPID=3521889 NRestarts=0 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3521027 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3520929 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3520926 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+health_after_s=2 recovery_s=2
+after_units: MainPID=3527206 NRestarts=0 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3521027 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3520929 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3520926 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+after_vmm_dev=3521859 after_vmm_probe=3524350
+after_console_dev=74675 after_console_probe=74298
+node_state=TenantReady
+probe_power=Running probe_desired=Running probe_observed=Running
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-2cd9d68046e34bc5e635bb49297830fe","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_stopped_s=1
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-57e9836b5782c1b50d9292712dc4190f","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_running_s=1
+after_ops_probe=24
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:35:51Z
+DRILL1_DEV_VMM_PRESERVED=NO
+=== Drill 2 — control-plane outage (SIGKILL, auto-restart) ===
+drill=control-plane outage
+started_utc=2026-12-02T17:35:51Z
+before_pid=3527206
+before_vmm_dev=3521859 before_vmm_probe=3524350
+before_console_probe=74298
+queued_stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-1359a591cbf4f98491df0b7ac83ceacd","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+Failed to kill unit chv-controlplane.service: Failed to send signal SIGKILL to auxiliary processes: Invalid argument
+health_during_outage=down
+main_pid_during=0
+health_after_s=6 outage_recovery_s=6
+after_pid=3527733
+after_vmm_dev=3521859 after_vmm_probe=3524350
+after_console_probe=82347
+controlplane_process_count=1
+node_rows=1
+node_state=TenantReady
+queued_stop_terminal_s=1
+queued_stop_row=StopVm|Stale|SUPERSEDED
+probe_after_outage_power=Stopped desired=Stopped observed=Running
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-a98ff8e189f97dafc5dba7d7aef9e7fd","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_running_s=1
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:35:57Z
+=== Drill 3 — agent restart with running VMs ===
+drill=agent restart
+started_utc=2026-12-02T17:35:57Z
+before_agent_pid=3521027
+before_vmm_dev=3521859 before_vmm_probe=3524350
+before_console_dev=74675 before_console_probe=84000
+agent_recovery_s=6
+after_agent_pid=3528050
+after_vmm_dev=3521859 after_vmm_probe=3524350
+after_console_dev=74779 after_console_probe=0
+probe_power=Running desired=Running observed=Running
+agent_units: MainPID=3527733 NRestarts=1 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3528050 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3520929 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3520926 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+detached_open_sessions=0
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-171a8c50fe614be0bde1998bf622090a","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_stopped_s=1
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-ef4144a66c6332f2df08fe98b1967114","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_running_s=1
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:36:08Z
+=== Drill 4 — stord restart during a stop operation ===
+drill=stord restart during operation
+started_utc=2026-12-02T17:36:08Z
+before_stord_pid=3520929
+before_vmm_probe=3524350
+after_stord_pid=3528242
+stop_terminal_s=3
+stop_row=Stale|SUPERSEDED|superseded by newer lifecycle operation StopVm-a1f17479fc36f7e6cf1b1d105f3527bb
+probe_power=Stopped desired=Stopped observed=Running
+recovery_start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-47d460d80cc7b83ff89486d9dfefe3e4","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_running_s=1
+stord_units: MainPID=3527733 NRestarts=1 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3528050 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3528242 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3520926 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:36:11Z
+=== Drill 5 — nwd restart + live policy change ===
+drill=nwd restart and policy
+started_utc=2026-12-02T17:36:11Z
+before_nwd_pid=3520926
+before_objects: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+before_run=br-31417a2fd894  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-e195c79e     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-320dbe47     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+before_nft_icmp=0
+nwd_recovery_s=0 after_nwd_pid=3528384
+after_objects: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+after_run=br-31417a2fd894  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-e195c79e     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-320dbe47     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+allow_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/9eb62db5b37133d7e789b6f7c0c8aa74","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"9eb62db5b37133d7e789b6f7c0c8aa74"}
+allow_applied_s=3
+after_allow_nft_icmp=4
+deny_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/ebe69558dd4185c202facec1b875e747","summary":"Firewall policy cleared to the baseline (DHCP/DNS/conntrack allowed, default-deny otherwise); applies on every node with an attached VM on this network","task_id":"ebe69558dd4185c202facec1b875e747"}
+deny_applied_s=3
+after_deny_nft_icmp=0
+restore_update={"accepted":true,"network_id":"31417a2f6f911425b9febb68f2ebc754","next_refresh_path":"/api/v1/tasks/b1a25d06ccad065708b96dc6e6d0615c","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"b1a25d06ccad065708b96dc6e6d0615c"}
+restore_applied_s=3
+after_restore_nft_icmp=4
+probe_power=Running desired=Running observed=Running
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:36:17Z
+=== Drill 6 — delete after agent restart ===
+drill=delete after agent restart
+started_utc=2026-12-02T17:36:17Z
+agent_active=active
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-9b1ce3799b098f760791f94ba1bfcfe5","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+to_stopped_s=1
+delete={"accepted":true,"next_refresh_path":"/api/v1/tasks/39699b6dfaccdd346843c3c75117e52c","summary":"Deleting VM '8a50fedd326fb212f9e5526b053a14fc'","task_id":"39699b6dfaccdd346843c3c75117e52c","vm_id":"8a50fedd326fb212f9e5526b053a14fc"}
+vmm_gone_s=62
+vmm_after=
+vm_row=1
+attachments_after=2
+residue: chv_bridges=1 chv_taps=1 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:38:17Z
+=== post-drill state ===
+time_utc=2026-12-02T17:38:17Z
+units: MainPID=3527733 NRestarts=1 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3537673 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3528242 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3528384 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+dev_vm_power=Running desired=Running observed=Running
+vms=dev-vm-1,field-rc11-race
+failed_ops_24h=0
+superseded_ops_24h=14
+residue: chv_bridges=1 chv_taps=1 chv_netns=1 nft_tables=9
+3521859 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/65ad26673eef62735dbafbff3a5eba33/vm.sock
+3527733 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+3528242 /usr/bin/chv-stord /etc/chv/stord.toml
+3528384 /usr/bin/chv-nwd /etc/chv/nwd.toml
+3537673 /usr/bin/chv-agent /etc/chv/agent.toml
+DRILLS_DONE

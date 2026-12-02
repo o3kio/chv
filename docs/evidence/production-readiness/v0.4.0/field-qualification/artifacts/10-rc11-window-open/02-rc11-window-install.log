@@ -1,0 +1,309 @@
+=== Stage C window install (rc.11) — started 2026-12-02T17:32:28Z ===
+pre_install_utc=2026-12-02T17:32:28Z
+--- verify the published tarball sidecar and its signature ---
+chv-0.4.0-rc.11-linux-amd64.tar.gz: OK
+gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [ultimate]
+package_sha256_ok_count=8
+gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [ultimate]
+installer_sha256=e96fe28163edf4e834b24b3460703839ca78b64b2aac3013a5f0f732cce1c422
+installer_gate_marker=1
+installer_wipe_nft_scan=2
+--- pre-wipe CHV network residue (documented cleanup must remove it) ---
+nft_tables_before_wipe:
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-3826f796fbba8bb78740013884374f70
+chv_bridges_before_wipe=1
+chv_taps_before_wipe=3
+chv_netns_before_wipe=1
+--- stop the terminated rc.10 deployment ---
+--- purge dpkg-owned CHV packages (none for a tarball install) ---
+dpkg: warning: ignoring request to remove chv-controlplane which isn't installed
+dpkg: warning: ignoring request to remove chv-monitor-agent which isn't installed
+dpkg: warning: ignoring request to remove chv-node which isn't installed
+dpkg: warning: ignoring request to remove chvctl which isn't installed
+dpkg-query: no packages found matching chv*
+--- documented operator cleanup for #797 (--wipe retains monitoring.db) ---
+monitoring_bytes_before_removal=443734720
+monitoring_note=install.sh --wipe removes controlplane.db/VM data but not /var/lib/chv/monitoring (#797); removed manually so the window baseline has no retired-node telemetry
+monitoring_present_after_removal=no
+--- record the canonical window open (install start) ---
+window_open_utc=2026-12-02T17:32:33Z
+planned_min_close_utc=2026-12-23T17:32:33Z
+planned_max_close_utc=2027-01-01T17:32:33Z
+--- published rc.11 tarball install: ./install.sh --wipe (seeding enabled) ---
+[INFO] Detected architecture: x86_64 (image suffix: amd64)
+[INFO] Detected local release directory mode (binaries next to install.sh)
+[INFO] Wiping previous CHV deployment (--wipe)...
+[INFO] No CHV runtime processes remain.
+[INFO] Wipe complete; agent authority state was removed so the fresh node identity starts coherent.
+[INFO] Installing system dependencies...
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 145169 files and directories currently installed.)
+Preparing to unpack .../libssl-dev_3.0.13-0ubuntu3.17_amd64.deb ...
+Unpacking libssl-dev:amd64 (3.0.13-0ubuntu3.17) over (3.0.13-0ubuntu3.16) ...
+Preparing to unpack .../libssl3t64_3.0.13-0ubuntu3.17_amd64.deb ...
+Unpacking libssl3t64:amd64 (3.0.13-0ubuntu3.17) over (3.0.13-0ubuntu3.16) ...
+Setting up libssl3t64:amd64 (3.0.13-0ubuntu3.17) ...
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 145169 files and directories currently installed.)
+Preparing to unpack .../openssl_3.0.13-0ubuntu3.17_amd64.deb ...
+Unpacking openssl (3.0.13-0ubuntu3.17) over (3.0.13-0ubuntu3.16) ...
+Setting up libssl-dev:amd64 (3.0.13-0ubuntu3.17) ...
+Setting up openssl (3.0.13-0ubuntu3.17) ...
+Processing triggers for man-db (2.12.0-4build2) ...
+Processing triggers for libc-bin (2.39-0ubuntu8.12) ...
+
+Restarting services...
+ /etc/needrestart/restart.d/systemd-manager
+ systemctl restart nginx.service packagekit.service postgresql@16-main.service redis-server.service ssh.service systemd-journald.service systemd-machined.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service systemd-udevd.service udisks2.service
+
+Service restarts being deferred:
+ /etc/needrestart/restart.d/dbus.service
+ systemctl restart getty@tty1.service
+ systemctl restart libvirtd.service
+ systemctl restart serial-getty@ttyS0.service
+ systemctl restart systemd-logind.service
+ systemctl restart virtlockd.service
+ systemctl restart virtlogd.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ <operator> @ session #1: gpg-agent[654121,1809315,1816885,1830341,1876115,2109820,2212385,2229585], postgres[3596590], qemu-nbd[796330]
+ <operator> @ session #9412: tmux: server[3393616], zsh[3393617]
+ <operator> @ user manager service: systemd[1092]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+[INFO] Setting up user and directories...
+[INFO] INSTALL_CHV_WIPE=1: persistent VM and control-plane database state will be wiped.
+[INFO] Cleaning previous installation...
+[INFO] No CHV runtime processes remain.
+[INFO] Validated no CHV processes or runtime socket listeners remain.
+[INFO] Previous installation cleaned.
+[INFO] Local tarball mode: using 0.4.0-rc.11 from the release directory name.
+[INFO] Installing CHV version: 0.4.0-rc.11
+[INFO] Using local release directory: /tmp/opencode/rc11-src/chv-0.4.0-rc.11-linux-amd64
+[WARN] Local release directory mode uses the files as-is; the installer
+[WARN] cannot establish their authenticity. Only use a directory you built
+[WARN] or verified yourself.
+[INFO] Installing CHV binaries...
+[INFO] Installing Web UI assets...
+[INFO] Installing database migrations...
+[INFO] Cloud Hypervisor already installed at the qualified pin (cloud-hypervisor v53.0
+Migration Protocol Versions: 0); keeping it.
+[INFO] ch-remote already installed at the qualified pin (ch-remote v53.0); keeping it.
+[INFO] Checking for base OS image...
+[INFO] Verified base image sha256: 3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+[INFO] Base image already exists at /var/lib/chv/images/ubuntu-noble-amd64.img, skipping download.
+[INFO] Using local firmware override /root/CLOUDHV.fd -> /var/lib/chv/hypervisor-fw
+[INFO] Checking for cloud-hypervisor firmware...
+[INFO] Firmware already exists at /var/lib/chv/hypervisor-fw, skipping download.
+[INFO] Generating TLS certificates...
+[INFO] Default network is seeded via the API: chv-nwd will own 10.200.0.1; skipping the legacy chvbr0 bridge/IP.
+# Warning: iptables-legacy tables present, use iptables-legacy-save to see them
+[INFO] Installing configuration files...
+[INFO] Node ID: 84e16192-d17e-49f7-9640-a81971797d71
+[INFO] Generating credential encryption key...
+[INFO] Creating bootstrap token...
+[INFO] Installing systemd services...
+[INFO] Installing systemd units from: /tmp/opencode/rc11-src/chv-0.4.0-rc.11-linux-amd64/systemd
+[INFO] Configuring nginx...
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+[INFO] Enabling and starting CHV services...
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-controlplane.service → /etc/systemd/system/chv-controlplane.service.
+[INFO] Waiting for control plane to apply database migrations (up to 30s)...
+[INFO] Control plane API is up (migrations applied).
+[INFO] Seeding bootstrap token via API...
+[INFO] Bootstrap token seeded via API successfully.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-stord.service → /etc/systemd/system/chv-stord.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-nwd.service → /etc/systemd/system/chv-nwd.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/chv-agent.service → /etc/systemd/system/chv-agent.service.
+[INFO] Agent started.  Giving it a few seconds to begin enrollment...
+[INFO] Seeding bootstrap admin user...
+
+================================================================================
+  CHV Bootstrap Admin Credentials
+================================================================================
+  Username:      admin
+  Password:      <redacted>
+  Stored at:     /etc/chv/initial_admin_password (mode 0600, root only)
+  Rotation:      Required on first login (must_change_password=1).
+
+  RECORD THIS PASSWORD NOW. It will not be displayed again.
+================================================================================
+
+[INFO] Temporarily clearing must_change_password for install-time API seeding...
+[INFO] Importing base image via API...
+[INFO] Base image imported via API (image_id: c4f5858f3c2dac098d6348dbf0a6742d).
+[INFO] Seeding dev resources via API...
+[INFO] Default network created via API (id=31417a2f6f911425b9febb68f2ebc754, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Waiting for node to reach TenantReady (up to 60s)...
+[INFO] Node is TenantReady, proceeding with VM creation.
+[INFO] Test VM created via API (id=65ad26673eef62735dbafbff3a5eba33, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-31417a2fd894).
+
+===============================================
+  CHV All-in-One Installation Complete!
+===============================================
+
+Version:        0.4.0-rc.11
+Node ID:        84e16192-d17e-49f7-9640-a81971797d71
+Web UI:         http://<management-ip>/
+API:            http://127.0.0.1:8080/
+Database:       /var/lib/chv/controlplane.db
+Network:        default (10.200.0.1/24) on a chv-nwd br-<id>
+Upstream iface: ens19 (NAT enabled; legacy chvbr0 skipped)
+
+Services:
+  systemctl status chv-controlplane
+  systemctl status chv-agent
+  systemctl status nginx
+
+Logs:
+  journalctl -u chv-controlplane -f
+  journalctl -u chv-agent -f
+
+Defaults:
+  Admin login:   admin / (see /etc/chv/initial_admin_password)
+                 The bootstrap password is in that file (mode 0600 root).
+                 You will be required to rotate it on first login.
+  Bootstrap token valid for 1 hour from installation.
+
+install_rc=0
+--- installer gate + seed markers ---
+[INFO] Default network created via API (id=31417a2f6f911425b9febb68f2ebc754, 10.200.0.0/24, gateway 10.200.0.1).
+[INFO] Test VM created via API (id=65ad26673eef62735dbafbff3a5eba33, 1 CPU, 512 MB, 10 GB disk).
+[INFO] Verified exactly one owner of the default gateway 10.200.0.1 (br-31417a2fd894).
+  CHV All-in-One Installation Complete!
+gate_verified_lines=2
+--- API + node readiness ---
+cp_health=ok
+node_state=TenantReady after 1s
+node_state=TenantReady
+--- single gateway owner / topology ---
+gateway_owner_count=1
+2058: br-31417a2fd894    inet 10.200.0.1/24 scope global br-31417a2fd894\       valid_lft forever preferred_lft forever
+chv_bridges=1
+chv_taps=1
+chv_netns=1
+--- nftables after wipe ---
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-31417a2f6f911425b9febb68f2ebc754
+nft_table_count=9
+--- monitoring store after install ---
+total 300
+-rw-r--r-- 1 chv chv 266240 Dec  2 17:33 monitoring.db
+-rw-r--r-- 1 chv chv  32768 Dec  2 17:33 monitoring.db-shm
+-rw-r--r-- 1 chv chv   4152 Dec  2 17:33 monitoring.db-wal
+monitoring_db_born=2026-12-02 17:33:26.396249331 +0000
+network_id=31417a2f6f911425b9febb68f2ebc754
+--- dev-vm-1 (installer-created) ---
+dev_vm_id=65ad26673eef62735dbafbff3a5eba33
+dev_vm_vmm_pid=3521859 after 1s
+--- first login: rotate the bootstrap password (identifiable write) ---
+bootstrap_login_http=200
+{"must_change_password":true}
+change_password_http=200
+relogin_http=200
+{"must_change_password":false,"role":null}
+--- documented explicit start for dev-vm-1 ---
+start_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-6fad29465bdc5adeca964d4feadf6e39","vm_id":"65ad26673eef62735dbafbff3a5eba33"}
+bff_power_state=Running after 1s
+bff_power_state=Running
+observed_state=Running after 1s
+observed_state=Running
+--- guest network identity + serial login prompt ---
+console_login_prompt_after=21s bytes=72560
+guest_ip_from_console=10.200.0.17
+guest_mac_from_console=<mac>
+--- persisted MAC->IP reservation ---
+-rw-r--r-- 1 chv chv 30 Dec  2 17:33 /var/lib/chv/nwd/dhcp/dnsmasq-31417a2f6f911425b9febb68f2ebc754.hosts
+<mac>,10.200.0.17
+--- immutable artifact identity on the host ---
+time_utc=2026-12-02T17:33:48Z
+window_open_utc=2026-12-02T17:32:33Z
+node_id=84e16192-d17e-49f7-9640-a81971797d71
+node_row_version=0.4.0
+node_state=TenantReady
+schema_version=71
+users=admin:admin
+network_rows=31417a2f6f911425b9febb68f2ebc754|Pending
+--- versions ---
+chv-controlplane: chv-controlplane 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-agent: chv-agent 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-stord: chv-stord 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chvctl: /root/chv-field/artifacts/rc11-window/scripts/02-rc11-window-install.sh: line 195: /usr/bin/chvctl: No such file or directory
+cloud_hypervisor=cloud-hypervisor v53.0
+cloud_hypervisor_sha256=448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc
+firmware_sha256=50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5
+base_image_sha256=3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+installed_tarball_sha256=31cab150236949b34a43dd1d8eb5ca8dacc1e8f95f5da3bfae90597543e30055
+--- packages (tarball install: none expected) ---
+dpkg-query: no packages found matching chv*
+--- agent sandbox ---
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/kvm rw
+--- baseline resource snapshot (plan §6.1/§6.6, window day 1) ---
+time_utc=2026-12-02T17:33:49Z
+--- units: state, restarts, memory, cpu ---
+NRestarts=0 MemoryCurrent=13914112 CPUUsageNSec=1102652000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=513531904 CPUUsageNSec=16917808000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=1926520832 CPUUsageNSec=4891983000 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=4485120 CPUUsageNSec=400095000 ActiveState=active SubState=running
+--- open fds ---
+chv-controlplane pid=3521889 fds=30
+chv-agent pid=3521027 fds=27
+chv-stord pid=3520929 fds=12
+chv-nwd pid=3520926 fds=11
+--- db ---
+-rw------- 1 chv chv 1060864 Dec  2 17:33 /var/lib/chv/controlplane.db
+-rw------- 1 chv chv   32768 Dec  2 17:33 /var/lib/chv/controlplane.db-shm
+-rw------- 1 chv chv  350232 Dec  2 17:33 /var/lib/chv/controlplane.db-wal
+vms|1
+volumes|1
+networks|1
+users|1
+agent_attachments=2
+agent_operations=2
+--- processes ---
+3520926 /usr/bin/chv-nwd /etc/chv/nwd.toml
+3520929 /usr/bin/chv-stord /etc/chv/stord.toml
+3521027 /usr/bin/chv-agent /etc/chv/agent.toml
+3521859 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/65ad26673eef62735dbafbff3a5eba33/vm.sock
+3521889 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+--- network objects ---
+chv_bridges=1
+chv_taps=1
+chv_netns=1
+br-31417a2fd894  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-e195c79e     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+nft_table_count=9
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-31417a2f6f911425b9febb68f2ebc754
+--- disk ---
+/dev/sda1      548577153024 212531908608 336028467200  39% /
+12619597410	/var/lib/chv
+WINDOW_INSTALL_DONE

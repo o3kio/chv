@@ -1,0 +1,24 @@
+time_utc=2026-12-02T17:33:48Z
+window_open_utc=2026-12-02T17:32:33Z
+node_id=84e16192-d17e-49f7-9640-a81971797d71
+node_row_version=0.4.0
+node_state=TenantReady
+schema_version=71
+users=admin:admin
+network_rows=31417a2f6f911425b9febb68f2ebc754|Pending
+--- versions ---
+chv-controlplane: chv-controlplane 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-agent: chv-agent 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-stord: chv-stord 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chv-nwd: chv-nwd 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+chvctl: /root/chv-field/artifacts/rc11-window/scripts/02-rc11-window-install.sh: line 195: /usr/bin/chvctl: No such file or directory
+cloud_hypervisor=cloud-hypervisor v53.0
+cloud_hypervisor_sha256=448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc
+firmware_sha256=50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5
+base_image_sha256=3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362
+installed_tarball_sha256=31cab150236949b34a43dd1d8eb5ca8dacc1e8f95f5da3bfae90597543e30055
+--- packages (tarball install: none expected) ---
+dpkg-query: no packages found matching chv*
+--- agent sandbox ---
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/kvm rw
