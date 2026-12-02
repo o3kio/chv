@@ -1,0 +1,3 @@
+CreateVm|Succeeded|-|1
+StartVm|Succeeded|-|11
+StopVm|Stale|SUPERSEDED|10

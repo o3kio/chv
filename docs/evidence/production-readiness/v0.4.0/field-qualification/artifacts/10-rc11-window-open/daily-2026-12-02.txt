@@ -1,0 +1,54 @@
+===== rc.11 daily check 2026-12-02T17:50:23Z day=1 window_open=2026-12-02T17:32:33Z =====
+--- units ---
+NRestarts=1 MemoryCurrent=24555520 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=1111982080 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3849916416 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3284992 ActiveState=active SubState=running
+--- node ---
+node_state=TenantReady
+node_version=0.4.0
+--- vms (db) ---
+65ad26673eef62735dbafbff3a5eba33|dev-vm-1
+8a50fedd326fb212f9e5526b053a14fc|field-rc11-race
+2f1d9de550caaa2a7eeac30b01a4b3f8|field-rc11-drill-2
+3a355eea084ca5b432163df685fd9a42|field-rc11-a-174541
+08da3ea7ee77fb1bca7cbb4c96799813|field-rc11-b-174541
+65ad26673eef62735dbafbff3a5eba33|-|Running|Running
+8a50fedd326fb212f9e5526b053a14fc|Deleting|Stopped|Running
+2f1d9de550caaa2a7eeac30b01a4b3f8|Deleting|Stopped|Stopped
+3a355eea084ca5b432163df685fd9a42|-|Running|Running
+08da3ea7ee77fb1bca7cbb4c96799813|Deleting|Stopped|Stopped
+--- volumes/attachments ---
+volumes=5
+agent_attachments=10
+stord_sessions=2
+--- operations (last 24h) ---
+failed_ops_24h=0
+superseded_ops_24h=14
+--- network state ---
+network=31417a2f6f911425b9febb68f2ebc754 desired=Pending
+network_observed_rows=0
+--- api (supported tools) ---
+api_login_http=200
+{"nodes_total":1,"nodes_healthy":null,"networks_total":1,"networks_healthy":0,"clusters_total":0,"alerts":0,"active_tasks":0}
+[{"name":"field-rc11-b-174541","power_state":"Stopped","health":"Unknown"},{"name":"field-rc11-drill-2","power_state":"Stopped","health":"Unknown"},{"name":"field-rc11-a-174541","power_state":"Running","health":"Unknown"},{"name":"dev-vm-1","power_state":"Running","health":"Unknown"},{"name":"field-rc11-race","power_state":"Stopped","health":"Unknown"}]
+--- processes ---
+3521859 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/65ad26673eef62735dbafbff3a5eba33/vm.sock
+3568809 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+3571596 /usr/bin/chv-stord /etc/chv/stord.toml
+3571762 /usr/bin/chv-nwd /etc/chv/nwd.toml
+3574814 /usr/bin/chv-agent /etc/chv/agent.toml
+3575575 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/3a355eea084ca5b432163df685fd9a42/vm.sock
+--- network objects ---
+chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+--- disk/inode ---
+/dev/sda1      548577153024 220398731264 328161644544  41% /
+/dev/sda1      69140480 5452201 63688279    8% /
+29810814930	/var/lib/chv
+--- db/wal ---
+1220608 /var/lib/chv/controlplane.db
+4218912 /var/lib/chv/controlplane.db-wal
+--- chv unit errors since 24h ago ---
+error_lines_24h=0
+===== end =====
+

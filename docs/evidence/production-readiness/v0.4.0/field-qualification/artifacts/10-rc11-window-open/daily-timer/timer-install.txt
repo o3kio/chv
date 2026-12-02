@@ -1,0 +1,46 @@
+=== rc.11 daily timer durability check 2026-12-02T18:00:59Z ===
+--- systemctl is-enabled/is-active ---
+enabled
+active
+--- unit files on disk (/etc/systemd/system) ---
+-rw-r--r-- 1 root root 221 Dec  2 17:50 /etc/systemd/system/chv-field-evidence-daily.service
+-rw-r--r-- 1 root root 204 Dec  1 11:11 /etc/systemd/system/chv-field-evidence-daily.timer
+--- service unit ---
+# /etc/systemd/system/chv-field-evidence-daily.service
+[Unit]
+Description=CHV Stage C daily evidence capture (read-only health snapshot).
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/chv-field-evidence-daily
+Nice=10
+--- timer unit ---
+# /etc/systemd/system/chv-field-evidence-daily.timer
+[Unit]
+Description=Daily CHV Stage C evidence capture
+
+[Timer]
+OnCalendar=*-*-* 07:17:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=chv-field-evidence-daily.service
+
+[Install]
+WantedBy=timers.target
+--- list-timers ---
+NEXT                        LEFT LAST                         PASSED UNIT                           ACTIVATES
+Thu 2026-12-03 07:18:43 UTC  13h Wed 2026-12-02 07:19:45 UTC 10h ago chv-field-evidence-daily.timer chv-field-evidence-daily.service
+
+1 timers listed.
+--- installed script identity ---
+0af2253be5b7542dd494ea5d706e7e2593c01edc708ece9db43325dd187b4fbe  /usr/local/bin/chv-field-evidence-daily
+0af2253be5b7542dd494ea5d706e7e2593c01edc708ece9db43325dd187b4fbe  /root/git/chv/docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/10-rc11-window-open/scripts/08-rc11-daily-health.sh
+-rwxr-xr-x 1 root root 4895 Dec  2 17:50 /root/git/chv/docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/10-rc11-window-open/scripts/08-rc11-daily-health.sh
+-rwxr-xr-x 1 root root 4895 Dec  2 17:50 /usr/local/bin/chv-field-evidence-daily
+--- last service result ---
+Result=success
+NRestarts=0
+ExecMainStartTimestamp=Wed 2026-12-02 17:50:23 UTC
+ExecMainStatus=0

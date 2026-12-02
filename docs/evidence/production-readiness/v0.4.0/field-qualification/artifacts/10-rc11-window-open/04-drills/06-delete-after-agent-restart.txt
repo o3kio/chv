@@ -1,0 +1,12 @@
+drill=delete after agent restart
+started_utc=2026-12-02T17:42:44Z
+agent_active=active
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-660a2d106cd2b70641913177310d4cce","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+stop_row=StopVm-660a2d106cd2b70641913177310d4cce|StopVm|Succeeded||
+delete={"accepted":true,"next_refresh_path":"/api/v1/tasks/82638f2b8d731ffc944ba589062c61f8","summary":"Deleting VM '2f1d9de550caaa2a7eeac30b01a4b3f8'","task_id":"82638f2b8d731ffc944ba589062c61f8","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+delete_row=82638f2b8d731ffc944ba589062c61f8|DeleteVm|Succeeded||
+vmm_gone_s=1
+vmm_after= vm_rows=1
+attachments_after=2
+residue: chv_bridges=1 chv_taps=1 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:44:42Z

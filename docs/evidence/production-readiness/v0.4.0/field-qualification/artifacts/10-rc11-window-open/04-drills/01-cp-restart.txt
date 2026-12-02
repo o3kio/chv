@@ -1,0 +1,21 @@
+drill=control-plane restart
+started_utc=2026-12-02T17:39:27Z
+before_units: MainPID=3527733 NRestarts=1 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3537673 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3528242 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3528384 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+before_vmm=3558375 before_console=72273
+health_after_s=2 recovery_s=1
+after_units: MainPID=3566694 NRestarts=0 Id=chv-controlplane.service ActiveState=active SubState=running
+MainPID=3537673 NRestarts=0 Id=chv-agent.service ActiveState=active SubState=running
+MainPID=3528242 NRestarts=0 Id=chv-stord.service ActiveState=active SubState=running
+MainPID=3528384 NRestarts=0 Id=chv-nwd.service ActiveState=active SubState=running
+after_vmm=3558375 after_console=72273
+node_state=TenantReady
+probe_power=Running desired=Running observed=Running
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-d21a7782f23e158dd06cc3a385ab353a","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+stop_row=StopVm-d21a7782f23e158dd06cc3a385ab353a|StopVm|Succeeded||
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-0a1548b6644efdee3014cac4c191e248","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+start_row=StartVm-0a1548b6644efdee3014cac4c191e248|StartVm|Succeeded||
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:40:06Z

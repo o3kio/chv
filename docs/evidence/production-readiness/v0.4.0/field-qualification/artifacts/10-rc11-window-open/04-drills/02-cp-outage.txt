@@ -1,0 +1,19 @@
+drill=control-plane outage
+started_utc=2026-12-02T17:40:06Z
+before_pid=3566694
+before_vmm=3558375 before_console=97944
+queued_stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-1a7ff257a5f011d840386dc565eb9013","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+health_during_outage=down
+pid_during=0
+health_after_s=6 outage_recovery_s=6
+after_pid=3568809
+after_vmm=3558375 after_console=142821
+controlplane_process_count=1 node_rows=1
+node_state=TenantReady
+stop_terminal_s=1
+stop_row=StopVm-1a7ff257a5f011d840386dc565eb9013|StopVm|Succeeded||
+probe_power=Stopped desired=Stopped observed=Running
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-a19e11037e95e0c5efef986c764595cd","vm_id":"2f1d9de550caaa2a7eeac30b01a4b3f8"}
+start_row=StartVm-a19e11037e95e0c5efef986c764595cd|StartVm|Succeeded||
+residue: chv_bridges=1 chv_taps=2 chv_netns=1 nft_tables=9
+finished_utc=2026-12-02T17:40:13Z

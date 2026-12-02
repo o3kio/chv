@@ -1,0 +1,10 @@
+=== tight agent restart at the start terminal edge 2026-12-02T17:52:43Z ===
+vmm_before=3575575 console_before=251051 console_last=no
+start_terminal_observed_utc=2026-12-02T17:52:43Z status=Succeeded
+recovery_s=61
+vmm_after=3575575 console_after=267513 console_last_after=none
+power=Running
+observed=Running
+Dec 02 17:52:43 <host> chv-agent[3584279]: 2026-12-02T17:52:43.781312Z  INFO chv_agent: received SIGTERM, shutting down gracefully
+Dec 02 17:53:44 <host> chv-agent[3585244]: 2026-12-02T17:53:44.349028Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=3a355eea084ca5b432163df685fd9a42 pid=3575575
+Dec 02 17:53:44 <host> chv-agent[3585244]: 2026-12-02T17:53:44.349354Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=65ad26673eef62735dbafbff3a5eba33 pid=3521859
