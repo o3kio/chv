@@ -1,0 +1,28 @@
+=== sub-dispatch repro vm=de577a291e1d3735fabfb7f2b02b60a9 2026-12-02T15:15:41Z ===
+--- before 2026-12-02T15:15:41Z ---
+desired=Running gen=1796224532817
+observed=Running health=Unknown at=2026-12-02T15:15:40Z
+StartVm-06eac46ee2d67655c0f059abde0981e7 StartVm Succeeded retry=0 req=2026-12-02T15:15:32Z done=2026-12-02T15:15:33Z
+StartVm-f8f34d7c3324fe9f9f465dbfcd1e77c3 StartVm Succeeded retry=0 req=2026-12-02T15:15:06Z done=2026-12-02T15:15:07Z
+StopVm-a57cd3f41b101a0196728455a3bfd391 StopVm Succeeded retry=0 req=2026-12-02T15:15:04Z done=2026-12-02T15:15:05Z
+api={"power_state":"Running","health":"Unknown"} console=177966 ping=ok
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-b7aacef0dbd08d8581a9d751b9b7a79c","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-6906033166df09354069c1bd4cfb84fc","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+--- after-20s 2026-12-02T15:16:03Z ---
+desired=Running gen=1796224543081
+observed=Running health=Unknown at=2026-12-02T15:16:00Z
+StartVm-6906033166df09354069c1bd4cfb84fc StartVm Succeeded retry=0 req=2026-12-02T15:15:43Z done=2026-12-02T15:15:45Z
+StopVm-b7aacef0dbd08d8581a9d751b9b7a79c StopVm Succeeded retry=0 req=2026-12-02T15:15:42Z done=2026-12-02T15:15:43Z
+StartVm-06eac46ee2d67655c0f059abde0981e7 StartVm Succeeded retry=0 req=2026-12-02T15:15:32Z done=2026-12-02T15:15:33Z
+api={"power_state":"Running","health":"Unknown"} console=177966 ping=ok
+--- recovery ---
+recover={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-b19f1fba0aae345efc26b9a8ffb707bb","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+observed_Running_after=1s
+recovered_ping=ok
+--- final 2026-12-02T15:16:05Z ---
+desired=Running gen=1796224564178
+observed=Running health=Unknown at=2026-12-02T15:16:00Z
+StartVm-b19f1fba0aae345efc26b9a8ffb707bb StartVm Succeeded retry=0 req=2026-12-02T15:16:04Z done=2026-12-02T15:16:05Z
+StartVm-6906033166df09354069c1bd4cfb84fc StartVm Succeeded retry=0 req=2026-12-02T15:15:43Z done=2026-12-02T15:15:45Z
+StopVm-b7aacef0dbd08d8581a9d751b9b7a79c StopVm Succeeded retry=0 req=2026-12-02T15:15:42Z done=2026-12-02T15:15:43Z
+api={"power_state":"Running","health":"Unknown"} console=177966 ping=fail

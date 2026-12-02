@@ -6,6 +6,7 @@ export type TaskStatusKey =
 	| 'succeeded'
 	| 'failed'
 	| 'cancelled'
+	| 'superseded'
 	| 'awaiting-operator-input'
 	| 'unknown';
 
@@ -47,6 +48,12 @@ const TASK_STATUS_META: Record<TaskStatusKey, TaskStatusMeta> = {
 		detail: 'Stopped before completion',
 		tone: 'unknown'
 	},
+	superseded: {
+		key: 'superseded',
+		label: 'Superseded',
+		detail: 'A newer operation replaced this one',
+		tone: 'warning'
+	},
 	'awaiting-operator-input': {
 		key: 'awaiting-operator-input',
 		label: 'Awaiting Input',
@@ -83,6 +90,9 @@ export function normalizeTaskStatus(state: string | undefined): TaskStatusKey {
 		case 'cancelled':
 		case 'canceled':
 			return 'cancelled';
+		case 'stale':
+		case 'superseded':
+			return 'superseded';
 		case 'awaitingoperatorinput':
 		case 'awaiting-operator-input':
 			return 'awaiting-operator-input';

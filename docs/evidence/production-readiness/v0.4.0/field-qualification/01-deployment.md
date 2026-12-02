@@ -2,12 +2,14 @@
 
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1`
-**Artifact:** `v0.4.0-rc.10` (the final RC and stable base)
+**Artifact:** `v0.4.0-rc.10` (published; window terminated 2026-12-02, see
+below)
 **Window opened:** 2026-12-01T11:08:50Z (start of the clean install; pre-flight
 began 33 s earlier)
-**Planned close:** no earlier than 2026-12-22 (21 days), no later than
-2026-12-31 (30 days). The close date is set when the window ends, not guessed
-now.
+**Window terminated:** 2026-12-02 by finding
+[#798](https://github.com/o3kio/chv/issues/798) (§6.9 state divergence that
+does not self-heal). The 21-day clock restarts on the `v0.4.0-rc.11` clean
+install.
 
 This is the deployment the 21–30 day Stage C window runs on. It was installed
 from the published rc.10 artifacts only; there were no source builds, local
@@ -83,6 +85,13 @@ with seeding enabled (the default). Result:
   within 1 s; schema version 71; no `chv*` dpkg packages (tarball install).
 - Exactly one owner of `10.200.0.1`: 1 CHV bridge, 1 tap, 1 netns.
 - Four units active with `NRestarts=0`; agent sandbox keeps `DeviceAllow=/dev/net/tun rw` and `/dev/kvm rw`.
+
+**Qualification (O-3, [#797](https://github.com/o3kio/chv/issues/797)):** the
+wipe removed `controlplane.db*`, VM data, storage and the node identity, but
+not `/var/lib/chv/monitoring/`. `monitoring.db` was born 2026-12-01 09:30:31Z
+(before the 11:08:50Z wipe) and retained 33,956 samples for the retired drill
+node `299d50b5-…`. The control-plane deployment was clean; the monitoring store
+was not. Telemetry only, no authority or data effect.
 
 Installed identity:
 
@@ -169,7 +178,32 @@ Captured at 2026-12-01T11:10:03Z:
   [#794](https://github.com/o3kio/chv/issues/794). Workaround for the field
   window: verify the network from the reservation file, guest console address,
   and nft/bridge state. Non-blocking; it does not affect the data plane.
-- The installer prints a recurring ~25–30 s `WARN ... failed to fetch fabric
+- **O-2 (observability, filed):** 60 s node-metric ingest and the 60 s
+  monitoring maintenance pass collide on the same SQLite store
+  (`database is locked`, SQLite codes 5 and 517). 540 + 58 WARNs in the first
+  ~28 h, bursty; no missing minute buckets and the agent retries. Telemetry
+  delay/noise only. Filed as [#796](https://github.com/o3kio/chv/issues/796).
+- **O-3 (release hygiene, filed):** `install.sh --wipe` does not remove
+  `/var/lib/chv/monitoring/`, so retired-node telemetry survives a "clean"
+  wipe (see the qualification above). Filed as
+  [#797](https://github.com/o3kio/chv/issues/797). Workaround:
+  `rm -rf /var/lib/chv/monitoring` around the wipe.
+- **O-4 (observability, filed):** `/v1/overview` reports `vms_running: 0`
+  whenever agents report `health_status = 'Unknown'` (always, in the
+  core-managed profile), and VM `power_state` is the desired projection. The
+  API cannot answer "is this VM running?"; use the guest console/ping or
+  `vm_observed_state`. Filed as
+  [#799](https://github.com/o3kio/chv/issues/799). This is also how the day-2
+  lifecycle divergence stayed invisible.
+- **Day 2 terminated the window (#798).** A stop and a start accepted 31 ms
+  apart left the VM stopped while the CP reported `Running`: the stop's first
+  dispatch lost the agent's resource-version race, its +10 s retry applied the
+  superseded stop after the newer start, and both operations recorded
+  `Succeeded`. Nothing re-drives desired-vs-observed, so it did not self-heal.
+  §6.9/§6.10 terminate the rc.10 window; see
+  [`02-operations-log.md`](02-operations-log.md) day 2 for the timeline and the
+  fix basis for rc.11.
+- **Installer prints a recurring ~25–30 s `WARN ... failed to fetch fabric
   identity from nwd ... fabric provider is disabled` while the fabric overlay
   is off. Log noise, not an error path; noted for the observability matrix.
 - **Inter-drill residue** described above: drill 03's rc.10 network table
@@ -200,4 +234,8 @@ Captured at 2026-12-01T11:10:03Z:
 | [`deployment-identity-day1.txt`](artifacts/09-stage-c-window-open/deployment-identity-day1.txt) | Installed binary/hypervisor/firmware/image identity |
 | [`deployment-baseline-day1.txt`](artifacts/09-stage-c-window-open/deployment-baseline-day1.txt) | Baseline resource and topology snapshot |
 | [`daily-2026-12-01.txt`](artifacts/09-stage-c-window-open/daily-2026-12-01.txt) | Day-1 daily health check |
+| [`daily-2026-12-02.txt`](artifacts/09-stage-c-window-open/daily-2026-12-02.txt) | Day-2 daily health check (relabelled calendar day) |
+| [`03-stage-c-day2-workload.log`](artifacts/09-stage-c-window-open/03-stage-c-day2-workload.log) | Day-2 weekly-style batch transcript |
+| [`day2/`](artifacts/09-stage-c-window-open/day2/) | Batch JSON state, controlled race diagnosis, policy snapshot |
+| [`termination/`](artifacts/09-stage-c-window-open/termination/) | Small termination snapshots committed; DB dumps/journal retained on the host |
 | [`scripts/`](artifacts/09-stage-c-window-open/scripts/) | The exact scripts used |

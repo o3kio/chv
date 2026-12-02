@@ -195,11 +195,11 @@ a new `rc.N`; a rebuild through the workflow is not supported for those tags.
 **Signing gate for `v0.4.0`.** The 2026-11-30 release-engineering change that
 computes `require_signing=1` for stable tags is part of the
 `v0.4.0-rc.10` tree (rc.9 was disqualified before promotion, and its tree
-predates the change), so rc.10 is the stable base. The `v0.4.0` tag therefore
-runs the rc.10 `release.yml`, which computes `require_signing=1` for the stable
-tag and fails closed on missing signatures; it does not depend on the
-repository variable. The variable `CHV_REQUIRE_SIGNING=1` is also still set;
-do not unset it before the tag.
+predates the change); `v0.4.0-rc.11` inherits it. The `v0.4.0` tag therefore
+runs the final candidate's `release.yml`, which computes `require_signing=1`
+for the stable tag and fails closed on missing signatures; it does not depend
+on the repository variable. The variable `CHV_REQUIRE_SIGNING=1` is also still
+set; do not unset it before the tag.
 
 **Signing is configured and proven.** The GPG release key
 `CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>`,

@@ -1,0 +1,4 @@
+chv-controlplane 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-agent 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-stord 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)
+chv-nwd 0.4.0 (commit 2ed17803, build 2026-11-30, channel stable)

@@ -8,7 +8,14 @@ STATE=/root/chv-field/state
 API=http://127.0.0.1:8080
 DB=/var/lib/chv/controlplane.db
 OPEN="$(cat "$OUT/window-open-utc.txt" 2>/dev/null || echo unknown)"
-DAY="$(awk -v o="$OPEN" -v n="$(date -u +%s)" 'BEGIN{ if (o=="unknown") {print "?"} else { cmd="date -u -d \"" o "\" +%s"; cmd | getline s; close(cmd); print int((n-s)/86400)+1 } }')"
+# Calendar-day index of the window: day 1 is the window-open date, day N is
+# the Nth UTC calendar date at/after it. (An elapsed-24h index silently
+# reports day 1 for the first 24 hours and therefore double-labels the
+# second calendar date when the capture runs before the open time-of-day.)
+DAY="?"
+if [ -n "$OPEN" ] && [ "$OPEN" != "unknown" ]; then
+  DAY="$(( ( $(date -u -d "$(date -u +%F)" +%s) - $(date -u -d "${OPEN%%T*}" +%s) ) / 86400 + 1 ))"
+fi
 mkdir -p "$OUT/logs"
 LOG="$OUT/logs/daily-$(date -u +%F).txt"
 
@@ -27,8 +34,9 @@ LOG="$OUT/logs/daily-$(date -u +%F).txt"
   runuser -u chv -- sqlite3 "$DB" "select 'volumes='||count(*) from volumes;"
   echo "agent_attachments=$(runuser -u chv -- sqlite3 /var/lib/chv/agent/core.db 'select count(*) from attachments;' 2>/dev/null)"
   echo "--- failed operations (last 24h) ---"
-  runuser -u chv -- sqlite3 "$DB" "select count(*) from operations where status not in ('Succeeded','Cancelled') and requested_at >= datetime('now','-1 day');" 2>/dev/null | sed 's/^/failed_ops_24h=/'
-  runuser -u chv -- sqlite3 "$DB" "select operation_id,status,error_code from operations where status not in ('Succeeded','Cancelled') and requested_at >= datetime('now','-1 day') limit 5;" 2>/dev/null
+  runuser -u chv -- sqlite3 "$DB" "select count(*) from operations where status not in ('Succeeded','Cancelled','Stale') and requested_at >= datetime('now','-1 day');" 2>/dev/null | sed 's/^/failed_ops_24h=/'
+  runuser -u chv -- sqlite3 "$DB" "select operation_id,status,error_code from operations where status not in ('Succeeded','Cancelled','Stale') and requested_at >= datetime('now','-1 day') limit 5;" 2>/dev/null
+  runuser -u chv -- sqlite3 "$DB" "select 'superseded_ops_24h='||count(*) from operations where status = 'Stale' and requested_at >= datetime('now','-1 day');" 2>/dev/null
   echo "--- network state ---"
   runuser -u chv -- sqlite3 "$DB" "select 'network='||network_id||' desired='||desired_status from network_desired_state;" 2>/dev/null
   echo "network_observed_rows=$(runuser -u chv -- sqlite3 "$DB" 'select count(*) from network_observed_state;' 2>/dev/null)"

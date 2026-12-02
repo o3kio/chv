@@ -14,16 +14,18 @@ section is the current status; the sprint-era plan body below is historical and
 is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
-`v0.3.0` (2026-10-04). The latest candidate is `v0.4.0-rc.10`
-(cut from `main` on 2026-11-30) and is the stable base. `v0.4.0-rc.9` is
-disqualified by its own §6.4 clean-install drill (the seeded default network
-was never materialized because the single-owner gate ran before the VM
-attach); it stays published and is not rewritten. rc.10 is **not yet
-qualified**: its exact-tag real-KVM lane, post-publication fresh-host lane,
-and §6.4 pre-window drills are pending. **No stable `v0.4.0` has been
-published.** See the
+`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.10`
+(cut from `main` on 2026-11-30); its exact-tag and fresh-host lanes passed and
+its §6.4 pre-window drills passed, but its Stage C field window was
+**terminated on 2026-12-02** by a lifecycle state divergence that does not
+self-heal ([#798](https://github.com/o3kio/chv/issues/798)). It is no longer
+the stable base. `v0.4.0-rc.11` will carry the fix and restart the 21–30 day
+window after publication. `v0.4.0-rc.9` is disqualified by its own §6.4
+clean-install drill (the seeded default network was never materialized because
+the single-owner gate ran before the VM attach); it stays published and is not
+rewritten. **No stable `v0.4.0` has been published.** See the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-(2026-11-30 rc.10 amendment) and the
+(2026-12-02 amendment) and the
 [rc.8 release notes](docs/release/v0.4.0-rc.8-release-notes.md).
 
 **Shipped through rc.8:**
@@ -60,7 +62,8 @@ baseline are recorded in [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
 
 - Pass the stable-promotion gate in
   [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-  §7: a 21–30 day field campaign on rc.10 (starting from a clean rc.10 install),
+  §7: a 21–30 day field campaign on the final candidate (`v0.4.0-rc.11` after
+  the 2026-12-02 amendment, starting from a clean install of it),
   zero blocker-class defects, an approved field report, and a support decision.
 - Complete the operator drills tracked in #738.
 - Give explicit residual dispositions for the audit crash window (#706), the

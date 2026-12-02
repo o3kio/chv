@@ -1,0 +1,27 @@
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+eth0             UP             <management-ip>/24 <link-local>/64 
+ens19            UP             <link-local>/64 
+podman0          UP             10.88.0.1/16 <link-local>/64 
+veth0@if2        UP             <link-local>/64 
+br-3826f7967302  UP             10.200.0.1/24 <link-local>/64 
+tap-a1205d45     UP             <link-local>/64 
+tap-3dc0eb3c     UP             <link-local>/64 
+tap-784b2d76     UP             <link-local>/64 
+cni-podman0      DOWN           10.88.0.1/16 <link-local>/64 
+virbr0           DOWN           192.168.122.1/24 
+podman1          UP             10.89.0.1/24 fc00:f853:ccd:e793::1/64 <link-local>/64 
+veth1@if2        UP             <link-local>/64 
+veth2@if3        UP             <link-local>/64 
+ns-3826f796fbba8bb78740013884374f70
+netns-de2b33c4-4f38-458e-22ed-f7f07cde2d50 (id: 2)
+netns-aabea2db-9e1e-525e-b07b-e67d4c6289d3 (id: 1)
+netns-8620e3e9-fe43-63ad-9c9c-bd352d6a73b9 (id: 0)
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-3826f796fbba8bb78740013884374f70
