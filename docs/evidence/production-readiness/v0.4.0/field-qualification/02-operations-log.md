@@ -1,7 +1,9 @@
 # 02 — Operations log (Stage C window)
 
-**Window:** opened 2026-12-01T11:08:50Z on `field-host-1`; planned close between
-2026-12-22 and 2026-12-31. Artifact: `v0.4.0-rc.10`.
+**Window:** opened 2026-12-01T11:08:50Z on `field-host-1`; **terminated
+2026-12-02 by #798** (state divergence that does not self-heal, §6.9/§6.10).
+Artifact: `v0.4.0-rc.10` (stays published; not the stable base). The next
+candidate is `v0.4.0-rc.11`; its window restarts the 21–30 day clock.
 **Owner:** `@senolcolak` (operator), `@zoorpha` (maintainer).
 
 One section per day. Each day records the §6.7 checks that actually ran, the
@@ -89,4 +91,132 @@ attach/use/detach that ends with a delete closing its session. Results go to
 
 ## Day 2 — 2026-12-02
 
-_Not run yet._
+**Outcome: window terminated by finding #798.** The first weekly-style workload
+batch ran once and was aborted at its designed stop (standalone volume create
+is rejected on core-managed nodes). While preparing the LVM flip, the operator
+found `field-week1-a` **stopped in the agent while the control plane reported
+it Running**. The diagnosis reproduced the v0.3.0 `m2.5` RC2 class live on the
+field artifact: a retried lifecycle operation replayed a superseded intent.
+
+### Actions
+
+1. Captured the day-2 daily snapshot (`logs/daily-2026-12-02.txt`). The daily
+   timer's day label was corrected to calendar-day-relative (day 1 =
+   2026-12-01) and the raw snapshot was relabelled with an operator note.
+2. Ran the weekly-style batch once
+   ([`03-stage-c-day2-workload.log`](artifacts/09-stage-c-window-open/03-stage-c-day2-workload.log),
+   JSON state under `day2/`):
+   - created `field-week1-a`
+     (`de577a291e1d3735fabfb7f2b02b60a9`) and `field-week1-b`
+     (`51cf452559a63f50352798335e2cdd62`);
+   - both booted to a guest `login:` prompt and held static reservations
+     (A `10.200.0.231` / `02:f2:25:ed:3b:75`, B `10.200.0.76` /
+     `02:c7:15:35:39:c1`);
+   - policy change proven end-to-end: default-deny blocked ICMP, an allow rule
+     installed the nft rule and restored ping, clearing returned to baseline
+     deny, restoring the allow rule restored ping (3–6 s per apply);
+   - `reboot` on B returned `400 invalid action: reboot`; the supported action
+     is `restart` (`RebootVm`). Recorded, not a product defect.
+3. Batch aborted at `POST /v1/volumes/create` → `400 volume create is not
+   supported on core-managed nodes` (#522 DP7). Volumes exist only as VM boot
+   volumes in this profile; the plan's literal standalone LVM
+   attach/use/detach is covered by the boot-volume/session shape instead.
+4. Preserved the termination state under `termination/` (control-plane and
+   monitoring DB snapshots, full window journal, the 10:05:15–10:06:30
+   control-plane/agent logs, operations/VM-state TSVs, network/process
+   snapshots, unit state and binary versions).
+
+### Finding O-2 — monitoring ingest/maintenance lock contention
+
+`chv-controlplane` logged 540 `monitoring ingest failed … (code: 5) database
+is locked` WARNs and 58 `monitoring maintenance pass failed … (code: 517)`
+WARNs between window open and 2026-12-02T15:15Z. Both writers tick on the same
+60 s cadence and use deferred SQLite transactions, so a read-then-write
+upgrade can lose to the other committer. Bursty (0–6/hour typical, peaks
+48–58), no missing minute buckets for the window node (1475/1475), agent
+retries on `OUTCOME_INGESTION_UNAVAILABLE` (`retry_after 5`). Telemetry delay
+and log noise only; no lifecycle effect. Filed as
+[#796](https://github.com/o3kio/chv/issues/796). Workaround: ignore the WARNs;
+monitoring health may flap.
+
+### Finding O-3 — `--wipe` retains the monitoring database
+
+`install.sh --wipe` removes `controlplane.db*`, VM data, storage and the node
+identity, but not `/var/lib/chv/monitoring/`. `monitoring.db` was born
+2026-12-01 09:30:31Z (before the 11:08:50Z wipe) and still holds 33,956
+samples for the retired drill node `299d50b5-…` alongside the window node
+`1f59a58e-…`. Telemetry only, but it means the day-1 "clean install" must be
+qualified: the control-plane database was clean, the monitoring store was not.
+Filed as [#797](https://github.com/o3kio/chv/issues/797). Workaround:
+`rm -rf /var/lib/chv/monitoring` around the wipe.
+
+### Finding O-4 — `/overview` cannot report running VMs
+
+`/overview` returned `vms_total: 3`, `vms_running: 0` while all three VMs were
+running. The query requires `health_status != 'Unknown'`, but core-managed
+agents report `Unknown`, so the predicate is unsatisfiable in this profile;
+`vms_stopped` is null. Combined with `power_state` being the desired
+projection, the API cannot answer "is this VM running?". Filed as
+[#799](https://github.com/o3kio/chv/issues/799) (observability; no lifecycle
+effect). Answer it from the guest console/ping or `vm_observed_state`.
+
+### Finding #798 — a retried stop executed after a newer start
+
+**Timeline (UTC):**
+
+| Time | Event |
+|---|---|
+| 10:05:21.935 | `StopVm-9855…` accepted (desired `Stopped`) |
+| 10:05:21.966 | `StartVm-66c4…` accepted (desired `Running`), 31 ms later |
+| 10:05:23.083 | start dispatch succeeds; agent logs `vm already booted, skipping … state=Running` (Core version 2→3) |
+| 10:05:23.083 | stop dispatch fails `stale resource version for vm de577…: expected 2, actual 3`; retry scheduled +10 s |
+| 10:05:33.081 | stop **retry succeeds**, stopping the guest; console truncated at 10:05:39 |
+| 10:05:33→15:12 | both ops `Succeeded`; desired `Running`; observed `Stopped`; API `power_state: Running`, `health: Unknown`; guest unreachable; no re-drive |
+| 15:12:57 | explicit `start` boots the guest in 5 s; console and ping recover |
+
+The batch's `power=Stopped/Running after 1s` checks read the BFF's desired-first
+`COALESCE`, and its console check at 10:05:2x matched the pre-stop buffer before
+the retry truncated it, so the batch reported success while the guest was
+already doomed. Controlled 2 s and 0.2 s accept-gap repros did **not**
+reproduce (the stop's dispatch won those runs), which pins the trigger to
+overlapping dispatches plus replay of the superseded stop, not the accept gap
+alone.
+
+This is the v0.3.0 `m2.5` RC2 follow-up ("version-guard failures must fail
+deterministically … or the retry must refresh the expected version for
+desired-state-transition ops") reproduced on the field artifact; it is not the
+rc.7 B2 failed-boot shape. Under §6.9 it is a **state divergence that does not
+self-heal**, which may not be documented away as a workaround. Filed as
+[#798](https://github.com/o3kio/chv/issues/798) (p1), with the exact timeline
+and the raw evidence files (`day2/04-superseded-op-race.log`,
+`day2/05-subdispatch-race.log`, `termination/lifecycle-race-*.log`).
+
+**Disposition:** §6.10 termination. The rc.10 window closed on 2026-12-02;
+rc.10 stays published/unrewritten. The fix marks an overtaken lifecycle
+operation `Stale`/`SUPERSEDED` before dispatch so it is never replayed, and is
+the basis for `v0.4.0-rc.11` (see the 2026-12-02 plan amendment). The 21-day
+clock restarts on the clean rc.11 install; the LVM leg moves there.
+
+**State at termination:** three VMs running (`termination/vm-states.tsv` at
+15:18:30Z shows desired == observed for all three; the operator's live guest
+pings were OK), 0 failed operations, 0 `ERROR`/`panic` lines attributable to
+the defect, rc.10 binaries (`0.4.0 (commit 2ed17803)`, CH v53.0). No new
+mutation was issued after the 15:15 recovery.
+
+**Files:** [`04-superseded-op-race.log`](artifacts/09-stage-c-window-open/day2/04-superseded-op-race.log)
+and [`05-subdispatch-race.log`](artifacts/09-stage-c-window-open/day2/05-subdispatch-race.log)
+are the controlled diagnosis; the termination snapshot is
+`artifacts/09-stage-c-window-open/termination/` (DB snapshots and the full
+window journal are kept on the host, not committed).
+
+**Evidence qualification:** the 04 diagnosis script's per-snapshot
+desired/observed query referenced a non-existent `generation` column and
+errored on every iteration (the script now reads `desired_generation`). The
+observed-state divergence itself is therefore evidenced by the host-retained
+`controlplane.db` snapshot in `termination/`, not by the committed 04 log. The
+committed `termination/vm-states.tsv` records the 15:18:30Z post-recovery
+state, not the divergence window.
+
+**Evidence qualification:** the day-1 and day-2 results are rc.10
+artifact-qualification evidence and the record of the disqualifying defect.
+They are not Stage C window days for rc.11 and are not transferred to it.

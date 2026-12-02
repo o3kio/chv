@@ -11,17 +11,18 @@
 >
 > **Current facts a reader would otherwise get wrong:**
 > - The release line is `0.4.0`. The latest stable release is `v0.3.0`
->   (2026-10-04); `v0.4.0-rc.10` (cut from `main` on 2026-11-30) is the latest
->   candidate and the stable base. `v0.4.0-rc.9` is disqualified by its own
->   §6.4 clean-install drill (the seeded default network was never
->   materialized because the single-owner gate ran before the VM attach); it
->   stays published and is not rewritten. rc.10 is **not yet qualified**: its
->   exact-tag real-KVM lane passed 6/6, its post-publication fresh-host lane
->   passed 4/4, and its §6.4 pre-window drills passed on `field-host-1` on
->   2026-12-01; the Stage C 21–30 day field window opened on 2026-12-01
->   (clean rc.10 install and day-1 baseline) and is running. It is not
->   complete, and no field-window result is claimed yet.
->   **No stable `v0.4.0` has been published.**
+>   (2026-10-04); `v0.4.0-rc.10` (cut from `main` on 2026-11-30) is published
+>   but its Stage C field window was **terminated on 2026-12-02** by the
+>   superseded-lifecycle-operation defect
+>   ([#798](https://github.com/o3kio/chv/issues/798)), so it is no longer the
+>   stable base. `v0.4.0-rc.11` carries the fix and becomes the candidate after
+>   publication. `v0.4.0-rc.9` is disqualified by its own §6.4 clean-install
+>   drill (the seeded default network was never materialized because the
+>   single-owner gate ran before the VM attach); it stays published and is not
+>   rewritten. rc.10 was qualified as an artifact — its exact-tag real-KVM lane
+>   passed 6/6, its post-publication fresh-host lane passed 4/4, and its §6.4
+>   pre-window drills passed on `field-host-1` on 2026-12-01 — but its field
+>   window did not complete. **No stable `v0.4.0` has been published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
 > - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM

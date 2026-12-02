@@ -1,0 +1,47 @@
+=== Stage C day 2 workload — 2026-12-02T10:04:25Z ===
+node_id=1f59a58e-27e7-4cc7-876a-2498be01d54d network_id=3826f796fbba8bb78740013884374f70 dev_vm=e1db066d533820961e716aa9a01307d1
+--- login (rotated admin password) ---
+login_http=200 must_change=false
+--- pre-batch state ---
+[{"vm_id":"e1db066d533820961e716aa9a01307d1","name":"dev-vm-1","power_state":"Running"}]
+failed_ops_before=0
+--- create workload VMs A and B ---
+created field-week1-a id=de577a291e1d3735fabfb7f2b02b60a9
+created field-week1-b id=51cf452559a63f50352798335e2cdd62
+--- start A and B, wait for running + console login ---
+start_a={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-6834e7d8c6ea53645e567ebac6f645af","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+vm de577a291e1d3735fabfb7f2b02b60a9 power=Running after 1s
+console de577a291e1d3735fabfb7f2b02b60a9 matched 'login:' after 33s bytes=72374
+start_b={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-e331a91b64c1ec1a56b23f12a7557c8f","vm_id":"51cf452559a63f50352798335e2cdd62"}
+vm 51cf452559a63f50352798335e2cdd62 power=Running after 1s
+console 51cf452559a63f50352798335e2cdd62 matched 'login:' after 25s bytes=72375
+--- lifecycle cycle: stop/start A, reboot B ---
+stop_a={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-98557bdaf33d37b98ff338fe90e4b9dc","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+vm de577a291e1d3735fabfb7f2b02b60a9 power=Stopped after 1s
+start_a={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-66c4715c1c820196f7f8568621322be1","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+vm de577a291e1d3735fabfb7f2b02b60a9 power=Running after 1s
+console de577a291e1d3735fabfb7f2b02b60a9 matched 'login:' after 1s bytes=72427
+reboot_b={"code":"BAD_REQUEST","message":"invalid action: reboot","request_id":"8cf87fa054fafd8fd7edcb79f655fada"}
+vm 51cf452559a63f50352798335e2cdd62 power=Running after 1s
+console 51cf452559a63f50352798335e2cdd62 matched 'login:' after 1s bytes=72375
+--- guest addressing + reservations ---
+vm_a_ip=10.200.0.231 vm_a_mac=02:f2:25:ed:3b:75
+vm_a_reservation=present
+vm_b_ip=10.200.0.76 vm_b_mac=02:c7:15:35:39:c1
+vm_b_reservation=present
+--- live policy change with before/after connectivity ---
+before_policy_ping_ok=no before_nft_icmp=absent
+allow_update={"accepted":true,"network_id":"3826f796fbba8bb78740013884374f70","next_refresh_path":"/api/v1/tasks/6a5a6d8db8a03b3e426bec39f3bb3825","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"6a5a6d8db8a03b3e426bec39f3bb3825"}
+allow_applied_after=4s
+after_allow_nft_icmp=present
+after_allow_ping_ok=yes
+deny_update={"accepted":true,"network_id":"3826f796fbba8bb78740013884374f70","next_refresh_path":"/api/v1/tasks/59c1b8ce64a98e182a0dec7ded492412","summary":"Firewall policy cleared to the baseline (DHCP/DNS/conntrack allowed, default-deny otherwise); applies on every node with an attached VM on this network","task_id":"59c1b8ce64a98e182a0dec7ded492412"}
+deny_applied_after=3s
+after_deny_nft_icmp=absent
+after_deny_ping_ok=no
+restore_update={"accepted":true,"network_id":"3826f796fbba8bb78740013884374f70","next_refresh_path":"/api/v1/tasks/702cccfd1dbd21169b87d6e291171458","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"702cccfd1dbd21169b87d6e291171458"}
+restore_applied_after=6s
+after_restore_ping_ok=yes
+--- standalone volume create (local class) ---
+volume response={"code":"BAD_REQUEST","message":"volume create is not supported on core-managed nodes","request_id":"afa5555464f3de809a25120459907624"}
+ABORT: volume create failed

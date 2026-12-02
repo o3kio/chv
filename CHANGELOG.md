@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.11] - 2026-12-02
+
+> **Candidate superseding rc.10 after the Stage C window was terminated on
+> day 2.** rc.10 stays published and is not rewritten. This section describes
+> the fix only: rc.11's exact-tag lanes, pre-window drills and the restarted
+> 21–30 day field window run after publication and are not claimed here. See
+> the 2026-12-02 amendment in
+> [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md).
+
+### Fixed
+- **A retried lifecycle operation can no longer replay an overtaken intent
+  ([#798](https://github.com/o3kio/chv/issues/798)).** On the rc.10 field
+  deployment a `stop` and a `start` accepted 31 ms apart left the VM stopped
+  while the control plane reported it `Running`, with both operations recorded
+  `Succeeded`. The start's dispatch won the agent's resource-version race; the
+  stop's first dispatch failed `stale resource version` and its +10 s retry
+  applied the *superseded* stop after the newer start. Nothing reconciled
+  desired (`Running`) with observed (`Stopped`), so it did not self-heal.
+  The orchestrator now resolves lifecycle ordering before dispatch: a claimed
+  VM lifecycle operation (`StartVm`, `StopVm`, `ForceStopVm`, `RebootVm`,
+  `DeleteVm`, `PauseVm`, `ResumeVm`, `PowerButtonVm` — the eight VM
+  power-lifecycle verbs) whose acceptance generation has been
+  overtaken by a newer accepted mutation for the same VM is marked `Stale`
+  with `SUPERSEDED` and is neither dispatched nor retried; the newer intent
+  stands. The check runs on the normal and retry claim paths and fails closed
+  (an unresolvable ordering question is not dispatched). A `Failed` newer row
+  supersedes only when its desired-state write landed, so a failure before the
+  intent write cannot strand the older row. Regression tests cover the day-2
+  stop/start shape, a real `tick()` retry claim, `Failed` intent-write
+  ordering, delete ordering, pause/resume/power-button ordering, NULL
+  generations, and non-lifecycle rows.
+
+### Field qualification
+- **The rc.10 Stage C window was terminated on 2026-12-02** under plan
+  §6.9/§6.10 by #798. The day-1/day-2 captures remain evidence of the
+  disqualifying defect and are not transferred to rc.11; the 21-day clock
+  restarts on the clean rc.11 install. Filed alongside the disqualifying
+  finding: monitoring ingest/maintenance SQLite contention
+  ([#796](https://github.com/o3kio/chv/issues/796)), `install.sh --wipe`
+  retaining `/var/lib/chv/monitoring/`
+  ([#797](https://github.com/o3kio/chv/issues/797)), and `/overview` reporting
+  `vms_running: 0` on core-managed nodes
+  ([#799](https://github.com/o3kio/chv/issues/799)). None of the three changes
+  lifecycle authority.
+
 ## [0.4.0-rc.10] - 2026-12-01
 
 > **Candidate superseding rc.9 as the stable base.** The rc.9 §6.4 pre-window

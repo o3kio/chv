@@ -1,0 +1,63 @@
+=== superseded-op race diagnosis vm=de577a291e1d3735fabfb7f2b02b60a9 2026-12-02T15:12:55Z ===
+--- snapshot before-recovery 2026-12-02T15:12:55Z ---
+Error: in prepare, no such column: generation
+  select 'desired='||desired_power_state||' gen='||generation from vm_desired_st
+                                     error here ---^
+StopVm-98557bdaf33d37b98ff338fe90e4b9dc StopVm Succeeded req=2026-12-02T10:05:21Z done=2026-12-02T10:05:33Z
+StartVm-66c4715c1c820196f7f8568621322be1 StartVm Succeeded req=2026-12-02T10:05:21Z done=2026-12-02T10:05:23Z
+893cca9299b9574b607b59059544da93 CreateVm Succeeded req=2026-12-02T10:04:25Z done=2026-12-02T10:04:27Z
+StartVm-6834e7d8c6ea53645e567ebac6f645af StartVm Succeeded req=2026-12-02T10:04:25Z done=2026-12-02T10:04:37Z
+api_get={"power_state":"Running","health":"Unknown","last_error":""}
+console_bytes=0
+vmm_alive=1 tap=tap-3dc0eb3c
+guest_ping=fail
+--- documented recovery: idempotent start on the diverged VM ---
+start_http=200
+start_body={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-03f45ff78519a8cb2caa096c188acb79","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+observed=Running after 5s
+recovery_ping=ok
+--- snapshot after-recovery 2026-12-02T15:15:03Z ---
+Error: in prepare, no such column: generation
+  select 'desired='||desired_power_state||' gen='||generation from vm_desired_st
+                                     error here ---^
+StartVm-03f45ff78519a8cb2caa096c188acb79 StartVm Succeeded req=2026-12-02T15:12:57Z done=2026-12-02T15:12:59Z
+StopVm-98557bdaf33d37b98ff338fe90e4b9dc StopVm Succeeded req=2026-12-02T10:05:21Z done=2026-12-02T10:05:33Z
+StartVm-66c4715c1c820196f7f8568621322be1 StartVm Succeeded req=2026-12-02T10:05:21Z done=2026-12-02T10:05:23Z
+893cca9299b9574b607b59059544da93 CreateVm Succeeded req=2026-12-02T10:04:25Z done=2026-12-02T10:04:27Z
+api_get={"power_state":"Running","health":"Unknown","last_error":""}
+console_bytes=164177
+vmm_alive=1 tap=
+guest_ping=ok
+--- controlled repro on the same VM: stop, 2 s, start ---
+repro_stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-a57cd3f41b101a0196728455a3bfd391","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+repro_start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-f8f34d7c3324fe9f9f465dbfcd1e77c3","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+waiting 25 s for the superseded stop retry to land...
+--- snapshot after-repro 2026-12-02T15:15:31Z ---
+Error: in prepare, no such column: generation
+  select 'desired='||desired_power_state||' gen='||generation from vm_desired_st
+                                     error here ---^
+StartVm-f8f34d7c3324fe9f9f465dbfcd1e77c3 StartVm Succeeded req=2026-12-02T15:15:06Z done=2026-12-02T15:15:07Z
+StopVm-a57cd3f41b101a0196728455a3bfd391 StopVm Succeeded req=2026-12-02T15:15:04Z done=2026-12-02T15:15:05Z
+StartVm-03f45ff78519a8cb2caa096c188acb79 StartVm Succeeded req=2026-12-02T15:12:57Z done=2026-12-02T15:12:59Z
+StopVm-98557bdaf33d37b98ff338fe90e4b9dc StopVm Succeeded req=2026-12-02T10:05:21Z done=2026-12-02T10:05:33Z
+api_get={"power_state":"Running","health":"Unknown","last_error":""}
+console_bytes=177966
+vmm_alive=1 tap=
+guest_ping=ok
+--- post-repro/operator recovery ---
+recover2={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-06eac46ee2d67655c0f059abde0981e7","vm_id":"de577a291e1d3735fabfb7f2b02b60a9"}
+observed=Running after 1s
+console_login2_after=1s bytes=177966
+final_ping=ok
+--- snapshot final 2026-12-02T15:15:34Z ---
+Error: in prepare, no such column: generation
+  select 'desired='||desired_power_state||' gen='||generation from vm_desired_st
+                                     error here ---^
+StartVm-06eac46ee2d67655c0f059abde0981e7 StartVm Succeeded req=2026-12-02T15:15:32Z done=2026-12-02T15:15:33Z
+StartVm-f8f34d7c3324fe9f9f465dbfcd1e77c3 StartVm Succeeded req=2026-12-02T15:15:06Z done=2026-12-02T15:15:07Z
+StopVm-a57cd3f41b101a0196728455a3bfd391 StopVm Succeeded req=2026-12-02T15:15:04Z done=2026-12-02T15:15:05Z
+StartVm-03f45ff78519a8cb2caa096c188acb79 StartVm Succeeded req=2026-12-02T15:12:57Z done=2026-12-02T15:12:59Z
+api_get={"power_state":"Running","health":"Unknown","last_error":""}
+console_bytes=177966
+vmm_alive=1 tap=
+guest_ping=ok

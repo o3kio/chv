@@ -30,12 +30,14 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh |
 ```
 
 Or install a specific version (the current release candidate is
-`0.4.0-rc.10`, cut on 2026-11-30; `0.3.0` remains the latest stable). rc.10 is
-the stable base but is not yet qualified — its exact-tag real-KVM lane passed
-6/6, its post-publication fresh-host lane passed 4/4, and its §6.4 pre-window
-drills passed on `field-host-1` on 2026-12-01; the Stage C 21–30 day field
-window opened on 2026-12-01 (clean rc.10 install and day-1 baseline) and is
-running, not complete. rc.9 is
+`0.4.0-rc.10`, cut on 2026-11-30; `0.3.0` remains the latest stable). rc.10's
+exact-tag real-KVM lane passed 6/6, its post-publication fresh-host lane passed
+4/4, and its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01,
+but its Stage C field window was **terminated on 2026-12-02** by a lifecycle
+state divergence that does not self-heal
+([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is not the stable base;
+`v0.4.0-rc.11` carries the fix and restarts the 21–30 day window after
+publication. rc.9 is
 disqualified by its own pre-window clean-install drill (the seeded default
 network was never materialized because the single-owner gate ran before the
 VM attach); it stays published and is not rewritten:
@@ -216,7 +218,9 @@ in the install output. You will be required to change it on first login.
 > **No rc.6, rc.7, or rc.8 post-publication lane has run**, and rc.8 is not
 > the stable base: `v0.4.0-rc.10`, cut from `main` on 2026-11-30, supersedes it
 > and its own lanes have since passed (exact-tag real-KVM 6/6, fresh-host
-> 4/4, §6.4 pre-window drills). `v0.4.0-rc.9` is disqualified by its own
+> 4/4, §6.4 pre-window drills), but its Stage C window was terminated on
+> 2026-12-02 (#798); `v0.4.0-rc.11` is the next candidate.
+> `v0.4.0-rc.9` is disqualified by its own
 > clean-install drill (see below). The container
 > shares the host kernel/network namespace and has no `/dev/kvm`, so this is
 > not bare-metal evidence. `scripts/install.sh` remains the qualified
@@ -248,9 +252,13 @@ in the install output. You will be required to change it on first login.
 > install the single-owner gateway gate ran before the installer's VM attach
 > could materialize the default network, so the install exited 1 with
 > `found 0 (none)`. **rc.10 (cut 2026-11-30) fixes that ordering and makes
-> every seeding failure fail the install with its cause**; it is the newest
-> candidate and the stable base, and its exact-tag real-KVM lane (6/6),
-> fresh-host lane (4/4) and §6.4 pre-window drills have since passed. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
+> every seeding failure fail the install with its cause**; its exact-tag
+> real-KVM lane (6/6), fresh-host lane (4/4) and §6.4 pre-window drills passed,
+> but its Stage C field window was **terminated on 2026-12-02** by a lifecycle
+> state divergence that does not self-heal
+> ([#798](https://github.com/o3kio/chv/issues/798)), so it is not the stable
+> base. `v0.4.0-rc.11` carries the fix and restarts the window after
+> publication. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
 > [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md), and
 > [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md) state the
 > evidence boundary. The rc.5 post-publication lane
@@ -368,9 +376,11 @@ was fixed. That run is installer evidence only. rc.5 was superseded by rc.6
 for the agent-restart defect; rc.6 is disqualified by its clean-install
 blocker report, rc.7 is disqualified by B8/B9, and rc.8 fixes B8/B9. rc.9 is
 disqualified by its own clean-install drill, and rc.10 (cut 2026-11-30)
-supersedes it as the newest candidate and the stable base; rc.10's exact-tag
-real-KVM lane (6/6), fresh-host lane (4/4) and §6.4 pre-window drills have
-since passed, and the Stage C window opened on 2026-12-01 and is running.
+supersedes it as an artifact; rc.10's exact-tag real-KVM lane (6/6), fresh-host
+lane (4/4) and §6.4 pre-window drills passed, but its Stage C window was
+**terminated on 2026-12-02** by the superseded-lifecycle-operation defect
+([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is not the stable base;
+`v0.4.0-rc.11` carries the fix and restarts the 21–30 day window.
 **No rc.6, rc.7, or rc.8
 post-publication lane has run.** This is the same gate shape as
 the container package-smoke leg

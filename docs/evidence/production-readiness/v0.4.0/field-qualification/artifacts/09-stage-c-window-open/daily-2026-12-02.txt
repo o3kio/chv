@@ -1,0 +1,49 @@
+# operator note (2026-12-02T10:10Z): the capture below ran with the pre-fix
+# daily-health-check.sh, whose day= field was an elapsed-24h index (day=1 at
+# 07:19Z on the second calendar day). The header is relabelled to the curated
+# calendar-day convention (day 2; window opened 2026-12-01T11:08:50Z) and the
+# script now computes it from UTC calendar dates. No other line was changed.
+
+===== stage-c daily check 2026-12-02T07:19:45Z day=2 window_open=2026-12-01T11:08:50Z =====
+--- units ---
+NRestarts=0 MemoryCurrent=342892544 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=765014016 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3928064 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3538944 ActiveState=active SubState=running
+--- node ---
+node_state=TenantReady
+node_version=0.4.0
+--- vms (db) ---
+e1db066d533820961e716aa9a01307d1|dev-vm-1
+e1db066d533820961e716aa9a01307d1|Running|Running
+--- volumes/attachments ---
+volumes=1
+agent_attachments=2
+--- failed operations (last 24h) ---
+failed_ops_24h=0
+--- network state ---
+network=3826f796fbba8bb78740013884374f70 desired=Pending
+network_observed_rows=0
+--- api (supported tools) ---
+api_login_http=200
+{"nodes_total":1,"nodes_healthy":null,"networks_total":1,"networks_healthy":0,"clusters_total":0,"alerts":0,"active_tasks":0}
+[{"name":"dev-vm-1","power_state":"Running","health":"Unknown"}]
+--- processes ---
+997892 /usr/bin/chv-nwd /etc/chv/nwd.toml
+997894 /usr/bin/chv-stord /etc/chv/stord.toml
+997995 /usr/bin/chv-agent /etc/chv/agent.toml
+998584 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/e1db066d533820961e716aa9a01307d1/vm.sock
+998616 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+--- network objects ---
+chv_bridges=1 chv_taps=1 chv_netns=1 nft_tables=9
+--- disk/inode ---
+/dev/sda1      548577153024 154568511488 393991864320  29% /
+/dev/sda1      69140480 5271476 63869004    8% /
+12937924338	/var/lib/chv
+--- db/wal ---
+5419008 /var/lib/chv/controlplane.db
+4144752 /var/lib/chv/controlplane.db-wal
+--- chv unit errors since 24h ago ---
+error_lines_24h=0
+===== end =====
+

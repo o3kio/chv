@@ -3,12 +3,16 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-01 (rc.10 published and signed; its exact-tag real-KVM lane passed 6/6, its pre-window drills passed on `field-host-1`, and the Stage C window opened)
-**Status:** **Stage C window open since 2026-12-01T11:08:50Z** — day 1 is
-the clean install from the published rc.10 tarball plus the baseline, recorded
-in [`01-deployment.md`](01-deployment.md). Planned close between 2026-12-22
-and 2026-12-31; no field-window result is claimed until the window closes. The
-rc.10 exact-tag real-KVM lane passed 6/6
+**Updated:** 2026-12-02 (the rc.10 Stage C window was terminated on day 2 by
+[#798](https://github.com/o3kio/chv/issues/798); the next candidate is rc.11)
+**Status:** **rc.10 Stage C window terminated 2026-12-02** by a lifecycle
+state divergence that does not self-heal (#798). The day-1 clean install and
+day-2 batch are evidence of the disqualifying defect, not a completed window
+([`01-deployment.md`](01-deployment.md),
+[`02-operations-log.md`](02-operations-log.md)). rc.10 stays published and is
+not rewritten, but it is no longer the stable base; `v0.4.0-rc.11` will carry
+the fix and restart the 21–30 day clock after publication. The rc.10
+exact-tag real-KVM lane passed 6/6
 ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), the
 post-publication fresh-host lane passed 4/4
 ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438)), and
@@ -74,7 +78,8 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > before any VM attach could materialize the fleet-wide network. rc.9 stays
 > published and is not rewritten; stable is not cut from it. The fix is
 > [PR #790](https://github.com/o3kio/chv/pull/790), and the candidate and
-> stable base is now `v0.4.0-rc.10`. rc.10's exact-tag lanes and its own §6.4
+> stable base is now `v0.4.0-rc.10` (superseded 2026-12-02 — see the status
+> above). rc.10's exact-tag lanes and its own §6.4
 > drills run after publication and are not claimed here. This record stays
 > blocked until they pass; all three have since passed (real-KVM lane 6/6 and
 > fresh-host lane 4/4 on their tag-ref runs
@@ -86,6 +91,7 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 
 > **Addendum 2026-12-01 — rc.10 published and signed; D6 met.** The published
 > `v0.4.0-rc.10` artifact is the candidate and stable base (identity below).
+> (Superseded 2026-12-02 — see the status above; rc.10 is not the stable base.)
 > It is the first signed CHV release: the `sign` job ran with
 > `require_signing=1` and published `SHA256SUMS.sig` and the tarball sidecar
 > signature, both verified against the new CHV release key

@@ -1,0 +1,1 @@
+{"filters":{"applied":{}},"items":[{"attached_vm_id":"e1db066d533820961e716aa9a01307d1","attached_vm_name":"dev-vm-1","health":"unknown","last_task":"","name":"dev-vm-1-disk","node_id":"1f59a58e-27e7-4cc7-876a-2498be01d54d","size":"10.0 GiB","status":"Pending","volume_id":"1f3e60c8c95196b441c5ed68f6f32fb6"}],"page":{"page":1,"page_size":50,"total_items":1,"total_pages":1}}

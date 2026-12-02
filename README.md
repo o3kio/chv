@@ -36,7 +36,7 @@ CHV is a Linux-first, cloud-image-first virtualization platform for sovereign pr
 
 ## Current Phase
 
-**Version:** `0.4.0` (release candidate `v0.4.0-rc.10`)<br>
+**Version:** `0.4.0` (latest published candidate `v0.4.0-rc.10`; its field window was terminated by [#798](https://github.com/o3kio/chv/issues/798), and `v0.4.0-rc.11` is the next candidate)<br>
 **Phase:** Early-to-MVP transitioning to stability
 
 The project has a solid Phase 1 foundation (Rust control plane, SQLite store, certificate enrollment, gRPC services) and a functional SvelteKit Web UI. Active work is tracked in the [Phased Implementation Plan](./PHASED_IMPLEMENTATION_PLAN.md) covering stability hardening, feature completion, and production readiness.
@@ -117,8 +117,9 @@ The qualified deployment path is the all-in-one installer on a fresh Ubuntu amd6
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
 
-# Pin a release instead of resolving the latest stable (the current release
-# candidate is 0.4.0-rc.10; 0.3.0 remains the latest stable):
+# Pin a release instead of resolving the latest stable. The latest published
+# candidate is 0.4.0-rc.10, but its field window was terminated by #798, so it
+# is not qualified for production; 0.3.0 remains the latest stable:
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.10 bash -s
 ```
 

@@ -19,6 +19,153 @@ use chv_common::hypervisor::HypervisorOverrides;
 
 const MAX_DISPATCH_RETRIES: i32 = 3;
 
+/// Error code written when a lifecycle operation is abandoned because a
+/// newer mutation for the same VM was accepted while this one was still
+/// undelivered. Distinct from `DISPATCH_FAILED` (retries exhausted): the
+/// operation's intent was valid when accepted but has been overtaken, so
+/// replaying it would apply an older desired state after a newer one.
+const SUPERSEDED_ERROR_CODE: &str = "SUPERSEDED";
+
+/// VM lifecycle operations whose intent is strictly ordered per VM. A
+/// newer accepted mutation supersedes an older undelivered one, whichever
+/// operation type either side is (#798).
+///
+/// Every member writes `vm_desired_state.desired_power_state` at acceptance
+/// and is dispatched/retried through this pipeline: `StartVm`, `ResumeVm`
+/// and `RebootVm` → `Running`; `StopVm`, `ForceStopVm` and `PowerButtonVm` →
+/// `Stopped`; `PauseVm` → `Paused`; `DeleteVm` → `Deleted`. One list serves
+/// both directions so a new verb can never be ordered in only one of them.
+///
+/// `DeleteVm` is included: an older delete replayed after a newer start
+/// would destroy a VM whose desired state the newer start already rewrote to
+/// `Running` — the same superseded-intent defect with a destructive outcome.
+///
+/// `CreateVm`, `RecreateVm`, and `MigrateVm` are deliberately out of scope:
+/// `CreateVm` targets a VM that does not exist yet (nothing to order), and
+/// `RecreateVm`/`MigrateVm` are convergent operations that either re-apply a
+/// pinned generation or coordinate power inside their own state machine.
+const VM_LIFECYCLE_OPS: &[&str] = &[
+    "StartVm",
+    "StopVm",
+    "ForceStopVm",
+    "RebootVm",
+    "DeleteVm",
+    "PauseVm",
+    "ResumeVm",
+    "PowerButtonVm",
+];
+
+/// Returns the id of a newer accepted VM mutation that supersedes `row`,
+/// or `None` when the row is still the newest intent (or is not a VM
+/// power operation at all).
+///
+/// Ordering uses `operations.desired_generation`, the acceptance-time
+/// generation the BFF stamps monotonically per mutation (`fresh_generation`
+/// is seeded from the durable floor, so a newer acceptance always has a
+/// strictly greater generation). A newer row in `Accepted`, `Running`,
+/// `RetryPending`, or `Succeeded` already wrote `vm_desired_state` when it
+/// was accepted, so it defines the current desired state and must win. A
+/// newer `Failed` row supersedes only when its intent write landed (the
+/// desired generation reached its generation); a failure before the intent
+/// write leaves the older row authoritative. A newer `Pending` row has not
+/// been accepted yet (its intent write is still in flight) and a `Rejected`
+/// row never wrote desired state, so neither supersedes.
+async fn superseded_by(
+    pool: &StorePool,
+    row: &AcceptedOperationRow,
+) -> Result<Option<String>, ChvError> {
+    if !VM_LIFECYCLE_OPS.contains(&row.operation_type.as_str()) {
+        return Ok(None);
+    }
+    let Some(generation) = row.desired_generation else {
+        // Pre-generation rows cannot be ordered safely; leave them to the
+        // agent's resource-version guard and the normal retry policy.
+        return Ok(None);
+    };
+    let placeholders = VM_LIFECYCLE_OPS
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        r#"SELECT operation_id FROM operations
+           WHERE resource_kind = 'vm' AND resource_id = ?
+             AND operation_id != ?
+             AND desired_generation IS NOT NULL
+             AND desired_generation > ?
+             AND operation_type IN ({placeholders})
+             AND (
+                   status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+                   -- A `Failed` row supersedes only when its intent write
+                   -- landed. A failure *before* the desired-state write
+                   -- (e.g. the intent UPSERT errored) leaves the older
+                   -- generation authoritative, so that slower row must
+                   -- still be allowed to run.
+                   OR (
+                        status = 'Failed'
+                        AND desired_generation <= (
+                            SELECT desired_generation FROM vm_desired_state
+                             WHERE vm_id = operations.resource_id
+                        )
+                   )
+             )
+           ORDER BY desired_generation DESC, requested_at DESC
+           LIMIT 1"#
+    );
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(&row.resource_id)
+        .bind(&row.operation_id)
+        .bind(generation);
+    for operation_type in VM_LIFECYCLE_OPS {
+        query = query.bind(operation_type);
+    }
+    query
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!(
+                "failed to resolve supersession for operation {}: {e}",
+                row.operation_id
+            ),
+        })
+}
+
+/// Terminalises a superseded lifecycle operation as `Stale`. It is not a
+/// failure: the newer intent wins and is (or has been) dispatched on its
+/// own, so the row must leave the retry set without triggering one.
+async fn mark_superseded(
+    operation_repo: &OperationRepository,
+    row: &AcceptedOperationRow,
+    newer_operation_id: &str,
+    updated_unix_ms: i64,
+) -> Result<(), ChvError> {
+    let operation_id =
+        OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+            reason: format!("invalid operation id {}: {e}", row.operation_id),
+        })?;
+    operation_repo
+        .update_status(&OperationStatusUpdateInput {
+            operation_id,
+            status: OperationStatus::Stale,
+            error_code: Some(SUPERSEDED_ERROR_CODE.to_string()),
+            error_message: Some(format!(
+                "superseded by newer lifecycle operation {newer_operation_id}"
+            )),
+            observed_generation: None,
+            updated_by: Some("orchestrator".to_string()),
+            updated_unix_ms,
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!(
+                "failed to mark operation {} superseded: {e}",
+                row.operation_id
+            ),
+        })?;
+    metrics::counter!("orchestrator_operations_superseded_total").increment(1);
+    Ok(())
+}
+
 /// Terminal error code written when a dispatch fails because the agent
 /// answered gRPC `UNIMPLEMENTED` for the dispatched RPC (#378 §7
 /// fast-fail piece). Distinct from `AGENT_REJECTED` (the agent examined
@@ -275,10 +422,17 @@ impl Orchestrator {
         })?;
 
         // Combine accepted + retryable claims, preserving order (accepted first, then retryable).
-        let mut rows = Vec::with_capacity(claimed_rows.len() + retryable_rows.len());
-        rows.extend(claimed_rows);
-        rows.extend(retryable_rows);
+        let mut claimed = Vec::with_capacity(claimed_rows.len() + retryable_rows.len());
+        claimed.extend(claimed_rows);
+        claimed.extend(retryable_rows);
 
+        // #798: never dispatch (or replay) a lifecycle intent that a newer
+        // accepted mutation for the same VM has overtaken.
+        let rows = self.discard_superseded_lifecycle_ops(claimed).await;
+
+        // Reflect the dispatchable set, not the raw claim: rows removed as
+        // superseded (#798) are already terminal `Stale` and are counted by
+        // `orchestrator_operations_superseded_total` instead.
         metrics::gauge!("orchestrator_operations_accepted").set(rows.len() as f64);
 
         type DispatchFut<'a> = std::pin::Pin<
@@ -436,6 +590,64 @@ impl Orchestrator {
         self.redrive_failed_creates().await?;
 
         Ok(())
+    }
+
+    /// #798: drop — and terminalise as `Stale` — every claimed lifecycle
+    /// row that a newer accepted mutation for the same VM has overtaken.
+    ///
+    /// The retry path is where this is load-bearing: the first dispatch of
+    /// a stop can lose the agent's resource-version race to a start accepted
+    /// ~30 ms later, and the 10 s retry then re-applies the *stale* stop
+    /// after the newer start already won — leaving desired `Running` with
+    /// the guest stopped and both operations recorded `Succeeded`. Marking
+    /// the overtaken row `Stale` (not `Failed`: its intent was valid when
+    /// accepted) leaves the newer intent to stand on its own.
+    ///
+    /// Fails closed: a row whose ordering cannot be resolved, or that
+    /// cannot be marked `Stale`, is not dispatched. It stays claimed
+    /// (`Running`) and the stuck-operation reaper returns it to `Accepted`,
+    /// where the next tick re-evaluates it.
+    async fn discard_superseded_lifecycle_ops(
+        &self,
+        claimed: Vec<AcceptedOperationRow>,
+    ) -> Vec<AcceptedOperationRow> {
+        let mut rows = Vec::with_capacity(claimed.len());
+        for row in claimed {
+            match superseded_by(&self.pool, &row).await {
+                Ok(Some(newer_operation_id)) => {
+                    info!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        resource_id = %row.resource_id,
+                        newer_operation_id = %newer_operation_id,
+                        "lifecycle operation superseded by a newer accepted mutation; not dispatching"
+                    );
+                    if let Err(e) = mark_superseded(
+                        &self.operation_repo,
+                        &row,
+                        &newer_operation_id,
+                        now_unix_ms(),
+                    )
+                    .await
+                    {
+                        error!(
+                            operation_id = %row.operation_id,
+                            error = %e,
+                            "failed to mark superseded lifecycle operation Stale"
+                        );
+                    }
+                }
+                Ok(None) => rows.push(row),
+                Err(e) => {
+                    error!(
+                        operation_id = %row.operation_id,
+                        error = %e,
+                        "failed to resolve lifecycle supersession; not dispatching"
+                    );
+                }
+            }
+        }
+        rows
     }
 
     async fn reap_stuck_operations(&self) -> Result<u64, ChvError> {
@@ -2489,6 +2701,452 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert operation");
+    }
+
+    /// #798: seeds an operation row with an explicit lifecycle generation
+    /// and status, mirroring what the BFF/orchestrator leave behind.
+    async fn seed_lifecycle_op(
+        pool: &StorePool,
+        operation_id: &str,
+        operation_type: &str,
+        vm_id: &str,
+        generation: i64,
+        status: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, ?, ?, ?, '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(vm_id)
+        .bind(operation_type)
+        .bind(status)
+        .bind(generation)
+        .execute(pool)
+        .await
+        .expect("insert lifecycle operation");
+    }
+
+    /// #798: the claimed row `tick()` would hand to the dispatch loop.
+    /// Only the fields `superseded_by`/`mark_superseded` read are set.
+    fn claimed_lifecycle_row(
+        operation_id: &str,
+        operation_type: &str,
+        vm_id: &str,
+        generation: i64,
+    ) -> AcceptedOperationRow {
+        AcceptedOperationRow {
+            operation_id: operation_id.to_string(),
+            operation_type: operation_type.to_string(),
+            resource_kind: "vm".to_string(),
+            resource_id: vm_id.to_string(),
+            desired_generation: Some(generation),
+            node_id: Some("node-a".to_string()),
+            correlation_id: None,
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_kind: None,
+        }
+    }
+
+    /// #798 regression: the day-2 stop/start supersession. The stop's first
+    /// dispatch lost the agent's resource-version race and was scheduled for
+    /// retry; the newer start already succeeded. The retry claim must not
+    /// re-dispatch the stop — it is marked `Stale`/`SUPERSEDED` and left out
+    /// of the dispatch set, so the newer `Running` intent stands.
+    #[tokio::test]
+    async fn superseded_retried_stop_is_marked_stale_and_not_dispatched() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-race", "node-a").await;
+
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-old",
+            "StopVm",
+            "vm-race",
+            100,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(&pool, "StartVm-new", "StartVm", "vm-race", 101, "Succeeded").await;
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "StopVm-old",
+                "StopVm",
+                "vm-race",
+                100,
+            )])
+            .await;
+
+        assert!(
+            kept.is_empty(),
+            "the superseded stop must not reach the dispatch loop"
+        );
+        let (status, error_code): (String, String) = sqlx::query_as(
+            "SELECT status, COALESCE(error_code, '') FROM operations WHERE operation_id = 'StopVm-old'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read stop row");
+        assert_eq!(status, "Stale");
+        assert_eq!(error_code, SUPERSEDED_ERROR_CODE);
+        let newer_status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'StartVm-new'")
+                .fetch_one(&pool)
+                .await
+                .expect("read start row");
+        assert_eq!(
+            newer_status, "Succeeded",
+            "the newer intent must be left untouched"
+        );
+    }
+
+    /// #798: only a newer *accepted* mutation supersedes. A `Pending` newer
+    /// row has not written desired state yet and a `Rejected` one never did,
+    /// so the older intent keeps its place; a `Failed` newer row did write
+    /// desired state at acceptance, so it still supersedes.
+    #[tokio::test]
+    async fn supersession_requires_an_accepted_newer_intent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-acc", "node-a").await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-pending",
+            "StopVm",
+            "vm-acc",
+            200,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-pending",
+            "StartVm",
+            "vm-acc",
+            201,
+            "Pending",
+        )
+        .await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "StopVm-pending",
+                "StopVm",
+                "vm-acc",
+                200,
+            )])
+            .await;
+        assert_eq!(kept.len(), 1, "a Pending newer row must not supersede");
+
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-failed",
+            "StopVm",
+            "vm-acc",
+            300,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(&pool, "StartVm-failed", "StartVm", "vm-acc", 301, "Failed").await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "StopVm-failed",
+                "StopVm",
+                "vm-acc",
+                300,
+            )])
+            .await;
+        assert_eq!(
+            kept.len(),
+            1,
+            "a Failed newer row whose intent write never landed must not supersede"
+        );
+
+        // Same row, but now the desired-state write did land before the
+        // failure: the newer generation is authoritative and supersedes.
+        sqlx::query("UPDATE vm_desired_state SET desired_generation = 301 WHERE vm_id = 'vm-acc'")
+            .execute(&pool)
+            .await
+            .expect("advance desired generation");
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "StopVm-failed",
+                "StopVm",
+                "vm-acc",
+                300,
+            )])
+            .await;
+        assert!(
+            kept.is_empty(),
+            "a Failed newer row that wrote desired state must supersede"
+        );
+    }
+
+    /// #798: a newer `DeleteVm` supersedes an older start, and a newer
+    /// `DeleteVm` intent is itself ordered like the power verbs (so a newer
+    /// start supersedes an older, undelivered delete).
+    #[tokio::test]
+    async fn delete_vm_participates_in_lifecycle_ordering() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-del", "node-a").await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-old",
+            "StartVm",
+            "vm-del",
+            400,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(&pool, "DeleteVm-new", "DeleteVm", "vm-del", 401, "Accepted").await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "StartVm-old",
+                "StartVm",
+                "vm-del",
+                400,
+            )])
+            .await;
+        assert!(kept.is_empty(), "a newer delete supersedes an older start");
+
+        seed_lifecycle_op(
+            &pool,
+            "DeleteVm-old",
+            "DeleteVm",
+            "vm-del",
+            500,
+            "RetryPending",
+        )
+        .await;
+        seed_lifecycle_op(&pool, "StartVm-new", "StartVm", "vm-del", 501, "Succeeded").await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                "DeleteVm-old",
+                "DeleteVm",
+                "vm-del",
+                500,
+            )])
+            .await;
+        assert!(
+            kept.is_empty(),
+            "a newer start supersedes an older undelivered delete"
+        );
+    }
+
+    /// #798: non-lifecycle rows (and the newest lifecycle row itself) are
+    /// never filtered by the supersession pass.
+    #[tokio::test]
+    async fn supersession_leaves_non_lifecycle_and_newest_rows_alone() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-keep", "node-a").await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-newest",
+            "StartVm",
+            "vm-keep",
+            600,
+            "Accepted",
+        )
+        .await;
+        let create_row = claimed_lifecycle_row("CreateVm-old", "CreateVm", "vm-keep", 500);
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![
+                claimed_lifecycle_row("StartVm-newest", "StartVm", "vm-keep", 600),
+                create_row,
+            ])
+            .await;
+        assert_eq!(kept.len(), 2, "newest lifecycle + create rows must survive");
+    }
+
+    /// #798: the fix has to be wired into `tick()`, not just callable in
+    /// isolation. Seed the day-2 shape as a due retry and run a real tick:
+    /// the stop must be claimed, marked `Stale`/`SUPERSEDED`, and never reach
+    /// dispatch (a dispatched row would end `Succeeded`/`Failed`/`Running`).
+    #[tokio::test]
+    async fn tick_supersedes_due_retry_before_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-tick", "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-retry",
+            "StopVm",
+            "vm-tick",
+            100,
+            "RetryPending",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations \
+             SET next_retry_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour'), retry_count = 1 \
+             WHERE operation_id = 'StopVm-retry'",
+        )
+        .execute(&pool)
+        .await
+        .expect("make retry due");
+        seed_lifecycle_op(&pool, "StartVm-won", "StartVm", "vm-tick", 101, "Succeeded").await;
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        orchestrator.tick().await.expect("tick succeeds");
+
+        let (status, error_code, retry_count): (String, String, i64) = sqlx::query_as(
+            "SELECT status, COALESCE(error_code, ''), retry_count FROM operations \
+             WHERE operation_id = 'StopVm-retry'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read stop row");
+        assert_eq!(status, "Stale");
+        assert_eq!(error_code, SUPERSEDED_ERROR_CODE);
+        assert_eq!(retry_count, 1, "supersession must not re-arm the retry");
+    }
+
+    /// #798: a defensively NULL-generation row (current accept paths always
+    /// stamp a generation) cannot be ordered against newer rows, so it must
+    /// be kept and left to the agent's version guard rather than silently
+    /// dropped.
+    #[tokio::test]
+    async fn supersession_keeps_rows_without_a_desired_generation() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-nogen", "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-nogen",
+            "StopVm",
+            "vm-nogen",
+            100,
+            "RetryPending",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET desired_generation = NULL WHERE operation_id = 'StopVm-nogen'",
+        )
+        .execute(&pool)
+        .await
+        .expect("clear generation");
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-new",
+            "StartVm",
+            "vm-nogen",
+            101,
+            "Succeeded",
+        )
+        .await;
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let mut claimed = claimed_lifecycle_row("StopVm-nogen", "StopVm", "vm-nogen", 100);
+        claimed.desired_generation = None;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed])
+            .await;
+        assert_eq!(
+            kept.len(),
+            1,
+            "a row without a generation cannot be ordered and must survive"
+        );
+    }
+
+    /// #798 review: `PauseVm`/`ResumeVm`/`PowerButtonVm` also write desired
+    /// power state at acceptance and must participate in both directions.
+    #[tokio::test]
+    async fn pause_resume_and_power_button_participate_in_ordering() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-pause", "node-a").await;
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        for (older_op, older_gen, newer_op, newer_gen, vm_id) in [
+            ("StopVm", 700, "PauseVm", 701, "vm-pause"),
+            ("PauseVm", 710, "StartVm", 711, "vm-pause"),
+            ("ResumeVm", 720, "PowerButtonVm", 721, "vm-pause"),
+        ] {
+            let older_id = format!("{older_op}-{older_gen}");
+            let newer_id = format!("{newer_op}-{newer_gen}");
+            seed_lifecycle_op(&pool, &older_id, older_op, vm_id, older_gen, "RetryPending").await;
+            seed_lifecycle_op(&pool, &newer_id, newer_op, vm_id, newer_gen, "Succeeded").await;
+            let kept = orchestrator
+                .discard_superseded_lifecycle_ops(vec![claimed_lifecycle_row(
+                    &older_id, older_op, vm_id, older_gen,
+                )])
+                .await;
+            assert!(
+                kept.is_empty(),
+                "{newer_op} must supersede the older {older_op}"
+            );
+        }
     }
 
     /// #355 DP4 (PR 3): the VM spec fragment carries the network's

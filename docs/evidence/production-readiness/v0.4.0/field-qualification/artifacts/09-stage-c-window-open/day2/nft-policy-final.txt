@@ -1,0 +1,36 @@
+table inet chv-3826f796fbba8bb78740013884374f70 {
+	chain chv-policy-in {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 1 bytes 56 drop
+	}
+
+	chain chv-policy-fwd {
+		ct state established,related accept
+		meta l4proto icmp accept
+		meta l4proto icmp accept
+		counter packets 1 bytes 56 drop
+	}
+
+	chain chv-policy-out {
+		ct state established,related accept
+		meta l4proto icmp accept
+		counter packets 2 bytes 232 drop
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname { "tap-a1205d45", "tap-784b2d76", "tap-3dc0eb3c", "br-3826f7967302" } jump chv-policy-in
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname { "tap-a1205d45", "tap-784b2d76", "tap-3dc0eb3c", "br-3826f7967302" } jump chv-policy-fwd
+		oifname { "tap-a1205d45", "tap-784b2d76", "tap-3dc0eb3c", "br-3826f7967302" } jump chv-policy-fwd
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname { "tap-a1205d45", "tap-784b2d76", "tap-3dc0eb3c", "br-3826f7967302" } jump chv-policy-out
+	}
+}

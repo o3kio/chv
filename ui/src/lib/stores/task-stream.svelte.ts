@@ -53,7 +53,7 @@ export class TaskStreamStore {
 				}
 				if (!res.ok) return;
 				const data = await res.json();
-				const terminal = ['Completed', 'Failed', 'Cancelled'];
+				const terminal = ['Completed', 'Failed', 'Cancelled', 'Stale'];
 				this.pruneSeen();
 				for (const item of data.items || []) {
 					if (!terminal.includes(item.status)) continue;
@@ -161,7 +161,7 @@ export class TaskStreamStore {
 						}
 						if (payload) {
 							const items: TaskUpdate[] = payload.items ?? [];
-							const terminal = ['Completed', 'Failed', 'Cancelled'];
+							const terminal = ['Completed', 'Failed', 'Cancelled', 'Stale'];
 							this.pruneSeen();
 							for (const task of items) {
 								if (!terminal.includes(task.status)) continue;
