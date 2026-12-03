@@ -64,7 +64,7 @@ the internal package version remains `0.4.0~rc.12`.
 | SBOMs | `sbom.spdx.json` and `sbom.cyclonedx.json` |
 
 The `.sig` assets are published from `v0.4.0-rc.10` onward. rc.12 is signed;
-earlier releases were unsigned. See
+releases before `v0.4.0-rc.10` were unsigned. See
 [Verify Release Artifacts](verify-release-artifacts.md).
 
 ## Evidence for rc.12

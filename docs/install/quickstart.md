@@ -218,9 +218,10 @@ the [installer reference](installer-reference.md) for the full flag and path map
 ## 9. Upgrade and teardown
 
 Package installs upgrade forward-only (`dpkg -i` or `rpm -U` over the existing
-version); downgrade is unsupported. The all-in-one installer has no in-place
-upgrade: a plain re-run refuses to proceed while persistent data exists, and
-`--wipe` is the destructive reset.
+version); downgrade is unsupported. See [upgrade](upgrade.md) for the backup
+checklist, restart order, and historical transition notes. The all-in-one
+installer has no in-place upgrade: a plain re-run refuses to proceed while
+persistent data exists, and `--wipe` is the destructive reset.
 
 > **Warning:** `--wipe` destroys the control-plane database, `/etc/chv`
 > (including certificates and node identity), the VMs, and the host network
@@ -236,9 +237,10 @@ upgrade: a plain re-run refuses to proceed while persistent data exists, and
 | `/` returns 404 or a blank page | `systemctl status chv-controlplane nginx` and `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but `:80` does not, fix the edge: `sudo nginx -t && sudo systemctl restart nginx`. If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`. |
 | Login page loads but API calls return 401/403 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"<password>"}'` | Complete the forced password rotation in the UI (step 5). `403 PASSWORD_CHANGE_REQUIRED` means the session predates the rotation. |
 | Node never enrolls / node list is empty | `systemctl status chv-agent`, `ls -l /etc/chv/bootstrap.token`, `journalctl -u chv-agent -n 100` | Check that `:8443` is listening and the token is valid; see [Agent Fails to Enroll](../DEPLOYMENT.md#agent-fails-to-enroll). |
-| A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then `sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd nginx`. |
+| A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then restart in the [documented order](upgrade.md#5-restart-in-order) (control plane, node daemons, agent, then nginx). |
 
-More: [`docs/DEPLOYMENT.md` § Operations & Troubleshooting](../DEPLOYMENT.md#operations--troubleshooting)
+More: the consolidated [troubleshooting guide](troubleshooting.md),
+[`docs/DEPLOYMENT.md` § Operations & Troubleshooting](../DEPLOYMENT.md#operations--troubleshooting),
 and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#troubleshooting-quick-reference).
 
 ## Choosing `install.sh` vs `quick-install.sh`
@@ -246,7 +248,7 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 | Property | `install.sh` (qualified) | `quick-install.sh` (lab) |
 |---|---|---|
 | UI served by | Control plane on `:8080` behind nginx `:80` | Control plane on `:8080` directly |
-| TLS | Self-signed CA and certs generated | Generated for gRPC; **no HTTPS edge** |
+| TLS | No HTTPS edge (plain `:80`); self-signed CA and certs for gRPC | No HTTPS edge (plain `:8080`); self-signed CA and certs for gRPC |
 | Console `/ws/` | Yes, nginx → agent `:8444` | **No** |
 | Admin seeded | Yes, forced rotation | Yes, forced rotation |
 | Bootstrap token | Yes, one-time | Yes, one-time |

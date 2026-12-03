@@ -1,0 +1,460 @@
+# Upgrade CHV
+
+This page covers forward upgrades for package installs (`.deb` and `.rpm`) and
+the all-in-one installers. Upgrade is **forward only**: downgrade and rollback
+are not qualified. Read [current release status](../release/current-status.md)
+before choosing a target version; this page does not repeat the rc-by-rc
+history.
+
+| You installed with… | Upgrade path | Tier |
+|---|---|---|
+| `.deb` or `.rpm` packages | Install the new packages over the old ones, then restart in order | `[CI-VERIFIED]` package mechanics; operator configuration is `[CODE-SUPPORTED, UNQUALIFIED]` |
+| `scripts/install.sh` (all-in-one) | No in-place upgrade; a re-run refuses with persistent data, `--wipe` is a rebuild | `[QUALIFIED — KVM-VERIFIED]` for the install path, but there is no qualified upgrade operation |
+| `scripts/quick-install.sh` | Re-run the same script; it upgrades a host it configured in place | `[CONTAINER-VERIFIED]` |
+
+The `[QUALIFIED — KVM-VERIFIED]` label describes the `install.sh` **path**. It
+does not mean the current candidate completed its field window; see
+[current release status](../release/current-status.md).
+
+## Before you start
+
+### 1. Read the release status
+
+Know whether the target is stable, a candidate, or unqualified:
+[current release status](../release/current-status.md). A package asset name
+may differ from the tag for RCs (`X.Y.Z-rc.N` → `X.Y.Z.rc.N`); the download
+commands below handle that.
+
+### 2. Back up `/var/lib/chv` and `/etc/chv`
+
+Back up both trees. `/etc/chv/encryption.env` holds the credential-encryption
+key: without it, stored S3 credentials are unreadable after a restore, and
+there is no supported UI or API path to re-enter them. See
+[OPERATIONS § Backup and Restore](../OPERATIONS.md#backup-and-restore).
+
+```bash
+# Recommended: quiesce the stack first. The agent unit uses KillMode=process,
+# so stopping it leaves existing VMMs running; stop VMs through the UI/API
+# first if you need their disks to be consistent in the archive.
+sudo systemctl stop chv-agent chv-stord chv-nwd chv-controlplane
+
+sudo tar -czf "/root/chv-pre-upgrade-$(date +%F).tar.gz" /var/lib/chv /etc/chv
+sudo chmod 600 /root/chv-pre-upgrade-*.tar.gz
+```
+
+CHV has no tenant-data backup engine; protecting guest disks and volumes is
+the operator's responsibility
+([OPERATIONS § Backup and Restore](../OPERATIONS.md#backup-and-restore)).
+If the full archive is too large, at minimum back up
+`/var/lib/chv/controlplane.db`, `/var/lib/chv/backups/`, and `/etc/chv`
+(including `certs/` and `encryption.env`). The control plane also writes a
+pre-migration database backup under `/var/lib/chv/backups/` and keeps the last
+10.
+
+### 3. Record the current versions
+
+```bash
+# Debian / Ubuntu
+dpkg-query -W -f='${Package} ${Version}\n' chv-controlplane chv-node chvctl
+
+# RHEL / Rocky / AlmaLinux
+rpm -q chv-controlplane chv-node chvctl
+
+# Binaries (present on both package and installer hosts)
+chv-controlplane --version
+chv-agent --version
+chv-stord --version
+chv-nwd --version
+```
+
+### 4. Verify KVM
+
+```bash
+ls -l /dev/kvm
+test -r /dev/kvm && test -w /dev/kvm && echo "kvm ok"
+```
+
+### 5. Know the migration rule
+
+The control plane runs SQLite migrations **forward only** on startup. There is
+no automatic down-migration. A downgrade that restores older binaries without
+restoring the matching pre-upgrade database can fail at startup; see
+[Rollback](#rollback) and the
+[package contract](../release/package-contract.md#rollback-and-downgrade).
+
+## Package upgrade (`.deb` and `.rpm`)
+
+Package upgrade scripts deliberately do **not** stop services during an
+upgrade and do **not** restart them afterwards. If you do not stop the services
+yourself, the package manager swaps the binaries on disk while the old
+processes keep running; the host continues on the old binaries until you
+restart. The procedure below stops them first so the whole stack rolls over
+once.
+
+### 1. Download and verify the new packages
+
+Set `VERSION` to the release you want, without the leading `v`.
+
+Debian / Ubuntu:
+
+```bash
+VERSION="0.4.0-rc.12"
+# GitHub rewrites RC asset filenames: X.Y.Z-rc.N -> X.Y.Z.rc.N.
+ASSET_VERSION="${VERSION/-rc./.rc.}"
+BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE_URL}/chv-controlplane_${ASSET_VERSION}_amd64.deb"
+curl -fsSLO "${BASE_URL}/chv-node_${ASSET_VERSION}_amd64.deb"
+curl -fsSLO "${BASE_URL}/chvctl_${ASSET_VERSION}_amd64.deb"
+curl -fsSLO "${BASE_URL}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+RHEL / Rocky / AlmaLinux:
+
+```bash
+VERSION="0.4.0-rc.12"
+ASSET_VERSION="${VERSION/-rc./.rc.}"
+BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE_URL}/chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/chv-node-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+`--ignore-missing` checks the files you downloaded and skips the other
+artifacts listed in `SHA256SUMS` (the release also carries a guest monitoring
+agent package). To verify signatures as well as checksums, follow
+[Verify Release Artifacts](../release/verify-release-artifacts.md).
+
+### 2. Stop the services (recommended)
+
+If you already stopped them for the backup, skip this. Stop in reverse
+dependency order:
+
+```bash
+sudo systemctl stop chv-agent chv-stord chv-nwd chv-controlplane
+```
+
+### 3. Install over the existing version
+
+Debian / Ubuntu:
+
+```bash
+sudo dpkg -i "chv-controlplane_${ASSET_VERSION}_amd64.deb" \
+             "chv-node_${ASSET_VERSION}_amd64.deb" \
+             "chvctl_${ASSET_VERSION}_amd64.deb"
+
+# Resolve any missing dependency
+sudo apt-get install -f
+```
+
+RPM:
+
+```bash
+sudo rpm -U "chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
+            "chv-node-${ASSET_VERSION}-1.x86_64.rpm" \
+            "chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+
+# If rpm reports a missing dependency, install it and retry the rpm -U:
+# sudo dnf install -y <missing-package>
+```
+
+`dpkg -i` installs the new package over the existing one; it does not enforce
+an upgrade order, and a downgrade is allowed but unqualified. `rpm -U`
+upgrades or installs a newer version (a downgrade needs `--oldpackage` and is
+also unqualified). Neither command seeds certificates, an admin user, or a
+bootstrap token: package installs create none of those, so on a package host
+they remain operator provisioning steps after the upgrade as well.
+
+### 4. Review preserved configuration
+
+All `/etc/chv/*.toml` files and `/etc/chv/chv.yaml` are shipped as
+`config|noreplace`. Existing files are not silently replaced with the packaged
+examples. New keys and sections must be merged by hand; check the target
+release's notes and the example configs it ships (the packages include a
+reference `/etc/chv/chv.yaml`).
+
+- **Debian/Ubuntu:** `dpkg` may prompt when a conffile you edited differs from
+  the new packaged one. Keep your version and merge new keys manually. For a
+  non-interactive run that always keeps the local file, use
+  `sudo dpkg --force-confold -i …` with the same package list.
+- **RPM:** check for `.rpmnew` (new packaged default; your file was kept) or
+  `.rpmsave` (the previous file was saved), then merge deliberately:
+
+  ```bash
+  sudo find /etc/chv -maxdepth 2 \
+    \( -name '*.rpmnew' -o -name '*.rpmsave' \) -print
+  ```
+
+### 5. Restart in order
+
+Start the control plane first so it can run migrations and serve the API, then
+the node daemons, then the agent:
+
+```bash
+sudo systemctl restart chv-controlplane
+curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
+  http://127.0.0.1:8080/health
+
+sudo systemctl restart chv-stord chv-nwd
+sudo systemctl restart chv-agent
+```
+
+Do **not** start `chv-agent` before `chv-nwd`. The agent's startup replay must
+reach the new nwd; this is required for the rc.7 → rc.8+ transition below and
+is the safe order for every later upgrade too.
+
+On an `install.sh` host, nginx does not need a restart unless its own
+configuration changed: it proxies to the control plane on `127.0.0.1:8080`.
+On a `quick-install.sh` host there is no nginx.
+
+## Historical transitions that still matter
+
+These are one-time conditions for hosts that skipped releases, not routine
+steps.
+
+### rc.6 or earlier → current
+
+An rc.6-or-earlier `install.sh` host can carry the legacy `chvbr0` bridge in
+addition to the seeded network's `br-<id>`. Both can own `10.200.0.1/24`,
+which makes the kernel route guest traffic to the dead bridge; the current
+installer treats that as a hard failure (`Expected exactly one interface to own
+the default gateway 10.200.0.1`).
+
+First confirm there are actually two owners:
+
+```bash
+ip -o -4 addr show | grep '10.200.0.1/'
+```
+
+If and only if `chvbr0` **and** a `br-<id>` both appear, remove the legacy
+bridge and the CHV-created files that would recreate it:
+
+```bash
+sudo ip link del dev chvbr0
+
+sudo rm -f /etc/network/interfaces.d/chvbr0 \
+           /etc/systemd/network/10-chvbr0.netdev \
+           /etc/systemd/network/11-chvbr0.network
+
+# Remove only CHV's uplink drop-in: the 12-*.network that enslaves the
+# uplink to chvbr0. Do not delete unrelated /etc/systemd/network files.
+for f in /etc/systemd/network/12-*.network; do
+  [ -f "$f" ] || continue
+  if grep -Fqx 'Bridge=chvbr0' "$f"; then
+    sudo rm -f "$f"
+  fi
+done
+
+# If networkd is active, reload it so the removed files are not reapplied.
+sudo systemctl reload systemd-networkd 2>/dev/null || true
+```
+
+Do not run this when `chvbr0` is the **only** owner of `10.200.0.1`: a network
+whose id is literally `default` maps to `chvbr0`, so it is then the live
+seeded bridge, not legacy residue.
+
+The current `install.sh` performs this cleanup itself on a fresh install or
+`--wipe`, and it also removes CHV's persisted `MASQUERADE` rules. A package
+upgrade does not run the installer; if a legacy `! -o chvbr0` NAT rule
+survives, inspect it with
+`iptables -t nat -S POSTROUTING | grep chvbr0` and do not delete rules you
+cannot identify as CHV's. A stale legacy NAT rule does not own the gateway.
+
+After removing the duplicate owner, restart nwd and the agent (the agent replay
+is the rc.7 → rc.8+ contract):
+
+```bash
+sudo systemctl restart chv-nwd chv-agent
+```
+
+A plain `install.sh` re-run still refuses while persistent data exists. Use
+`--wipe` only if the deployment is expendable; see
+[Re-run, wipe, and the quick installer](#re-run-wipe-and-the-quick-installer).
+
+### rc.7 → rc.8 or later
+
+rc.7 kept its topology table only in memory and had no durable policy journal.
+rc.8 added both. On the first upgrade from rc.7, the journal starts empty:
+the rc.7 nft guard persists in the kernel, so running guests stay filtered,
+but nwd has no journal entry to recover until the first attach-time policy
+application or your first policy update seeds it. This is a one-time gap, not
+a permanent behavior.
+
+**Upgrade order is part of the contract.** Restart `chv-nwd` before or with
+`chv-agent`, so the agent's startup replay reaches the new nwd and seeds the
+journal:
+
+```bash
+sudo systemctl restart chv-nwd chv-agent
+```
+
+`chv-agent.service` already orders `After=chv-nwd.service`, so the combined
+command is correct. Restarting only the agent first is not.
+
+The same upgrade has a one-time DHCP reservation gap: reservations written by
+rc.7 under `/run/chv/nwd` are not migrated. A DHCP guest keeps its current
+lease until renewal; recreating the VM or a clean install repopulates the
+persistent file. The rc.7 upgrade lane used static addressing for this reason.
+
+## Re-run, wipe, and the quick installer
+
+### `scripts/install.sh` (all-in-one)
+
+There is no in-place upgrade. A plain re-run refuses when it finds persistent
+data (VM runtime state, volumes, user images, or the control-plane database):
+
+```text
+Persistent CHV data exists (...) Refusing to overwrite it on a re-run.
+```
+
+`--wipe` is a destructive rebuild, not an upgrade. It destroys the
+control-plane database, `/etc/chv` (including certificates and node identity),
+the VMs, host network state, and Core authority state. It preserves
+`/var/lib/chv/images`, `/var/lib/chv/hypervisor-fw`, and
+`/var/lib/chv/monitoring/monitoring.db`, plus the service users and installed
+packages. The full table is in the
+[installer reference § `install.sh` flags and `--wipe`](installer-reference.md#installsh-flags-and---wipe).
+
+If the deployment must be recoverable, back up first and treat the rebuild as
+a migration you own. A package install over an `install.sh` layout is not a
+qualified upgrade path: `postinstall` syncs legacy migration files, but the
+`/opt/chv` tree, nginx edge, and installer-written config are not converted.
+
+### `scripts/quick-install.sh`
+
+Re-running the script on a host it configured upgrades in place: it preserves
+the config, certificates, secrets, and data under `/var/lib/chv`. For a
+different layout it refuses unless `--force` is given:
+
+- `--force` preserves an existing config and upgrades the software only when
+  the config and database are foreign. If the config is missing but a database
+  exists, it generates fresh config against that database, which mints a new
+  `jwt_secret` and invalidates existing sessions and agent tokens.
+- `--force` does **not** bypass the `0.4.0` version floor, the architecture
+  check, or checksum verification.
+- Taking over an `install.sh` host with `--force` leaves the old nginx edge and
+  `/opt/chv` tree in place; the quick installer does not remove or manage them.
+  If nginx is still enabled, it can still reach the new control plane on
+  `127.0.0.1:8080`, so decide explicitly whether to keep that edge.
+
+Use `--uninstall` to remove the software while preserving `/etc/chv` and
+`/var/lib/chv`, or `--uninstall --purge` to also remove data and config:
+
+```bash
+sudo ./scripts/quick-install.sh --uninstall
+sudo ./scripts/quick-install.sh --uninstall --purge
+```
+
+When curl-piping, pass flags after `--`:
+`… | sudo bash -s -- --uninstall --purge`. The minimum version is `0.4.0`;
+pin `--version 0.4.0-rc.12` until `0.4.0` is stable. Full flag semantics are in
+the [installer reference](installer-reference.md#quick-installsh-flags) and
+the removal paths in [uninstall](uninstall.md#quick-install-removal-quick-installsh).
+
+## Post-upgrade verification
+
+Run as root. If the seeded admin still has its bootstrap password, rotate it in
+the UI before the authenticated API checks.
+
+```bash
+# 1. Versions: package version and binary version should agree.
+dpkg-query -W -f='${Package} ${Version}\n' chv-controlplane chv-node chvctl \
+  2>/dev/null || rpm -q chv-controlplane chv-node chvctl 2>/dev/null || true
+chv-controlplane --version
+chv-agent --version
+chv-stord --version
+chv-nwd --version
+
+# 2. Four units active (add nginx only on an install.sh host).
+systemctl is-active chv-controlplane chv-agent chv-stord chv-nwd
+
+# 3. Control-plane health.
+curl -fsS http://127.0.0.1:8080/health
+
+# 4. Node enrolled.
+command -v jq >/dev/null || {
+  command -v apt-get >/dev/null && sudo apt-get install -y jq \
+    || sudo dnf install -y jq
+}
+read -rsp 'admin password: ' ADMIN_PW; echo
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg u admin --arg p "$ADMIN_PW" '{username:$u,password:$p}')" \
+  | jq -r .token)
+curl -fsS -X POST http://127.0.0.1:8080/v1/nodes \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H 'Content-Type: application/json' -d '{}' | jq .
+
+# 5. Seeded resources still present (install.sh hosts).
+ls -1 /var/lib/chv/agent/vms 2>/dev/null || true
+
+# 6. Gateway owner (seeded hosts: exactly one line).
+ip -o -4 addr show | grep '10.200.0.1/' || true
+
+# 7. UI shell.
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+# install.sh hosts: open http://<host>/ ; quick-install hosts: :8080
+
+# 8. Recent service logs.
+journalctl -u 'chv-*' --since '15 min ago' --no-pager
+```
+
+- **Versions:** all four binaries should report the target version. A host that
+  still reports the old version was not restarted.
+- **Units:** each of the four units should print `active`. `chv-agent` exiting
+  into a restart loop usually means a config, certificate, or bootstrap-token
+  problem; see [troubleshooting](troubleshooting.md#agent-not-enrolled).
+- **Health:** `/health` should return the healthy JSON body on loopback.
+- **Node:** the local node should be present and report a ready state. If the
+  admin JWT predates the upgrade, log in again; a `403
+  PASSWORD_CHANGE_REQUIRED` means the forced rotation is still pending.
+- **Seeded state:** on an `install.sh` host, the seeded `default` network and
+  `dev-vm-1` should still exist. Package-only and quick-install hosts seed
+  neither, so an empty list and no `10.200.0.1` owner are expected.
+- **UI:** open the UI and log in; `/` or `:8080/` should return the UI shell,
+  not `404`. On a package host, the UI is opt-in; see
+  [DEPLOYMENT § Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
+- **Gateway:** on a seeded host, exactly one interface owns `10.200.0.1/24`.
+  Two owners mean legacy residue; zero means nwd did not materialize the
+  network. Both are covered in
+  [troubleshooting](troubleshooting.md#gateway-owner-conflict).
+- **Logs:** look for a clean startup and no repeated `ERROR`/`panic` lines. A
+  running old process paired with new on-disk binaries is the usual cause of a
+  version mismatch in the logs.
+
+## Rollback
+
+Rollback is **not qualified**. Package managers may refuse a downgrade or
+require force flags, configuration schemas may have changed, and the control
+plane has no down-migration. The only documented procedure is manual:
+
+1. Stop all four services.
+2. Back up the current `/var/lib/chv` and `/etc/chv`.
+3. Remove the new packages.
+4. Install the previous-version packages from the previous GitHub release.
+5. Restore the pre-upgrade `/etc/chv` if needed.
+6. Restore the pre-upgrade database if the new version migrated it. A binary
+   downgrade alone does not undo a schema migration.
+7. Start in the usual order: control plane, stord/nwd, agent.
+
+The exact commands are in the
+[package contract § Manual rollback procedure](../release/package-contract.md#manual-rollback-procedure).
+Automated rollback support does not exist.
+
+## See also
+
+- [Current release status](../release/current-status.md) — stable, candidate,
+  and qualification state.
+- [Installer reference](installer-reference.md) — flags, environment
+  variables, trust checks, and the wipe table.
+- [Troubleshooting](troubleshooting.md) — install, login, network, and service
+  failures.
+- [Uninstall](uninstall.md) — removal and `--wipe` paths.
+- [OPERATIONS](../OPERATIONS.md) — database backup, credential key, and
+  day-2 procedures.
+- [Package contract](../release/package-contract.md) — package lifecycle,
+  config treatment, and manual rollback.

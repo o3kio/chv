@@ -2091,7 +2091,7 @@ install_systemd_services() {
 }
 
 # -----------------------------------------------------------------------------
-# nginx Setup (serves UI + proxies API)
+# nginx Setup (proxy-only edge: forwards UI/API + proxies /ws/)
 # -----------------------------------------------------------------------------
 install_nginx() {
     info "Configuring nginx..."
@@ -2708,7 +2708,9 @@ Defaults:
   Admin login:   admin / (see /etc/chv/initial_admin_password)
                  The bootstrap password is in that file (mode 0600 root).
                  You will be required to rotate it on first login.
-  Bootstrap token valid for 1 hour from installation.
+  Bootstrap token: one-time; delete it after the node enrolls.
+                 The API seeding path leaves its expiry unset; the
+                 sqlite fallback sets one hour.
 
 EOF
 }

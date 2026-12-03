@@ -1,10 +1,71 @@
 # Uninstall CHV
 
-This guide explains how to safely remove CHV packages while preserving or deleting data.
+This guide explains how to remove CHV while preserving or deleting data, and
+which path owns which files.
+
+## Choose your uninstall path
+
+| Path | Use when | Data outcome |
+|---|---|---|
+| [`scripts/install.sh --wipe`](#complete-removal-destructive) | You want to rebuild an all-in-one `install.sh` host. This is a destructive reset, **not a removal**. | Destroys deployment state and reinstalls; leaves users, packages, images, pre-migration DB backups, the monitoring DB, and Cloud Hypervisor binaries. |
+| [`scripts/quick-install.sh --uninstall [--purge]`](#quick-install-removal-quick-installsh) | The host was installed by `quick-install.sh`. | Keeps `/etc/chv` and `/var/lib/chv`; `--purge` removes data and config. |
+| [Package remove (`dpkg -r` / `rpm -e`)](#standard-removal-data-preserved) | A `.deb`/`.rpm` host; you intend to reinstall or keep the data. | Preserves data; Debian `-r` preserves conffiles, RPM saves modified configs as `.rpmsave`. |
+| [Package purge (`dpkg -P`)](#package-purge-debian-only) | A Debian package host; you want the registered conffiles gone. | Removes registered conffiles; `/var/lib/chv`, logs, and generated files remain. |
+
+`install.sh --wipe` is not a package uninstall. It tears down the deployment
+and immediately installs again; it does not remove packages, sysusers, or
+downloaded images.
+
+## What each path removes
+
+Users and groups are never removed automatically. `chv` and `chv-stord` survive
+every path below, to avoid UID/GID reuse; delete them only as an explicit
+final step.
+
+### Installer paths
+
+| Resource | `install.sh --wipe` | `quick-install.sh --uninstall` | `quick-install.sh --uninstall --purge` |
+|---|---|---|---|
+| Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
+| `/etc/chv` (configs, certs, secrets, bootstrap token) | Removed | Preserved | Removed |
+| `/var/lib/chv` (DB, VM/agent state, images) | Partly: agent VM state (`agent/vms`, `agent/*.img`), cache, storage, control-plane DB, and agent certs removed; images, `hypervisor-fw`, pre-migration DB backups, and monitoring DB preserved | Preserved | Removed |
+| Core authority state (`core.db*`, lease, node-cache) | Removed | Preserved | Removed with `/var/lib/chv` |
+| `/var/log/chv` | Removed | Preserved | Removed |
+| `/opt/chv` (installer UI tree) | Removed (`/opt/chv/ui`; empty parent may remain) | Removed | Removed |
+| `/usr/local/share/chv/migrations` (installer operational migrations) | Removed | Removed | Removed |
+| `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Not touched | Not removed by script | Not removed by script |
+| `/usr/share/chv` (package UI/migrations tree) | Not touched | Removed | Removed |
+| nginx CHV site (`sites-available`/`sites-enabled`) | Removed | Removed | Removed |
+| Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
+| `/run/chv` | Removed | Not removed by script | Removed |
+
+### Package paths
+
+| Resource | `dpkg -r` | `dpkg -P` | `rpm -e` |
+|---|---|---|---|
+| Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
+| `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml`, `chv.yaml` (registered conffiles) | Preserved | Removed | Modified files saved as `.rpmsave`; unmodified files removed |
+| `/etc/chv` generated files (certs, `encryption.env`, bootstrap token, admin password) | Preserved | Preserved | Preserved |
+| `/var/lib/chv` | Preserved (nwd network journal cleared) | Preserved (same) | Preserved (same) |
+| Core authority state (`core.db*`, lease, node-cache) | Preserved | Preserved | Preserved |
+| `/var/log/chv` | Preserved | Preserved | Preserved |
+| `/opt/chv` | Not touched | Not touched | Not touched |
+| `/usr/share/chv` | Removed | Removed | Removed |
+| nginx CHV site | Not touched | Not touched | Not touched |
+| Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
+| `/run/chv` | Not removed by scripts | Not removed by scripts | Not removed by scripts |
+
+`preremove.sh` clears `chv-nwd`'s durable network journal under
+`/var/lib/chv/nwd` on package removal, which is why `/var/lib/chv` is
+"preserved" but not byte-for-byte unchanged. On a host installed from packages,
+`quick-install.sh --uninstall` runs `dpkg -r` / `rpm -e`, so that journal is
+cleared there too; the tarball leg leaves it in place.
 
 ## Standard removal (data preserved)
 
-The default package removal intentionally preserves all persistent state. This prevents accidental data loss.
+Package removal preserves the persistent state roots (`/var/lib/chv`,
+`/var/log/chv`) and, on Debian `dpkg -r`, the conffiles. This prevents
+accidental data loss.
 
 ### Debian / Ubuntu
 
@@ -19,23 +80,28 @@ sudo apt-get autoremove
 sudo rpm -e chv-node chv-controlplane chvctl
 ```
 
+RPM has no separate purge operation. Erase removes an unmodified conffile; a
+modified conffile is left as `<name>.rpmsave`. `/var/lib/chv`, `/var/log/chv`,
+and generated files under `/etc/chv` remain.
+
 ### What is preserved
 
 After standard removal, the following remain on disk:
 
 | Path | Contents | Preserved? |
 |------|----------|------------|
-| `/var/lib/chv` | SQLite database, agent cache, storage volumes, images | ✅ Yes |
-| `/etc/chv` | Configuration files (`*.toml`, certs, bootstrap token) | ✅ Yes |
+| `/var/lib/chv` | SQLite database, agent cache, storage volumes, images | ✅ Yes (the `chv-nwd` network journal is cleared) |
+| `/etc/chv` conffiles | `*.toml` and `chv.yaml` | ✅ Yes on `dpkg -r`; RPM leaves modified files as `.rpmsave` |
+| `/etc/chv` generated files | Certs, `encryption.env`, bootstrap token, admin password | ✅ Yes |
 | `/var/log/chv` | Service logs | ✅ Yes |
 | `chv` user and group | System user | ✅ Yes |
 | `chv-stord` user and group | Reserved system user | ✅ Yes |
 
 ### What is removed
 
-Package removal stops the four services, so any running VMs are stopped
-with their CHV-owned cloud-hypervisor processes terminated before the
-software goes away. That is a VMM-level `SIGTERM` (then `SIGKILL` after
+Removing `chv-node` or `chv-controlplane` stops the four services, so any
+running VMs are stopped with their CHV-owned cloud-hypervisor processes
+terminated before the software goes away. That is a VMM-level `SIGTERM` (then `SIGKILL` after
 10 s), not a guest-OS shutdown: if the guests must flush their own buffers,
 stop them through the API first. Persistent CHV data is preserved and a
 reinstall resumes from it.
@@ -44,10 +110,32 @@ reinstall resumes from it.
 |------|----------|----------|
 | `/usr/bin/chv*` | Binaries | ✅ Yes |
 | `/lib/systemd/system/chv-*.service` | Systemd units | ✅ Yes |
-| `/usr/share/chv` | UI assets, migrations | ✅ Yes |
+| `/usr/share/chv` | UI assets, operational migrations, monitoring migrations (ADR-027) | ✅ Yes |
 | `/usr/lib/tmpfiles.d/chv-node.conf` | tmpfiles entry (`chv-node` package) | ✅ Yes |
 | `/opt/chv`, `/usr/local/share/chv/migrations`, nginx site | `scripts/install.sh` UI tree, migrations, and edge config (when present) | ✅ Only via `scripts/install.sh --wipe` or `scripts/quick-install.sh --uninstall`; package remove/purge and an `install.sh` re-run leave them |
 | Host network state | Per-network bridges, namespaces, CHV tap slaves, and `inet chv-*` nftables tables (including the seeded default network, whose generated id yields `br-<id>`; plus the legacy baseline `chvbr0` bridge when one exists), the live and persisted CHV `MASQUERADE` rules, `99-chv-forward.conf`, and the networkd/ifupdown bridge config | ✅ Yes (remove/purge, not upgrade) |
+
+### Package purge (Debian only)
+
+`dpkg -P` removes the registered conffiles that `dpkg -r` keeps:
+
+```bash
+sudo dpkg -P chv-node chv-controlplane chvctl
+```
+
+The conffiles are `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`,
+`nwd.toml`, and `chv.yaml`. The postremove script deliberately does **not**
+remove:
+
+- `/var/lib/chv` (database, agent state, images, volumes);
+- `/var/log/chv`;
+- non-conffile generated files under `/etc/chv`, including `certs/`,
+  `encryption.env`, `bootstrap.token`, and `initial_admin_password`.
+
+So `dpkg -P` is not a full wipe: it removes the packaged configuration files
+but leaves the state and secrets you must delete explicitly. RPM has no
+`purge` operation; use `rpm -e` and then remove the preserved paths yourself.
+The `chv` and `chv-stord` users are retained by both package managers.
 
 ## Verify removal
 
@@ -58,7 +146,10 @@ which chv-agent       # should return nothing
 
 # Data should still exist
 ls -la /var/lib/chv   # should show contents
-ls -la /etc/chv       # should show contents
+ls -la /etc/chv       # should show contents after dpkg -r
+
+# After dpkg -P, /etc/chv may hold only generated files (certs,
+# encryption.env, bootstrap.token) or be absent if none were created.
 
 # User should still exist
 getent passwd chv     # should show chv user
@@ -81,7 +172,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now chv-controlplane chv-agent chv-stord chv-nwd
 ```
 
-Your previous database, caches, and configs will be intact.
+Your previous database and caches will be intact. On Debian, conffiles were
+kept by `dpkg -r`; on RPM, a modified conffile is named `<name>.rpmsave` and
+must be restored or merged manually.
 
 ### Partial package removal
 
@@ -109,23 +202,28 @@ sudo ./scripts/quick-install.sh --uninstall --purge  # also remove data and conf
 
 `--uninstall` stops and disables the four services, terminates CHV-owned VMMs,
 deletes `chv-nwd`'s bridges, taps, namespaces, and nftables state, removes the
-packages/binaries/units, `/usr/share/chv`, the CHV nginx site (if an edge was
-present), and preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
-state). `--purge` also removes `/etc/chv`, `/var/lib/chv`, `/var/log/chv`, and
-`/run/chv`. The `chv` and `chv-stord` service users are retained in both cases.
+packages/binaries/units, `/usr/share/chv`, `/opt/chv`,
+`/usr/local/share/chv/migrations`, and the CHV nginx site (if an edge was
+present). It preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
+state, and Core authority state). `--purge` also removes `/etc/chv`,
+`/var/lib/chv`, `/var/log/chv`, and `/run/chv`, which removes the Core
+authority state with the data root. The `chv` and `chv-stord` service users are
+retained in both cases.
 
 When curl-piping, append the flags after `--`, for example
 `... | sudo bash -s -- --uninstall --purge`.
 
 ## Complete removal (destructive)
 
-> **⚠️ WARNING:** This procedure permanently destroys all CHV data. Back up anything you need before proceeding.
+> **⚠️ WARNING:** This procedure permanently destroys all CHV data. Back up
+> anything you need before proceeding.
 
 ### Using `scripts/install.sh --wipe`
 
 `--wipe` is the installer's destructive reset, not a package operation. It
-stops all four services, terminates surviving CHV VMMs, deletes host network
-state and the control-plane database, removes `/etc/chv` (so the node identity
+stops all four services, terminates surviving CHV VMMs, deletes their
+agent-side runtime state (`agent/vms`, `agent/*.img`), host network state, and
+the control-plane database, removes `/etc/chv` (so the node identity
 is regenerated), and — from rc.7 — removes the identity-bound Core authority
 state (`core.db`, its WAL/SHM/journal, `.core.db.cellhv-runtime-authority.lease`,
 `node-cache-v1.archive`, and its authority lock) after every Core writer is
@@ -143,6 +241,7 @@ persistent data is present.
 
 `--wipe` is not a zero-residue host wipe. It deliberately preserves
 `/var/lib/chv/images` (including imported images), `/var/lib/chv/hypervisor-fw`,
+`/var/lib/chv/backups` (pre-migration control-plane DB snapshots, last 10 kept),
 and `/var/lib/chv/monitoring/monitoring.db` (see
 [#797](https://github.com/o3kio/chv/issues/797)); it also leaves the `chv` and
 `chv-stord` users, installed apt packages and nginx, and the Cloud Hypervisor
@@ -241,7 +340,7 @@ sudo tar -czf chv-backup-$(date +%Y%m%d).tar.gz /var/lib/chv /etc/chv /var/log/c
 
 Critical files to back up:
 - `/var/lib/chv/controlplane.db` — control plane database
-- `/var/lib/chv/agent-cache.json` — agent enrollment state
+- `/var/lib/chv/cache/agent-cache.json` — agent enrollment state
 - `/var/lib/chv/storage/` — volume data and images
 - `/etc/chv/certs/` — TLS certificates
 - `/etc/chv/encryption.env` — credential encryption key (required to decrypt stored S3 credentials)
@@ -297,4 +396,7 @@ sudo umount /var/lib/chv/* 2>/dev/null || true
 
 - [Debian / Ubuntu Install](debian-ubuntu.md)
 - [RHEL / Rocky / AlmaLinux Install](rhel-rocky-alma.md)
+- [Upgrade CHV](upgrade.md) — forward-only upgrades and backup advice
+- [Install troubleshooting](troubleshooting.md) — failed install/bring-up
+- [Release channels](channels.md) — stable, RC, nightly, and PR artifacts
 - [Package Contract](../release/package-contract.md) — formal rules for package behavior
