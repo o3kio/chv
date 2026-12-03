@@ -370,6 +370,16 @@ units active/running, node `TenantReady` / `0.4.0`, `failed_ops_24h=0`,
 9 nft tables; stord sessions 3, volumes 5, agent attachments 10;
 `/var/lib/chv` 29.8 GB; root disk 49%.
 
+## Release-preflight risk control
+
+The rc.12 release run's `Security preflight (cargo deny)` and `Security
+preflight (cargo audit)` jobs passed on the literal tag at
+2026-12-03T10:41Z (release run 47088412332), so the published candidate
+started the window with a passing preflight. Per the plan's 2026-12-03
+amendment, this check must be repeated at least weekly against the candidate
+tag while rc.12 is the stable base; the next re-check is due by 2026-12-10 and
+each result is recorded here.
+
 ## rc.12 day-1 disposition
 
 - The #798 fix is confirmed live on rc.12: 10/10 overtaken stops are `Stale`
