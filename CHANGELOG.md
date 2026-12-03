@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `security-deny` preflight checks out the tagged tree and runs
 > `cargo deny check --warn unmaintained --all-features`, `v0.4.0` cannot be
 > released from rc.11's product tree: the stable release would fail its own
-> preflight ([#803](https://github.com/o3kio/chv/issues/803)). rc.12, cut
-> 2026-12-03 and not yet published, carries only the lockfile bump to the
-> unyanked `0.2.19`; rc.11 stays published and is not rewritten. See the
+> preflight ([#803](https://github.com/o3kio/chv/issues/803)). rc.12, cut and
+> published on 2026-12-03, carries only the lockfile bump to the unyanked
+> `0.2.19`; rc.11 stays published and is not rewritten. See the
 > 2026-12-03 amendment in
 > [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-03--rc11-window-superseded-by-a-yanked-dependency-rc12-is-the-candidate).
 
@@ -42,14 +42,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Stale`/`SUPERSEDED`, all six §6.4 drills completed, and the bounded
   workload finished with 0 failed operations. That evidence remains labelled
   rc.11 and is **not** transferred to rc.12. rc.11 stays published and is not
-  rewritten. rc.12 qualification is pending: no lane, fresh-host run, clean
-  install, or field day has run, and the 21–30 day clock restarts only after
-  a clean install of published rc.12 artifacts. `v0.4.0` remains untagged.
+  rewritten.
+- **rc.12 is published and its Stage C window opened on 2026-12-03.** The
+  signed tag `v0.4.0-rc.12` (tag object
+  `91956df50a72ee4349a4aa418592986fb43b4cd2` → merge commit
+  `c4e588e4c9021d179d628480f852855a1ad644a7`, PR #805) published 15 assets at
+  2026-12-03T11:17:04Z; both release signatures verify and the provenance
+  attestation subject matches the tarball. The exact-tag real-KVM lane passed
+  6/6 (`m4.3`–`m4.8`, run 47094630524) and the fresh-host lane passed 4/4
+  (including the `v0.3.0` → rc.12 upgrade and the published rc.12 quick
+  installer, run 47094636952). A clean `install.sh --wipe` from the published
+  tarball (`install_rc=0`) opened the window at 2026-12-03T12:16:44Z; day 1
+  reproduced the #798 fix (10/10), all six §6.4 drills, the agent-restart
+  probes, and the bounded workload, with 0 failed operations. rc.12 is **not
+  yet qualified**: the 21–30 day window is incomplete, no later day is
+  claimed, and `v0.4.0` remains untagged pending the window and the
+  second-custodian key recovery. rc.12 replaced the install pin that pointed
+  at rc.11; rc.11 remains published and unrewritten. The GitHub release record
+  was initially created with the pre-release flag unset; that metadata was
+  corrected on 2026-12-03T13:14Z (tag object, 15 assets, signatures,
+  provenance and `published_at` unchanged, `releases/latest` back to
+  `v0.3.0`). Record:
+  [`release-prerelease-correction.txt`](docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/11-rc12-window-open/release-prerelease-correction.txt).
   Evidence:
   [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md),
   [`02-operations-log.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/02-operations-log.md),
   and
-  [`artifacts/10-rc11-window-open/`](docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/10-rc11-window-open/).
+  [`artifacts/11-rc12-window-open/`](docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/11-rc12-window-open/).
 
 ## [0.4.0-rc.11] - 2026-12-02
 

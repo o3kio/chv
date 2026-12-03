@@ -2,10 +2,10 @@
 
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1`
-**Candidate artifact:** `v0.4.0-rc.12` (cut 2026-12-03; not yet published)
-**Current window opened:** none — no rc.12 install has run
-**Planned close window:** not scheduled; the rc.12 window opens only after a
-clean install of published rc.12 artifacts and runs 21–30 days.
+**Candidate artifact:** `v0.4.0-rc.12` (published 2026-12-03)
+**Current window opened:** 2026-12-03T12:16:44Z
+**Planned close window:** earliest 2026-12-24T12:16:44Z, latest
+2027-01-02T12:16:44Z (21–30 days).
 
 The **rc.10** window below was terminated on 2026-12-02 by finding
 [#798](https://github.com/o3kio/chv/issues/798) (§6.9 state divergence that
@@ -17,12 +17,101 @@ lockfile ([#803](https://github.com/o3kio/chv/issues/803)). rc.11 stays
 published and is not rewritten; its install, day-1 evidence, and one automated
 day-2 health snapshot (no day-2 drills ran) are retained below under a
 superseded banner.
-`v0.4.0-rc.12` was cut on 2026-12-03 with only
-the lockfile bump to 0.2.19 and is the candidate; its window is not open, and
-no rc.12 install or field day has run.
+`v0.4.0-rc.12` was published on 2026-12-03 with only
+the lockfile bump to 0.2.19; a clean install from the published tarball
+(`install_rc=0`) opened its Stage C window at 2026-12-03T12:16:44Z, and day 1
+is complete. rc.12 is not yet qualified: the 21–30 day window is incomplete.
 
-Both deployments were installed from published release artifacts only; there
-were no source builds, local patches, or unreleased images.
+All three deployments were installed from published release artifacts only;
+there were no source builds, local patches, or unreleased images.
+
+## rc.12 clean install (2026-12-03) — live window
+
+The rc.12 deployment is a fresh `install.sh --wipe` on the same field host,
+from the published rc.12 tarball. The superseded rc.11 monitoring store was
+removed manually before the install (257,355,968 B) so the new window baseline
+carries no retired-node telemetry (the documented workaround for #797).
+
+### Published artifact identity
+
+| Item | Value |
+|---|---|
+| Tag | `v0.4.0-rc.12` (annotated tag object `91956df50a72ee4349a4aa418592986fb43b4cd2`) |
+| Tag commit | `c4e588e4c9021d179d628480f852855a1ad644a7` (merge of PR #805) |
+| `VERSION` | `0.4.0` |
+| Release published | 2026-12-03T11:17:04Z, 15 assets |
+| Tarball | `chv-0.4.0-rc.12-linux-amd64.tar.gz` sha256 `b6cb3444ecb3a4289001aab65993933293871bc791e813618612dfaefcd1935d` |
+| Tarball sidecar | GPG signature by `0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107` verified |
+| `SHA256SUMS` | `fc99906d4ebc3b0bcf5e57ce1dfdb49f887796e93f5140be425310f3ae940ec9`; 8/8 listed package assets verified; detached signature `SHA256SUMS.sig` verified |
+| Installer | `install.sh` from the tarball, sha256 `e96fe28163edf4e834b24b3460703839ca78b64b2aac3013a5f0f732cce1c422` (same installer as rc.10/rc.11) |
+| Provenance | GitHub attestation fetched through the API; its subject digest equals the tarball sha256. `cosign` is not installed on the field host, so the bundle was not independently verified |
+
+The GitHub release record was initially created with `prerelease=false`, which
+made `releases/latest` resolve to the unqualified rc.12. That was corrected to
+`prerelease=true` at 2026-12-03T13:14Z, matching rc.5–rc.11 and the
+workflow's own `is_prerelease` output; the tag object, 15 assets, signatures,
+provenance and `published_at` were not changed, and `releases/latest` again
+resolves `v0.3.0`. Record:
+[`release-prerelease-correction.txt`](artifacts/11-rc12-window-open/release-prerelease-correction.txt).
+
+The install/identity capture re-verified the runtime pins: Cloud Hypervisor
+v53.0 sha256 `448af3d4…9ecc`, firmware `50e2c9c5…fdb5`, base image
+`3264d65d…e19362`. The exact-tag real-KVM lane passed 6/6
+([run 47094630524](https://github.com/o3kio/chv/actions/runs/47094630524);
+captured in
+[`artifacts/12-rc12-tag-lane/`](artifacts/12-rc12-tag-lane/)) and the
+fresh-host lane passed 4/4
+([run 47094636952](https://github.com/o3kio/chv/actions/runs/47094636952);
+captured in
+[`artifacts/13-rc12-fresh-host-lane/`](artifacts/13-rc12-fresh-host-lane/))
+before the field install.
+
+### Install result
+
+- `install_rc=0`; `pre_install_utc=2026-12-03T12:16:40Z`; canonical window
+  open `2026-12-03T12:16:44Z`.
+- Default network seeded through the API (`0a73da48…`, `10.200.0.0/24`,
+  gateway `10.200.0.1`); the installer's single-owner gate passed
+  (`br-0a73da4853a8`). The log's `gate_verified_lines=2` is a script
+  self-count: the installer emitted the single-owner line once and the
+  script's own `grep|tee` appended it a second time; `gateway_owner_count=1`.
+- `cp_health=ok`; node `TenantReady` after 1 s; schema version 71; no `chv*`
+  dpkg packages (tarball install).
+- Exactly 1 CHV bridge, 1 tap, 1 netns; 9 nft tables (7 base + `chvtest` +
+  `chv-0a73da48…`). The superseded rc.11 bridge, two taps, netns and
+  `chv-31417a2f…` table were removed by the wipe.
+- `dev-vm-1` was created by seeding and started with the documented explicit
+  `vms/mutate start`; guest address `10.200.0.129` with reservation
+  `<mac>,10.200.0.129` in `dnsmasq-0a73da48….hosts`; serial `login:` after
+  29 s. MAC is redacted in the committed copies.
+- Installed binaries: `0.4.0 (commit c4e588e4, build 2026-12-03, channel
+  stable)`; node row version `0.4.0`; Cloud Hypervisor v53.0.
+- The monitoring store was recreated after the wipe (`monitoring.db` born
+  2026-12-03 12:17:17.783Z), so the #797 retired-node telemetry is
+  absent from this baseline.
+- `chvctl` is still absent from `/usr/bin` on the tarball path (known
+  packaging limitation, unchanged from rc.10/rc.11).
+
+### Baseline resource snapshot (rc.12 window day 1)
+
+Captured at 2026-12-03T12:17:49Z:
+[`deployment-baseline-day1.txt`](artifacts/11-rc12-window-open/deployment-baseline-day1.txt).
+
+| Metric | Baseline |
+|---|---|
+| Unit restarts | 0 / 0 / 0 / 0 |
+| Memory (CP / agent / stord / nwd) | 14.2 MB / 538.5 MB / 1.74 GB / 3.1 MB |
+| Open fds (CP / agent / stord / nwd) | 30 / 27 / 12 / 11 |
+| DB + WAL | 1,060,864 B + 432,632 B |
+| Rows | 1 VM, 1 volume, 1 network, 1 user; agent 2 attachments, 2 operations |
+| Processes | four daemons + one `cloud-hypervisor` (PID 1597926) |
+| Network objects | 1 bridge, 1 tap, 1 netns, 9 nft tables |
+| `/var/lib/chv` | 12,619,873,579 B |
+| Root disk | 259.0 GB used of 548.6 GB (48%) |
+
+Day-1 verification on this deployment (the #798 live race check, the §6.4
+drills, the agent-restart probes, and the bounded workload) is recorded in
+[`02-operations-log.md`](02-operations-log.md#rc12-window--opened-2026-12-03-day-1).
 
 ## Entry-gate checklist
 
@@ -240,8 +329,9 @@ Captured at 2026-12-01T11:10:03Z:
 > live window. rc.11 stays published and is not rewritten; `pin-project-lite
 > 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
 > lockfile ([#803](https://github.com/o3kio/chv/issues/803)). The live
-> candidate is `v0.4.0-rc.12`, cut 2026-12-03 and not yet installed or
-> qualified. See the header and `00-profile-and-host.md`.
+> candidate is `v0.4.0-rc.12`, published 2026-12-03 and clean-installed at
+> 2026-12-03T12:16:44Z (see the header and the rc.12 section above); it is not
+> yet qualified because its window is still running.
 
 The rc.11 deployment is a fresh `install.sh --wipe` on the same field host,
 from the published rc.11 tarball. The rc.10 monitoring store was removed
@@ -309,6 +399,26 @@ Captured at 2026-12-02T17:33:49Z:
 Day-1 verification on this deployment (the #798 live race check, the §6.4
 drills, and the bounded workload) is recorded in
 [`02-operations-log.md`](02-operations-log.md).
+
+## Evidence files — rc.12 (live window)
+
+| File | Contents |
+|---|---|
+| [`README.md`](artifacts/11-rc12-window-open/README.md) | Index and reader notes for this evidence set |
+| [`01-rc12-preflight.log`](artifacts/11-rc12-window-open/01-rc12-preflight.log) | Host/artifact pre-flight capture (redacted) |
+| [`02-rc12-window-install.log`](artifacts/11-rc12-window-open/02-rc12-window-install.log) | Full rc.12 clean-install, bring-up, rotation, start and guest-addressing transcript |
+| [`deployment-identity-day1.txt`](artifacts/11-rc12-window-open/deployment-identity-day1.txt) | Installed binary/hypervisor/firmware/image identity |
+| [`deployment-baseline-day1.txt`](artifacts/11-rc12-window-open/deployment-baseline-day1.txt) | Baseline resource and topology snapshot |
+| [`window-open-utc.txt`](artifacts/11-rc12-window-open/window-open-utc.txt) | Canonical window-open timestamp |
+| [`daily-2026-12-03.txt`](artifacts/11-rc12-window-open/daily-2026-12-03.txt) | Day-1 daily health captures (install-time and post-drill) |
+| [`daily-timer/timer-install.txt`](artifacts/11-rc12-window-open/daily-timer/timer-install.txt) | Durable timer/service units, installed-script digest, next scheduled run |
+| [`release-prerelease-correction.txt`](artifacts/11-rc12-window-open/release-prerelease-correction.txt) | Written record of the prerelease-flag correction (tag/assets/signatures unchanged) |
+| [`03-lifecycle-order/`](artifacts/11-rc12-window-open/03-lifecycle-order/) | #798 live race check: iterations, operation status distribution, superseded rows |
+| [`04-drills/`](artifacts/11-rc12-window-open/04-drills/) | §6.4 clean sequential drills |
+| [`05-agent-restart-focused/`](artifacts/11-rc12-window-open/05-agent-restart-focused/) | Quiescent agent-restart check (VMM preserved) |
+| [`06-agent-restart-trigger/`](artifacts/11-rc12-window-open/06-agent-restart-trigger/) | Restart issued immediately after a start terminal and after a settle |
+| [`07-workload/`](artifacts/11-rc12-window-open/07-workload/) | Bounded workload batch |
+| [`scripts/`](artifacts/11-rc12-window-open/scripts/) | The exact prepared scripts |
 
 ## Evidence files — rc.11 (superseded window)
 

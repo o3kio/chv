@@ -1,0 +1,33 @@
+probe_vm=7355cb180d77b16e5a637ab1cfae0179
+started_utc=2026-12-03T12:29:41Z
+--- lifecycle: stop then start, then restart the agent immediately ---
+stop={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-fe0dc43ab740cc92b47135679ea4bf96","vm_id":"7355cb180d77b16e5a637ab1cfae0179"}
+stop_done_s=2 stop_conv_s=64
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-bb7ed353095ad340f17e4a710fd25143","vm_id":"7355cb180d77b16e5a637ab1cfae0179"}
+start_done_s=2 start_conv_s=4
+--- after_start ---
+after_start_restart_issued_utc=2026-12-03T12:30:50Z
+after_start_vmm_before=1616718 console_before=11140 console_last_before=178713
+after_start_power_before=Running desired_before=Running observed_before=Running
+after_start_agent_recovery_s=1
+after_start_vmm_after=1616718 console_after=57424 console_last_after=178713
+after_start_power_after=Running desired_after=Running observed_after=Running
+after_start_last_agent_journal:
+Dec 03 12:30:50 <host> chv-agent[1611313]: 2026-12-03T12:30:50.774333Z  INFO chv_agent: received SIGTERM, shutting down gracefully
+Dec 03 12:30:51 <host> chv-agent[1616855]: 2026-12-03T12:30:51.397023Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=01e40bcdd70efe4108d914000b600ee9 pid=1601641
+Dec 03 12:30:51 <host> chv-agent[1616855]: 2026-12-03T12:30:51.397431Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=7355cb180d77b16e5a637ab1cfae0179 pid=1616718
+Dec 03 12:30:51 <host> chv-agent[1616855]: 2026-12-03T12:30:51.397767Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=4457551f873a549b61f677f9e712c8c9 pid=1597926
+--- quiescent settle (20 s) then restart again ---
+--- quiescent ---
+quiescent_restart_issued_utc=2026-12-03T12:31:21Z
+quiescent_vmm_before=1616718 console_before=57424 console_last_before=178713
+quiescent_power_before=Running desired_before=Running observed_before=Running
+quiescent_agent_recovery_s=1
+quiescent_vmm_after=1616718 console_after=59093 console_last_after=178713
+quiescent_power_after=Running desired_after=Running observed_after=Running
+quiescent_last_agent_journal:
+Dec 03 12:31:21 <host> chv-agent[1616855]: 2026-12-03T12:31:21.484861Z  INFO chv_agent: received SIGTERM, shutting down gracefully
+Dec 03 12:31:22 <host> chv-agent[1617503]: 2026-12-03T12:31:22.111943Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=01e40bcdd70efe4108d914000b600ee9 pid=1601641
+Dec 03 12:31:22 <host> chv-agent[1617503]: 2026-12-03T12:31:22.112292Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=7355cb180d77b16e5a637ab1cfae0179 pid=1616718
+Dec 03 12:31:22 <host> chv-agent[1617503]: 2026-12-03T12:31:22.112649Z  INFO chv_agent_runtime_ch::process: adopted running vm after agent restart; console capture resumed vm_id=4457551f873a549b61f677f9e712c8c9 pid=1597926
+finished_utc=2026-12-03T12:31:32Z

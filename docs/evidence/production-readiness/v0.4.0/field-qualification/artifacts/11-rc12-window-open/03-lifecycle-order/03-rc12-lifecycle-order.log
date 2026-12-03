@@ -1,0 +1,58 @@
+=== rc.12 lifecycle-order regression — 2026-12-03T12:19:44Z ===
+node_id=7c13ead9-1e28-48ce-950b-7569e7f021a2 network_id=0a73da48a22e71fa3a00d0d0f7127db5 dev_vm=4457551f873a549b61f677f9e712c8c9
+--- login ---
+login_http=200
+--- create the lifecycle probe VM ---
+vm_id=01e40bcdd70efe4108d914000b600ee9
+--- start + console ---
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-024112f259e165af406a304cff97afa4","vm_id":"01e40bcdd70efe4108d914000b600ee9"}
+vm 01e40bcdd70efe4108d914000b600ee9 power=Running after 1s
+console_login_after=33s
+--- 10 aggressive stop/start pairs, 31 ms apart ---
+iter=1 stop_http=200 start_http=200
+iter=1 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=2 stop_http=200 start_http=200
+iter=2 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=3 stop_http=200 start_http=200
+iter=3 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=4 stop_http=200 start_http=200
+iter=4 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=5 stop_http=200 start_http=200
+iter=5 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=6 stop_http=200 start_http=200
+iter=6 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=7 stop_http=200 start_http=200
+iter=7 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=8 stop_http=200 start_http=200
+iter=8 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=9 stop_http=200 start_http=200
+iter=9 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+iter=10 stop_http=200 start_http=200
+iter=10 stop=Stale/SUPERSEDED start=Succeeded/ power=Running observed=Running desired=Running converged=yes
+--- operation status distribution for the probe VM ---
+CreateVm|Succeeded|-|1
+StartVm|Succeeded|-|11
+StopVm|Stale|SUPERSEDED|10
+--- superseded rows (expected shape when the race is hit) ---
+StopVm-5ec5dec52b882bb07a8abeb1025f88fb|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-60843855c406ff38b38d8fa2bf918ba4|1796300416719|2026-12-03T12:20:17Z
+StopVm-8ed359629a639da5fdc4ef597e34332e|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-72d60c740fb1be3a9ba1df0f07e053ab|1796300417946|2026-12-03T12:20:19Z
+StopVm-6599717a4a80f1bcc16c89ee6529ea30|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-e45f410df2ec2982a561fd397490659a|1796300420176|2026-12-03T12:20:21Z
+StopVm-2ece76b7a245249dcac60d657550b701|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-054b4ca7753bda25d6ba9c7125b8673b|1796300422410|2026-12-03T12:20:23Z
+StopVm-c86c43537225dc5d864739d2911b5c6e|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-1dfd650be9b661b80d7708afc8fe6b5d|1796300424635|2026-12-03T12:20:25Z
+StopVm-bfafdf6ea89cd80dfefa737e017c043c|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-cdb88bf9e3e1a483f7d5adf0fec295a1|1796300426865|2026-12-03T12:20:27Z
+StopVm-9dc26027780cf0921a4033b9e3a34610|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-9b8a558e736b50bebd4cc8d6db6da7c6|1796300428089|2026-12-03T12:20:29Z
+StopVm-c579746adb4de350c17f4077121372f7|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-b076e246990cabf5e1984f22e4540df4|1796300430319|2026-12-03T12:20:31Z
+StopVm-4fbf10947e8a16d0d15bb1c8b50f847e|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-1380ed0095b10b5b9fcd6f76c1742935|1796300432556|2026-12-03T12:20:33Z
+StopVm-d755ac39ed7703d76f49bbc578090507|StopVm|Stale|SUPERSEDED|superseded by newer lifecycle operation StartVm-4443b3fa301d0526e3b101cf4139f417|1796300434794|2026-12-03T12:20:35Z
+superseded_rows=10 failed_rows=0 converged_iterations=10/10
+dev_vm_untouched_power=Running dev_vm_observed=Running
+--- final console check on the probe VM ---
+probe_console_bytes=72523
+probe_login_prompts=1
+probe_power=Running probe_observed=Running probe_desired=Running
+--- 24 h operation summary (all VMs) ---
+Stale|10
+Succeeded|14
+failed_ops_24h=0
+superseded_ops_24h=10
+RACE_CHECK_DONE

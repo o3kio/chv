@@ -1,0 +1,19 @@
+drill=agent restart, quiescent (no pending operations)
+started_utc=2026-12-03T12:26:55Z
+pending_ops_before=0
+before_agent_pid=1608726
+before_vmm=1597926 before_console=75077
+before_desired=Running before_observed=Running
+recovery_s=0
+after_agent_pid=1611313
+after_vmm=1597926 after_console=75181
+after_desired=Running after_observed=Running
+node_state=TenantReady
+units: NRestarts=1 Id=chv-controlplane.service ActiveState=active
+NRestarts=0 Id=chv-agent.service ActiveState=active
+NRestarts=0 Id=chv-stord.service ActiveState=active
+NRestarts=0 Id=chv-nwd.service ActiveState=active
+stord_sessions=2
+pending_ops_after=0
+console_rotated=no
+finished_utc=2026-12-03T12:27:05Z

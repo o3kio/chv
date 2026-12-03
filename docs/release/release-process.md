@@ -195,7 +195,8 @@ a new `rc.N`; a rebuild through the workflow is not supported for those tags.
 **Signing gate for `v0.4.0`.** The 2026-11-30 release-engineering change that
 computes `require_signing=1` for stable tags is part of the
 `v0.4.0-rc.10` tree (rc.9 was disqualified before promotion, and its tree
-predates the change); `v0.4.0-rc.11` (and rc.12, cut from it) inherit it.
+predates the change); `v0.4.0-rc.11` inherits it, and `v0.4.0-rc.12` (published
+2026-12-03 as the stable-base candidate) carries it unchanged.
 The `v0.4.0` tag therefore runs the final candidate's `release.yml`, which
 computes `require_signing=1` for the stable tag and fails closed on missing
 signatures; it does not depend on the repository variable. The variable

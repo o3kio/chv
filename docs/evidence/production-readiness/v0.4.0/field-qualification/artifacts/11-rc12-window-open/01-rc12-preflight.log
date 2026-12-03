@@ -1,0 +1,173 @@
+=== Stage C pre-flight (rc.12) — 2026-12-03T12:16:33Z ===
+preflight_started_utc=2026-12-03T12:16:33Z
+tag=v0.4.0-rc.12
+tag_object=91956df50a72ee4349a4aa418592986fb43b4cd2
+tag_commit=c4e588e4c9021d179d628480f852855a1ad644a7
+version_file=0.4.0
+published_at=2026-12-03T11:17:04Z
+--- published asset identity (downloads/rc.12) ---
+package_sha256_ok_count=8
+all_listed_assets_ok
+tarball_chv-0.4.0-rc.12-linux-amd64.tar.gz: OK
+sha256sums_gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+sha256sums_gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [ultimate]
+tarball_sidecar_gpg:                using EDDSA key 0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107
+tarball_sidecar_gpg: Good signature from "CHV Release Signing (v0.4.0 release key) <chv-release@kubedo.com>" [ultimate]
+asset_b6cb3444ecb3a4289001aab65993933293871bc791e813618612dfaefcd1935d  chv-0.4.0-rc.12-linux-amd64.tar.gz
+asset_fc99906d4ebc3b0bcf5e57ce1dfdb49f887796e93f5140be425310f3ae940ec9  SHA256SUMS
+asset_3c4e92e117ede78219596ec495f560a3a337d8c297ccd1940dc301fa923db92e  SHA256SUMS.sig
+attestation_file_bytes=12854
+attestation_subject=b6cb3444ecb3a4289001aab65993933293871bc791e813618612dfaefcd1935d
+cosign_available=no
+--- extract the published tarball for identity checks (not executed here) ---
+installer_sha256=e96fe28163edf4e834b24b3460703839ca78b64b2aac3013a5f0f732cce1c422
+--- host identity ---
+hostname_raw=<redacted>
+machine_id_raw=<redacted>
+os=Ubuntu 24.04.5 LTS
+kernel=6.8.0-142-generic
+architecture=x86_64
+cpu_model=AMD EPYC 9554P 64-Core Processor
+cpu_count=16
+cpu_flags_virt=svm
+kvm_device=present
+kvm_access=rw
+memory_total=33650970624
+swap_total=0
+--- disk layout ---
+NAME        SIZE TYPE FSTYPE  MOUNTPOINT
+sda       528.5G disk         
+├─sda1    527.5G part ext4    /
+├─sda14       4M part         
+├─sda15     106M part vfat    
+└─sda16     913M part ext4    
+sdb         100G disk ext4    /var/lib/libvirt/images
+sdc         100G disk         
+sr0           4M rom  iso9660 
+nbd0        3.5G disk         
+├─nbd0p1    2.5G part ext4    /tmp/opencode/g5/imgroot
+├─nbd0p14     4M part         
+├─nbd0p15   106M part vfat    /boot/efi
+└─nbd0p16   913M part ext4    
+nbd1          0B disk         
+nbd2          0B disk         
+nbd3          0B disk         
+nbd4          0B disk         
+nbd5          0B disk         
+nbd6          0B disk         
+nbd7          0B disk         
+nbd8          0B disk         
+nbd9          0B disk         
+nbd10         0B disk         
+nbd11         0B disk         
+nbd12         0B disk         
+nbd13         0B disk         
+nbd14         0B disk         
+nbd15         0B disk         
+Filesystem        1B-blocks         Used    Available Use% Mounted on
+/dev/sda1      548577153024 266576404480 281983971328  49% /
+/dev/sda1      548577153024 266576404480 281983971328  49% /
+--- firmware / base image ---
+-rw-r--r-- 1 root root 134536 Nov  6 14:20 /root/CLOUDHV.fd
+50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5  /root/CLOUDHV.fd
+firmware_pin_in_installer=FIRMWARE_SHA256="50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5
+-rw-r--r-- 1 chv chv 1879179264 Nov  6 14:51 /root/ubuntu-noble-amd64.img
+3264d65d686319120dea5277b7c32c5f0e56b17a5a6d5ea4e46c2223d3e19362  /root/ubuntu-noble-amd64.img
+--- network topology (pre-window) ---
+lo               UNKNOWN        <mac> <LOOPBACK,UP,LOWER_UP> 
+eth0             UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+ens19            UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+podman0          UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+veth0@if2        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+br-31417a2fd894  UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-e195c79e     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+tap-9da371c4     UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+cni-podman0      DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP> 
+virbr0           DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP> 
+podman1          UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+veth1@if2        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+veth2@if3        UP             <mac> <BROADCAST,MULTICAST,UP,LOWER_UP> 
+lo 127.0.0.1/8
+eth0 <management-ip>/24
+podman0 10.88.0.1/16
+br-31417a2fd894 10.200.0.1/24
+cni-podman0 10.88.0.1/16
+virbr0 192.168.122.1/24
+podman1 10.89.0.1/24
+default via <management-gateway> dev eth0 proto static 
+<management-subnet> dev eth0 proto kernel scope link src <management-ip> 
+10.88.0.0/16 dev cni-podman0 proto kernel scope link src 10.88.0.1 linkdown 
+10.88.0.0/16 dev podman0 proto kernel scope link src 10.88.0.1 
+10.89.0.0/24 dev podman1 proto kernel scope link src 10.89.0.1 
+10.200.0.0/24 dev br-31417a2fd894 proto kernel scope link src 10.200.0.1 
+192.168.122.0/24 dev virbr0 proto kernel scope link src 192.168.122.1 linkdown 
+chv_bridges=1
+chv_taps=2
+chv_netns=1
+--- nftables ---
+table ip nat
+table ip filter
+table ip mangle
+table ip6 mangle
+table ip6 nat
+table ip6 filter
+table ip raw
+table inet chvtest
+table inet chv-31417a2f6f911425b9febb68f2ebc754
+nft_table_count=9
+--- co-resident libvirt (must not be touched) ---
+virbr0           DOWN           <mac> <NO-CARRIER,BROADCAST,MULTICAST,UP> 
+2814357 /usr/sbin/dnsmasq --conf-file=/var/lib/libvirt/dnsmasq/default.conf --leasefile-ro --dhcp-script=/usr/lib/libvirt/libvirt_leaseshelper
+2814358 /usr/sbin/dnsmasq --conf-file=/var/lib/libvirt/dnsmasq/default.conf --leasefile-ro --dhcp-script=/usr/lib/libvirt/libvirt_leaseshelper
+ Id   Name   State
+--------------------
+
+--- superseded rc.11 state being replaced ---
+captured_utc=2026-12-03T12:16:37Z
+installed_version=chv-controlplane 0.4.0 (commit 60ec14b3, build 2026-12-02, channel stable)
+--- vms ---
+--- desired state ---
+vm_id                             desired_power_state  desired_generation
+--------------------------------  -------------------  ------------------
+65ad26673eef62735dbafbff3a5eba33  Running              1796232808448     
+8a50fedd326fb212f9e5526b053a14fc  Stopped              1796233036326     
+2f1d9de550caaa2a7eeac30b01a4b3f8  Stopped              1796233415757     
+3a355eea084ca5b432163df685fd9a42  Running              1796233963761     
+08da3ea7ee77fb1bca7cbb4c96799813  Stopped              1796233620898     
+--- observed state ---
+vm_id                             runtime_status  observed_generation
+--------------------------------  --------------  -------------------
+65ad26673eef62735dbafbff3a5eba33  Running         2                  
+8a50fedd326fb212f9e5526b053a14fc  Running         16                 
+2f1d9de550caaa2a7eeac30b01a4b3f8  Stopped         10                 
+3a355eea084ca5b432163df685fd9a42  Running         8                  
+08da3ea7ee77fb1bca7cbb4c96799813  Stopped         1                  
+--- operations (last 20) ---
+--- failed ops 24h ---
+0
+--- monitoring db ---
+total 251332
+-rw-r--r-- 1 chv chv 253779968 Dec  3 11:18 monitoring.db
+-rw-r--r-- 1 chv chv     32768 Dec  3 11:18 monitoring.db-shm
+-rw-r--r-- 1 chv chv   3543232 Dec  3 11:18 monitoring.db-wal
+monitoring read skipped
+--- processes ---
+3521859 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/65ad26673eef62735dbafbff3a5eba33/vm.sock
+3575575 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/3a355eea084ca5b432163df685fd9a42/vm.sock
+--- units ---
+NRestarts=1 Id=chv-controlplane.service ActiveState=inactive SubState=dead
+NRestarts=0 Id=chv-agent.service ActiveState=inactive SubState=dead
+NRestarts=0 Id=chv-stord.service ActiveState=inactive SubState=dead
+NRestarts=0 Id=chv-nwd.service ActiveState=inactive SubState=dead
+--- DB copy of the superseded rc.11 deployment ---
+1635d58588a2389c362d5cf8497541e6e4bff9f882b0b57f73c968d10f4cbede  /root/chv-field/artifacts/rc12-window/prewipe-rc11/agent-core.db
+d96662329ba70c6172272af987d28a43ab279beb502bfaf3a9bfa5066c322f58  /root/chv-field/artifacts/rc12-window/prewipe-rc11/controlplane.db
+a78b12d617f390a21765eaf3dde0ea5661bd2592ad78132dedfb72989e8b3d48  /root/chv-field/artifacts/rc12-window/prewipe-rc11/monitoring.db
+total 258300
+-rw------- 1 root root    413696 Dec  3 12:16 agent-core.db
+-rw-r--r-- 1 root root    281306 Dec  3 12:16 console.log
+-rw-r--r-- 1 root root   8081408 Dec  3 12:16 controlplane.db
+-rw-r--r-- 1 root root      2046 Dec  3 12:16 final-state.txt
+-rw-r--r-- 1 root root   2121999 Dec  3 12:16 journal-2026-12-02.log
+-rw-r--r-- 1 root root 253779968 Dec  3 12:16 monitoring.db
+PREFLIGHT_DONE
