@@ -1,8 +1,9 @@
 # 02 — Operations log (Stage C windows)
 
-**Current window:** none open. `v0.4.0-rc.12` was cut on 2026-12-03 and is the
-candidate, but no rc.12 install has run; its window opens only after a clean
-install of published rc.12 artifacts and then runs 21–30 days.
+**Current window:** open since 2026-12-03T12:16:44Z on `v0.4.0-rc.12`
+(published 2026-12-03), after a clean install from the published tarball
+(`install_rc=0`). Day 1 is complete; the 21–30 day window is still running, so
+rc.12 is not yet qualified. `v0.4.0` remains untagged.
 **Previous windows:** the rc.11 window opened 2026-12-02T17:32:33Z on
 `field-host-1` and was **superseded on 2026-12-03 before completion** because
 `pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release
@@ -18,28 +19,28 @@ evidence.
 
 One section per day. Each day records the §6.7 checks that actually ran, the
 result, and anything the operator could not answer from supported tools. Raw
-snapshots are appended by `scripts/08-rc11-daily-health.sh` to
-`artifacts/rc11-window/daily-<date>.txt` on the host; the curated copy is
-committed here as `artifacts/10-rc11-window-open/daily-<date>.txt`.
+snapshots are appended by `scripts/08-rc12-daily-health.sh` to
+`artifacts/rc12-window/daily-<date>.txt` on the host; the curated copy is
+committed here as `artifacts/11-rc12-window-open/daily-<date>.txt`.
 
 ## Cadence
 
 | Frequency | Check | Where |
 |---|---|---|
-| Daily | Unit health/restarts, node state + version, VM states, failed operations (24 h), `/overview` via API, disk/inode growth, `/var/lib/chv` size, orphan scan (bridges/taps/netns/nft/processes), CHV unit `ERROR`/`panic` count | `08-rc11-daily-health.sh` → committed daily log |
+| Daily | Unit health/restarts, node state + version, VM states, failed operations (24 h), `/overview` via API, disk/inode growth, `/var/lib/chv` size, orphan scan (bridges/taps/netns/nft/processes), CHV unit `ERROR`/`panic` count | `08-rc12-daily-health.sh` → committed daily log |
 | Weekly | Create/delete batch (3–5 VMs), start/stop/reboot cycle, console check, policy change with before/after connectivity, LVM attach/use/detach with a delete that closes the session, log review | `02-operations-log.md` + `03-drills.md`/`06-resource-leaks.md` as they are produced |
 | Weekly | Release-preflight re-check against the candidate tag (`cargo audit`, `cargo deny check advisories`, `cargo deny check bans licenses sources`) | This log |
 | Drill days | §6.4 destructive drills, early in the week so recovery and steady state are observed before the weekend | `03-drills.md` |
 | End of window | Final leak scan, rollback-boundary check, support decision | `06-resource-leaks.md`, `07-support-decision.md` |
 
 The host runs a read-only `chv-field-evidence-daily.timer` (07:17 UTC,
-persistent) that executes `08-rc11-daily-health.sh` and appends the raw block.
+persistent) that executes `08-rc12-daily-health.sh` and appends the raw block.
 The timer and service units are installed under `/etc/systemd/system/`
 (`chv-field-evidence-daily.{timer,service}`), not as transient units; the
 service now runs `/usr/local/bin/chv-field-evidence-daily`, whose sha256
-matches the committed script. Unit state and the next scheduled run are
-captured in
-[`daily-timer/timer-install.txt`](artifacts/10-rc11-window-open/daily-timer/timer-install.txt).
+matches the committed rc.12 script. Unit state and the next scheduled run
+(2026-12-04T07:17:28Z) are captured in
+[`daily-timer/timer-install.txt`](artifacts/11-rc12-window-open/daily-timer/timer-install.txt).
 It is operator tooling outside the CHV units and never mutates deployment
 state.
 
@@ -240,6 +241,165 @@ artifact-qualification evidence and the record of the disqualifying defect.
 They are not Stage C window days for rc.11 and are not transferred to it.
 
 ---
+
+# rc.12 window — opened 2026-12-03 (day 1)
+
+**Artifact:** `v0.4.0-rc.12`, tag object
+`91956df50a72ee4349a4aa418592986fb43b4cd2` → merge commit `c4e588e4`
+(PR #805). Published 2026-12-03T11:17:04Z.
+**Window opened:** 2026-12-03T12:16:44Z after a clean `install.sh --wipe`.
+**Planned close:** earliest 2026-12-24T12:16:44Z, latest
+2027-01-02T12:16:44Z.
+
+The deployment identity, install transcript and baseline are in
+[`01-deployment.md`](01-deployment.md#rc12-clean-install-2026-12-03--live-window)
+and [`artifacts/11-rc12-window-open/`](artifacts/11-rc12-window-open/). This
+section records only day 1.
+
+## #798 live verification — 10/10 superseded stops
+
+Script: [`03-rc12-lifecycle-order.sh`](artifacts/11-rc12-window-open/scripts/03-rc12-lifecycle-order.sh).
+A fresh probe VM (`field-rc12-race`) was booted to a guest `login:` prompt,
+then stopped and started 10 times with the start issued **31 ms after** the
+stop was accepted — the rc.10 disqualifying shape.
+
+| Result | Value |
+|---|---|
+| Iterations | 10 |
+| `stop` HTTP / `start` HTTP | 200 / 200 in every iteration |
+| Overtaken stop | `Stale` / `SUPERSEDED` in **10/10** |
+| Newer start | `Succeeded` in **10/10** (11 `StartVm` successes including the initial start) |
+| Final power / observed / desired | `Running` / `Running` / `Running` in **10/10** |
+| Guest console | survived; 72,523 bytes and one `login:` prompt at the end |
+| `dev-vm-1` | untouched, `Running` / `Running` |
+| Failed operations (24 h) | 0 |
+| Superseded operations during the race | 10 (all ten overtaken stops) |
+
+The superseded rows carry the expected shape, e.g.:
+
+```
+StopVm-5ec5dec5…  StopVm  Stale  SUPERSEDED
+error_message="superseded by newer lifecycle operation StartVm-60843855…"
+```
+
+Details:
+[`03-lifecycle-order/iterations.tsv`](artifacts/11-rc12-window-open/03-lifecycle-order/iterations.tsv),
+[`op-status.tsv`](artifacts/11-rc12-window-open/03-lifecycle-order/op-status.tsv),
+[`superseded-rows.txt`](artifacts/11-rc12-window-open/03-lifecycle-order/superseded-rows.txt).
+
+## §6.4 drills on rc.12
+
+The canonical run is the clean sequential set
+([`05-rc12-drills-clean.sh`](artifacts/11-rc12-window-open/scripts/05-rc12-drills-clean.sh),
+outputs under [`04-drills/`](artifacts/11-rc12-window-open/04-drills/)): each
+mutation was allowed to reach a terminal operation state before the next one
+was issued. Probe VM `field-rc12-drill-2` (`7bca4808…`).
+
+| Drill | Result |
+|---|---|
+| **1. Control-plane restart** | Pass. Health back in 2 s (recovery 1 s); node `TenantReady`; VMM PID `1603278` and console bytes `72,290` preserved; stop `Succeeded` (converged 28 s), then start `Succeeded` (5 s). |
+| **2. Control-plane outage (SIGKILL)** | Pass on recovery: health `down` during the kill, auto-restart in 6 s, PID `1603648` → `1604733`, exactly one control-plane process and one node row, VMM preserved. The accepted stop reached `Succeeded` in 1 s; the projection read `power=Stopped`, `desired=Stopped`, `observed=Running` (the stop drained later). `systemctl` printed `Failed to send signal SIGKILL to auxiliary processes: Invalid argument` although the control plane died. Start `Succeeded` in 1 s. |
+| **3. Agent restart** | Pass on return to `Running` (59 s), with a disclosed caveat: drill 2's graceful stop was still draining, so the agent force-stopped the guest at the 60 s boundary and re-spawned it because desired was `Running`; VMM rotated `1603278` → `1605682`, console rotated `143,463` → `50,239`. No detached open sessions; stop `Succeeded` (63 s), start `Succeeded` (5 s). |
+| **4. Stord restart during a stop** | Pass. Stord PID `1597263` → `1607471`, recovery 0 s; stop terminal `Succeeded` in 2 s with `power=Stopped`, `desired=Stopped`, `observed=Running` (same drain lag); start `Succeeded` in 1 s. |
+| **5. NWD restart + policy** | Pass. NWD PID `1597261` → `1607642`, recovery 0 s; objects stable at 1 bridge / 3 taps / 1 netns / 9 nft tables; guest `10.200.0.142`; ICMP nft count `0` → `4` (allow, 2 s) → `0` (deny, 3 s) → `4` (restore, 2 s); ping `no` → `yes` → `no` → `yes`. |
+| **6. Delete after agent restart** | Pass per script, with the documented #792 tombstone: stop `Succeeded` (63 s), `DeleteVm` `Succeeded`, VMM gone in 1 s, taps `3` → `2`; the VM row remains (`vm_rows=1`, `desired_status=Deleting`) and agent attachments remain 2. |
+
+Notes: the mid-boot stops that take 59–64 s are the documented graceful-stop
+timeout followed by a force-kill (`console.log` → `console.log.last`), observed
+for `7bca…` four times plus `d99c…` and `7355…`. No `ERROR` or panic lines were
+recorded in the window or in the 24 h count.
+
+## Agent-restart probes
+
+- **Quiescent** ([`05-agent-restart-focused/agent-restart.txt`](artifacts/11-rc12-window-open/05-agent-restart-focused/agent-restart.txt),
+  `dev-vm-1`): 0 pending operations before and after; agent PID `1608726` →
+  `1611313`; recovery 0 s; VMM `1597926` preserved; console `75,077` →
+  `75,181` (no rotation); desired/observed `Running`; node `TenantReady`.
+- **Trigger** ([`06-agent-restart-trigger/agent-restart-trigger.txt`](artifacts/11-rc12-window-open/06-agent-restart-trigger/agent-restart-trigger.txt),
+  `vm_a`): stop converged in 64 s (force-kill; `console.log.last` 178,713
+  bytes), start in 4 s. A restart issued immediately after the start terminal
+  recovered in 1 s with VMM `1616718` preserved (console `11,140` →
+  `57,424`); a second restart after a 20 s quiescent settle recovered in 1 s
+  with the same VMM (console `57,424` → `59,093`). No failed operations.
+
+## Bounded workload batch
+
+Script: [`07-rc12-workload.sh`](artifacts/11-rc12-window-open/scripts/07-rc12-workload.sh);
+full log in
+[`07-workload/07-rc12-workload.log`](artifacts/11-rc12-window-open/07-workload/07-rc12-workload.log).
+Run order note: `06-rc12-agent-restart-trigger.sh` consumes `$STATE/vm_a`,
+which only the workload script creates, so the workload ran before the trigger
+probe (the rc.11 window used the same effective order). Nothing was
+pre-seeded.
+
+- Created and started `A` (`7355cb18…`, `field-rc12-a-122708`) and `B`
+  (`d99cd81d…`, `field-rc12-b-122708`); both `CreateVm`/`StartVm` `Succeeded`;
+  guest IPs `10.200.0.107` / `10.200.0.202`, both reservations persisted.
+- `A` stop `Succeeded` (converged 26 s), `A` start `Succeeded` (4 s). `B`
+  `restart` (`RebootVm`) `Succeeded` with VMM PID `1611836` preserved and a
+  guest `login:` after 1 s.
+- Live policy change: nft ICMP count `4` → `4` → `0` → `4` for
+  allow → deny → restore; pings `before=no`, `after_allow=no`,
+  `after_deny=no`, `after_restore=yes`. The allow step is **not** demonstrated
+  by this run because the policy was already allowing ICMP when the batch
+  started; drill 5 above is the connectivity proof.
+- `B` delete: stop `Succeeded` (61 s), `DeleteVm` `Succeeded` (2 s), stord
+  sessions `4` → `3` (session for `B` `0`), VMM gone; `A` final
+  `Running`/`Running`/`Running`.
+- `failed_ops_24h=0`, `superseded_ops_24h=10`.
+
+## Daily capture
+
+The durable `chv-field-evidence-daily.timer` (07:17 UTC, persistent) runs
+[`08-rc12-daily-health.sh`](artifacts/11-rc12-window-open/scripts/08-rc12-daily-health.sh)
+and appends to `artifacts/rc12-window/daily-<date>.txt` on the host. Unit
+state, script digest and the next scheduled run are captured in
+[`daily-timer/timer-install.txt`](artifacts/11-rc12-window-open/daily-timer/timer-install.txt);
+the installed script sha256
+(`f26f5a60f832d1fbec2dfd2f7afc4482829d404ffc703ce44ff0692e05988b12`) matches
+the committed script. The first scheduled rc.12 capture is
+2026-12-04T07:17:28Z; the timer's `LAST` column still shows the rc.11 run at
+2026-12-03T07:21:13Z, which predates this install.
+
+[`daily-2026-12-03.txt`](artifacts/11-rc12-window-open/daily-2026-12-03.txt)
+holds the install-time block (12:19:04Z) and the post-drill block (12:31:35Z):
+units active/running, node `TenantReady` / `0.4.0`, `failed_ops_24h=0`,
+`error_lines_24h=0`. After the drills: 3 VMs `Running` (`dev-vm-1`,
+`field-rc12-race`, `field-rc12-a-122708`) and 2 tombstones `Stopped`
+(`field-rc12-drill-2`, `field-rc12-b-122708`); 1 bridge / 3 taps / 1 netns /
+9 nft tables; stord sessions 3, volumes 5, agent attachments 10;
+`/var/lib/chv` 29.8 GB; root disk 49%.
+
+## rc.12 day-1 disposition
+
+- The #798 fix is confirmed live on rc.12: 10/10 overtaken stops are `Stale`
+  and the guest stays Running; 0 failed operations.
+- All six §6.4 drills completed; the quiescent and both trigger agent restarts
+  preserved the VMM; the workload completed create/start/stop/restart/policy/
+  delete with 0 failed operations.
+- Known residuals remain as disclosed, not new blockers: #792 (delete
+  retention/tombstone read surfaces, disk and attachment residue), #799
+  (`/overview` reports `vms_running=0` with 3 VMs Running and
+  `nodes_healthy=null`), #794 (network `desired_status=Pending` with 0 observed
+  rows and `networks_healthy=0`), #796 (monitoring lock contention), #797
+  (`--wipe` monitoring store; worked around before this install), and #801
+  (residual in-flight overlap; the drill 2/4 stop-projection lag and the 59–64 s
+  force-kill drains are the observed shape, and the supersession guard is the
+  accepted mitigation).
+- Anomalies recorded rather than smoothed: the drill 2 `SIGKILL` annotation,
+  the drill 3 VMM re-spawn caused by the overlapping drain, the drill 2/4
+  `observed=Running` lag after a `Succeeded` stop, and the workload allow step
+  starting from an already-allowed policy.
+- Day 1 only is claimed. The real host-reboot drill was not run (the agent runs
+  on the field host inside SSH login scopes), and no day 2 or later result is
+  implied. The window stays open; `v0.4.0` remains untagged.
+- Release metadata correction (not a product or field change): the rc.12
+  GitHub release was initially created with the pre-release flag unset. It was
+  corrected to `prerelease=true` at 2026-12-03T13:14Z, matching rc.5–rc.11 and
+  the workflow's `is_prerelease` output; the tag object, 15 assets, signatures,
+  provenance and `published_at` were unchanged, and `releases/latest` returned
+  `v0.3.0` again. Record:
+  [`release-prerelease-correction.txt`](artifacts/11-rc12-window-open/release-prerelease-correction.txt).
 
 # rc.11 window — reopened 2026-12-02 (day 1) — SUPERSEDED before completion (2026-12-03, #803)
 

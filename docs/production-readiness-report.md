@@ -11,9 +11,10 @@
 >
 > **Current facts a reader would otherwise get wrong:**
 > - The release line is `0.4.0`. The latest stable release is `v0.3.0`
->   (2026-10-04); `v0.4.0-rc.12` (cut from `main` on 2026-12-03) is the latest
->   candidate and the stable-base candidate, but it is **not yet qualified** —
->   no lane, clean install, or field day has run. rc.12 carries only a `Cargo.lock`
+>   (2026-10-04); `v0.4.0-rc.12` (published from `main` on 2026-12-03) is the
+>   latest candidate and the stable-base candidate, but it is **not yet
+>   qualified** — the 21–30 day Stage C window is still running (opened
+>   2026-12-03T12:16:44Z, day 1 complete). rc.12 carries only a `Cargo.lock`
 >   bump (`pin-project-lite` 0.2.18 → 0.2.19,
 >   [#803](https://github.com/o3kio/chv/issues/803)) and supersedes rc.11
 >   before its window completed: `pin-project-lite 0.2.18` was yanked after

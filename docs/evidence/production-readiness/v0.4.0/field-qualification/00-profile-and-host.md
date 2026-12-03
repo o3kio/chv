@@ -3,11 +3,18 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-03 (rc.12 cut with the lockfile fix; the rc.11 window was
-superseded before completion by a yanked dependency)
-**Status:** **`v0.4.0-rc.12` is the stable-base candidate, cut on 2026-12-03
-and not yet published or qualified.** No rc.12 lane, fresh-host run, clean
-install, or field day has run, and no field-window result is claimed. The rc.11
+**Updated:** 2026-12-03 (rc.12 published, clean-installed, and one day into
+its Stage C window; the rc.11 window was superseded before completion by a
+yanked dependency)
+**Status:** **`v0.4.0-rc.12` is the stable-base candidate, published
+2026-12-03T11:17:04Z, clean-installed on 2026-12-03, and one day into its
+Stage C window.** The window opened 2026-12-03T12:16:44Z after `install_rc=0`;
+the exact-tag real-KVM lane passed 6/6 and the fresh-host lane passed 4/4, and
+day-1 verification (10/10 #798 stop→start races, all six §6.4 drills, the
+agent-restart probes, and the bounded workload) completed with 0 failed
+operations. rc.12 is **not yet qualified**: the 21–30 day window is
+incomplete, no later day is claimed, and `v0.4.0` remains untagged pending the
+window and the second-custodian key recovery. The rc.11
 Stage C window opened 2026-12-02T17:32:33Z and was **superseded before
 completion** because `pin-project-lite 0.2.18` was yanked from crates.io and
 `v0.4.0` cannot pass its release preflight on rc.11's lockfile; rc.11 stays
@@ -173,9 +180,45 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > automated day-2 health snapshot remain labelled rc.11; no day-2 drills ran,
 > and the evidence is **not** transferred. `v0.4.0-rc.12` was cut on
 > 2026-12-03 with only the `Cargo.lock` bump (0.2.19) and is the stable-base
-> candidate; it is not yet published or qualified, no rc.12 lane or field day
-> has run, and `v0.4.0` remains untagged. See the 2026-12-03 amendment in the
+> candidate; it was published later that day and its clean install opened the
+> Stage C window at 2026-12-03T12:16:44Z (see the published addendum below).
+> See the 2026-12-03 amendment in the
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-03--rc11-window-superseded-by-a-yanked-dependency-rc12-is-the-candidate).
+
+> **Addendum 2026-12-03 (published) — rc.12 Stage C window opened; day 1
+> complete.** `v0.4.0-rc.12` was published on 2026-12-03T11:17:04Z: tag object
+> `91956df50a72ee4349a4aa418592986fb43b4cd2` → merge commit
+> `c4e588e4c9021d179d628480f852855a1ad644a7` (PR #805), 15 assets, both release
+> signatures verified (same key `0F0F4FC430EE3A2D5D3233A8D5AEB88E373E9107`).
+> The tarball is `chv-0.4.0-rc.12-linux-amd64.tar.gz` sha256
+> `b6cb3444ecb3a4289001aab65993933293871bc791e813618612dfaefcd1935d`; all
+> 8/8 listed package assets verify against the signed `SHA256SUMS`
+> (`fc99906d4ebc3b0bcf5e57ce1dfdb49f887796e93f5140be425310f3ae940ec9`), the
+> installer is unchanged (`e96fe281…c422`), and the provenance attestation
+> subject matches the tarball. The exact-tag real-KVM lane passed 6/6
+> ([run 47094630524](https://github.com/o3kio/chv/actions/runs/47094630524),
+> `m4.3`–`m4.8`) and the fresh-host lane passed 4/4
+> ([run 47094636952](https://github.com/o3kio/chv/actions/runs/47094636952),
+> including the `v0.3.0` → rc.12 upgrade and the published rc.12 quick
+> installer). The rc.12 clean install on `field-host-1` completed
+> (`install_rc=0`; node `TenantReady`; schema 71; one gateway owner; 1 bridge /
+> 1 tap / 1 netns / 9 nft tables; `dev-vm-1` Running on `10.200.0.129`;
+> binaries `0.4.0 (commit c4e588e4, build 2026-12-03)`), and the canonical
+> window-open timestamp is 2026-12-03T12:16:44Z. Day 1 reproduced the #798 fix
+> live (10/10 stop→start races: overtaken stop `Stale`/`SUPERSEDED`, newer
+> start `Succeeded`, observed == desired == Running, guest survives), all six
+> §6.4 drills completed, the quiescent and trigger agent-restart probes
+> preserved the VMM, and the bounded workload passed create/start/stop/
+> restart/policy/delete with 0 failed operations. The daily capture runs from
+> durable systemd units under `/etc/systemd/system/`; the service executes an
+> installed script whose sha256 matches the committed capture script, and the
+> first scheduled rc.12 run is 2026-12-04T07:17:28Z. `v0.4.0` remains untagged
+> pending completion of the 21–30 day rc.12 window and the second-custodian
+> key recovery. See
+> [`01-deployment.md`](01-deployment.md#rc12-clean-install-2026-12-03--live-window),
+> [`02-operations-log.md`](02-operations-log.md#rc12-window--opened-2026-12-03-day-1),
+> and
+> [`artifacts/11-rc12-window-open/`](artifacts/11-rc12-window-open/).
 
 ## Approved profile
 

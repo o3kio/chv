@@ -1,0 +1,60 @@
+=== rc.12 daily timer durability check 2026-12-03T12:19:05Z ===
+--- systemctl is-enabled/is-active ---
+enabled
+inactive
+--- unit files on disk (/etc/systemd/system) ---
+-rw-r--r-- 1 root root 221 Dec  3 12:19 /etc/systemd/system/chv-field-evidence-daily.service
+-rw-r--r-- 1 root root 204 Dec  1 11:11 /etc/systemd/system/chv-field-evidence-daily.timer
+--- service unit ---
+# /etc/systemd/system/chv-field-evidence-daily.service
+[Unit]
+Description=CHV Stage C daily evidence capture (read-only health snapshot).
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/chv-field-evidence-daily
+Nice=10
+--- timer unit ---
+# /etc/systemd/system/chv-field-evidence-daily.timer
+[Unit]
+Description=Daily CHV Stage C evidence capture
+
+[Timer]
+OnCalendar=*-*-* 07:17:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=chv-field-evidence-daily.service
+
+[Install]
+WantedBy=timers.target
+--- list-timers ---
+NEXT LEFT LAST PASSED UNIT ACTIVATES
+
+0 timers listed.
+Pass --all to see loaded but inactive timers, too.
+--- installed script identity ---
+f26f5a60f832d1fbec2dfd2f7afc4482829d404ffc703ce44ff0692e05988b12  /usr/local/bin/chv-field-evidence-daily
+f26f5a60f832d1fbec2dfd2f7afc4482829d404ffc703ce44ff0692e05988b12  /root/chv-field/artifacts/rc12-window/scripts/08-rc12-daily-health.sh
+-rwxr-xr-x 1 root root 4895 Dec  3 11:19 /root/chv-field/artifacts/rc12-window/scripts/08-rc12-daily-health.sh
+-rwxr-xr-x 1 root root 4895 Dec  3 12:18 /usr/local/bin/chv-field-evidence-daily
+--- last service result ---
+Result=success
+NRestarts=0
+ExecMainStartTimestamp=Thu 2026-12-03 12:19:04 UTC
+ExecMainStatus=0
+=== rc.12 daily timer durability check 2026-12-03T12:19:08Z (post-start recheck) ===
+timer_enabled=enabled
+timer_active=active
+NEXT                        LEFT LAST                        PASSED UNIT                           ACTIVATES
+Fri 2026-12-04 07:17:28 UTC  18h Thu 2026-12-03 07:21:13 UTC      - chv-field-evidence-daily.timer chv-field-evidence-daily.service
+
+1 timers listed.
+Pass --all to see loaded but inactive timers, too.
+installed_script_sha256=f26f5a60f832d1fbec2dfd2f7afc4482829d404ffc703ce44ff0692e05988b12
+prepared_script_sha256=f26f5a60f832d1fbec2dfd2f7afc4482829d404ffc703ce44ff0692e05988b12
+Result=success
+NRestarts=0
+ExecMainStartTimestamp=Thu 2026-12-03 12:19:04 UTC
+ExecMainStatus=0

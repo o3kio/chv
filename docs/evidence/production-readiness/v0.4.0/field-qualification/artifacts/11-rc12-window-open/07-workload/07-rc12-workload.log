@@ -1,0 +1,81 @@
+=== rc.12 bounded workload — 2026-12-03T12:27:08Z ===
+dev_vm=4457551f873a549b61f677f9e712c8c9 network_id=0a73da48a22e71fa3a00d0d0f7127db5
+--- login ---
+login_http=200
+--- create and start A and B ---
+created name=field-rc12-a-122708 id=7355cb180d77b16e5a637ab1cfae0179
+created name=field-rc12-b-122708 id=d99cd81d8609701a86143debdaf14692
+vm_a=7355cb180d77b16e5a637ab1cfae0179 vm_b=d99cd81d8609701a86143debdaf14692
+create_a_op=b79532887a6ae55b5b4aaeb8f216635e|CreateVm|Succeeded|
+create_b_op=cc26d3c4e4f21ab7a0275dbe9e1f6036|CreateVm|Succeeded|
+start_a_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-017390f4f6073c3828ad36f0d6d49b7d","vm_id":"7355cb180d77b16e5a637ab1cfae0179"}
+start_a_done_s=3
+start_a_op=StartVm-017390f4f6073c3828ad36f0d6d49b7d|StartVm|Succeeded|
+start_a_state_s=5
+start_b_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-c9d538dfe06aeadd8c5a48499ab2f7ab","vm_id":"d99cd81d8609701a86143debdaf14692"}
+start_b_done_s=3
+start_b_op=StartVm-c9d538dfe06aeadd8c5a48499ab2f7ab|StartVm|Succeeded|
+start_b_state_s=1
+console_a_login_s=18
+console_b_login_s=5
+guest_a_ip=10.200.0.107 guest_b_ip=10.200.0.202
+--- stop/start A, restart B ---
+stop_a_response={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-333b0c398b18b6cf6205c9290b746209","vm_id":"7355cb180d77b16e5a637ab1cfae0179"}
+stop_a_done_s=2
+stop_a_op=StopVm-333b0c398b18b6cf6205c9290b746209|StopVm|Succeeded|
+stop_a_state_s=26
+start_a2_response={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-fd7e4ebaddb3c0a96c73e9681a23aedd","vm_id":"7355cb180d77b16e5a637ab1cfae0179"}
+start_a2_done_s=3
+start_a2_op=StartVm-fd7e4ebaddb3c0a96c73e9681a23aedd|StartVm|Succeeded|
+start_a2_state_s=4
+restart_b_response={"accepted":true,"summary":"reboot vm accepted","task_id":"RebootVm-86b478e0043c01ebade2567033b22f89","vm_id":"d99cd81d8609701a86143debdaf14692"}
+restart_b_done_s=2
+restart_b_op=RebootVm-86b478e0043c01ebade2567033b22f89|RebootVm|Succeeded|
+restart_b_state_s=1
+vmm_b_before=1611836 vmm_b_after=1611836
+console_b_login_after_restart_s=1
+--- guest addressing and reservations ---
+vm_a_ip=10.200.0.107 vm_a_mac=<mac>
+vm_a_reservation=present
+vm_b_ip=10.200.0.202 vm_b_mac=<mac>
+vm_b_reservation=present
+--- live policy change with before/after connectivity ---
+before_ping=no before_nft_icmp=4
+allow_update={"accepted":true,"network_id":"0a73da48a22e71fa3a00d0d0f7127db5","next_refresh_path":"/api/v1/tasks/3d83954e2b8c2df61c55d493764ef4dc","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"3d83954e2b8c2df61c55d493764ef4dc"}
+allow_applied_s=1
+after_allow_ping=no after_allow_nft_icmp=4
+deny_update={"accepted":true,"network_id":"0a73da48a22e71fa3a00d0d0f7127db5","next_refresh_path":"/api/v1/tasks/7d268f2be4f579c3d641f0cd1926261f","summary":"Firewall policy cleared to the baseline (DHCP/DNS/conntrack allowed, default-deny otherwise); applies on every node with an attached VM on this network","task_id":"7d268f2be4f579c3d641f0cd1926261f"}
+deny_applied_s=3
+after_deny_ping=no after_deny_nft_icmp=0
+restore_update={"accepted":true,"network_id":"0a73da48a22e71fa3a00d0d0f7127db5","next_refresh_path":"/api/v1/tasks/68b63427db78963918662d30f3805cdb","summary":"Firewall policy update accepted; applies on every node with an attached VM on this network","task_id":"68b63427db78963918662d30f3805cdb"}
+restore_applied_s=2
+after_restore_ping=yes after_restore_nft_icmp=4
+--- delete B, verify the stord session closes ---
+vm_b_storage_ref=8ef1ffe9069b05317d0d164281b8d8c3
+stord_sessions_before=4
+stop_b_response={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-2af2070d225463461b0890b6631484bc","vm_id":"d99cd81d8609701a86143debdaf14692"}
+stop_b_done_s=2
+stop_b_op=StopVm-2af2070d225463461b0890b6631484bc|StopVm|Succeeded|
+stop_b_state_s=61
+delete_b_response={"accepted":true,"next_refresh_path":"/api/v1/tasks/785cb3150516aa77eaa046a889d81b55","summary":"Deleting VM 'd99cd81d8609701a86143debdaf14692'","task_id":"785cb3150516aa77eaa046a889d81b55","vm_id":"d99cd81d8609701a86143debdaf14692"}
+delete_b_done_s=2
+delete_b_op=785cb3150516aa77eaa046a889d81b55|DeleteVm|Succeeded|
+stord_sessions_after=3
+stord_session_for_b=0
+vmm_b_after_delete=gone
+vm_a_final_power=Running desired=Running observed=Running
+--- post-batch state ---
+vms=[{"name":"field-rc12-race","power_state":"Running"},{"name":"dev-vm-1","power_state":"Running"},{"name":"field-rc12-a-122708","power_state":"Running"},{"name":"field-rc12-drill-2","power_state":"Stopped"},{"name":"field-rc12-b-122708","power_state":"Stopped"}]
+overview={"active_tasks":0,"alerts":[],"capacity_hotspots":0,"clusters_degraded":0,"clusters_healthy":0,"clusters_total":0,"maintenance_nodes":0,"networks_healthy":0,"networks_total":1,"nodes_degraded":0,"nodes_total":1,"recent_tasks":[{"error_code":null,"error_message":null,"operation":"DeleteVm","resource_id":"d99cd81d8609701a86143debdaf14692","resource_kind":"vm","started_unix_ms":1796300970000,"status":"Succeeded","summary":"DeleteVm","task_id":"785cb3150516aa77eaa046a889d81b55"},{"error_code":null,"error_message":null,"operation":"StopVm","resource_id":"d99cd81d8609701a86143debdaf14692","resource_kind":"vm","started_unix_ms":1796300908000,"status":"Succeeded","summary":"StopVm","task_id":"StopVm-2af2070d225463461b0890b6631484bc"},{"error_code":null,"error_message":null,"operation":"UpdateNetworkPolicy","resource_id":"0a73da48a22e71fa3a00d0d0f7127db5","resource_kind":"network","started_unix_ms":1796300903000,"status":"Succeeded","summary":"UpdateNetworkPolicy","task_id":"68b63427db78963918662d30f3805cdb"},{"error_code":null,"error_message":null,"operation":"UpdateNetworkPolicy","resource_id":"0a73da48a22e71fa3a00d0d0f7127db5","resource_kind":"network","started_unix_ms":1796300898000,"status":"Succeeded","summary":"UpdateNetworkPolicy","task_id":"7d268f2be4f579c3d641f0cd1926261f"},{"error_code":null,"error_message":null,"operation":"UpdateNetworkPolicy","resource_id":"0a73da48a22e71fa3a00d0d0f7127db5","resource_kind":"network","started_unix_ms":1796300894000,"status":"Succeeded","summary":"UpdateNetworkPolicy","task_id":"3d83954e2b8c2df61c55d493764ef4dc"}],"state":"ready","unresolved_alerts":0,"vms_running":0,"vms_total":5}
+failed_ops_24h=0
+superseded_ops_24h=10
+chv_bridges=1 chv_taps=3 chv_netns=1 nft_tables=9
+chv_processes:
+      1 1597926 /usr/bin/cloud-hypervisor
+      1 1601641 /usr/bin/cloud-hypervisor
+      1 1604733 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+      1 1607471 /usr/bin/chv-stord /etc/chv/stord.toml
+      1 1607642 /usr/bin/chv-nwd /etc/chv/nwd.toml
+      1 1611313 /usr/bin/chv-agent /etc/chv/agent.toml
+      1 1611881 /usr/bin/cloud-hypervisor
+WORKLOAD_DONE

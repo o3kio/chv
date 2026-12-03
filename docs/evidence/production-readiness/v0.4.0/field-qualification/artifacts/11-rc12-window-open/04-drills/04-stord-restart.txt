@@ -1,0 +1,13 @@
+drill=stord restart during operation
+started_utc=2026-12-03T12:24:00Z
+before_stord_pid=1597263
+before_vmm=1607301
+stop_response={"accepted":true,"summary":"stop vm accepted","task_id":"StopVm-9fedab1965a3a9e5a0d79618fcb6664c","vm_id":"7bca4808fa3c8a07cab976c905908ee4"}
+stord_recovery_s=0 after_stord_pid=1607471
+stop_terminal_s=2
+stop_row=StopVm-9fedab1965a3a9e5a0d79618fcb6664c|StopVm|Succeeded||
+probe_power=Stopped desired=Stopped observed=Running
+start={"accepted":true,"summary":"start vm accepted","task_id":"StartVm-b5566b079511828df32ee76f138fbaef","vm_id":"7bca4808fa3c8a07cab976c905908ee4"}
+start_row=StartVm-b5566b079511828df32ee76f138fbaef|StartVm|Succeeded||
+residue: chv_bridges=1 chv_taps=3 chv_netns=1 nft_tables=9
+finished_utc=2026-12-03T12:24:03Z

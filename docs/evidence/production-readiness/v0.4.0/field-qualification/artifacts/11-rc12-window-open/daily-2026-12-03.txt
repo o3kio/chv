@@ -1,0 +1,100 @@
+===== rc.12 daily check 2026-12-03T12:19:04Z day=1 window_open=2026-12-03T12:16:44Z =====
+--- units ---
+NRestarts=0 MemoryCurrent=17211392 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=539955200 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=1736130560 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3158016 ActiveState=active SubState=running
+--- node ---
+node_state=TenantReady
+node_version=0.4.0
+--- vms (db) ---
+4457551f873a549b61f677f9e712c8c9|dev-vm-1
+4457551f873a549b61f677f9e712c8c9|-|Running|Running
+--- volumes/attachments ---
+volumes=1
+agent_attachments=2
+stord_sessions=1
+--- operations (last 24h) ---
+failed_ops_24h=0
+superseded_ops_24h=0
+--- network state ---
+network=0a73da48a22e71fa3a00d0d0f7127db5 desired=Pending
+network_observed_rows=0
+--- api (supported tools) ---
+api_login_http=200
+{"nodes_total":1,"nodes_healthy":null,"networks_total":1,"networks_healthy":0,"clusters_total":0,"alerts":0,"active_tasks":0}
+[{"name":"dev-vm-1","power_state":"Running","health":"Unknown"}]
+--- processes ---
+1597261 /usr/bin/chv-nwd /etc/chv/nwd.toml
+1597263 /usr/bin/chv-stord /etc/chv/stord.toml
+1597363 /usr/bin/chv-agent /etc/chv/agent.toml
+1597926 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/4457551f873a549b61f677f9e712c8c9/vm.sock
+1597957 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+--- network objects ---
+chv_bridges=1 chv_taps=1 chv_netns=1 nft_tables=9
+--- disk/inode ---
+/dev/sda1      548577153024 258850615296 289709760512  48% /
+/dev/sda1      69140480 5421713 63718767    8% /
+12621509827	/var/lib/chv
+--- db/wal ---
+1060864 /var/lib/chv/controlplane.db
+1100072 /var/lib/chv/controlplane.db-wal
+--- chv unit errors since 24h ago ---
+error_lines_24h=0
+===== end =====
+
+===== rc.12 daily check 2026-12-03T12:31:35Z day=1 window_open=2026-12-03T12:16:44Z =====
+--- units ---
+NRestarts=1 MemoryCurrent=26640384 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=1359355904 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=4549128192 ActiveState=active SubState=running
+NRestarts=0 MemoryCurrent=3833856 ActiveState=active SubState=running
+--- node ---
+node_state=TenantReady
+node_version=0.4.0
+--- vms (db) ---
+4457551f873a549b61f677f9e712c8c9|dev-vm-1
+01e40bcdd70efe4108d914000b600ee9|field-rc12-race
+7bca4808fa3c8a07cab976c905908ee4|field-rc12-drill-2
+7355cb180d77b16e5a637ab1cfae0179|field-rc12-a-122708
+d99cd81d8609701a86143debdaf14692|field-rc12-b-122708
+4457551f873a549b61f677f9e712c8c9|-|Running|Running
+01e40bcdd70efe4108d914000b600ee9|-|Running|Running
+7bca4808fa3c8a07cab976c905908ee4|Deleting|Stopped|Stopped
+7355cb180d77b16e5a637ab1cfae0179|-|Running|Running
+d99cd81d8609701a86143debdaf14692|Deleting|Stopped|Stopped
+--- volumes/attachments ---
+volumes=5
+agent_attachments=10
+stord_sessions=3
+--- operations (last 24h) ---
+failed_ops_24h=0
+superseded_ops_24h=10
+--- network state ---
+network=0a73da48a22e71fa3a00d0d0f7127db5 desired=Pending
+network_observed_rows=0
+--- api (supported tools) ---
+api_login_http=200
+{"nodes_total":1,"nodes_healthy":null,"networks_total":1,"networks_healthy":0,"clusters_total":0,"alerts":0,"active_tasks":0}
+[{"name":"field-rc12-race","power_state":"Running","health":"Unknown"},{"name":"dev-vm-1","power_state":"Running","health":"Unknown"},{"name":"field-rc12-a-122708","power_state":"Running","health":"Unknown"},{"name":"field-rc12-drill-2","power_state":"Stopped","health":"Unknown"},{"name":"field-rc12-b-122708","power_state":"Stopped","health":"Unknown"}]
+--- processes ---
+1597926 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/4457551f873a549b61f677f9e712c8c9/vm.sock
+1601641 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/01e40bcdd70efe4108d914000b600ee9/vm.sock
+1604733 /usr/bin/chv-controlplane /etc/chv/controlplane.toml
+1607471 /usr/bin/chv-stord /etc/chv/stord.toml
+1607642 /usr/bin/chv-nwd /etc/chv/nwd.toml
+1616718 /usr/bin/cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/7355cb180d77b16e5a637ab1cfae0179/vm.sock
+1617503 /usr/bin/chv-agent /etc/chv/agent.toml
+--- network objects ---
+chv_bridges=1 chv_taps=3 chv_netns=1 nft_tables=9
+--- disk/inode ---
+/dev/sda1      548577153024 266155589632 282404786176  49% /
+/dev/sda1      69140480 5420804 63719676    8% /
+29811602116	/var/lib/chv
+--- db/wal ---
+1216512 /var/lib/chv/controlplane.db
+4140632 /var/lib/chv/controlplane.db-wal
+--- chv unit errors since 24h ago ---
+error_lines_24h=0
+===== end =====
+

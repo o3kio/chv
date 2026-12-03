@@ -1,0 +1,39 @@
+=== rc.12 GitHub release prerelease flag correction 2026-12-03 ===
+This is a written record, not a raw command capture. The "before" values were
+observed in the operator session immediately before the edit; the "after"
+values are the gh output captured immediately after it.
+
+Issue: the published rc.12 GitHub release was created with prerelease=false,
+so /releases/latest resolved to the unqualified rc.12. rc.5 through rc.11 are
+prerelease=true, and release.yml computes prerelease=true for -rc.N tags via
+the is_prerelease output (release.yml:818). This was a release-metadata
+mis-flag, not an intentional stable promotion.
+
+=== observed before (2026-12-03 ~13:13Z) ===
+before_tag=v0.4.0-rc.12
+before_prerelease=false
+before_draft=false
+before_published=2026-12-03T11:17:04Z
+before_releases_latest=v0.4.0-rc.12
+
+=== correction ===
+command: gh release edit v0.4.0-rc.12 --prerelease
+edit_utc=2026-12-03T13:14Z (approximately)
+tag_unchanged=v0.4.0-rc.12 -> 91956df50a72ee4349a4aa418592986fb43b4cd2
+assets_unchanged=15
+published_at_unchanged=2026-12-03T11:17:04Z
+
+=== observed after (2026-12-03T13:14:35Z, immediate) ===
+immediate_releases_latest=v0.4.0-rc.12 (brief API cache after the flag edit)
+
+=== observed after (follow-up query, same minute) ===
+after_tag=v0.4.0-rc.12
+after_prerelease=true
+after_draft=false
+after_published=2026-12-03T11:17:04Z
+after_releases_latest=v0.3.0 (prerelease=false)
+
+No tag object, release asset, signature, or provenance attestation was
+rewritten. Only the prerelease flag was corrected so the documented default
+install path resolves the latest stable release (v0.3.0), not the unqualified
+rc.12.
