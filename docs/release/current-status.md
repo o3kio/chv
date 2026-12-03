@@ -72,7 +72,7 @@ earlier releases were unsigned. See
 | Lane | Result | Environment |
 |---|---|---|
 | Exact-tag real-KVM lane | **6/6** (`m4.3`–`m4.8`, run 47094630524) | Real-KVM qualification lane. |
-| Post-publication fresh-host lane | **4/4** (run 47094636952), including the `v0.3.0` → rc.12 upgrade and the published rc.12 quick installer | Clean Ubuntu noble amd64 root filesystem in a **debootstrap + systemd-nspawn container**: shares the host kernel and network namespace, has **no `/dev/kvm`**, and is **not bare metal or a cloud VM**. |
+| Post-publication fresh-host lane | **4/4** (run 47094636952), including the `v0.3.0` → candidate upgrade (a `0.4.0`-versioned build of the rc.12 commit) and the published rc.12 quick installer | Clean Ubuntu noble amd64 root filesystem in a **debootstrap + systemd-nspawn container**: shares the host kernel and network namespace, has **no `/dev/kvm`**, and is **not bare metal or a cloud VM**. |
 
 The fresh-host lane's quick-install leg passed in that clean Ubuntu noble
 container. The lane is evidence at the container tier, not bare-metal proof.

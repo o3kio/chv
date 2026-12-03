@@ -76,12 +76,12 @@ variable list is in
 2. Downloads and installs CHV binaries, Web UI assets, and database migrations
 3. Downloads and installs the pinned Cloud Hypervisor v53.0 and `ch-remote`
 4. Generates a self-signed TLS CA and service certificates
-5. Creates the default network through the API, so `chv-nwd` is the single owner of `10.200.0.1/24`
-6. Writes `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
+5. Writes `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
+6. Creates a one-time bootstrap token at `/etc/chv/bootstrap.token`
 7. Installs systemd services for the four CHV daemons
-8. Creates a one-time bootstrap token at `/etc/chv/bootstrap.token`
-9. Configures nginx as a proxy-only edge (the control plane serves the static UI)
-10. Starts the services, enrolls the local agent, and seeds `dev-vm-1`
+8. Configures nginx as a proxy-only edge (the control plane serves the static UI)
+9. Starts the services and enrolls the local agent
+10. Creates the default network through the API, so `chv-nwd` is the single owner of `10.200.0.1/24`, and seeds `dev-vm-1`
 
 When the run completes (the services settle within about a minute), open
 `http://<host-ip>/` and log in as `admin` with the password in
