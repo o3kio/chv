@@ -2,6 +2,19 @@
 
 This guide covers installing CHV packages on Debian and Ubuntu systems.
 
+> **Read this first:** these packages install the layout only. They do **not**
+> create TLS certificates, auth secrets (the shipped `jwt_secret` is a
+> `<replace-me>` placeholder; the postinst mints only the credential-encryption
+> key at `/etc/chv/encryption.env`), `/etc/chv/bootstrap.token`, or an admin
+> user, and `[webui] enabled = false` by default. A package-only install
+> therefore serves no UI and has no login until those are provisioned.
+> [`docs/DEPLOYMENT.md`](../DEPLOYMENT.md) §6–§8 covers TLS, configuration, and
+> the encryption key, §10 the bootstrap token, and
+> "Serving the Web UI in package mode" the `/usr/share/chv/ui` edge (the §11
+> nginx example targets the from-source `/opt/chv/ui` layout instead). That
+> manual sequence does **not** seed an admin login. Use `scripts/install.sh` or
+> `scripts/quick-install.sh` for a working deployment.
+
 ## Supported versions
 
 | OS | Minimum version |
@@ -14,7 +27,7 @@ Published CHV packages and release tarballs are `amd64` (`x86_64`) only. `arm64`
 ## Prerequisites
 
 - Root or `sudo` access
-- Cloud Hypervisor (the VMM) installed at `/usr/bin/cloud-hypervisor` — the packages neither install nor download it. Pre-stage the binary yourself, or use the all-in-one installer, which downloads it when missing.
+- Cloud Hypervisor (the VMM) installed at `/usr/bin/cloud-hypervisor`, **and** the matching `ch-remote` client, both at major.minor **53.0** — the packages neither install nor download them. Pre-stage both, or use the all-in-one installer, which downloads and pins them when missing.
 - KVM access (`/dev/kvm` readable)
 
 ## Option 1 — Package repository (future)

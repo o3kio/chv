@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- **Install quickstarts now pin the current candidate and require a working
+  WebUI.** `README.md` and `docs/DEPLOYMENT.md` pin
+  `INSTALL_CHV_VERSION=0.4.0-rc.12` until `0.4.0` is stable and explain that
+  an unpinned run resolves `0.3.0` (no current WebUI); the
+  `docs/DEPLOYMENT.md` verification now uses the API-only login plus bearer
+  token. The package guides now state that
+  `.deb`/`.rpm` installs are layout-only and seed no admin login. The analysis
+  and phased plan live in
+  [`docs/plans/2026-12-03-quickstart-installation-docs-refresh.md`](docs/plans/2026-12-03-quickstart-installation-docs-refresh.md).
+
 ## [0.4.0-rc.12] - 2026-12-03
 
 > **Candidate superseding rc.11 before its field window completed.** On
