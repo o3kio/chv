@@ -1,6 +1,7 @@
 # Quickstart & Installation Documentation Refresh — Analysis and Plan
 
-- **Status:** Phases 0–2 implemented (2026-12-03); Phase 3 proposed
+- **Status:** Phases 0–3 implemented (2026-12-03); runtime follow-ups are
+  listed in the Phase 3 disposition
 - **Date:** 2026-12-03
 - **Scope:** `README.md` install/development sections, `docs/install/`, the install
   sections of `docs/DEPLOYMENT.md`, install-facing parts of `docs/PACKAGING.md`,
@@ -47,6 +48,16 @@
 | `jwt_secret` fallback contradiction | Corrected: every installed unit mounts `/etc/chv` read-only, so the shared `/etc/chv/jwt_secret` fallback cannot be written on package, `install.sh`, or `quick-install.sh` hosts. The installers write a matching strong secret at install time; a broken config must set the matching values explicitly. |
 | Cross-links and changelog | `README.md`, `docs/DEPLOYMENT.md`, `docs/install/from-github-release.md`, and `CHANGELOG.md` now link the new pages and describe the Phase 2 deliverables. |
 | Still open | Phase 3 link/truth checks, runtime evidence for the `0.3.0`/no-WebUI claim, and final consistency review. |
+
+### Phase 3 disposition (2026-12-03)
+
+| Finding / deliverable | Disposition in the Phase 3 PR |
+|---|---|
+| No automated docs link guard | New `scripts/check-docs-links.py` checks repository-relative targets and GitHub heading anchors across `README.md`, `docs/install/`, `docs/DEPLOYMENT.md`, `docs/PACKAGING.md`, and `docs/release/current-status.md`. It is wired into CI as the `Documentation links` job and into `make docs-check`, with unit tests for missing files, missing anchors, duplicate-heading suffixes, code-fence exclusion, and recursive directory input. |
+| No record separating static checks from runtime claims | New [verification record](../evidence/install-docs/2026-12-03-rc12/verification.md) lists the static checks, links the rc.12 real-KVM/fresh-host/field evidence the docs rely on, and names the claims that remain untested. |
+| Cross-link sweep | The Phase 1 and Phase 2 pages now route to each other, to `current-status.md`, and to the upgrade/troubleshooting/uninstall/installer-reference pages; the Phase 3 link guard keeps them honest. |
+| Runtime evidence | Reused, not re-run: the published rc.12 exact-tag real-KVM lane (6/6), fresh-host lane (4/4), and field `install.sh --wipe` (`install_rc=0`) remain the runtime basis for the tier labels. No new host install was performed for the docs PRs. |
+| Still open | `install.sh` minimum-version guard (decision 3), the full package-mode bootstrap decision (decision 1), a runtime replay of the unpinned `install.sh` → `0.3.0`/no-WebUI finding, a `quick-install.sh --dry-run` transcript, and a package-guide first-start replay on a disposable host. These are recorded as untested in the verification record rather than promoted. |
 
 ---
 

@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accurately.** It is one-time; the API-seeded path leaves its expiry unset,
   and only the sqlite fallback sets a one-hour expiry. `scripts/install.sh`
   previously claimed a fixed one-hour validity for both paths.
+- **Install documentation now has a link guard and a verification record.**
+  New [`scripts/check-docs-links.py`](scripts/check-docs-links.py) validates
+  repository-relative links and GitHub heading anchors across `README.md`,
+  `docs/install/`, `docs/DEPLOYMENT.md`, `docs/PACKAGING.md`, and
+  `docs/release/current-status.md`; the CI `Documentation links` job and
+  `make docs-check` run it. The
+  [verification record](docs/evidence/install-docs/2026-12-03-rc12/verification.md)
+  separates the static checks run for these docs from the rc.12 runtime
+  evidence they reuse, and names the claims that remain untested.
 
 ## [0.4.0-rc.12] - 2026-12-03
 
