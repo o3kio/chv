@@ -343,9 +343,10 @@ The canonical 10–15 minute path. Structure:
      -H "Authorization: Bearer ${TOKEN}" \
      -H 'Content-Type: application/json' -d '{}' | jq .
    ```
-   Note: the bootstrap token carries `must_change_password=true`, so
+   Note: the seeded admin's JWT carries `must_change_password=true`, so
    `/v1/nodes` returns `403 PASSWORD_CHANGE_REQUIRED` until the UI rotation
-   completes. Provide the UI path as the primary method.
+   completes. (This is the admin session claim, not the one-time node
+   enrollment bootstrap token.) Provide the UI path as the primary method.
 7. **Create your first VM** — upload/image, network selected, start, open
    console (only through the `:80` edge/`/ws/` proxy).
 8. **Where things live** — config, DB, UI, certs, logs (link to reference).
