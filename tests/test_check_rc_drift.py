@@ -357,9 +357,10 @@ class RcDriftWiringTests(unittest.TestCase):
         self.assertEqual(
             self.release.count("uses: actions/checkout@"), 7, "add a ref: per checkout"
         )
-        self.assertEqual(self.ci.count("ref: ${{ inputs.ref || github.ref }}"), 7)
+        # CI has 8 checkout sites after the Documentation links job.
+        self.assertEqual(self.ci.count("ref: ${{ inputs.ref || github.ref }}"), 8)
         self.assertEqual(
-            self.ci.count("uses: actions/checkout@"), 7, "add a ref: per checkout"
+            self.ci.count("uses: actions/checkout@"), 8, "add a ref: per checkout"
         )
 
     def test_workflow_yaml_has_no_duplicate_keys(self):
