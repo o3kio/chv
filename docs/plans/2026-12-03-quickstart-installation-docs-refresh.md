@@ -1,6 +1,6 @@
 # Quickstart & Installation Documentation Refresh — Analysis and Plan
 
-- **Status:** Phase 0 implemented (2026-12-03); Phases 1–3 proposed
+- **Status:** Phases 0–1 implemented (2026-12-03); Phases 2–3 proposed
 - **Date:** 2026-12-03
 - **Scope:** `README.md` install/development sections, `docs/install/`, the install
   sections of `docs/DEPLOYMENT.md`, install-facing parts of `docs/PACKAGING.md`,
@@ -20,6 +20,21 @@
 | 0.3.0 / no-UI finding | Source-confirmed: unpinned `install.sh` resolves `0.3.0`, whose control plane does not serve static assets, while the current installer writes the post-#447 proxy-only nginx shape. Not runtime-reproduced in this PR; docs pin rc.12 and the runtime check moves to Phase 3 evidence. |
 | Bridge/interface guidance | `docs/DEPLOYMENT.md` now states that `INSTALL_CHV_BRIDGE_IFACE` is used only for the legacy `NO_SEED` path, and the examples no longer set it while seeding. |
 | Signing statements | `docs/DEPLOYMENT.md` and the `quick-install.sh` comment now reflect that `*.sha256.sig` is published from `v0.4.0-rc.10`, and that `quick-install.sh` still verifies checksums only. |
+
+### Phase 1 disposition (2026-12-03)
+
+| Finding / deliverable | Disposition in the Phase 1 PR |
+|---|---|
+| Canonical install entry point | New `docs/install/README.md` routes by goal, tier, and compatibility; `README.md` and the docs index link it. |
+| Canonical qualified quickstart | New `docs/install/quickstart.md` covers prerequisites, pinned install, first login, verification, the seeded VM, paths, teardown, and troubleshooting. |
+| One installer reference | New `docs/install/installer-reference.md` documents both installers' flags, environment variables, trust checks, wipe/preserve behavior, naming, mode differences, and ports. |
+| One release-status page | New `docs/release/current-status.md` carries stable/candidate state, rc.12 artifacts and evidence, missing evidence, qualification history, and status-word definitions. |
+| Duplicated release state in entry points | `README.md` and `docs/DEPLOYMENT.md` now link `current-status.md` instead of repeating the candidate story; the `DEPLOYMENT.md` quick sections are slimmed and its detailed reference is retained. |
+| `from-github-release.md` status and trust | Stale 0.3.0 status block removed; tarball checksum and signature behavior, local-tarball digest, RC asset naming, and the "installer is apt-based" limit are stated. |
+| Bootstrap-token validity (the draft said one hour) | Corrected from the code: the normal loopback API seeding path writes no expiry; only the sqlite fallback sets one hour. Both installers seed the token as one-time. |
+| Legacy bridge cleanup | Corrected: the seeded path removes CHV's legacy `chvbr0`, persisted config, and NAT rules; `INSTALL_CHV_NO_BRIDGE=1` skips forwarding/NAT and therefore guest egress. |
+| Package tier | Package install/upgrade/remove mechanics are `[CI-VERIFIED]`; their manual TLS/auth/edge configuration is `[CODE-SUPPORTED, UNQUALIFIED]`, not a turnkey path. |
+| Still open | `install.sh` minimum-version guard (decision 3), full package-mode bootstrap (decision 1), the remaining Phase 2 rewrites, and Phase 3 runtime/link evidence. The quick-install removal path was pulled into Phase 1 because the quickstart links to it. |
 
 ---
 
@@ -100,7 +115,7 @@ them in the pages named in §7, not duplicated everywhere.
 | Quick shape | `quick-install.sh`: package layout, `[webui] enabled`, `http_bind = 0.0.0.0:8080`, **no nginx, no TLS**, console does not work | `scripts/quick-install.sh` header/config |
 | Ports | `80` edge, `8080` HTTP/BFF, `8443` gRPC, `8444` agent console, `9103` CP metrics, `9901` agent metrics, `9101` stord, `9102` nwd | `docs/DEPLOYMENT.md` ports table (missing 8444), service configs |
 | Credentials | Seeded login is `admin`; bootstrap password is `/etc/chv/initial_admin_password` (0600 root); rotation forced on first login and the password-change gate returns `403 PASSWORD_CHANGE_REQUIRED` until done | install scripts, BFF first-login contract |
-| Bootstrap token | `/etc/chv/bootstrap.token`, one-time, 1-hour validity; package-only installs must create it themselves | `scripts/install.sh` epilogue, `docs/DEPLOYMENT.md` §10 |
+| Bootstrap token | `/etc/chv/bootstrap.token`, one-time; the API seeding path writes no expiry, the sqlite fallback sets one hour; package-only installs must create it themselves | `scripts/install.sh` epilogue, `docs/DEPLOYMENT.md` §10 |
 | VMM pin | Cloud Hypervisor **v53.0** and matching `ch-remote`; other versions replaced unless `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` (off-pin/unqualified) | installer header, rc.8 support matrix |
 | Firmware / image | Firmware pinned rust-hypervisor-firmware 0.5.0 (or `/root/CLOUDHV.fd`); base image is Ubuntu noble/current over TLS, optional `INSTALL_CHV_BASE_IMAGE_SHA256` | installer header/`download_base_image` |
 | Architecture | Released artifacts are `linux-amd64` only; both installers fail closed on arm64 before installing anything | installer header, distro guides |
@@ -692,7 +707,7 @@ of the quickstart should not change.
 | TLS | self-signed CA/certs generated | generated for gRPC; **no HTTPS edge** | operator-provided |
 | Console `/ws/` | yes, nginx → agent `:8444` | **no** | only with an edge |
 | Admin seeded | yes, forced rotation | yes, forced rotation | **no** (operator must seed) |
-| Bootstrap token | yes, 1 hour | yes | **no** (operator must create) |
+| Bootstrap token | yes, one-time | yes, one-time | **no** (operator must create) |
 | Default network + test VM | yes (`dev-vm-1`) | **no** | **no** |
 | VMM | v53.0 pinned/replaced | v53.0 pinned/replaced | operator must pre-stage v53.0 + `ch-remote` |
 | Version floor | current artifact | v0.4.0 | current package |
@@ -714,7 +729,8 @@ of the quickstart should not change.
 `/usr/share/chv/migrations/` (packages).
 
 **Credentials:** `admin` / `/etc/chv/initial_admin_password`; first login
-forces rotation. Bootstrap token valid 1 hour.
+forces rotation. The bootstrap token is one-time; the API seeding path leaves
+its expiry unset, while the sqlite fallback sets one hour.
 
 **Release naming:** tag `v0.4.0-rc.12`; package version `0.4.0~rc.12`; asset
 filename version `0.4.0.rc.12`; tarball `chv-0.4.0-rc.12-linux-amd64.tar.gz`.

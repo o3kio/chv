@@ -1,0 +1,273 @@
+# CHV Quickstart (single host)
+
+This is the canonical path from a fresh Ubuntu 24.04 amd64 host to a working
+CHV deployment: Web UI, enrolled node, default network, and a test VM — one
+command, about 10–15 minutes. Tier: `[QUALIFIED — KVM-VERIFIED]` for the
+`scripts/install.sh` path on Ubuntu 24.04 amd64 (the path is qualified; the
+current candidate is not a qualified release until its Stage C window
+completes — see [current release status](../release/current-status.md)). For
+the no-nginx lab variant, read the
+[comparison](#choosing-installsh-vs-quick-installsh) at the end.
+
+## 1. What you get
+
+- **Control plane** (`chv-controlplane`) serving the API and the static Web UI
+  from `127.0.0.1:8080`, plus the other three systemd daemons: `chv-agent`,
+  `chv-stord`, `chv-nwd`.
+- **nginx as a proxy-only edge** on `:80`. The binary serves the UI; nginx
+  forwards everything to `:8080` and proxies `/ws/` to the agent console on
+  `127.0.0.1:8444`.
+- **An enrolled local node**, reporting `TenantReady`.
+- **A seeded `default` network** on `10.200.0.0/24` with gateway `10.200.0.1`,
+  materialized by `chv-nwd` on its own `br-<id>` bridge. It is the only owner
+  of the gateway address.
+- **A `dev-vm-1` VM**: 1 vCPU, 512 MB, 10 GB disk, attached to the default
+  network. It is created with desired power state `Running`, so the
+  orchestrator starts it; confirm the power state in the UI (step 7).
+- **TLS material** under `/etc/chv/certs/`, a seeded `admin` user with forced
+  password rotation, and a one-time node-enrollment bootstrap token.
+
+## 2. Supported envelope
+
+| Dimension | Quickstart support |
+|---|---|
+| Host OS | Ubuntu 24.04 (noble) amd64 — qualified, `[QUALIFIED — KVM-VERIFIED]`; Ubuntu 22.04 amd64 is build-supported, not qualified |
+| Architecture | `x86_64` / `amd64` only; arm64 fails closed before install |
+| Privileges | `root` (the installer refuses otherwise) |
+| Virtualization | KVM with a working `/dev/kvm` |
+| VMM | Cloud Hypervisor v53.0 + `ch-remote` 53.0; the installer keeps a host pair already at that pin and replaces anything else |
+| Console | Serial console through the `:80` edge only |
+
+Nothing else is a support claim; see [the compatibility matrix](README.md#compatibility-matrix)
+and [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](../DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).
+
+## 3. Prerequisites checklist
+
+```bash
+# x86_64, KVM, root
+uname -m                                  # expect: x86_64
+ls -l /dev/kvm                            # must exist
+test -r /dev/kvm && test -w /dev/kvm && echo "kvm ok"
+id -u                                     # expect: 0 (use sudo -i)
+
+# outbound HTTPS: GitHub (API + release assets) and the Ubuntu image host
+curl -fsSI https://api.github.com >/dev/null && echo "github ok"
+curl -fsSI https://cloud-images.ubuntu.com/ >/dev/null && echo "images ok"
+
+# the ports the stack binds must be free
+ss -ltnp | grep -E ':(80|8080|8443|8444|9101|9102|9103|9901)\b' \
+  || echo "ports free"
+
+# no existing owner of the seeded gateway
+ip -4 addr show | grep '10.200.0.1/' || echo "gateway free"
+```
+
+The installer does not preflight the ports; a conflict surfaces later as a
+failing service. Ports and their services are listed in
+[`docs/DEPLOYMENT.md` § Default Ports](../DEPLOYMENT.md#default-ports).
+
+**About the legacy bridge.** `INSTALL_CHV_BRIDGE_IFACE` (default `ens19`) is
+used only by the legacy `INSTALL_CHV_NO_SEED=1` path. `INSTALL_CHV_BRIDGE_NAME`
+(default `chvbr0`) names the legacy bridge; the seeded path uses it only to
+remove that bridge and its state. With seeding enabled — the default —
+`chv-nwd` owns the gateway on `br-<id>` and the installer keeps IPv4
+forwarding plus a subnet-wide `MASQUERADE` rule, so you do not need the uplink
+name. The installer also removes CHV's own legacy `chvbr0`, its persisted
+network config, and its NAT rules, so a `chvbr0` left by an earlier CHV install
+is not a blocker. It cannot remove a different process or bridge that owns
+`10.200.0.1`; if the prerequisite check finds one, remove it first (see
+[uninstall](uninstall.md)).
+
+## 4. Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
+```
+
+- **Use `bash`, not `sh`.** The installer sets `set -o pipefail`, which dash
+  (Ubuntu's `sh`) rejects.
+- **The version is pinned on purpose.** Until `0.4.0` is stable, an unpinned
+  run resolves `0.3.0`, which predates the binary-served Web UI and the
+  proxy-only nginx shape, so `/` would not serve the current UI. See
+  [current release status](../release/current-status.md) before changing it.
+
+Optional network overrides (environment variables, placed before `bash -s`):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Gateway address and subnet of the seeded `default` network |
+| `INSTALL_CHV_NO_SEED` | `0` | `1` skips the default network and `dev-vm-1`, and keeps the legacy bridge path |
+| `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name; the seeded path cleans up this bridge |
+| `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Legacy uplink; ignored unless seeding is disabled |
+
+Optional supply-chain pins (full list: [installer reference](installer-reference.md)):
+
+| Variable | Effect |
+|---|---|
+| `INSTALL_CHV_BASE_IMAGE_SHA256` | Expected sha256 of the Ubuntu noble image; without it the mutable image is fetched over TLS only |
+| `CHV_RELEASE_GPG_PUBKEY` | ASCII-armored release key; when set, the tarball checksum signature is required and verified |
+| `INSTALL_CHV_GPG_PUBKEY_FILE` | Path to the same key instead of inlining it |
+| `INSTALL_CHV_TARBALL_PATH` | Install from a local release tarball instead of downloading |
+| `INSTALL_CHV_TARBALL_SHA256` | Expected sha256 for that local tarball |
+
+**Expected duration:** roughly 10–15 minutes on a fresh host and a fast
+network. Most of it is downloads — the release tarball, Cloud Hypervisor and
+`ch-remote`, the firmware, and the Ubuntu noble base image. The installer then
+waits up to ~30 s for API health, up to 60 s for the node to reach
+`TenantReady`, and up to 300 s for the seeded network's single-owner gateway
+check.
+
+A successful run ends with:
+
+```
+===============================================
+  CHV All-in-One Installation Complete!
+===============================================
+
+Version:        <version>
+Node ID:        <node-id>
+Web UI:         http://<host-ip>/
+API:            http://127.0.0.1:8080/
+Database:       /var/lib/chv/controlplane.db
+```
+
+## 5. First login
+
+Open `http://<host-ip>/` and log in as `admin`. Read the bootstrap password on
+the host (mode `0600`, root only):
+
+```bash
+sudo cat /etc/chv/initial_admin_password
+```
+
+You are forced to rotate it immediately. The file is **not** rewritten after
+rotation; treat it as the bootstrap credential only.
+
+**What `403 PASSWORD_CHANGE_REQUIRED` means.** The seeded admin's session
+carries a `must_change_password` claim. Until you complete the rotation in the
+UI, every protected API route answers `403` with
+`"code": "PASSWORD_CHANGE_REQUIRED"`. This is the admin session claim, not the
+one-time node-enrollment bootstrap token in `/etc/chv/bootstrap.token`.
+
+## 6. Verify
+
+Run as root. The authenticated checks use the **rotated** password (step 5).
+
+```bash
+systemctl status chv-controlplane chv-agent chv-stord chv-nwd nginx
+curl -fsS http://127.0.0.1:8080/health
+
+# Rotate the bootstrap password in the UI first, then use the new password.
+command -v jq >/dev/null || sudo apt-get install -y jq
+read -rsp 'admin password: ' ADMIN_PW; echo
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg u admin --arg p "$ADMIN_PW" '{username:$u,password:$p}')" \
+  | jq -r .token)
+curl -fsS -X POST http://127.0.0.1:8080/v1/nodes \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H 'Content-Type: application/json' -d '{}' | jq .
+```
+
+What good looks like: all five units active, `/health` returns a healthy JSON
+body, and the node list contains the local node with state `TenantReady`. The
+API-only login returns a bearer token; the browser login sets a cookie and
+never returns the JWT. If `/v1/nodes` still answers
+`403 PASSWORD_CHANGE_REQUIRED`, the seeded admin's JWT carries
+`must_change_password=true` until the UI rotation completes.
+
+## 7. Confirm the seeded VM
+
+Open **Virtual Machines** in the UI and select `dev-vm-1` (1 vCPU / 512 MB /
+10 GB). The installer creates it with desired power state `Running`, so the
+orchestrator starts it; the installer itself does not wait for the guest to
+boot. Confirm the power state reaches **Running**; if the start is still in
+flight, give the operation a few seconds to settle, and if it has not started,
+press **Start** on the VM card.
+
+Its serial console lives behind the `:80` edge: the UI opens
+`/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it to the agent on
+`127.0.0.1:8444`. The console is **not** available on `:8080` directly. To check
+the edge and the agent console listener:
+
+```bash
+sudo nginx -T | grep -n 'location ~ ^/ws/'
+ss -ltnp | grep 8444
+```
+
+## 8. Where things live
+
+| Path | Contents |
+|---|---|
+| `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml` | Daemon configuration |
+| `/etc/chv/certs/` | Generated CA, server, and agent client certificates |
+| `/etc/chv/encryption.env` | Credential-encryption key |
+| `/etc/chv/bootstrap.token` | One-time node-enrollment token. The normal API seeding path leaves its expiry unset; the sqlite fallback sets one hour. Delete it after the node enrolls. |
+| `/etc/chv/initial_admin_password` | Bootstrap admin password (`0600`, root) |
+| `/var/lib/chv/controlplane.db` | Control-plane SQLite database |
+| `/var/lib/chv/agent/` | Agent state, Core store, and per-VM runtime files |
+| `/var/lib/chv/nwd/` | Network topologies, policies, exposures, DHCP state |
+| `/opt/chv/ui/` | Web UI static assets served by the control plane |
+| `/usr/local/share/chv/migrations/` | Database migrations |
+| `/var/log/chv/` and journald | Service logs (`journalctl -u <unit>`) |
+| `/etc/nginx/sites-available/chv` | The proxy-only edge configuration |
+
+Package installs use `/usr/share/chv/ui` and `/usr/share/chv/migrations`. See
+the [installer reference](installer-reference.md) for the full flag and path map.
+
+## 9. Upgrade and teardown
+
+Package installs upgrade forward-only (`dpkg -i` or `rpm -U` over the existing
+version); downgrade is unsupported. The all-in-one installer has no in-place
+upgrade: a plain re-run refuses to proceed while persistent data exists, and
+`--wipe` is the destructive reset.
+
+> **Warning:** `--wipe` destroys the control-plane database, `/etc/chv`
+> (including certificates and node identity), the VMs, and the host network
+> state. Back up anything you need first. See [uninstall](uninstall.md) for a
+> path-by-path list of what is removed and preserved, and for the
+> `quick-install.sh --uninstall [--purge]` path.
+
+## 10. Troubleshooting
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Install exits: `Expected exactly one interface to own the default gateway 10.200.0.1` | `ip -4 addr show \| grep '10.200.0.1/'` | Find the other owner and remove that bridge or address. The installer already removes CHV's own legacy `chvbr0` and NAT state; `--wipe` is the reset for an expendable prior CHV install. See [uninstall](uninstall.md). |
+| `/` returns 404 or a blank page | `systemctl status chv-controlplane nginx` and `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but `:80` does not, fix the edge: `sudo nginx -t && sudo systemctl restart nginx`. If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`. |
+| Login page loads but API calls return 401/403 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"<password>"}'` | Complete the forced password rotation in the UI (step 5). `403 PASSWORD_CHANGE_REQUIRED` means the session predates the rotation. |
+| Node never enrolls / node list is empty | `systemctl status chv-agent`, `ls -l /etc/chv/bootstrap.token`, `journalctl -u chv-agent -n 100` | Check that `:8443` is listening and the token is valid; see [Agent Fails to Enroll](../DEPLOYMENT.md#agent-fails-to-enroll). |
+| A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then `sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd nginx`. |
+
+More: [`docs/DEPLOYMENT.md` § Operations & Troubleshooting](../DEPLOYMENT.md#operations--troubleshooting)
+and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#troubleshooting-quick-reference).
+
+## Choosing `install.sh` vs `quick-install.sh`
+
+| Property | `install.sh` (qualified) | `quick-install.sh` (lab) |
+|---|---|---|
+| UI served by | Control plane on `:8080` behind nginx `:80` | Control plane on `:8080` directly |
+| TLS | Self-signed CA and certs generated | Generated for gRPC; **no HTTPS edge** |
+| Console `/ws/` | Yes, nginx → agent `:8444` | **No** |
+| Admin seeded | Yes, forced rotation | Yes, forced rotation |
+| Bootstrap token | Yes, one-time | Yes, one-time |
+| Default network + test VM | Yes (`dev-vm-1`) | **No** |
+| VMM | v53.0 pinned/replaced | v53.0 pinned/replaced |
+| Version floor | Current artifact | v0.4.0 |
+| Re-run | Refuses with data; `--wipe` | Upgrades in place; `--force` for foreign layouts |
+| Tier | `[QUALIFIED — KVM-VERIFIED]` | `[CONTAINER-VERIFIED]` |
+
+**Exposure warning:** the quick path binds `0.0.0.0:8080` over plain HTTP and
+has no edge proxy. Do not expose it to untrusted networks; put a
+TLS-terminating edge in front. See
+[installer reference § Mode differences](installer-reference.md#mode-differences).
+
+The quick path is a single command too:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
+```
+
+It is unpinned-safe only after `0.4.0` is stable; today the unpinned form
+resolves `0.3.0` and fails closed (the script requires v0.4.0+). Its full
+differences and limits are in
+[installer reference § Mode differences](installer-reference.md#mode-differences).

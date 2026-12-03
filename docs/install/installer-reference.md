@@ -1,0 +1,230 @@
+# Installer Reference
+
+This page documents both CHV host installers:
+
+- `scripts/install.sh` — the qualified production path. It installs the
+  release tarball, runs the control plane on loopback `:8080` behind an nginx
+  edge on `:80`, generates a TLS CA and certificates, proxies the `/ws/`
+  serial console to the agent, and seeds the admin login, default network, and
+  `dev-vm-1`. It does not install `chvctl`.
+- `scripts/quick-install.sh` — the lab path, currently
+  `[CONTAINER-VERIFIED]`. It prefers `.deb`/`.rpm` packages (or the tarball),
+  has the control-plane binary serve the UI directly on `0.0.0.0:8080`, and
+  installs no nginx/TLS edge. The `/ws/` console does not work on this path.
+  It seeds the admin login and a bootstrap token but no network, VM, or base
+  image, and it installs `chvctl`.
+
+The scripts are the source of truth. This page describes them as of
+2026-12-03; if the page and a script disagree, the script wins. For the
+step-by-step path, see the [Quickstart](quickstart.md).
+
+> **Warning:** `scripts/install.sh` has no `--help` or usage function, and it
+> silently ignores unknown arguments. Running `install.sh --help` will proceed
+> with an installation. Do not use `--help` to inspect it; read this page or
+> the script header instead.
+
+## `install.sh` environment variables
+
+`install.sh` requires root and bash. It is normally run as
+`curl … | sudo bash -s` (not `sh`), or from a checkout as
+`sudo ./scripts/install.sh`.
+
+| Variable | Default | Effect | Consequence / warning |
+|---|---|---|---|
+| `INSTALL_CHV_VERSION` | `latest` | Tag to install, without the leading `v`. `latest` resolves `releases/latest` through the GitHub API. | `install.sh` does **not** strip a leading `v`; `v0.4.0-rc.12` builds a `vv0.4.0-rc.12` URL and fails. If the API request fails or `curl` is unavailable, the script falls back to a hardcoded `0.3.0` offline pin and warns that it is not the resolved latest release. A 404 (no stable release) is fatal instead of falling back. |
+| `INSTALL_CHV_TARBALL_PATH` | unset | Use a local release file or directory instead of downloading from GitHub. | A file is verified only by `INSTALL_CHV_TARBALL_SHA256`. A directory is used as-is with **no authenticity or integrity check**. Local modes do not fetch published signatures even when a GPG key is configured. Keep the `chv-<version>-linux-amd64` filename or set `INSTALL_CHV_VERSION`; an unrecognized name with no explicit version is labeled with the `0.3.0` offline fallback. |
+| `INSTALL_CHV_TARBALL_SHA256` | unset | Expected 64-hex SHA-256 of the local tarball. | If unset, a local tarball is installed with **no integrity check**. The value must be exactly 64 hexadecimal characters. |
+| `CHV_RELEASE_GPG_PUBKEY` | unset | ASCII-armored release signing public key. | When set (or when `INSTALL_CHV_GPG_PUBKEY_FILE` is set), signatures are **required**: missing or invalid signatures are fatal. Mutually exclusive with `INSTALL_CHV_GPG_PUBKEY_FILE`. |
+| `INSTALL_CHV_GPG_PUBKEY_FILE` | unset | Path to the ASCII-armored release signing public key. | Same fail-closed behavior as `CHV_RELEASE_GPG_PUBKEY`; setting both is fatal. The file must be readable and the key usable (not expired or revoked). |
+| `INSTALL_CHV_BASE_IMAGE_SHA256` | unset | Expected SHA-256 of the downloaded Ubuntu noble base image. | Unset means the mutable `noble/current` image is fetched over TLS only; the installer warns about that trust gap. Pin a digest for production. |
+| `INSTALL_CHV_SKIP_DEPS` | `0` | Set to `1` to skip apt dependency installation. | The operator must supply every dependency; a missing dependency surfaces later as a service failure. |
+| `INSTALL_CHV_SKIP_CLOUD_HV` | `0` | Set to `1` to skip the pinned Cloud Hypervisor and `ch-remote` install entirely. | No version gate runs on this path. The host must already provide compatible binaries; otherwise VMs fail later at runtime. |
+| `INSTALL_CHV_ALLOW_VMM_MISMATCH` | `0` | Set to `1` to keep host Cloud Hypervisor / `ch-remote` binaries whose major.minor differs from the qualified pin (v53.0). | The resulting install is **OFF-PIN and UNQUALIFIED**. The installer replaces mismatched binaries with pinned, digest-verified static binaries by default. |
+| `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Host interface used by the legacy bridge/NAT bootstrap. | Only used on the legacy `INSTALL_CHV_NO_SEED=1` path; the default seeded network is owned by `chv-nwd` and NAT is subnet-wide, so this variable does not select the seeded path's uplink. |
+| `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Name of the legacy bridge. On the seeded path it is the bridge the installer cleans up. | Dev convenience only; qualified networks are created through the API and managed by `chv-nwd` as `br-<id>` (or `br-<first8><hash>` past 15 characters). |
+| `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Gateway CIDR for the seeded default network; the same value configures the legacy bridge/NAT path when seeding is disabled. | Must not collide with an existing network or gateway owner. The seeded network uses the derived subnet (for the default, `10.200.0.0/24`). |
+| `INSTALL_CHV_NO_SEED` | `0` | Set to `1` to skip default network and test-VM creation. | The install ends without the seeded `dev-vm-1` and default network. The legacy bridge path is used instead of the seeded API path. |
+| `INSTALL_CHV_NO_BRIDGE` | `0` | Set to `1` to skip the installer's bridge/NAT bootstrap, including the forwarding and `MASQUERADE` rules it would add. | The seeded default network still exists, but guests have no external connectivity unless you provide forwarding and NAT out of band; the installer warns about this. |
+| `INSTALL_CHV_WIPE` | `0` | Set to `1` to wipe the previous deployment first, including VMs and the control-plane database. | Destructive. See the wipe table below. Equivalent to `--wipe` / `--fresh`. |
+| `GITHUB_REPO` | `o3kio/chv` | GitHub repository used for release and API URLs. | A fork or mirror must publish the same release asset names and API shape. |
+| `CHV_HOST_ETC` | `/etc` | Host configuration root for files CHV creates. | Primarily a sandbox/test override; changing it on a real host diverges from the documented paths and systemd units. |
+| `CHV_IPTABLES_RULES_V4` | unset | Persisted iptables rules file used when cleaning CHV NAT state. | Defaults to `${CHV_HOST_ETC}/iptables/rules.v4`; primarily a sandbox/test override. |
+
+## `install.sh` flags and `--wipe`
+
+The only accepted flags are `--wipe` and `--fresh`; they are identical. Any
+other argument is silently ignored.
+
+| Flag | Effect |
+|---|---|
+| `--wipe` | Full teardown before installing. |
+| `--fresh` | Alias for `--wipe`. |
+
+A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/vms`, agent images, `storage/localdisk`, user images, or the control-plane database). It does not silently destroy VMs or the database.
+
+| `--wipe` destroys | `--wipe` preserves |
+|---|---|
+| CHV services and systemd units; running CHV VMMs | The `chv` and `chv-stord` users and groups |
+| Host network state, bridges, namespaces, taps, NAT/nftables state | `/var/lib/chv/images` (including imported images) |
+| Core authority state (node identity, `core.db`, runtime-authority lease, node-cache archive) | `/var/lib/chv/hypervisor-fw` |
+| `/etc/chv` (config, certs, secrets, bootstrap token, admin password file) | `/var/lib/chv/monitoring/monitoring.db` |
+| `/var/lib/chv/cache` and `/var/lib/chv/storage` | Installed apt packages and nginx itself |
+| Legacy agent certificates and the control-plane database (including WAL/SHM) | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
+| `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, migrations, CHV binaries | — |
+| The nginx CHV site and the CHV tmpfiles entry | — |
+
+## `quick-install.sh` flags
+
+`quick-install.sh` requires root and `systemctl` (except with `--dry-run`) and
+requires `curl`. It accepts both file execution and the curl-pipe form
+(`… | sudo bash -s -- <flags>`).
+
+| Flag | Effect |
+|---|---|
+| `--version <v>` (also `--version=<v>`) | Install a specific tagged release. A leading `v` is stripped; RC versions are accepted; `nightly` is rejected. |
+| `--tarball` | Force the tarball artifact leg instead of `.deb`/`.rpm` detection. This is not a local path option. |
+| `--dry-run` | Resolve the release, download and verify checksums, and change nothing. No root or `systemctl` required. Cannot be combined with `--uninstall`. |
+| `--force` | Bypass existing-install guards (including an existing `install.sh` layout). It does **not** bypass the version floor, architecture check, or checksum verification. |
+| `--uninstall` | Stop and remove CHV software, including installed unit, UI, migration, and edge files; preserve `/etc/chv` and `/var/lib/chv`. |
+| `--purge` | With `--uninstall`, also remove data and configuration. Service users are retained. Without `--uninstall`, it has no effect. |
+| `-h`, `--help` | Print usage and exit. |
+
+`--wipe` and `--fresh` are fatal here: use `--uninstall --purge`, then re-run.
+An unknown argument is fatal.
+
+## `quick-install.sh` environment variables
+
+| Variable | Default | Effect | Consequence / warning |
+|---|---|---|---|
+| `INSTALL_CHV_VERSION` | `latest` | Version to install, without the leading `v`. | `latest` currently resolves `0.3.0`, which fails the script's `0.4.0` floor. Pin `0.4.0-rc.12` until `0.4.0` is stable. |
+| `GITHUB_REPO` | `o3kio/chv` | GitHub repository used for release and API URLs. | Must publish the expected asset names. |
+| `INSTALL_CHV_SKIP_DEPS` | `0` | Set to `1` to skip dependency installation. | The operator must supply the package/runtime dependencies. |
+| `INSTALL_CHV_SKIP_CLOUD_HV` | `0` | Set to `1` to skip the pinned Cloud Hypervisor and `ch-remote` install entirely. | No version gate runs on this path. The host must already provide compatible binaries; otherwise VMs fail later at runtime. |
+| `INSTALL_CHV_ALLOW_VMM_MISMATCH` | `0` | Set to `1` to keep off-pin host VMM binaries. | The resulting install is **OFF-PIN and UNQUALIFIED**. |
+| `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name cleaned up by install/uninstall. | This path does not create the bridge; it removes CHV's legacy bridge and NAT state. |
+
+`quick-install.sh` also honors the sandbox path overrides `CHV_CONFIG_DIR`,
+`CHV_DATA_DIR`, `CHV_LOG_DIR`, `CHV_RUN_DIR`, `CHV_UI_DIR`,
+`CHV_MIGRATIONS_DIR`, `CHV_MONITORING_MIGRATIONS_DIR`, `CHV_DB_PATH`,
+`CHV_HOST_ETC`, and `CHV_IPTABLES_RULES_V4`. They exist so tests can redirect
+writes; changing them on a real host diverges from the packaged systemd units.
+
+`quick-install.sh` has a hard minimum version of `0.4.0`
+(`QUICK_INSTALL_MIN_VERSION`). It strips the prerelease suffix before
+comparison, so `0.4.0-rc.N` is accepted while `0.3.0` is refused. It has no
+offline fallback: if the GitHub API cannot be reached, the run fails.
+
+## Trust and verification
+
+| Install path | What is verified | What is not verified |
+|---|---|---|
+| `install.sh`, remote tarball | The `.sha256` sidecar is **always required**; a missing or mismatched sidecar is fatal. If a GPG key is configured, the sidecar's `.sha256.sig` (or a `SHA256SUMS.sig` whose `SHA256SUMS` lists the tarball) is required and must validate. | Without a configured key, the install is checksum-only and explicitly **unsigned**: it proves the bytes match the sidecar, not who built or published them. |
+| `install.sh`, local tarball | `INSTALL_CHV_TARBALL_SHA256` when set. | GPG is not fetched or checked; unset SHA-256 means no integrity check at all. |
+| `install.sh`, local directory | Nothing. | No checksum, signature, or authenticity check; use only a tree you built or verified yourself. |
+| `quick-install.sh`, packages | `SHA256SUMS` must contain exactly one matching entry for each of the three expected package files, and every checksum must match. | No GPG or cosign verification. |
+| `quick-install.sh`, tarball | The tarball's `.sha256` sidecar. | No GPG or cosign verification. |
+
+Signatures (`SHA256SUMS.sig` and the tarball `.sha256.sig`) are published
+from `v0.4.0-rc.10` onward; earlier releases were unsigned. rc.12 publishes no
+cosign signature (the pipeline's cosign path is not configured), and
+package-repository metadata is not signed.
+
+To verify signatures out of band, import the release key, check its
+fingerprint, and verify the checksum files before installing:
+
+```bash
+gpg --import CHV-RELEASE-KEY.asc
+gpg --verify SHA256SUMS.sig SHA256SUMS
+gpg --verify "chv-<version>-linux-amd64.tar.gz.sha256.sig" \
+             "chv-<version>-linux-amd64.tar.gz.sha256"
+```
+
+The key, fingerprint, download commands, and expected output are in
+[Verify Release Artifacts](../release/verify-release-artifacts.md).
+
+**Firmware and base image.** `install.sh` downloads rust-hypervisor-firmware
+0.5.0 to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned SHA-256.
+A firmware build placed at `/root/CLOUDHV.fd` wins over the pinned download and
+is copied **without a digest check**. If the download fails, or no digest is
+pinned for the architecture, the install continues with a warning and VMs that
+request firmware fail to start with
+`firmware not found: /var/lib/chv/hypervisor-fw`. The Ubuntu noble base image
+is downloaded from `cloud-images.ubuntu.com` and is checked only when
+`INSTALL_CHV_BASE_IMAGE_SHA256` is set; an existing
+`/var/lib/chv/images/ubuntu-noble-amd64.img` is reused and verified when that
+digest is set.
+
+## Version and asset naming
+
+| Form | Stable | RC example (`v0.4.0-rc.12`) |
+|---|---|---|
+| Git tag | `vX.Y.Z` | `v0.4.0-rc.12` |
+| Installed package version (deb and rpm) | `X.Y.Z` | `0.4.0~rc.12` |
+| GitHub asset filename version | `X.Y.Z` | `0.4.0.rc.12` |
+| Tarball | `chv-X.Y.Z-linux-amd64.tar.gz` | `chv-0.4.0-rc.12-linux-amd64.tar.gz` |
+| Debian package | `chv-<name>_X.Y.Z_amd64.deb` | `chv-controlplane_0.4.0.rc.12_amd64.deb` |
+| RPM package | `chv-<name>-X.Y.Z-1.x86_64.rpm` | `chv-controlplane-0.4.0.rc.12-1.x86_64.rpm` |
+
+GitHub replaces characters outside `[A-Za-z0-9._-]` with `.`, so the published
+filename uses `.rc.N` while the package's internal version keeps `~rc.N` for
+correct prerelease ordering. See the
+[versioning policy](../release/versioning-policy.md).
+
+## Re-run vs `--wipe`
+
+| Situation | Plain `install.sh` re-run | `install.sh --wipe` |
+|---|---|---|
+| No persistent data | Allowed; replaces replaceable artifacts (binaries, configs, UI, cache). | Unnecessary; performs a teardown first. |
+| Existing VMs, volumes, or database — keep them | **Refused.** | **Destroys VM, volume, and database state.** Do not use. Imported files under `/var/lib/chv/images` are preserved. |
+| Existing deployment — rebuild acceptable | **Refused.** | Allowed after backing up anything you need. This is not an in-place upgrade: VM runtime state, volumes, the control-plane database, and `/etc/chv` are lost. |
+| Existing `quick-install.sh` deployment | Not the right tool; use `quick-install.sh` for an in-place artifact upgrade or `--uninstall`. | A rebuild would discard the quick-install config and data. |
+| Failed install with partial persistent data | **Refused.** | The documented recovery path, after capturing logs. |
+
+`install.sh` has no in-place upgrade mode. A plain re-run either replaces
+replaceable artifacts (when no persistent data exists) or refuses; a rebuild
+with `--wipe` loses VM, volume, database, and `/etc/chv` state. Package
+upgrades preserve data only on package-installed hosts. The quick installer
+upgrades in place only on a host it configured; taking over an `install.sh`
+host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
+
+## Mode differences
+
+| Property | `install.sh` | `quick-install.sh` |
+|---|---|---|
+| Purpose and tier | Qualified production installer; the candidate is not qualified until its Stage C window completes. | Lab path; `[CONTAINER-VERIFIED]`. |
+| Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
+| UI | Control plane on loopback `:8080` behind nginx `:80`. | Control-plane binary serves the UI directly on `0.0.0.0:8080`. |
+| TLS / edge | Self-signed CA and certificates; nginx edge. | Certificates for gRPC; no HTTPS edge. |
+| `/ws/` console | Works through the nginx proxy to the agent on `:8444`. | Does not work. |
+| Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |
+| `chvctl` | Not installed. | Installed. |
+| Re-run | Refuses with persistent data; `--wipe` for a rebuild. | Upgrades in place; `--force` for a foreign layout. |
+| Removal | `--wipe` (destructive teardown/rebuild); no data-preserving uninstall. | `--uninstall` (keeps data) or `--uninstall --purge`. |
+
+**Exposure warning.** `quick-install.sh` serves the UI, admin login, and API on
+`0.0.0.0:8080` over plain HTTP and has no edge proxy. Do not expose `:8080` to
+untrusted networks; put a TLS-terminating edge in front of it. See
+[DEPLOYMENT.md § Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
+
+## Ports
+
+| Port | Service | Notes |
+|---|---|---|
+| `80` | nginx edge | `install.sh` only. |
+| `8080` | HTTP / BFF | `install.sh`: loopback behind nginx. `quick-install.sh`: `0.0.0.0`, no TLS. |
+| `8443` | gRPC | Control plane. |
+| `8444` | Agent console | `/ws/` proxy target on the `install.sh` path. |
+| `9103` | Control-plane metrics | Loopback listener. |
+| `9901` | Agent metrics | Loopback listener. |
+| `9101` | `chv-stord` metrics | `metrics_bind` loopback listener. |
+| `9102` | `chv-nwd` metrics | `metrics_bind` loopback listener. |
+
+## See also
+
+- [Quickstart](quickstart.md) — the canonical step-by-step install.
+- [Deployment guide](../DEPLOYMENT.md) — manual deployment and service detail.
+- [Install from a GitHub release](from-github-release.md) — tarball and
+  offline paths.
+- [Uninstall CHV](uninstall.md) — package and installer removal paths.
+- [Verify release artifacts](../release/verify-release-artifacts.md).
+- [Current release status](../release/current-status.md).

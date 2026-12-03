@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.deb`/`.rpm` installs are layout-only and seed no admin login. The analysis
   and phased plan live in
   [`docs/plans/2026-12-03-quickstart-installation-docs-refresh.md`](docs/plans/2026-12-03-quickstart-installation-docs-refresh.md).
+- **Installation documentation now has a canonical entry point and one release
+  status page.** New [`docs/install/README.md`](docs/install/README.md) routes
+  operators by tier and compatibility, [`docs/install/quickstart.md`](docs/install/quickstart.md)
+  is the step-by-step qualified path, [`docs/install/installer-reference.md`](docs/install/installer-reference.md)
+  documents every installer flag, environment variable, trust check, and port,
+  and [`docs/release/current-status.md`](docs/release/current-status.md) is the
+  single source for the stable release, the candidate, its evidence, and its
+  qualification state. `README.md`, `docs/DEPLOYMENT.md`, and
+  `docs/install/from-github-release.md` now link those canonical pages for
+  installation paths and release state.
 
 ## [0.4.0-rc.12] - 2026-12-03
 
