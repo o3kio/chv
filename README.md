@@ -145,17 +145,24 @@ sudo dpkg -i \
   chv-controlplane_${ASSET_VERSION}_amd64.deb \
   chv-node_${ASSET_VERSION}_amd64.deb \
   chvctl_${ASSET_VERSION}_amd64.deb
+
+# chv-node depends on wireguard-tools, which a minimal host may not have;
+# let apt resolve it before relying on the install:
+sudo apt-get install -f
 sudo systemctl daemon-reload
-# Do not start the services yet: the packages ship no certs, secrets,
-# bootstrap token, or admin user, and leave [webui] disabled. See the
+# Do not start the services yet: the packages ship no TLS certs, auth
+# secrets, bootstrap token, or admin user (the postinst mints only the
+# credential-encryption key), and leave [webui] disabled. See the
 # distribution guides below for the manual configuration path.
 ```
 
 RPM assets use the same `ASSET_VERSION` rewrite: `chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm` (see the RHEL guide).
 
-Packages provide the layout only: they install no TLS certificates, per-purpose
-secrets, bootstrap token, or admin user, and `[webui] enabled = false` by
-default. The distribution guides
+Packages provide the layout only: they install no TLS certificates, auth
+secrets (the shipped `jwt_secret` is a `<replace-me>` placeholder; the postinst
+mints only the credential-encryption key at `/etc/chv/encryption.env`),
+bootstrap token, or admin user, and `[webui] enabled = false` by default. The
+distribution guides
 ([Debian/Ubuntu](./docs/install/debian-ubuntu.md),
 [RHEL/Rocky/Alma](./docs/install/rhel-rocky-alma.md)) cover the package layout
 and the manual configuration path, but package-only installs do not seed an

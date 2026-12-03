@@ -2,8 +2,9 @@
 # CHV Quick Install — the one-command lab installer (issue #482)
 #
 # Usage (designed to be curl-pipe-bash'd from raw.githubusercontent.com):
-#   curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s
-#   curl -fsSL ... | sudo bash -s -- --version 0.4.0-rc.1  # pin a release
+#   # pin the current candidate until 0.4.0 is stable:
+#   curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
+#   curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s   # latest stable (post-0.4.0)
 #   sudo ./scripts/quick-install.sh --uninstall          # remove software, keep data
 #   sudo ./scripts/quick-install.sh --uninstall --purge  # remove everything
 #   ./scripts/quick-install.sh --dry-run                 # resolve+verify assets only
@@ -148,8 +149,9 @@ usage() {
 CHV Quick Install — one-command lab installer (issue #482)
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s
-  curl -fsSL <url> | sudo bash -s -- --version 0.4.0-rc.1  # pin a tagged release
+  # pin the current candidate until 0.4.0 is stable:
+  curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
+  curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s  # latest stable (post-0.4.0)
   sudo ./scripts/quick-install.sh --uninstall           # remove software, keep data
   sudo ./scripts/quick-install.sh --uninstall --purge   # remove everything
   ./scripts/quick-install.sh --dry-run                  # resolve + verify assets only

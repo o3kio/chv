@@ -13,8 +13,8 @@
 | Finding | Disposition in the Phase 0 PR |
 |---|---|
 | P0-1/P0-2 unpinned defaults | `README.md` and `docs/DEPLOYMENT.md` now pin `INSTALL_CHV_VERSION=0.4.0-rc.12` and explain why the unpinned form is not usable yet. An `install.sh` version guard is still an open decision. |
-| P0-3 README package snippet | Uses `ASSET_VERSION` for RC asset names and no longer starts unconfigured services. |
-| P0-4 package guides | Added an explicit "layout only / no admin login" warning. The full package-mode bootstrap remains Phase 2. |
+| P0-3 README package snippet | Uses `ASSET_VERSION` for RC asset names, no longer starts unconfigured services, and runs `apt-get install -f` so `chv-node`'s `wireguard-tools` dependency is resolved. |
+| P0-4 package guides | Added an explicit "layout only / no admin login" warning, stated that the postinst mints only the credential-encryption key, and pointed the UI edge at "Serving the Web UI in package mode" instead of the from-source §11 nginx example. The full package-mode bootstrap remains Phase 2. |
 | P0-5 unauthenticated verification | Replaced with the API-only login + bearer token flow; UI password rotation happens first. |
 | P0-6 tier conflict | `scripts/quick-install.sh` now says `[CONTAINER-VERIFIED]`, matching `docs/DEPLOYMENT.md` and the rc.12 fresh-host lane. |
 | 0.3.0 / no-UI finding | Source-confirmed: unpinned `install.sh` resolves `0.3.0`, whose control plane does not serve static assets, while the current installer writes the post-#447 proxy-only nginx shape. Not runtime-reproduced in this PR; docs pin rc.12 and the runtime check moves to Phase 3 evidence. |
@@ -133,8 +133,9 @@ them in the pages named in §7, not duplicated everywhere.
    has no static-file serving in the control plane (no `ServeDir`/SPA
    fallback; `[webui]` is ignored as an unknown section) and the current
    installer no longer writes the old nginx-static config. Result: API/agent
-   come up, `/` is a 404. This is source-confirmed; still reproduce it in a
-   clean Ubuntu 24.04 container/VM for the record.
+   come up, `/` is a 404. Source-confirmed in Phase 0; runtime reproduction is
+   **pending** and belongs to the Phase 3 evidence work (no disposable
+   KVM/Ubuntu host was used in this PR).
    *Action:* the docs cannot make the unpinned command primary. Either
    (a) pin the documented one-liner to `0.4.0-rc.12` until 0.4.0 stable,
    and/or (b) add a `quick-install`-style floor to `install.sh`. Do not
@@ -388,11 +389,13 @@ Keep the current structure but add the missing working path:
 - Verify checksums + link to signatures/SBOM/attestations.
 - Install packages.
 - **Configure for a working deployment** — either:
-  - a compact turnkey sequence (CA + server cert, per-purpose secrets,
+  - a compact turnkey sequence (CA + server cert, auth secrets,
     `[webui] enabled = true`, bootstrap token, admin seed, edge proxy), or
   - an explicit box: "packages are an advanced building block; follow
-    `docs/DEPLOYMENT.md` §6–§12 or use `quickstart.md` if you want a working
-    stack." Choose one and make it unambiguous.
+    `docs/DEPLOYMENT.md` §6–§10 plus 'Serving the Web UI in package mode',
+    or use `quickstart.md` if you want a working stack." The §11 nginx example
+    targets the from-source `/opt/chv/ui` layout, not the package
+    `/usr/share/chv/ui` tree.
 - Start services only after config; include the order
   (`chv-controlplane` → `chv-stord` → `chv-nwd` → `chv-agent`).
 - Verify: `chvctl --version`, daemon versions, health, login, node enrolled,
