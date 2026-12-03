@@ -36,7 +36,7 @@ CHV is a Linux-first, cloud-image-first virtualization platform for sovereign pr
 
 ## Current Phase
 
-**Version:** `0.4.0` (latest published candidate `v0.4.0-rc.11`; its 21–30 day field window opened on 2026-12-02 and is not complete, so it is not yet qualified for production)<br>
+**Version:** `0.4.0` (latest candidate `v0.4.0-rc.12`, cut on 2026-12-03; not yet published or qualified — no field window has completed — while `0.3.0` remains the latest stable)<br>
 **Phase:** Early-to-MVP transitioning to stability
 
 The project has a solid Phase 1 foundation (Rust control plane, SQLite store, certificate enrollment, gRPC services) and a functional SvelteKit Web UI. Active work is tracked in the [Phased Implementation Plan](./PHASED_IMPLEMENTATION_PLAN.md) covering stability hardening, feature completion, and production readiness.
@@ -117,10 +117,11 @@ The qualified deployment path is the all-in-one installer on a fresh Ubuntu amd6
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
 
-# Pin a release instead of resolving the latest stable. The latest published
-# candidate is 0.4.0-rc.11; its field window opened on 2026-12-02 and is still
-# running, so it is not yet qualified for production; 0.3.0 remains the latest
-# stable:
+# Pin a release instead of resolving the latest stable. v0.4.0-rc.12 was cut on
+# 2026-12-03 as the stable-base candidate, but it is not yet published and not
+# yet qualified (no field window has completed). 0.4.0-rc.11 is the latest
+# published candidate, so this pin installs rc.11 until rc.12 is published;
+# 0.3.0 remains the latest stable:
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.11 bash -s
 ```
 

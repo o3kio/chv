@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.12] - 2026-12-03
+
+> **Candidate superseding rc.11 before its field window completed.** On
+> 2026-12-02, after rc.11's release preflight passed, crates.io yanked
+> `pin-project-lite 0.2.18`, which `Cargo.lock` still pinned. Because the
+> `security-deny` preflight checks out the tagged tree and runs
+> `cargo deny check --warn unmaintained --all-features`, `v0.4.0` cannot be
+> released from rc.11's product tree: the stable release would fail its own
+> preflight ([#803](https://github.com/o3kio/chv/issues/803)). rc.12, cut
+> 2026-12-03 and not yet published, carries only the lockfile bump to the
+> unyanked `0.2.19`; rc.11 stays published and is not rewritten. See the
+> 2026-12-03 amendment in
+> [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-03--rc11-window-superseded-by-a-yanked-dependency-rc12-is-the-candidate).
+
+### Fixed
+- **`pin-project-lite` bumped from 0.2.18 to 0.2.19
+  ([#803](https://github.com/o3kio/chv/issues/803)).** `pin-project-lite
+  0.2.18` was yanked from crates.io on 2026-12-02, after rc.11's release
+  preflight passed (release run 46924184747); `0.2.19` was published
+  2026-12-02T16:29Z and is not yanked. `Cargo.lock` still pinned `0.2.18`, so
+  the stable release's `cargo deny` preflight would fail on the rc.11 tree.
+  This is the only product change in rc.12: no source, API, schema, or
+  packaging change. `cargo check --workspace` passes, and the
+  release-preflight policy `cargo deny check --warn unmaintained` reports
+  `advisories ok, bans ok, licenses ok, sources ok` on this tree (verified);
+  the chrono/humantime unmaintained warnings remain non-fatal.
+
+### Field qualification
+- **rc.11's Stage C window was superseded before completion.** The window
+  opened on a clean rc.11 install at 2026-12-02T17:32:33Z and produced day-1
+  evidence plus one automated day-2 health snapshot; no day-2 drills ran.
+  Day 1: 10/10 #798 stop→start races left the overtaken stop
+  `Stale`/`SUPERSEDED`, all six §6.4 drills completed, and the bounded
+  workload finished with 0 failed operations. That evidence remains labelled
+  rc.11 and is **not** transferred to rc.12. rc.11 stays published and is not
+  rewritten. rc.12 qualification is pending: no lane, fresh-host run, clean
+  install, or field day has run, and the 21–30 day clock restarts only after
+  a clean install of published rc.12 artifacts. `v0.4.0` remains untagged.
+  Evidence:
+  [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md),
+  [`02-operations-log.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/02-operations-log.md),
+  and
+  [`artifacts/10-rc11-window-open/`](docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/10-rc11-window-open/).
+
 ## [0.4.0-rc.11] - 2026-12-02
 
 > **Candidate superseding rc.10 after the Stage C window was terminated on
@@ -49,8 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   10/10 stop→start races left the overtaken stop `Stale`/`SUPERSEDED`, the
   newer start `Succeeded`, and the guest Running; all six §6.4 drills and a
   bounded create/start/stop/restart/policy/delete workload completed with 0
-  failed operations. The window is still running and no completion result is
-  claimed; `v0.4.0` remains untagged. Evidence:
+  failed operations. The window was superseded before completion on
+  2026-12-03 ([#803](https://github.com/o3kio/chv/issues/803); see the rc.12
+  section) and no completion result is claimed; `v0.4.0` remains untagged.
+  Evidence:
   [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md)
   and
   [`02-operations-log.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/02-operations-log.md).
@@ -82,7 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Stage C 21–30 day field window opened on 2026-12-01 (clean rc.10 install and
 > day-1 baseline in
 > [`01-deployment.md`](docs/evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md))
-> and is running; it is not complete and no field-window result is claimed yet.
+> and was terminated on 2026-12-02 by the superseded-lifecycle-operation defect
+> ([#798](https://github.com/o3kio/chv/issues/798)); it is not complete and no
+> field-window result is claimed.
 > See the
 > [field profile](docs/evidence/production-readiness/v0.4.0/field-qualification/00-profile-and-host.md).
 

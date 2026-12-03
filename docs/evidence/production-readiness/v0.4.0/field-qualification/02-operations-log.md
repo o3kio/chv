@@ -1,12 +1,19 @@
 # 02 — Operations log (Stage C windows)
 
-**Current window:** opened 2026-12-02T17:32:33Z on `field-host-1` on
-`v0.4.0-rc.11`; planned close 2026-12-23T17:32:33Z (21 days) through
-2027-01-01T17:32:33Z (30 days).
-**Previous window:** rc.10 opened 2026-12-01T11:08:50Z and was **terminated
-2026-12-02 by #798** (state divergence that does not self-heal, §6.9/§6.10).
-rc.10 stays published; its day-1/day-2 entries below are disqualification
-evidence, not window days for rc.11.
+**Current window:** none open. `v0.4.0-rc.12` was cut on 2026-12-03 and is the
+candidate, but no rc.12 install has run; its window opens only after a clean
+install of published rc.12 artifacts and then runs 21–30 days.
+**Previous windows:** the rc.11 window opened 2026-12-02T17:32:33Z on
+`field-host-1` and was **superseded on 2026-12-03 before completion** because
+`pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release
+preflight on rc.11's lockfile
+([#803](https://github.com/o3kio/chv/issues/803)); its day-1 entries and one
+automated day-2 health snapshot (no day-2 drills ran) below are retained as
+rc.11 evidence and are not transferred to rc.12. rc.11 stays published and is
+not rewritten. The rc.10 window opened 2026-12-01T11:08:50Z
+and was **terminated 2026-12-02 by #798** (state divergence that does not
+self-heal, §6.9/§6.10); its day-1/day-2 entries below are disqualification
+evidence.
 **Owner:** `@senolcolak` (operator), `@zoorpha` (maintainer).
 
 One section per day. Each day records the §6.7 checks that actually ran, the
@@ -21,6 +28,7 @@ committed here as `artifacts/10-rc11-window-open/daily-<date>.txt`.
 |---|---|---|
 | Daily | Unit health/restarts, node state + version, VM states, failed operations (24 h), `/overview` via API, disk/inode growth, `/var/lib/chv` size, orphan scan (bridges/taps/netns/nft/processes), CHV unit `ERROR`/`panic` count | `08-rc11-daily-health.sh` → committed daily log |
 | Weekly | Create/delete batch (3–5 VMs), start/stop/reboot cycle, console check, policy change with before/after connectivity, LVM attach/use/detach with a delete that closes the session, log review | `02-operations-log.md` + `03-drills.md`/`06-resource-leaks.md` as they are produced |
+| Weekly | Release-preflight re-check against the candidate tag (`cargo audit`, `cargo deny check advisories`, `cargo deny check bans licenses sources`) | This log |
 | Drill days | §6.4 destructive drills, early in the week so recovery and steady state are observed before the weekend | `03-drills.md` |
 | End of window | Final leak scan, rollback-boundary check, support decision | `06-resource-leaks.md`, `07-support-decision.md` |
 
@@ -233,7 +241,7 @@ They are not Stage C window days for rc.11 and are not transferred to it.
 
 ---
 
-# rc.11 window — reopened 2026-12-02 (day 1)
+# rc.11 window — reopened 2026-12-02 (day 1) — SUPERSEDED before completion (2026-12-03, #803)
 
 **Artifact:** `v0.4.0-rc.11`, tag object
 `2b2f8d976f2ec6cd63665223cc9e3dbf30e68834` → commit `60ec14b3` (the #798
@@ -368,6 +376,17 @@ scheduled rc.11 capture is 2026-12-03T07:18:43Z.
   (`--wipe` monitoring store; worked around before this install), and #801
   (residual in-flight overlap; not observed in the 10/10 race, and the
   supersession guard is the accepted rc.11 mitigation).
-- The window stays open. Earliest close is 2026-12-23T17:32:33Z; `v0.4.0`
-  remains untagged and still requires the completed window plus the second
-  custodian's key recovery.
+- The window stayed open until it was superseded before completion on
+  2026-12-03 ([#803](https://github.com/o3kio/chv/issues/803)); no completion
+  result is claimed and `v0.4.0` remains untagged pending a completed rc.12
+  window and the second custodian's key recovery.
+
+## rc.11 day 2 — 2026-12-03 (automated capture; window superseded)
+
+The durable daily timer captured one health block at 2026-12-03T07:21:13Z
+([`daily-2026-12-03.txt`](artifacts/10-rc11-window-open/daily-2026-12-03.txt)):
+units active, node `TenantReady` / `0.4.0`, 0 failed operations in 24 h,
+0 `ERROR`/`panic` lines, and 1 bridge / 2 taps / 1 netns / 9 nft tables. No
+day-2 drills ran. The window was superseded before completion on 2026-12-03
+([#803](https://github.com/o3kio/chv/issues/803)), so this automated snapshot
+is the only day-2 record and no completion result is claimed.

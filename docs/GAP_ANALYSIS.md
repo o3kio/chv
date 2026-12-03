@@ -15,7 +15,7 @@ not be used for capability claims.** Effective 2026-10-30, capability claims
 are owned by [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 ("Supported envelope"). The rest of this file is preserved as historical
 analysis, with "RESOLVED" labels corrected inline by the
-[2026-11-29 re-check](#status-re-check-2026-11-29-rc10-cut-2026-11-30--corrections-to-resolved-rows)
+[2026-11-29 re-check](#status-re-check-2026-11-29-rc12-cut-2026-12-03--corrections-to-resolved-rows)
 below.
 
 Open gaps as of 2026-10-30 (verified against this branch):
@@ -47,11 +47,11 @@ status in the table above; no multi-host or Volvisor code exists.
 
 ---
 
-## Status re-check (2026-11-29; rc.10 cut 2026-11-30) — corrections to "RESOLVED" rows
+## Status re-check (2026-11-29; rc.12 cut 2026-12-03) — corrections to "RESOLVED" rows
 
 **Current line:** `VERSION` is `0.4.0`; the latest stable release is `v0.3.0`
-(2026-10-04); the latest candidate is `v0.4.0-rc.10` (cut from `main` on
-2026-11-30). `v0.4.0-rc.9` is disqualified by its own §6.4 clean-install drill
+(2026-10-04); the latest candidate is `v0.4.0-rc.12` (cut from `main` on
+2026-12-03). `v0.4.0-rc.9` is disqualified by its own §6.4 clean-install drill
 (the seeded default network was never materialized because the single-owner
 gate ran before the VM attach); it stays published and is not rewritten.
 rc.10 carries the rc.9 product changes plus the installer fix. It was qualified
@@ -64,8 +64,13 @@ container tier), and its §6.4 pre-window drills passed on `field-host-1` on
 install and day-1 baseline) but was **terminated on 2026-12-02** by a lifecycle
 state divergence that does not self-heal
 ([#798](https://github.com/o3kio/chv/issues/798)); rc.10 is not the stable base.
-`v0.4.0-rc.11` carries the fix and restarts the window after publication.
-There is **no stable `v0.4.0`**.
+`v0.4.0-rc.11` carried the fix and reopened the window on 2026-12-02, but its
+window was **superseded before completion** because `pin-project-lite 0.2.18`
+was yanked and `v0.4.0` cannot pass its release preflight on rc.11's lockfile
+([#803](https://github.com/o3kio/chv/issues/803)); rc.11 stays published and is
+not rewritten. `v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19) and
+becomes the stable-base candidate; no rc.12 lane, install, or field day has
+run. There is **no stable `v0.4.0`**.
 
 **Current envelope:** single host only; Cloud Hypervisor v53.0; local-file and
 LVM storage qualified; backup/restore hard-fenced (`501 NOT_IMPLEMENTED`);
@@ -95,7 +100,7 @@ Open issues at the time of this re-check, not claimed closed here: #756, #755,
 
 > **Historical (2026-06-02):** the zero-gap table below is superseded — see
 > [Correction](#correction-2026-10-30--superseded-for-capability-claims) and
-> [Status re-check](#status-re-check-2026-11-29-rc10-cut-2026-11-30--corrections-to-resolved-rows)
+> [Status re-check](#status-re-check-2026-11-29-rc12-cut-2026-12-03--corrections-to-resolved-rows)
 > above.
 
 | Category | Total Gaps | P0 | P1 | P2 | P3 |

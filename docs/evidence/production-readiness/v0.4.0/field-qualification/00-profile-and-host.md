@@ -3,9 +3,16 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-02 (rc.11 published, clean-installed, and the Stage C
-window reopened on it after the rc.10 termination)
-**Status:** **rc.11 Stage C window open since 2026-12-02T17:32:33Z.** The
+**Updated:** 2026-12-03 (rc.12 cut with the lockfile fix; the rc.11 window was
+superseded before completion by a yanked dependency)
+**Status:** **`v0.4.0-rc.12` is the stable-base candidate, cut on 2026-12-03
+and not yet published or qualified.** No rc.12 lane, fresh-host run, clean
+install, or field day has run, and no field-window result is claimed. The rc.11
+Stage C window opened 2026-12-02T17:32:33Z and was **superseded before
+completion** because `pin-project-lite 0.2.18` was yanked from crates.io and
+`v0.4.0` cannot pass its release preflight on rc.11's lockfile; rc.11 stays
+published and is not rewritten, and its day-1 evidence plus one automated
+day-2 health snapshot remain labelled rc.11 and are not transferred. The
 rc.10 window was terminated on day 2 by a lifecycle state divergence that does
 not self-heal (#798); its day-1 clean install and day-2 batch are evidence of
 the disqualifying defect, not a completed window
@@ -14,9 +21,10 @@ the disqualifying defect, not a completed window
 not rewritten, but it is not the stable base. The rc.11 fix (PR #800) was
 verified live on the rc.11 clean install: 10/10 overtaken stops became
 `Stale`/`SUPERSEDED`, the guest stayed Running, and all six §6.4 drills plus
-the bounded workload completed. See the 2026-12-02 (later) addendum below.
-`v0.4.0` remains untagged: it still requires the completed 21–30 day rc.11
-window (earliest close 2026-12-23T17:32:33Z) and the second-custodian key
+the bounded workload completed. See the 2026-12-03 and 2026-12-02 (later)
+addenda below.
+`v0.4.0` remains untagged: it still requires a completed 21–30 day rc.12
+window and the second-custodian key
 recovery. The rc.10
 exact-tag real-KVM lane passed 6/6
 ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), the
@@ -49,8 +57,8 @@ start with a guest DHCP lease and `login:` console, a policy change plus nwd
 restart with the reservation surviving, and two consecutive `--wipe` installs
 pass. No field-window evidence is claimed before that point. **This rc.9
 re-pin is superseded by the 2026-11-30 and 2026-12-01 addenda below; the
-current target was rc.10 at that point and is rc.11 since the 2026-12-02
-(later) addendum.** The 2026-12-01 static-IPAM amendment also redefines
+current target was rc.10 at that point, then rc.11, and is rc.12 since the
+2026-12-03 addendum.** The 2026-12-01 static-IPAM amendment also redefines
 the "guest DHCP lease" check as the guest's static IPAM address plus the
 persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 
@@ -121,6 +129,8 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-01--d6-signing-configured-and-proven-on-rc10).
 
 > **Addendum 2026-12-02 (later) — rc.11 published; Stage C window restarted.**
+> (Superseded 2026-12-03 — see the status above and the 2026-12-03 addendum
+> below; the window was superseded, not completed.)
 > `v0.4.0-rc.11` was cut from the #798 fix and published on
 > 2026-12-02T16:45:59Z: tag object
 > `2b2f8d976f2ec6cd63665223cc9e3dbf30e68834` → commit
@@ -142,12 +152,30 @@ persisted `MAC,IP` reservation (an empty dnsmasq `.leases` file is expected).
 > durable systemd units under `/etc/systemd/system/`; the service executes an
 > installed script whose sha256 matches the committed capture script, and the
 > first scheduled rc.11 run is 2026-12-03T07:18:43Z. Artifact: rc.11; the `v0.4.0`
-> stable tag remains gated on the completed 21–30 day rc.11 window and the
-> second-custodian key recovery. See
-> [`01-deployment.md`](01-deployment.md#current-window--rc11-clean-install-2026-12-02),
-> [`02-operations-log.md`](02-operations-log.md#rc11-window--reopened-2026-12-02-day-1),
+> stable tag was gated on completing the 21–30 day rc.11 window and the
+> second-custodian key recovery, but that window was superseded before
+> completion on 2026-12-03. See
+> [`01-deployment.md`](01-deployment.md#rc11-clean-install-2026-12-02--superseded-window),
+> [`02-operations-log.md`](02-operations-log.md#rc11-window--reopened-2026-12-02-day-1--superseded-before-completion-2026-12-03-803),
 > and
 > [`artifacts/10-rc11-window-open/`](artifacts/10-rc11-window-open/).
+
+> **Addendum 2026-12-03 — rc.11 window superseded; rc.12 is the candidate.**
+> On 2026-12-02, after rc.11's release preflight passed, `pin-project-lite
+> 0.2.18` was yanked from crates.io; `0.2.19` (published 2026-12-02T16:29Z) is
+> not yanked. `Cargo.lock` still pinned 0.2.18 and the stable release's
+> `cargo deny` preflight checks the tagged tree, so `v0.4.0` cannot be released
+> from rc.11 ([#803](https://github.com/o3kio/chv/issues/803)). This is a
+> supply-chain/release-preflight failure, not a product defect. The rc.11
+> Stage C window that opened 2026-12-02T17:32:33Z was **superseded before
+> completion**; rc.11 stays published and is not rewritten. Its day-1 evidence
+> (10/10 #798 stop→start races, six §6.4 drills, bounded workload) plus one
+> automated day-2 health snapshot remain labelled rc.11; no day-2 drills ran,
+> and the evidence is **not** transferred. `v0.4.0-rc.12` was cut on
+> 2026-12-03 with only the `Cargo.lock` bump (0.2.19) and is the stable-base
+> candidate; it is not yet published or qualified, no rc.12 lane or field day
+> has run, and `v0.4.0` remains untagged. See the 2026-12-03 amendment in the
+> [field-qualification plan](../../../../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-03--rc11-window-superseded-by-a-yanked-dependency-rc12-is-the-candidate).
 
 ## Approved profile
 
