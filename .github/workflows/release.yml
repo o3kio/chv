@@ -114,7 +114,7 @@ jobs:
             ${{ runner.os }}-cargo-deny-
 
       - name: Run cargo deny
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1 (pinned 2026-09-29)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5 (pinned 2026-12-03)
         with:
           # Same policy as security.yml: unmaintained advisories stay visible
           # as warnings while issue #617 tracks the serde_yaml migration;
@@ -724,7 +724,7 @@ jobs:
           (cd dist/packages && sha256sum -c --strict SHA256SUMS)
 
       - name: Generate SBOM (SPDX)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0 (pinned 2026-09-30)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0 (pinned 2026-09-30)
         with:
           path: ./dist
           format: spdx-json
@@ -732,7 +732,7 @@ jobs:
           upload-release-assets: false
 
       - name: Generate SBOM (CycloneDX)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0 (pinned 2026-09-30)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0 (pinned 2026-09-30)
         with:
           path: ./dist
           format: cyclonedx-json
@@ -810,7 +810,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3 (pinned 2026-09-30)
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3 (pinned 2026-09-30)
         with:
           tag_name: ${{ needs.build.outputs.version }}
           name: CHV ${{ needs.build.outputs.version }}
