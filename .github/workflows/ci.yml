@@ -348,6 +348,23 @@ jobs:
             exit 1
           fi
           promtool check rules "${files[@]}"
+  docs:
+    name: Documentation links
+    runs-on: ubuntu-latest
+    # Stdlib Python only: no build, no network. Guards the install docs
+    # surface against broken relative links and heading anchors.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # release.yml passes the tag under test; empty means the caller ref.
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Test the docs link checker
+        run: python3 -B -m unittest tests/test_check_docs_links.py
+
+      - name: Check install-doc links and anchors
+        run: python3 -B scripts/check-docs-links.py
   coverage:
     name: Rust coverage (ratchet, lines >= 76%)
     runs-on: ubuntu-latest

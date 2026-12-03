@@ -12,7 +12,7 @@
 .PHONY: all build build-debug build-ui build-release release dev-install clean test fmt lint check
 .PHONY: package-deb package-rpm package-local package-smoke package-check bump-version
 .PHONY: integration-kvm integration-kvm-source integration-kvm-packages check-no-println
-.PHONY: check-rc-drift netbox-demo netbox-qualify netbox-qualify-env
+.PHONY: check-rc-drift netbox-demo netbox-qualify netbox-qualify-env docs-check
 
 BUMP_TYPE ?= patch
 
@@ -74,6 +74,11 @@ lint:
 
 check-no-println:
 	./scripts/check-no-println.sh
+
+# Install-documentation link and heading-anchor guard. The same invocation
+# runs in CI's Documentation links job; see scripts/check-docs-links.py.
+docs-check:
+	python3 -B scripts/check-docs-links.py
 
 # Stable gate: only docs/ and CHANGELOG.md may differ from the highest rc.N
 # tag. Exits non-zero while main carries unqualified product changes — that is
