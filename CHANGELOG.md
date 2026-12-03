@@ -53,6 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separates the static checks run for these docs from the rc.12 runtime
   evidence they reuse, and names the claims that remain untested.
 
+### Security
+- **The advisory gate keeps its full dependency scope under cargo-deny
+  0.22.** `deny.toml` now sets `advisories.unmaintained = "all"` explicitly;
+  cargo-deny 0.22.0 changed the default to `workspace`, which stopped
+  reporting the transitive `humantime` advisory (`RUSTSEC-2026-0542`) and made
+  its documented ignore look stale, failing `cargo deny (advisories)` with
+  `advisory-not-detected`. `sha2` is also un-yanked from `0.11.2` to `0.11.3`,
+  which the same gate rejected with `error[yanked]` after the previous lockfile
+  update.
+
 ## [0.4.0-rc.12] - 2026-12-03
 
 > **Candidate superseding rc.11 before its field window completed.** On

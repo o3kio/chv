@@ -38,6 +38,15 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # evidence.
 yanked = "deny"
 
+# cargo-deny 0.22.0 (PR #924) changed the default scope from "all" to
+# "workspace", which stops reporting unmaintained advisories for transitive
+# dependencies that still ship in the binary. Keep the previous policy
+# explicit: report them, then let security.yml's `--warn unmaintained` keep
+# them visible without failing the gate. The two documented ignores below
+# depend on this scope (without it, RUSTSEC-2026-0542's humantime entry is
+# reported as `advisory-not-detected` and fails the gate).
+unmaintained = "all"
+
 # Fail when an ignore entry no longer matches any advisory in the actual
 # dependency graph — stale exceptions are policy debt, not safety.
 unused-ignored-advisory = "deny"
