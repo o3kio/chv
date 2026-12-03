@@ -2,8 +2,9 @@
 
 This guide deploys CHV on a single Linux host. The host runs the **control plane** (orchestration, API, Web UI) and Cloud Hypervisor (the VMM) as the VM runtime.
 
-> **Version:** 0.4.0 (release candidate `v0.4.0-rc.8`; `VERSION` holds the base
-> `0.4.0` and the tag carries the `-rc.8` suffix)<br>
+> **Version:** 0.4.0; candidate `v0.4.0-rc.12` (cut 2026-12-03; not yet published).
+> `VERSION` holds the base `0.4.0` and the release tag carries the `-rc.N`
+> suffix<br>
 > **Target:** Ubuntu 22.04/24.04 LTS or equivalent Linux with KVM support<br>
 > **Database:** SQLite (no external database service required)
 
@@ -29,21 +30,22 @@ Run the qualified all-in-one installer on a fresh Ubuntu server with root access
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
 ```
 
-Or install a specific version (the current release candidate is
-`0.4.0-rc.10`, cut on 2026-11-30; `0.3.0` remains the latest stable). rc.10's
-exact-tag real-KVM lane passed 6/6, its post-publication fresh-host lane passed
-4/4, and its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01,
-but its Stage C field window was **terminated on 2026-12-02** by a lifecycle
-state divergence that does not self-heal
-([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is not the stable base;
-`v0.4.0-rc.11` carries the fix and restarts the 21–30 day window after
-publication. rc.9 is
-disqualified by its own pre-window clean-install drill (the seeded default
-network was never materialized because the single-owner gate ran before the
-VM attach); it stays published and is not rewritten:
+Or install a specific version. `v0.4.0-rc.12` was cut on 2026-12-03 as the
+stable-base candidate, but it is not yet published and not yet qualified — no
+field window has completed. `0.4.0-rc.11` is the latest published candidate,
+so the pin below installs rc.11 until rc.12 is published; `0.3.0` remains the
+latest stable. rc.12 supersedes rc.11 before its Stage C window completed:
+rc.11's release preflight passed, but `pin-project-lite 0.2.18` was then
+yanked from crates.io, so `v0.4.0` cannot pass its own release preflight on
+rc.11's lockfile ([#803](https://github.com/o3kio/chv/issues/803)). rc.12
+carries only the `Cargo.lock` bump to 0.2.19; rc.11 stays published and is not
+rewritten.
+rc.12 is **not yet qualified** — no lane, fresh-host run, clean install, or
+field day has run. rc.9 and rc.10 remain disqualified/terminated as described
+below and are not rewritten:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.10 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.11 bash -s
 ```
 
 The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
@@ -217,10 +219,12 @@ in the install output. You will be required to change it on first login.
 > journals, persistent DHCP reservations, and `--wipe` durable-state cleanup.
 > **No rc.6, rc.7, or rc.8 post-publication lane has run**, and rc.8 is not
 > the stable base: `v0.4.0-rc.10`, cut from `main` on 2026-11-30, supersedes it
-> and its own lanes have since passed (exact-tag real-KVM 6/6, fresh-host
-> 4/4, §6.4 pre-window drills), but its Stage C window was terminated on
-> 2026-12-02 (#798); `v0.4.0-rc.11` is the next candidate.
-> `v0.4.0-rc.9` is disqualified by its own
+> and its own lanes passed (exact-tag real-KVM 6/6, fresh-host 4/4, §6.4
+> pre-window drills), but its Stage C window was terminated on 2026-12-02
+> (#798). `v0.4.0-rc.11` carried the #798 fix and opened its window on
+> 2026-12-02, but its window was superseded before completion by the yanked
+> `pin-project-lite 0.2.18`; `v0.4.0-rc.12` is the current candidate and is not
+> yet qualified. `v0.4.0-rc.9` is disqualified by its own
 > clean-install drill (see below). The container
 > shares the host kernel/network namespace and has no `/dev/kvm`, so this is
 > not bare-metal evidence. `scripts/install.sh` remains the qualified
@@ -257,8 +261,12 @@ in the install output. You will be required to change it on first login.
 > but its Stage C field window was **terminated on 2026-12-02** by a lifecycle
 > state divergence that does not self-heal
 > ([#798](https://github.com/o3kio/chv/issues/798)), so it is not the stable
-> base. `v0.4.0-rc.11` carries the fix and restarts the window after
-> publication. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
+> base. `v0.4.0-rc.11` carried the #798 fix and opened its window on
+> 2026-12-02, but was superseded before completion because `pin-project-lite
+> 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
+> lockfile ([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12`
+> carries the one-line `Cargo.lock` fix (0.2.19) and is the current candidate;
+> no rc.12 lane or field day has run. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
 > [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md), and
 > [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md) state the
 > evidence boundary. The rc.5 post-publication lane
@@ -380,7 +388,10 @@ supersedes it as an artifact; rc.10's exact-tag real-KVM lane (6/6), fresh-host
 lane (4/4) and §6.4 pre-window drills passed, but its Stage C window was
 **terminated on 2026-12-02** by the superseded-lifecycle-operation defect
 ([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is not the stable base;
-`v0.4.0-rc.11` carries the fix and restarts the 21–30 day window.
+`v0.4.0-rc.11` carried the fix and reopened the 21–30 day window on 2026-12-02,
+but was superseded before completion by the yanked `pin-project-lite 0.2.18`.
+`v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19) and is the current
+candidate; it is not yet qualified.
 **No rc.6, rc.7, or rc.8
 post-publication lane has run.** This is the same gate shape as
 the container package-smoke leg

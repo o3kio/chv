@@ -2,16 +2,24 @@
 
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1`
-**Current artifact:** `v0.4.0-rc.11` (published 2026-12-02T16:45:59Z)
-**Current window opened:** 2026-12-02T17:32:33Z
-**Planned close window:** 2026-12-23T17:32:33Z (21 days) through
-2027-01-01T17:32:33Z (30 days), measured from the rc.11 clean install.
+**Candidate artifact:** `v0.4.0-rc.12` (cut 2026-12-03; not yet published)
+**Current window opened:** none — no rc.12 install has run
+**Planned close window:** not scheduled; the rc.12 window opens only after a
+clean install of published rc.12 artifacts and runs 21–30 days.
 
 The **rc.10** window below was terminated on 2026-12-02 by finding
 [#798](https://github.com/o3kio/chv/issues/798) (§6.9 state divergence that
 does not self-heal); it is retained as disqualification evidence, not as
-window days. The 21–30 day clock restarted on the `v0.4.0-rc.11` clean install
-documented in [“Current window — rc.11 clean install”](#current-window--rc11-clean-install-2026-12-02).
+window days. The **rc.11** window opened on 2026-12-02T17:32:33Z and was
+**superseded before completion** on 2026-12-03: `pin-project-lite 0.2.18` was
+yanked from crates.io and `v0.4.0` cannot pass its release preflight on rc.11's
+lockfile ([#803](https://github.com/o3kio/chv/issues/803)). rc.11 stays
+published and is not rewritten; its install, day-1 evidence, and one automated
+day-2 health snapshot (no day-2 drills ran) are retained below under a
+superseded banner.
+`v0.4.0-rc.12` was cut on 2026-12-03 with only
+the lockfile bump to 0.2.19 and is the candidate; its window is not open, and
+no rc.12 install or field day has run.
 
 Both deployments were installed from published release artifacts only; there
 were no source builds, local patches, or unreleased images.
@@ -225,7 +233,15 @@ Captured at 2026-12-01T11:10:03Z:
 - **Timer/clock:** all evidence timestamps are UTC from the same host clock;
   no clock step was applied during the install.
 
-## Current window — rc.11 clean install (2026-12-02)
+## rc.11 clean install (2026-12-02) — superseded window
+
+> **SUPERSEDED before completion (2026-12-03).** The rc.11 Stage C window
+> opened 2026-12-02T17:32:33Z and is retained as rc.11 evidence, not as the
+> live window. rc.11 stays published and is not rewritten; `pin-project-lite
+> 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
+> lockfile ([#803](https://github.com/o3kio/chv/issues/803)). The live
+> candidate is `v0.4.0-rc.12`, cut 2026-12-03 and not yet installed or
+> qualified. See the header and `00-profile-and-host.md`.
 
 The rc.11 deployment is a fresh `install.sh --wipe` on the same field host,
 from the published rc.11 tarball. The rc.10 monitoring store was removed
@@ -294,7 +310,7 @@ Day-1 verification on this deployment (the #798 live race check, the §6.4
 drills, and the bounded workload) is recorded in
 [`02-operations-log.md`](02-operations-log.md).
 
-## Evidence files — rc.11 (current window)
+## Evidence files — rc.11 (superseded window)
 
 | File | Contents |
 |---|---|
@@ -305,6 +321,7 @@ drills, and the bounded workload) is recorded in
 | [`deployment-baseline-day1.txt`](artifacts/10-rc11-window-open/deployment-baseline-day1.txt) | Baseline resource and topology snapshot |
 | [`window-open-utc.txt`](artifacts/10-rc11-window-open/window-open-utc.txt) | Canonical window-open timestamp |
 | [`daily-2026-12-02.txt`](artifacts/10-rc11-window-open/daily-2026-12-02.txt) | Day-1 daily health capture (manual service start) |
+| [`daily-2026-12-03.txt`](artifacts/10-rc11-window-open/daily-2026-12-03.txt) | Day-2 daily health capture (durable timer; window superseded, no day-2 drills ran) |
 | [`daily-timer/timer-install.txt`](artifacts/10-rc11-window-open/daily-timer/timer-install.txt) | Durable timer/service units, installed-script digest, next scheduled run |
 | [`03-lifecycle-order/`](artifacts/10-rc11-window-open/03-lifecycle-order/) | #798 live race check: iterations, operation status distribution, superseded rows |
 | [`04-drills/`](artifacts/10-rc11-window-open/04-drills/) | §6.4 clean sequential drills, plus the superseded first-run transcript |

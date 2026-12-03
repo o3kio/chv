@@ -1,28 +1,32 @@
 # CHV Production Readiness Report
 
-> **Status (2026-11-30): historical snapshot — not a current readiness verdict.**
+> **Status (2026-12-03): historical snapshot — not a current readiness verdict.**
 > This report is dated 2026-06-26 and records the code and review findings of
 > that time. Do not use it to decide what ships today. The current authoritative
 > documents are [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7
 > ("Supported envelope"), the
 > [v0.4.0 field-qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md),
-> and the `v0.4.0-rc.10` section of
-> [CHANGELOG.md](../CHANGELOG.md#040-rc10---2026-11-30).
+> and the `v0.4.0-rc.12` section of
+> [CHANGELOG.md](../CHANGELOG.md#040-rc12---2026-12-03).
 >
 > **Current facts a reader would otherwise get wrong:**
 > - The release line is `0.4.0`. The latest stable release is `v0.3.0`
->   (2026-10-04); `v0.4.0-rc.10` (cut from `main` on 2026-11-30) is published
->   but its Stage C field window was **terminated on 2026-12-02** by the
+>   (2026-10-04); `v0.4.0-rc.12` (cut from `main` on 2026-12-03) is the latest
+>   candidate and the stable-base candidate, but it is **not yet qualified** —
+>   no lane, clean install, or field day has run. rc.12 carries only a `Cargo.lock`
+>   bump (`pin-project-lite` 0.2.18 → 0.2.19,
+>   [#803](https://github.com/o3kio/chv/issues/803)) and supersedes rc.11
+>   before its window completed: `pin-project-lite 0.2.18` was yanked after
+>   rc.11's release preflight passed, so `v0.4.0` cannot pass its own release
+>   preflight on rc.11's lockfile. rc.11 stays published and is not rewritten;
+>   its day-1 evidence plus one automated day-2 health snapshot remain
+>   labelled rc.11 and are not transferred.
+>   `v0.4.0-rc.10`'s field window was **terminated on 2026-12-02** by the
 >   superseded-lifecycle-operation defect
->   ([#798](https://github.com/o3kio/chv/issues/798)), so it is no longer the
->   stable base. `v0.4.0-rc.11` carries the fix and becomes the candidate after
->   publication. `v0.4.0-rc.9` is disqualified by its own §6.4 clean-install
->   drill (the seeded default network was never materialized because the
->   single-owner gate ran before the VM attach); it stays published and is not
->   rewritten. rc.10 was qualified as an artifact — its exact-tag real-KVM lane
->   passed 6/6, its post-publication fresh-host lane passed 4/4, and its §6.4
->   pre-window drills passed on `field-host-1` on 2026-12-01 — but its field
->   window did not complete. **No stable `v0.4.0` has been published.**
+>   ([#798](https://github.com/o3kio/chv/issues/798)); rc.10 was qualified as
+>   an artifact but is not the stable base. `v0.4.0-rc.9` is disqualified by
+>   its own §6.4 clean-install drill and stays published, not rewritten.
+>   **No stable `v0.4.0` has been published.**
 > - The active backend/control plane is **Rust** (`cmd/`, `crates/`,
 >   `gen/rust/`); any Go-era description is obsolete.
 > - Envelope: **single host only**; Cloud Hypervisor v53.0; local-file and LVM

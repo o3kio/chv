@@ -15,6 +15,7 @@ management network, machine-id and MAC addresses replaced with `<redacted>`,
 | `deployment-baseline-day1.txt` | Day-1 resource and topology baseline |
 | `window-open-utc.txt` | Canonical window-open instant (`2026-12-02T17:32:33Z`) |
 | `daily-2026-12-02.txt` | Day-1 daily health capture (manual service start) |
+| `daily-2026-12-03.txt` | Day-2 daily health capture (durable timer; no day-2 drills ran) |
 | `daily-timer/timer-install.txt` | Durable timer/service units, installed-script digest, and next scheduled run |
 | `03-lifecycle-order/` | #798 live race: 10/10 overtaken stops `Stale`/`SUPERSEDED`, newer start `Succeeded`, guest survives |
 | `04-drills/` | The canonical clean sequential §6.4 drills, plus the superseded first-run transcript kept for transparency |
