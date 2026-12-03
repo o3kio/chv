@@ -25,16 +25,21 @@ This guide deploys CHV on a single Linux host. The host runs the **control plane
 
 ## Quick Start (One-Liner Install)
 
-Run the qualified all-in-one installer on a fresh Ubuntu server with root access:
+Run the all-in-one installer on a fresh Ubuntu server with root access. Pin the current candidate until `0.4.0` is stable:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
 ```
 
-Or install a specific version. `v0.4.0-rc.12` was published on 2026-12-03 as
-the stable-base candidate and its Stage C field window opened that day
-(2026-12-03T12:16:44Z), but it is not yet qualified — the 21–30 day window is
-incomplete. The pin below installs rc.12; `0.3.0` remains the latest stable.
+`v0.4.0-rc.12` was published on 2026-12-03 as the stable-base candidate and its
+Stage C field window opened that day (2026-12-03T12:16:44Z), but it is not yet
+qualified — the 21–30 day window is incomplete. `0.3.0` remains the latest
+stable, and unpinned `install.sh` installs `0.3.0`; that release predates the
+current binary-served WebUI and proxy-only nginx shape, and its control plane
+does not serve static assets, so an unpinned run does not produce the current
+WebUI. Until `0.4.0` is stable, the pinned command above is the quickstart
+command.
+
 rc.12 supersedes rc.11 before its Stage C window completed: rc.11's release
 preflight passed, but `pin-project-lite 0.2.18` was then yanked from crates.io,
 so `v0.4.0` cannot pass its own release preflight on rc.11's lockfile
@@ -42,11 +47,7 @@ so `v0.4.0` cannot pass its own release preflight on rc.11's lockfile
 `Cargo.lock` bump to 0.2.19; rc.11 stays published and is not rewritten.
 rc.12's exact-tag lanes passed (real-KVM 6/6, fresh-host 4/4) and day 1 of its
 field window is complete; the window is still running. rc.9 and rc.10 remain
-disqualified/terminated as described below and are not rewritten:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
-```
+disqualified/terminated as described below and are not rewritten.
 
 The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
 (dash on Ubuntu) rejects. The old `curl … | sh -` form does not work — keep
@@ -58,7 +59,7 @@ The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
 |----------|---------|-------------|
 | `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name (used only when seeding is disabled) |
 | `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Default-network gateway IP / subnet |
-| `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Host interface used as the NAT upstream |
+| `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Legacy bridge uplink (used only when seeding is disabled, i.e. `INSTALL_CHV_NO_SEED=1`) |
 
 With seeding enabled (the default), the installer does **not** create the
 legacy `chvbr0` bridge: the default network is materialized by `chv-nwd` on
@@ -67,12 +68,21 @@ IPv4 forwarding and the NAT rule for the subnet, and fails unless exactly one
 interface owns the gateway (rc.6 blocker B3). Set
 `INSTALL_CHV_NO_SEED=1` to keep the legacy bridge bootstrap instead.
 
-Example with custom network:
+Example with a custom seeded-network CIDR (the uplink interface is not used
+while seeding is enabled; NAT is a subnet-wide MASQUERADE rule):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | \
-  sudo INSTALL_CHV_BRIDGE_IFACE=eth0 \
-  INSTALL_CHV_BRIDGE_CIDR=192.168.100.1/24 \
+  sudo INSTALL_CHV_BRIDGE_CIDR=192.168.100.1/24 \
+  bash -s
+```
+
+For the legacy bridge path, disable seeding and name the uplink explicitly:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | \
+  sudo INSTALL_CHV_NO_SEED=1 \
+  INSTALL_CHV_BRIDGE_IFACE=eth0 \
   bash -s
 ```
 
@@ -151,10 +161,11 @@ public key and fingerprint through an out-of-band channel (for example the
 published release-verification documentation or a signed announcement), not
 from the same release page.
 
-Signing is a release-pipeline responsibility: until the signing job publishes
-`*.sha256.sig`, a key-configured install fails closed by design. GitHub
-artifact attestations are a separate provenance signal and do not replace the
-GPG signature check in the installer.
+Signing is a release-pipeline responsibility: releases from `v0.4.0-rc.10`
+onward publish `*.sha256.sig`, and a key-configured install fails closed if
+that signature is missing or invalid. `v0.4.0-rc.9` and earlier were unsigned.
+GitHub artifact attestations are a separate provenance signal and do not
+replace the GPG signature check in the installer.
 
 > **Release source:** the one-liner resolves the latest **stable** GitHub
 > release and downloads its tarball. v0.3.0 is that release today (published,
@@ -182,7 +193,7 @@ The installer will:
 6. Write `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
 7. Install systemd services for all four CHV daemons
 8. Create a one-time bootstrap token (saved to `/etc/chv/bootstrap.token`)
-9. Configure nginx to serve the Web UI and proxy API calls
+9. Configure nginx as a proxy-only edge for the Web UI and API (the control plane serves the static UI)
 10. Start all services and wait for the local agent to enroll as a compute node
 
 After ~60 seconds, open the printed IP address in your browser.  
@@ -291,17 +302,24 @@ A curl-pipe-bash installer for trying CHV on a fresh Linux host — one
 command yields the control plane with the WebUI served by the binary
 itself (#447 D3 shape — `[webui]` enabled, **no nginx involved**), plus
 the local agent enrolled against it (`chv-agent` + `chv-stord` +
-`chv-nwd`), systemd units, and config under `/etc/chv`:
+`chv-nwd`), systemd units, and config under `/etc/chv`.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s
-```
-
-Or pinned to a tagged release, with a dry run available:
+Pin the current candidate until `0.4.0` is stable:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --dry-run
+```
+
+The unpinned command currently resolves `0.3.0` and fails closed because
+`scripts/quick-install.sh` requires v0.4.0+. It becomes the quickstart form only
+after `0.4.0` is stable. A dry run of the pinned candidate changes nothing on
+the host:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12 --dry-run
+
+# After 0.4.0 is stable, the unpinned form resolves the latest stable:
+# curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s
 ```
 
 The script (`scripts/quick-install.sh`, issue #482) resolves the latest
@@ -449,6 +467,7 @@ bare-metal behavior and not guest execution.
 | Port | Service | Bound To |
 |------|---------|----------|
 | 8443 | gRPC (control plane ↔ agent) | `127.0.0.1` |
+| 8444 | Agent serial-console WebSocket (nginx `/ws/` proxy target) | `127.0.0.1` |
 | 8080 | HTTP admin API (+ Web UI when `[webui]` is enabled) | `127.0.0.1` |
 | 80 | Edge proxy (nginx; Web UI + API) | `0.0.0.0` |
 | 9103 | Control-plane metrics (`metrics_bind`) | `127.0.0.1` |
@@ -484,8 +503,20 @@ systemctl status nginx
 # Health endpoint
 curl http://127.0.0.1:8080/health
 
+# The seeded admin must rotate its password on first login. Do that in the UI
+# (http://<host>/) first; then use the new password for the API checks below.
+# The API-only login returns a bearer token; the browser login sets a cookie
+# instead and never returns the JWT. jq is used to build/parse JSON.
+command -v jq >/dev/null || sudo apt-get install -y jq
+read -rsp 'admin password: ' ADMIN_PW; echo
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d "$(jq -nc --arg u admin --arg p "$ADMIN_PW" '{username:$u,password:$p}')" \
+  | jq -r .token)
+
 # List nodes (should show the local host after enrollment)
-curl -s http://127.0.0.1:8080/v1/nodes -X POST \
+curl -fsS -X POST http://127.0.0.1:8080/v1/nodes \
+  -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" -d '{}' | jq .
 
 # Logs

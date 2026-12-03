@@ -112,17 +112,13 @@ The project has a solid Phase 1 foundation (Rust control plane, SQLite store, ce
 
 **Supported today:** one host, Cloud Hypervisor v53.0, Ubuntu amd64. No multi-host, HA, or backup/restore — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).
 
-The qualified deployment path is the all-in-one installer on a fresh Ubuntu amd64 host:
+The all-in-one installer is the qualified deployment path on a fresh Ubuntu amd64 host. Until `0.4.0` is stable, pin the current candidate:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo bash -s
-
-# Pin a release instead of resolving the latest stable. v0.4.0-rc.12 was
-# published on 2026-12-03 as the stable-base candidate and its Stage C field
-# window opened that day, but it is not yet qualified (the 21–30 day window is
-# incomplete). This pin installs rc.12; 0.3.0 remains the latest stable:
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
 ```
+
+`0.3.0` is still the latest stable, so unpinned `install.sh` resolves `0.3.0`. That release predates the current binary-served WebUI and proxy-only nginx shape: its control plane does not serve static assets, so an unpinned run installs the API and agents without the current WebUI. Pin an rc until `0.4.0` is stable.
 
 The installer requires **bash** (it uses `set -o pipefail`); do not replace `bash -s` with `sh -`.
 
@@ -139,20 +135,32 @@ Quick package install (Debian/Ubuntu):
 
 ```bash
 VERSION="<version>"
+# GitHub rewrites RC asset filenames: X.Y.Z-rc.N -> X.Y.Z.rc.N.
+ASSET_VERSION="${VERSION/-rc./.rc.}"
 BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
-curl -sLO "${BASE_URL}/chv-controlplane_${VERSION}_amd64.deb"
-curl -sLO "${BASE_URL}/chv-node_${VERSION}_amd64.deb"
-curl -sLO "${BASE_URL}/chvctl_${VERSION}_amd64.deb"
-sudo dpkg -i chv-controlplane_${VERSION}_amd64.deb chv-node_${VERSION}_amd64.deb chvctl_${VERSION}_amd64.deb
+curl -sLO "${BASE_URL}/chv-controlplane_${ASSET_VERSION}_amd64.deb"
+curl -sLO "${BASE_URL}/chv-node_${ASSET_VERSION}_amd64.deb"
+curl -sLO "${BASE_URL}/chvctl_${ASSET_VERSION}_amd64.deb"
+sudo dpkg -i \
+  chv-controlplane_${ASSET_VERSION}_amd64.deb \
+  chv-node_${ASSET_VERSION}_amd64.deb \
+  chvctl_${ASSET_VERSION}_amd64.deb
 sudo systemctl daemon-reload
-sudo systemctl enable --now chv-controlplane chv-agent chv-stord chv-nwd
+# Do not start the services yet: the packages ship no certs, secrets,
+# bootstrap token, or admin user, and leave [webui] disabled. See the
+# distribution guides below for the manual configuration path.
 ```
 
-Packages provide the layout only: provision TLS and a real `jwt_secret` before
-starting the services (see the distribution guide, steps 5–6), and do not start
-them with the example configs. Package-only installs do not seed an admin login
-— use `scripts/install.sh` or `scripts/quick-install.sh` for a working
-deployment.
+RPM assets use the same `ASSET_VERSION` rewrite: `chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm` (see the RHEL guide).
+
+Packages provide the layout only: they install no TLS certificates, per-purpose
+secrets, bootstrap token, or admin user, and `[webui] enabled = false` by
+default. The distribution guides
+([Debian/Ubuntu](./docs/install/debian-ubuntu.md),
+[RHEL/Rocky/Alma](./docs/install/rhel-rocky-alma.md)) cover the package layout
+and the manual configuration path, but package-only installs do not seed an
+admin login and are not a turnkey deployment. Use `scripts/install.sh` or
+`scripts/quick-install.sh` for a working deployment.
 
 See [`docs/install/channels.md`](./docs/install/channels.md) for stable, RC, nightly, and PR artifact channels.
 
@@ -160,7 +168,7 @@ See [`docs/install/channels.md`](./docs/install/channels.md) for stable, RC, nig
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (stable)
+- [Rust](https://rustup.rs/) — the toolchain is pinned by [`rust-toolchain.toml`](./rust-toolchain.toml) (currently 1.98.1); rustup installs it automatically.
 - [Node.js](https://nodejs.org/) 22.17+ and npm
 - `protobuf-compiler` (for regenerating `gen/rust/` from `proto/`)
 
@@ -186,9 +194,13 @@ cd ui && npm run dev
 
 | Command | Description |
 |---------|-------------|
-| `make build` | Release build of the Rust workspace |
+| `make build` | Debug workspace build |
 | `make build-ui` | Install deps and build the UI |
-| `make test` | Run Rust tests |
+| `make build-release` | Release workspace build + UI |
+| `make test` | `cargo nextest` + doctests |
+| `make check` | Run local release checks |
+| `make package-local` | Build `.deb` and `.rpm` packages |
+| `make integration-kvm` | KVM smoke test via packages |
 | `make fmt` | Format all Rust code |
 | `make release` | Create a release tarball (`dist/`) |
 | `make dev-install` | Install systemd services for local development |

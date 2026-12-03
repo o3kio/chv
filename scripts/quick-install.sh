@@ -27,9 +27,10 @@
 #   conventions (user/group names, /etc/chv layout, systemd unit shapes,
 #   chown discipline) but rides the #447 package-serving shape instead.
 #
-#   Deployment status: [CODE-SUPPORTED, UNQUALIFIED] — no qualification leg
-#   exercises this path yet (same tier the #447 package serving shape
-#   started at). See docs/DEPLOYMENT.md "Quick Install (single command)".
+#   Deployment status: [CONTAINER-VERIFIED] — the rc.12 fresh-host lane ran
+#   this installer on a clean Ubuntu noble container (quick-install leg
+#   passed); see docs/DEPLOYMENT.md "Quick Install (single command)" and
+#   docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/13-rc12-fresh-host-lane/summary.md.
 #
 # Artifact source: tagged GitHub releases of o3kio/chv only (the publish
 # pipeline .github/workflows/release.yml maintains). No nightly default.
@@ -171,8 +172,11 @@ Environment:
                              "1" to keep an off-pin host cloud-hypervisor /
                              ch-remote (OFF-PIN and UNQUALIFIED)
 
-Deployment status: [CODE-SUPPORTED, UNQUALIFIED] — the qualified path is
-scripts/install.sh. See docs/DEPLOYMENT.md "Quick Install (single command)".
+Deployment status: [CONTAINER-VERIFIED] — the rc.12 fresh-host lane ran this
+installer on a clean Ubuntu noble container (quick-install leg passed). The
+qualified production path remains scripts/install.sh. See
+docs/DEPLOYMENT.md "Quick Install (single command)" and
+docs/evidence/production-readiness/v0.4.0/field-qualification/artifacts/13-rc12-fresh-host-lane/summary.md.
 USAGE
 }
 
@@ -442,10 +446,10 @@ download_and_verify() {
     # - packages: the release's SHA256SUMS (covers exactly the three package
     #   files installed here; the release pipeline publishes one version)
     # - tarball: the .tar.gz.sha256 sidecar
-    # The SHA256SUMS file is GPG/cosign-signed by the release pipeline when
-    # signing keys are configured, but no signature asset is published on
-    # current releases; this path verifies checksums over GitHub TLS only
-    # (disclosed residual — signature verification stays with the operator).
+    # Releases from v0.4.0-rc.10 onward publish SHA256SUMS.sig and the
+    # tarball .sha256.sig, but this installer does not verify either: it
+    # checks checksums over GitHub TLS only. Signature verification stays
+    # with the operator (see docs/release/verify-release-artifacts.md).
     info "Verifying checksums..."
     case "$PKG_KIND" in
         deb|rpm)
@@ -1593,9 +1597,10 @@ print_success() {
   VM lifecycle works from the WebUI; the console needs an edge proxy —
   see docs/DEPLOYMENT.md "Serving the Web UI in package mode".
 
-  NOTE — qualification: this path is [CODE-SUPPORTED, UNQUALIFIED].
-  The qualified deployment path is scripts/install.sh (see
-  docs/DEPLOYMENT.md).
+  NOTE — qualification: this path is [CONTAINER-VERIFIED] (the rc.12
+  fresh-host lane passed the quick-install leg).
+  The qualified production deployment path remains scripts/install.sh
+  (see docs/DEPLOYMENT.md).
 
   Upgrade:    re-run this script (config and data are preserved).
   Uninstall:  sudo scripts/quick-install.sh --uninstall          (keeps data)
