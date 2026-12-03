@@ -110,7 +110,7 @@ The project has a solid Phase 1 foundation (Rust control plane, SQLite store, ce
 
 ## Install
 
-**Supported today:** one host, Cloud Hypervisor v53.0 (plus matching `ch-remote`), Ubuntu 24.04 amd64 (Ubuntu 22.04 amd64 is build-supported). No multi-host, HA, backup/restore, or live migration — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope) and the [current release status](./docs/release/current-status.md).
+**Supported today:** one host, Cloud Hypervisor v53.0 (`ch-remote` 53.0 is optional and diagnostic only), Ubuntu 24.04 amd64 (Ubuntu 22.04 amd64 is build-supported). No multi-host, HA, backup/restore, or live migration — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope) and the [current release status](./docs/release/current-status.md).
 
 **Just want a working host?** Follow the [installation quickstart](./docs/install/quickstart.md). On a fresh Ubuntu 24.04 amd64 host with `/dev/kvm` and root, the qualified all-in-one installer is one command. Pin the current candidate until `0.4.0` is stable:
 
@@ -130,6 +130,8 @@ The installer requires **bash** (it uses `set -o pipefail`); do not replace `bas
 | Manual `.rpm` packages | [RHEL / Rocky / AlmaLinux](./docs/install/rhel-rocky-alma.md) |
 | Offline or local tarball install | [From GitHub Releases](./docs/install/from-github-release.md) |
 | Every installer flag, env var, and trust check | [Installer reference](./docs/install/installer-reference.md) |
+| Upgrade an existing package or all-in-one host | [Upgrade CHV](./docs/install/upgrade.md) |
+| Diagnose a failed install or bring-up | [Install troubleshooting](./docs/install/troubleshooting.md) |
 | Compare all install paths and tiers | [Installation overview](./docs/install/README.md) |
 | Monitor guests from inside the VM | [Guest monitor agent](./docs/install/guest-monitor-agent.md) |
 

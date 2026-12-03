@@ -64,13 +64,13 @@ A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/
 
 | `--wipe` destroys | `--wipe` preserves |
 |---|---|
-| CHV services and systemd units; running CHV VMMs | The `chv` and `chv-stord` users and groups |
+| CHV services and systemd units; running CHV VMMs; agent VM runtime state (`agent/vms`, `agent/*.img`) | The `chv` and `chv-stord` users and groups |
 | Host network state, bridges, namespaces, taps, NAT/nftables state | `/var/lib/chv/images` (including imported images) |
 | Core authority state (node identity, `core.db`, runtime-authority lease, node-cache archive) | `/var/lib/chv/hypervisor-fw` |
 | `/etc/chv` (config, certs, secrets, bootstrap token, admin password file) | `/var/lib/chv/monitoring/monitoring.db` |
 | `/var/lib/chv/cache` and `/var/lib/chv/storage` | Installed apt packages and nginx itself |
-| Legacy agent certificates and the control-plane database (including WAL/SHM) | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
-| `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, migrations, CHV binaries | — |
+| Legacy agent certificates and the control-plane database (including WAL/SHM) | `/var/lib/chv/backups` (pre-migration DB snapshots) |
+| `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, `/usr/local/share/chv/migrations`, CHV binaries | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
 | The nginx CHV site and the CHV tmpfiles entry | — |
 
 ## `quick-install.sh` flags
@@ -145,8 +145,10 @@ The key, fingerprint, download commands, and expected output are in
 **Firmware and base image.** `install.sh` downloads rust-hypervisor-firmware
 0.5.0 to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned SHA-256.
 A firmware build placed at `/root/CLOUDHV.fd` wins over the pinned download and
-is copied **without a digest check**. If the download fails, or no digest is
-pinned for the architecture, the install continues with a warning and VMs that
+is copied **without a digest check**; an existing
+`/var/lib/chv/hypervisor-fw` is also reused without re-verification. If the
+download fails, or no digest is pinned for the architecture, the install
+continues with a warning and VMs that
 request firmware fail to start with
 `firmware not found: /var/lib/chv/hypervisor-fw`. The Ubuntu noble base image
 is downloaded from `cloud-images.ubuntu.com` and is checked only when
@@ -194,7 +196,7 @@ host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
 | Purpose and tier | Qualified production installer; the candidate is not qualified until its Stage C window completes. | Lab path; `[CONTAINER-VERIFIED]`. |
 | Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
 | UI | Control plane on loopback `:8080` behind nginx `:80`. | Control-plane binary serves the UI directly on `0.0.0.0:8080`. |
-| TLS / edge | Self-signed CA and certificates; nginx edge. | Certificates for gRPC; no HTTPS edge. |
+| TLS / edge | Self-signed CA and certs for gRPC; plain-HTTP nginx edge on `:80` (no HTTPS). | Self-signed CA and certs for gRPC; no edge proxy (plain HTTP on `0.0.0.0:8080`). |
 | `/ws/` console | Works through the nginx proxy to the agent on `:8444`. | Does not work. |
 | Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |
 | `chvctl` | Not installed. | Installed. |

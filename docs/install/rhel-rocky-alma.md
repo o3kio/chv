@@ -1,63 +1,87 @@
 # Install CHV on RHEL, Rocky Linux, and AlmaLinux
 
-This guide covers installing CHV packages on RHEL-compatible systems.
+This is the advanced package path for the RHEL 9 family. It installs the
+packaged layout and stops there: you supply TLS, secrets, the bootstrap token,
+the first admin, and any edge proxy. For a working host in one command, use the
+[quickstart](quickstart.md) (`scripts/install.sh`) instead.
 
-> **Read this first:** these packages install the layout only. They do **not**
-> create TLS certificates, auth secrets (the shipped `jwt_secret` is a
-> `<replace-me>` placeholder; the postinst mints only the credential-encryption
-> key at `/etc/chv/encryption.env`), `/etc/chv/bootstrap.token`, or an admin
-> user, and `[webui] enabled = false` by default. A package-only install
-> therefore serves no UI and has no login until those are provisioned.
-> [`docs/DEPLOYMENT.md`](../DEPLOYMENT.md) §6–§8 covers TLS, configuration, and
-> the encryption key, §10 the bootstrap token, and
-> "Serving the Web UI in package mode" the `/usr/share/chv/ui` edge (the §11
-> nginx example targets the from-source `/opt/chv/ui` layout instead). That
-> manual sequence does **not** seed an admin login. Use `scripts/install.sh` or
-> `scripts/quick-install.sh` for a working deployment.
+Tier: RPMs are built and lifecycle-tested in CI on `rockylinux:9`, but they are
+**not end-to-end qualified on a real host**. Package install/upgrade/remove
+mechanics are `[CI-VERIFIED]`; the manual TLS, auth, and edge configuration on
+this page is `[CODE-SUPPORTED, UNQUALIFIED]`. See
+[current release status](../release/current-status.md).
+
+> **Read this first — advanced path.** These packages install the layout only:
+> binaries, systemd units, example configs, `/usr/share/chv/ui`, and migrations.
+> The postinst creates the `chv` and `chv-stord` users, the state and storage
+> directories, and `/etc/chv/encryption.env`. It does **not** create TLS
+> certificates, a real `jwt_secret` (the example ships `<replace-me>`),
+> `/etc/chv/bootstrap.token`, or an admin user, and `[webui] enabled = false` by
+> default. A package-only host therefore serves no UI and has no login.
+> The manual path does not seed an admin login; provisioning the first admin is
+> an operator step. The turnkey path is the [quickstart](quickstart.md)
+> (`scripts/install.sh`). If you continue here, use the checklist below and the
+> detailed steps in [`DEPLOYMENT.md` §6–§10](../DEPLOYMENT.md#6-tls-setup) plus
+> [Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
+> The §11 nginx example targets the from-source `/opt/chv/ui` tree, not the
+> package `/usr/share/chv/ui` tree.
 
 ## Supported versions
 
-| OS | Minimum version |
-|----|-----------------|
-| RHEL | 9 |
-| Rocky Linux | 9 |
-| AlmaLinux | 9 |
+| OS | Version | Arch | Tier |
+|---|---|---|---|
+| RHEL | 9 | x86_64 | Package build target; not end-to-end qualified |
+| Rocky Linux | 9 | x86_64 | Package build target; lifecycle-tested in CI; not end-to-end qualified |
+| AlmaLinux | 9 | x86_64 | Package build target; not end-to-end qualified |
 
-Published CHV packages and release tarballs are `amd64` (`x86_64`) only. `arm64` is unsupported: `scripts/install.sh` exits before any download with a clear "use an x86_64 host" message, and `scripts/quick-install.sh` resolves architecture-specific asset names and aborts at release-asset resolution (before `dnf`/`rpm`) with the same explanation.
+The packages target the RHEL 9 family; no other RPM envelope is qualified.
+Only `amd64` (`x86_64`) packages and release tarballs are published. They are
+not installable on a stock `arm64` host, and both installers fail closed before
+installing anything. There is no arm64 package path.
+
+RPM install, upgrade, remove, and reinstall are exercised by the container
+lifecycle leg on `rockylinux:9`; see the
+[package contract](../release/package-contract.md). That is not evidence that a
+package-only host reaches a working stack on real hardware.
 
 ## Prerequisites
 
-- Root or `sudo` access
-- Cloud Hypervisor (the VMM) installed at `/usr/bin/cloud-hypervisor`, **and** the matching `ch-remote` client, both at major.minor **53.0** — the packages neither install nor download them. Pre-stage both, or use the all-in-one installer, which downloads and pins them when missing.
-- KVM access (`/dev/kvm` readable)
+- Root or `sudo` access on a systemd-based host.
+- `/dev/kvm` present and usable. The postinst adds the `chv` user to the `kvm`
+  group when that group exists.
+- Cloud Hypervisor **53.0** at `/usr/bin/cloud-hypervisor` (the packaged
+  `chv_binary_path` default). The packages install neither the VMM nor the
+  `ch-remote` client. A matching `ch-remote` 53.0 is useful for diagnostics,
+  but the CHV services do not invoke it at runtime.
+- Free ports: `8080` (HTTP/BFF), `8443` (gRPC), `8444` (agent console),
+  `9101` (stord metrics), `9102` (nwd metrics), `9103` (control-plane metrics),
+  and `9901` (agent metrics). Port `80` is needed only if you add an edge
+  proxy; the packages install no web server.
+- Space under `/var/lib/chv` for the database, volumes, and images, plus space
+  for guest images and firmware. Packages install no guest images or firmware.
+- No network, bridge, NAT, or firewall state is created at install time. The
+  installer seeds a default network; a manual host starts with none.
+- No CHV yum repository is published yet; the package source is the GitHub
+  release assets. See [channels](channels.md) for stable, RC, and nightly
+  artifact selection.
 
-## Option 1 — Package repository (future)
+```bash
+uname -m                                  # expect: x86_64
+test -r /dev/kvm && test -w /dev/kvm && echo "kvm ok"
+command -v cloud-hypervisor
+cloud-hypervisor --version
+ss -ltnp | grep -E ':(8080|8443|8444|9101|9102|9103|9901)\b' \
+  || echo "ports free"
 
-> **Not yet available.** Once the CHV yum repository is configured, you will be able to install directly:
->
-> ```bash
-> # Add the repository (future)
-> sudo tee /etc/yum.repos.d/chv.repo <<'EOF'
-> [chv]
-> name=CHV
-> baseurl=https://repo.example.com/chv/stable/rpm/$basearch
-> enabled=1
-> gpgcheck=0
-> EOF
->
-> # Install
-> sudo dnf install chv-controlplane chv-node chvctl
-> ```
->
-> See [Channels](channels.md) for stable, RC, and nightly repository options.
+# Awareness only: CHV does not configure either subsystem.
+getenforce 2>/dev/null || true
+systemctl is-active firewalld 2>/dev/null || true
+```
 
-## Option 2 — Manual `.rpm` install (current)
+## Download and verify
 
-Download the `.rpm` packages from the [GitHub Releases](https://github.com/o3kio/chv/releases) page and install them manually.
-
-### 1. Download packages
-
-Set `VERSION` to the release you want, without the leading `v`:
+Set `VERSION` to the release you want, without the leading `v`. Use the version
+recommended by [current release status](../release/current-status.md).
 
 ```bash
 VERSION="<version>"
@@ -65,157 +89,370 @@ VERSION="<version>"
 ASSET_VERSION="${VERSION/-rc./.rc.}"
 BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
 
-curl -sLO "${BASE_URL}/chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm"
-curl -sLO "${BASE_URL}/chv-node-${ASSET_VERSION}-1.x86_64.rpm"
-curl -sLO "${BASE_URL}/chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/chv-node-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+curl -fsSLO "${BASE_URL}/SHA256SUMS"
 ```
 
-### 2. Verify checksums (recommended)
+The installed package version keeps the prerelease form (`0.4.0~rc.N`); only
+the GitHub asset filename uses `.rc.N`.
 
 ```bash
-curl -sLO "${BASE_URL}/SHA256SUMS"
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-### 3. Install packages
+`SHA256SUMS` lists the full package set — both `.deb` and `.rpm`, including the
+guest `chv-monitor-agent` — so a plain `sha256sum -c SHA256SUMS` fails when you
+downloaded only the three host packages. `--ignore-missing` checks the files you
+actually have.
+
+`SHA256SUMS.sig` (and the tarball's `.sha256.sig`) has been published since
+`v0.4.0-rc.10`. Verify it only after importing the release key out of band
+against a fingerprint you trust. Without a key, the checksum over TLS is an
+integrity check, not proof of who published the files. Stable releases always
+fail closed rather than publish unsigned, and RC releases do the same when
+the repository's `CHV_REQUIRE_SIGNING` variable is set to `1`; nightly packages
+are unsigned. [Current release status](../release/current-status.md) records
+whether the current candidate is signed. Cosign signatures are supported by the
+pipeline but are optional, so do not assume one is present. Full instructions,
+including attestations and SBOMs, are in
+[Verify Release Artifacts](../release/verify-release-artifacts.md).
+
+## Install packages
+
+Prefer `dnf` with explicit local paths; it resolves dependencies from enabled
+repositories. Use the filenames, not a bare `chv-*.rpm` glob, which would also
+match the guest `chv-monitor-agent` package.
 
 ```bash
+sudo dnf install ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                 ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                 ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
+```
+
+If `dnf` cannot resolve dependencies or rejects the local files, install the
+missing dependencies first and retry with `rpm -i`:
+
+```bash
+# Example: openssl-libs is a hard dependency of chv-controlplane and chvctl.
+sudo dnf install -y openssl-libs
+
 sudo rpm -i chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-         chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-         chvctl-${ASSET_VERSION}-1.x86_64.rpm
+            chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+            chvctl-${ASSET_VERSION}-1.x86_64.rpm
 ```
 
-If dependencies are missing:
+`wireguard-tools` is a hard dependency of `chv-node` on `.deb` and only a
+recommendation on `.rpm`, because it is EPEL-only on EL distributions. Install
+it before enabling the network fabric, which is disabled by default in
+`chv-nwd`.
+
+## Verify binaries
 
 ```bash
-sudo dnf install -y <missing-dependency>
-# Then retry the rpm -i command
-```
-
-### 4. Verify installation
-
-```bash
-# Check CLI version
 chvctl --version
-
-# Check daemon versions
 chv-controlplane --version
 chv-agent --version
 chv-stord --version
 chv-nwd --version
 ```
 
-### 5. Configure services
+These read the installed binaries. They do not prove the services can start or
+that the stack is configured.
 
-Before starting services, edit the configuration files:
+## Configure before first start
 
-```bash
-sudo editor /etc/chv/controlplane.toml
-sudo editor /etc/chv/agent.toml
-sudo editor /etc/chv/stord.toml
-sudo editor /etc/chv/nwd.toml
+### What exists after install
+
+| Item | State after `dnf install` / `rpm -i` |
+|---|---|
+| Binaries | `/usr/bin/chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, `chvctl` |
+| Units | Installed under `/lib/systemd/system/`; **not enabled or started** |
+| Configs | `/etc/chv/{controlplane,agent,stord,nwd}.toml` and `chv.yaml` (preserved on upgrade) |
+| Credential encryption | `/etc/chv/encryption.env` (mode `0600`), minted once when `chv-controlplane` is installed |
+| Users and directories | `chv` and `chv-stord`; `/var/lib/chv`, `/var/log/chv`, `/run/chv`, plus agent, cache, and storage subdirectories |
+| UI and migrations | `/usr/share/chv/ui`, `/usr/share/chv/migrations`, `/usr/share/chv/monitoring-migrations` |
+| Example edge | `/usr/share/chv/examples/chv-example.conf` (not enabled) |
+| Not created | TLS material, `/etc/chv/bootstrap.token`, an admin user, a usable `jwt_secret`; `[webui] enabled = false` |
+
+### Minimum checklist
+
+Do not enable the full stack until these are done. Missing certificate paths
+can stop the control plane at startup, and incomplete secrets or UI config
+break enrollment, login, or the UI. Step 5 is the one exception: it starts the
+control plane once to create the database schema, then stops it.
+
+#### 1. TLS material
+
+Provision a CA certificate/key and a control-plane gRPC server certificate/key
+under `/etc/chv/certs/`, and point `[tls] ca_cert_path`, `ca_key_path`,
+`server_cert_path`, and `server_key_path` at them. The
+[DEPLOYMENT §6](../DEPLOYMENT.md#6-tls-setup) procedure covers the CA; you must
+also supply the server certificate/key pair that
+`docs/examples/controlplane.toml` references. The agent does not need
+a pre-issued client certificate: it receives one at enrollment and writes it
+under its `runtime_dir` (`/var/lib/chv/agent/agent.crt`, with `agent.key` and
+`ca.crt`). The `tls_cert_path` value (`/run/chv/agent/agent.crt`) is the
+pre-placed enrollment path, not where issued material lands. The packages
+create none of these files.
+
+#### 2. Secrets
+
+Set a real `jwt_secret` (at least 32 characters) to the **same** value in
+`/etc/chv/controlplane.toml` and `/etc/chv/agent.toml`, or configure explicit
+`[secrets]` keys.
+
+The packaged examples still use the legacy `jwt_secret` master and leave
+`[secrets]` commented. The shipped values — `<replace-me>` in the control plane
+and `<same-as-controlplane>` in the agent — are placeholders and do not match.
+They are below the 32-character minimum, so each daemon substitutes a random
+secret; because the packaged units mount `/etc/chv` read-only, the shared
+fallback file cannot be written, and the control plane and agent will not share
+a key. Do not rely on auto-generation.
+
+If you configure `[secrets]`, the control plane needs `user_jwt`, `console_jwt`,
+and `agent_auth_token`; the agent needs the same `console_jwt` and
+`agent_auth_token`.
+
+#### 3. Agent control-plane address
+
+In `/etc/chv/agent.toml`, keep `control_plane_addr = "https://127.0.0.1:8443"`
+for a single host. Change it only for a deliberate remote control plane, which
+is outside the supported single-host envelope.
+
+#### 4. Web UI opt-in
+
+To have the control-plane binary serve the UI, set:
+
+```toml
+[webui]
+enabled = true
+dir = "/usr/share/chv/ui"
 ```
 
-Key settings to review:
-- `jwt_secret` in `controlplane.toml` — must be ≥ 32 characters
-- `control_plane_addr` in `agent.toml` — must point to a reachable control plane
-- TLS certificate paths — generate or provision certs before enabling mTLS
+The package config already has the `dir`; `enabled` is `false` by default. With
+`enabled = false`, `/` returns an API 404 and no UI is served, even through an
+edge proxy.
 
-> **Do not start services with default/example configs in production.** The default `jwt_secret` is insecure and will be regenerated automatically, but you should set an explicit secret.
+#### 5. Bootstrap token and admin
 
-### 6. Start services
+Create `/etc/chv/bootstrap.token` and register its hash per
+[DEPLOYMENT §10](../DEPLOYMENT.md#10-bootstrap-token). On a fresh package host
+the database does not exist until the control plane has started once: start it,
+wait for `/health` so migrations finish, stop it, then perform the offline
+insert.
 
-Services are installed but **not automatically started or enabled**:
+The packages do not seed an admin login. `chvctl user create` exists, but the
+`/v1/users/create` endpoint is admin-gated, so it cannot create the first admin
+without an existing admin token; provisioning the first admin is an operator
+step. The `install.sh` path seeds it by writing a bcrypt row directly to SQLite
+and writing `/etc/chv/initial_admin_password` (`seed_admin_user()` in
+`scripts/install.sh`); that is installer code, not a package API. If you need a
+ready login, use the [quickstart](quickstart.md) instead.
+
+#### 6. Edge proxy (optional)
+
+Only if you want port 80/443 or the serial console: install an edge proxy. The
+package ships a proxy-only example at
+`/usr/share/chv/examples/chv-example.conf`; it forwards `/` to
+`127.0.0.1:8080` and `/ws/` to the agent console on `127.0.0.1:8444`. On the
+RHEL family, place it in `/etc/nginx/conf.d/` rather than Debian's
+`sites-available`. The
+[DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-nginx) serves static
+files from `/opt/chv/ui` and is for the from-source installer layout, not the
+package tree. See
+[Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
+TLS termination at the edge is your responsibility.
+
+Do not expose `8080`, `8443`, `8444`, or the metrics listeners directly to an
+untrusted network. They default to loopback for a reason.
+
+### firewalld and SELinux
+
+CHV does not configure `firewalld`; the postinst does not modify firewall
+rules. If `firewalld` is active, open only the ports you actually use. For an
+HTTP edge, for example:
 
 ```bash
-# Reload systemd to recognize new units
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --reload
+```
+
+Add `https` or specific ports only when you have an edge that uses them. Leave
+`8080`, `8443`, `8444`, and the metrics ports closed to untrusted networks.
+
+No SELinux policy ships with CHV (a known
+[package-contract gap](../release/package-contract.md#gaps-and-future-work)).
+On an enforcing host, `chv-nwd` (network namespaces, nftables, and
+`CAP_NET_ADMIN`/`CAP_SYS_ADMIN`) and the daemons' paths may need an
+operator-authored policy. If `auditd` is installed, inspect denials with
+`ausearch -m avc -ts recent`; do not disable SELinux as a first step.
+
+## Start services
+
+```bash
 sudo systemctl daemon-reload
 
-# Enable and start control plane
+# 1. Control plane: runs database migrations and opens SQLite.
 sudo systemctl enable --now chv-controlplane
 
-# Enable and start node services
-sudo systemctl enable --now chv-agent chv-stord chv-nwd
+# 2. Storage and network daemons: provide the sockets the agent supervises.
+sudo systemctl enable --now chv-stord chv-nwd
 
-# Check status
-sudo systemctl status chv-agent
+# 3. Agent: enrolls with the control plane and starts the local node.
+sudo systemctl enable --now chv-agent
 ```
+
+The `chv-agent` unit declares `Wants=` and `After=` for the other three, so
+systemd enforces the same order. Starting them explicitly makes a first-run
+failure easier to attribute.
+
+## Verify
+
+```bash
+systemctl is-active chv-controlplane chv-agent chv-stord chv-nwd
+systemctl --no-pager --full status chv-controlplane chv-agent chv-stord chv-nwd
+curl -fsS http://127.0.0.1:8080/health
+
+chv-controlplane --version
+chv-agent --version
+chv-stord --version
+chv-nwd --version
+```
+
+The authenticated checks below work only if you provisioned an admin. A
+freshly seeded admin is flagged `must_change_password`; rotate the password in
+the UI on first login before relying on these checks.
+
+```bash
+command -v jq >/dev/null || sudo dnf install -y jq
+read -rsp 'admin password: ' ADMIN_PW; echo
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg u admin --arg p "$ADMIN_PW" '{username:$u,password:$p}')" \
+  | jq -r .token)
+curl -fsS -X POST http://127.0.0.1:8080/v1/nodes \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H 'Content-Type: application/json' -d '{}' | jq .
+```
+
+The API-only login (`/api/v1/auth/login`) returns a bearer token. The browser
+login (`/v1/auth/login`) sets a cookie and never returns the JWT. `/v1/nodes`
+is protected, so a request without a token returns 401. A package host with no
+admin rejects the login; that is expected, not a misconfiguration.
+
+If `[webui] enabled = true`, `http://127.0.0.1:8080/` serves the UI locally.
+`http://<host>/` requires the edge proxy.
 
 ## Upgrade
 
-To upgrade to a newer version, download the new packages and install them over the old ones:
+Download the new packages with the same commands, then `rpm -U` over the old
+versions. Configs are preserved on upgrade; the package scripts do **not**
+restart services, so restart them when you are ready. Database migrations are
+forward-only. Back up `/var/lib/chv` and `/etc/chv` first. See
+[upgrade](upgrade.md) for the full checklist and restart order.
 
 ```bash
-# Download new packages
-VERSION="<new-version>"
-# GitHub rewrites RC asset filenames: X.Y.Z-rc.N -> X.Y.Z.rc.N.
-ASSET_VERSION="${VERSION/-rc./.rc.}"
-BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
-curl -sLO "${BASE_URL}/chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm"
-curl -sLO "${BASE_URL}/chv-node-${ASSET_VERSION}-1.x86_64.rpm"
-curl -sLO "${BASE_URL}/chvctl-${ASSET_VERSION}-1.x86_64.rpm"
-
-# Upgrade (config files are preserved as .rpmsave if modified)
 sudo rpm -U chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-         chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-         chvctl-${ASSET_VERSION}-1.x86_64.rpm
-
-# Restart services to pick up new binaries
-sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd
+            chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+            chvctl-${ASSET_VERSION}-1.x86_64.rpm
 ```
-
-Your existing data in `/var/lib/chv` and config modifications in `/etc/chv` are preserved during upgrade.
 
 ## Remove
 
 ```bash
-# Remove packages (data is preserved)
 sudo rpm -e chv-node chv-controlplane chvctl
 ```
 
-> **Data safety:** `/var/lib/chv`, `/etc/chv`, and `/var/log/chv` are intentionally preserved on removal. This prevents accidental data loss.
->
-> To completely erase all CHV data after backing up:
-> ```bash
-> sudo rm -rf /var/lib/chv /etc/chv /var/log/chv
-> sudo userdel chv
-> sudo groupdel chv
-> ```
+RPM has no separate purge mode. `rpm -e` removes package-owned binaries, units,
+UI, and migrations. Unmodified config files are removed with the package;
+locally modified ones are left as `*.rpmsave`. It does not remove
+`/var/lib/chv`, `/var/log/chv`, the `chv` and `chv-stord` users, or generated
+non-conffile files such as `/etc/chv/certs/`, `/etc/chv/encryption.env`,
+`/etc/chv/bootstrap.token`, and `/etc/chv/initial_admin_password`.
+
+Remove all three packages together. `preremove.sh` tears down CHV VMMs and host
+network state even for a partial removal, so removing only one package leaves
+the rest of the stack without its network. The portable destructive procedure
+is in [uninstall](uninstall.md).
 
 ## Troubleshooting
 
-### `rpm` fails with dependency errors
+### `rpm -i` or `dnf` reports dependency errors
 
-Install the missing dependencies first:
+Prefer the explicit-path `dnf install` command above; it can resolve
+dependencies from enabled repositories. Otherwise install the missing
+dependency and retry `rpm -i`. `openssl-libs` is a hard dependency of
+`chv-controlplane` and `chvctl`; `chv-node` pulls it in through its
+`chv-controlplane` dependency.
 
-```bash
-sudo dnf install -y <missing-package>
-```
+If you plan to use the network fabric, install `wireguard-tools` from EPEL
+before enabling it; it is only a recommendation on the RPM packages.
 
-### Services fail to start
-
-Check logs and config:
-
-```bash
-sudo journalctl -u chv-controlplane -n 50
-sudo journalctl -u chv-agent -n 50
-```
-
-Common issues:
-- Missing `jwt_secret` or too short
-- TLS certificates not found at configured paths
-- `control_plane_addr` unreachable from the node
-
-### `/dev/kvm` not accessible
+### A unit fails to start
 
 ```bash
-# Add your user to the kvm group
-sudo usermod -aG kvm $USER
-# Log out and back in for group change to take effect
+sudo journalctl -u chv-controlplane -n 100 --no-pager
+sudo journalctl -u chv-agent -n 100 --no-pager
 ```
+
+Most first-start failures are placeholder secrets, missing certificate paths,
+or a port conflict.
+
+### `/health` does not answer
+
+```bash
+ss -ltnp | grep 8080
+sudo journalctl -u chv-controlplane -n 100 --no-pager
+```
+
+Check `http_bind` in `controlplane.toml` and that `/var/lib/chv` is writable by
+the `chv` user.
+
+### The agent never enrolls
+
+```bash
+ls -l /etc/chv/bootstrap.token
+ss -ltnp | grep 8443
+sudo journalctl -u chv-agent -n 100 --no-pager
+```
+
+Check that the token hash is in `bootstrap_tokens` and unexpired, the CA paths
+exist, and `control_plane_addr` points at the control plane.
+
+### The UI returns 404
+
+Check that `[webui] enabled = true`, that `dir` is
+`/usr/share/chv/ui`, and that the edge proxies to `127.0.0.1:8080`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+```
+
+With `[webui] enabled = false`, there is no UI to serve.
+
+### The edge is unreachable or SELinux denies a daemon
+
+```bash
+sudo firewall-cmd --list-all
+sudo ausearch -m avc -ts recent 2>/dev/null || true
+```
+
+Open only the ports the edge uses, and address AVC denials with an
+operator-authored policy rather than disabling SELinux.
+
+More: the consolidated [troubleshooting guide](troubleshooting.md),
+[`docs/DEPLOYMENT.md` § Operations & Troubleshooting](../DEPLOYMENT.md#operations--troubleshooting),
+and [`docs/OPERATIONS.md`](../OPERATIONS.md).
 
 ## See also
 
 - [Channels](channels.md) — stable, RC, nightly, and PR artifacts
 - [Uninstall](uninstall.md) — complete removal and data cleanup
-- [Verify Release Artifacts](../release/verify-release-artifacts.md) — checksum and signature verification
+- [Upgrade](upgrade.md) — forward-only upgrade and restart order
+- [Troubleshooting](troubleshooting.md) — install and bring-up failures
+- [Verify Release Artifacts](../release/verify-release-artifacts.md)
+- [Guest monitoring agent](guest-monitor-agent.md)
+- [Deployment guide](../DEPLOYMENT.md)
+- [Operations](../OPERATIONS.md)

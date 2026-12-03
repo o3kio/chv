@@ -11,8 +11,11 @@ CHV ships three host packages plus one optional guest package:
 | `chv-node` | Node services (agent, storage, networking) | `chv-agent`, `chv-stord`, `chv-nwd` |
 | `chv-monitor-agent` | Optional in-guest monitoring agent (ADR-026) | `chv-monitor-agent` |
 
-This split lets you run the control plane on dedicated management hosts while
-scaling nodes independently.
+This split is structured for a management host plus separate nodes, but the
+qualified topology is still single-host: control-plane → agent dispatch resolves
+a local Unix-socket path and cannot reach a remote node. Multi-node operation is
+code-supported and unqualified; do not read the package split as a support
+claim for a distributed deployment.
 
 `chvctl` is a separate package; it is not part of `chv-node`. The `chv-node`
 package depends on `chv-controlplane`. On `.deb` it also depends on
@@ -36,32 +39,30 @@ and a VM without it is fully usable).
 
 ```
 /usr/bin/chv-controlplane
-/usr/share/chv/ui/           # Web UI static assets
-/usr/share/chv/migrations/   # Database migrations
-/usr/share/chv/examples/chv-example.conf   # Example reverse-proxy config
-/etc/chv/controlplane.toml   # Default config (noreplace)
+/usr/share/chv/ui/                  # Web UI static assets
+/usr/share/chv/migrations/          # Operational database migrations
+/usr/share/chv/monitoring-migrations/  # Monitoring-store migrations (ADR-027)
+/usr/share/chv/examples/chv-example.conf   # Example proxy-only edge config
+/etc/chv/controlplane.toml          # Default config (noreplace)
 /lib/systemd/system/chv-controlplane.service
 ```
 
-> **Note: the packaged UI tree is not served by the package (#423, resolved
-> as D3 interim).** No packaged component serves `/usr/share/chv/ui/`
-> *by default* — since #447 (D3 target) the `chv-controlplane` binary CAN
-> serve it, opt-in via the `[webui]` config section (disabled by default,
-> fail-closed; the packaged `controlplane.toml` documents the section).
-> When enabled, the control plane's HTTP listener (loopback `:8080`)
-> serves the static tree alongside the BFF API; when disabled it exposes
-> the BFF API only. The packages still install no web server: the shipped
-> example nginx configuration (`/usr/share/chv/examples/chv-example.conf`)
-> is a proxy-only edge pointing at the control plane, and
-> [DEPLOYMENT.md](DEPLOYMENT.md) ("Serving the Web UI in package mode")
-> documents how to use it; that serving path is
-> [CONTAINER-VERIFIED] (the container package-smoke leg — #549, passed
-> 2026-10-08: `scripts/package/smoke-webui.sh`, wired into
-> `package-pr.yml`). The qualified UI path is still
-> `scripts/install.sh`, which enables `[webui]` for `/opt/chv/ui` and
-> configures nginx as a proxy-only edge. Decision D3 in
-> [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) (§5 UC-3, §8 D3)
-> is resolved as interim (b), target (d) — target (d) landed in #447.
+> **How the packaged UI is served.** The package installs the static tree
+> at `/usr/share/chv/ui/` but does not enable it. Since #447,
+> `chv-controlplane` can serve that tree from its own HTTP listener when
+> `[webui] enabled = true` is set in `/etc/chv/controlplane.toml`. The
+> shipped default is `enabled = false` (fail-closed), so an unedited
+> package install exposes the BFF API only. The packaged example nginx
+> configuration (`/usr/share/chv/examples/chv-example.conf`) is a
+> **proxy-only** edge: it forwards to the control plane and proxies `/ws/`
+> to the agent; it does not serve `/usr/share/chv/ui/` itself. Serving the
+> packaged tree this way is [CONTAINER-VERIFIED] (the container
+> package-smoke leg — #549, passed 2026-10-08:
+> `scripts/package/smoke-webui.sh`, wired into `package-pr.yml`). The
+> operator's TLS, auth, and edge configuration remains unqualified. The
+> qualified UI path is still `scripts/install.sh`, which uses its own tree
+> at `/opt/chv/ui/`, enables `[webui]` for it, and configures nginx as a
+> proxy-only edge.
 
 ### `chv-node`
 
@@ -104,25 +105,56 @@ and ADR-026 for the enrollment flow and the security contract.
 
 ## Post-install behavior
 
-Every package runs `packaging/scripts/postinstall.sh`. The script:
+`chv-controlplane` and `chv-node` run `packaging/scripts/postinstall.sh`;
+`chvctl` has no maintainer scripts. The script:
 
-- Creates the `chv` system user and group with home `/var/lib/chv` and shell `/usr/sbin/nologin`.
-- Creates the reserved `chv-stord` system user and group. It is a seam for a future storage-isolation model; `chv-stord` currently runs as the `chv` user.
-- Adds `chv` to the `kvm` group, and `chv-stord` to the `disk` and `chv` groups.
-- Creates the storage directories `/var/lib/chv/storage/localdisk` and `/var/lib/chv/storage/lvm` as `chv:chv-stord` mode `0770`.
-- Mints `/etc/chv/encryption.env` with a random `CHV_ENCRYPTION_KEY` when `chv-controlplane` is installed. The key encrypts S3 credentials at rest. The file is never regenerated; losing it makes stored credentials unrecoverable.
+- Creates the `chv` system user and group with home `/var/lib/chv` and shell
+  `/usr/sbin/nologin`.
+- Creates the reserved `chv-stord` system user and group. It is a seam for a
+  future storage-isolation model; `chv-stord` currently runs as the `chv`
+  user.
+- Adds `chv` to the `kvm` and `chv-stord` groups, and `chv-stord` to the
+  `disk` and `chv` groups.
+- Creates the storage directories `/var/lib/chv/storage/localdisk` and
+  `/var/lib/chv/storage/lvm` as `chv:chv-stord` mode `0770`.
+- Mints `/etc/chv/encryption.env` with a random `CHV_ENCRYPTION_KEY` when
+  `chv-controlplane` is installed. The key encrypts S3 credentials at rest.
+  The file is never regenerated; losing it makes stored credentials
+  unrecoverable.
 - Reloads systemd.
 
+The postinstall deliberately does **not**:
+
+- generate or install TLS certificates (there is no CA, server cert, or
+  client cert under `/etc/chv/certs/`);
+- write a real `jwt_secret` (the packaged example contains
+  `<replace-me>`), per-purpose `[secrets]`, or any admin credential;
+- create `/etc/chv/bootstrap.token` or `/etc/chv/initial_admin_password`,
+  or seed an `admin` user;
+- start or enable any CHV unit;
+- create bridges or networks, change firewall rules (including
+  firewalld), or initialize storage pools and VMs.
+
+A package-only host therefore has no login and no usable data plane until
+the operator supplies TLS, secrets, an enrollment token, and an admin. The
+all-in-one installers do all of this for you; see the
+[quickstart](install/quickstart.md) for that path.
+
 `chv-node` also ships a tmpfiles entry (`/usr/lib/tmpfiles.d/chv-node.conf`).
-It recreates `/run/chv/agent`, `/run/chv/core`, and `/run/netns` at boot.
+It recreates `/run/chv/agent`, `/run/chv/core`, `/run/netns`, and the
+`/var/lib/chv/{agent,cache}` state directories at boot.
 `/run/netns` is `root:chv` mode `0770` and is required by the hardened
 `chv-nwd` unit.
 
-The `chv-nwd` unit runs as `chv` with `CAP_NET_ADMIN`, `CAP_NET_RAW`, and
-`CAP_SYS_ADMIN` in its ambient and bounding capability sets. `CAP_SYS_ADMIN`
-is required for `ip netns` mount operations.
+The `chv-nwd` unit runs as `chv` with `CAP_NET_ADMIN`, `CAP_NET_RAW`,
+`CAP_SYS_ADMIN`, and `CAP_NET_BIND_SERVICE` in its ambient and bounding
+capability sets. `CAP_SYS_ADMIN` is required for `ip netns` mount operations;
+`CAP_NET_BIND_SERVICE` lets the dnsmasq child bind UDP/67.
 
 ## Installation
+
+The commands below are the short form. The distro guides cover prerequisites,
+artifact naming, verification, and the full first-start sequence.
 
 ### Debian / Ubuntu (.deb)
 
@@ -139,6 +171,8 @@ If dependency warnings appear, run:
 sudo apt-get install -f
 ```
 
+Full guide: [Debian / Ubuntu](install/debian-ubuntu.md).
+
 ### RHEL / Rocky / AlmaLinux (.rpm)
 
 ```bash
@@ -149,80 +183,167 @@ sudo rpm -i chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.
 sudo rpm -i chvctl-<version>-1.x86_64.rpm
 ```
 
+Full guide: [RHEL / Rocky / AlmaLinux](install/rhel-rocky-alma.md).
+
+Packages ship the layout only. For a working host in one step, use the
+[quickstart](install/quickstart.md); the packages are an advanced building
+block.
+
 ## Post-Install Steps
 
-1. **Create a network**  
-   Create networks through the CHV API or Web UI. `chv-nwd` creates each
-   network's bridge (`br-<net_id>` when the name fits the 15-character
-   interface limit, otherwise `br-<prefix><hash>`) when the control plane
-   applies the topology. The packages do not require a pre-existing bridge. The
-   legacy `chvbr0` dev bridge created by the all-in-one installer is optional.
+Do these in order. The shipped configs are placeholders; starting the units
+first produces a failing deployment.
 
-2. **Generate TLS certificates**  
-   The control plane and agent use mTLS. Generate or place certificates in
-   `/etc/chv/certs/` before starting services.  
-   See `docs/DEPLOYMENT.md` for a full certificate guide.
+1. **Provision TLS, auth secrets, and configs.** The control plane and agent
+   use mTLS and fail closed in `production = true` without usable material.
+   Generate a CA and service certificates under `/etc/chv/certs/`, and set
+   `jwt_secret` plus the per-purpose `[secrets]` values in
+   `/etc/chv/controlplane.toml` and `/etc/chv/agent.toml`. The values that
+   must match on both sides are called out in
+   [DEPLOYMENT.md §6–§8](DEPLOYMENT.md#6-tls-setup). Also review
+   `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`;
+   `/etc/chv/chv.yaml` is a reference only and the binaries read the
+   per-daemon TOML files. Do not start with the example `<replace-me>`
+   values. The packaged units make `/etc/chv` read-only, so the auto-generated
+   `/etc/chv/jwt_secret` fallback cannot be shared between daemons here; set
+   the matching values explicitly.
 
-3. **Edit configuration**  
-   Review and adjust:
-   - `/etc/chv/controlplane.toml`
-   - `/etc/chv/agent.toml`
-   - `/etc/chv/stord.toml`
-   - `/etc/chv/nwd.toml`
+2. **Enable the Web UI (optional).** Set `[webui] enabled = true` in
+   `/etc/chv/controlplane.toml`; the package default `dir` is
+   `/usr/share/chv/ui`. The binary then serves the SPA and the BFF API on the
+   configured `http_bind` (loopback `:8080` by default). For the packaged
+   proxy-only edge and the `/ws/` console proxy, follow
+   [Serving the Web UI in package mode](DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 
-   `/etc/chv/chv.yaml` is a reference only. The binaries read the per-daemon
-   TOML files listed above.
+3. **Provision enrollment and a login.** Create `/etc/chv/bootstrap.token`
+   and its `bootstrap_tokens` row per [DEPLOYMENT.md §10](DEPLOYMENT.md#10-bootstrap-token).
+   On a fresh host the database does not exist yet: start the control plane,
+   wait for `/health` so migrations finish, stop it, then do the offline insert.
+   The packages do **not** seed an admin user or
+   `/etc/chv/initial_admin_password`; a package-only host has no UI login
+   until an `admin` row exists. `scripts/install.sh` and
+   `scripts/quick-install.sh` seed it automatically, so use one of them if you
+   want a working login without hand-seeding.
 
-4. **Start services**
+4. **Start services in order, then verify.**
    ```bash
+   sudo systemctl daemon-reload
    sudo systemctl enable --now chv-controlplane
-   sudo systemctl enable --now chv-stord
-   sudo systemctl enable --now chv-nwd
+   sudo systemctl enable --now chv-stord chv-nwd
    sudo systemctl enable --now chv-agent
+
+   systemctl status chv-controlplane chv-agent chv-stord chv-nwd
+   curl -fsS http://127.0.0.1:8080/health
    ```
+
+   The control plane must be up before the agent enrolls, and `stord`/`nwd`
+   must be up before the agent starts workloads. Services are not started or
+   enabled by the package.
+
+5. **Create networks after the services are healthy.** Use the CHV API or Web
+   UI. `chv-nwd` creates each network's bridge (`br-<net_id>` when the name
+   fits the 15-character interface limit, otherwise `br-<prefix><hash>`) when
+   the control plane applies the topology. No pre-existing bridge is needed;
+   the legacy `chvbr0` dev bridge is optional and is not created by the
+   package.
 
 ## Upgrade
 
-### .deb
+The canonical procedure, including backup advice and historical transition
+notes, is [Upgrade CHV](install/upgrade.md). The short form:
+
+### .deb upgrade
 ```bash
 sudo dpkg -i chv-controlplane_<version>_amd64.deb chv-node_<version>_amd64.deb
 sudo apt-get install -f
-sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd
+
+# Restart in order: control plane, then node daemons, then agent.
+sudo systemctl restart chv-controlplane
+sudo systemctl restart chv-stord chv-nwd
+sudo systemctl restart chv-agent
 ```
 
-### .rpm
+### .rpm upgrade
 ```bash
 sudo rpm -U chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm
-sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd
+
+# Restart in order: control plane, then node daemons, then agent.
+sudo systemctl restart chv-controlplane
+sudo systemctl restart chv-stord chv-nwd
+sudo systemctl restart chv-agent
 ```
 
-Database migrations are applied automatically by `chv-controlplane` on startup.
+Config files marked `config|noreplace` are preserved, services are **not**
+restarted automatically, and database migrations are forward-only and applied
+by `chv-controlplane` on startup. Back up `/var/lib/chv` and `/etc/chv` first;
+downgrade and rollback are not qualified.
 
 ## Uninstall
 
-### .deb
+The canonical path-by-path guide is [Uninstall CHV](install/uninstall.md). The
+short form:
+
+### .deb removal
 ```bash
-sudo apt remove chvctl chv-controlplane chv-node
+sudo dpkg -r chvctl chv-controlplane chv-node
 ```
 
-### .rpm
+`dpkg -P` additionally removes the registered conffiles
+(`/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml`, and
+`chv.yaml`), but not `/var/lib/chv`, `/var/log/chv`, or generated files such as
+certs, `encryption.env`, and `bootstrap.token`.
+
+### .rpm removal
 ```bash
 sudo rpm -e chvctl chv-controlplane chv-node
 ```
 
-> **Note:** The packages do **not** delete `/var/lib/chv/` by default.  
-> If you want a complete wipe including VM images and volumes:
-> ```bash
-> sudo rm -rf /var/lib/chv /var/log/chv /etc/chv
-> sudo userdel chv 2>/dev/null || true
-> sudo userdel chv-stord 2>/dev/null || true
-> ```
+RPM has no separate purge operation. Modified conffiles are left as
+`.rpmsave`; unmodified ones are removed with the package. `/var/lib/chv` and
+`/var/log/chv` are preserved.
+
+> **Data safety:** package removal does not delete the `/var/lib/chv/` or
+> `/var/log/chv/` roots (teardown does clear `chv-nwd`'s durable network
+> state), and the `chv` / `chv-stord` users are retained. A complete wipe
+> requires explicit operator action; see
+> [Uninstall CHV](install/uninstall.md#complete-removal-destructive).
 
 ## Known Gaps
 
-- **No apt / dnf repository yet.** Packages must be downloaded and installed manually.
-- **Checksum signing depends on configured secrets.** CI signs `SHA256SUMS` (GPG or cosign) only when signing keys are configured. Verify checksums out-of-band until then.
-- **Packaged UI assets are not served by the package (#423, resolved as D3 interim).** `chv-controlplane` ships `/usr/share/chv/ui/` and an example reverse-proxy config, but no packaged component serves the tree; see the note under [File Layout](#file-layout) and [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §5 UC-3 / §8 D3.
+- **No apt or dnf repository yet.** Packages are manual downloads from GitHub
+  Releases; there is no repository metadata, so `apt install` / `dnf install`
+  by package name does not work. See [Channels](install/channels.md).
+- **Signing depends on configured release secrets.** Stable releases always
+  fail closed without signing. RC builds follow the repository variable
+  `CHV_REQUIRE_SIGNING`: when it is set to `1`, RC releases also fail closed
+  rather than publish unsigned. Nightly packages are published without
+  signatures. `SHA256SUMS.sig` and the tarball `.sha256.sig` have been
+  published since `v0.4.0-rc.10`; [Current Release Status](release/current-status.md)
+  records whether the current candidate is signed. `quick-install.sh` still
+  verifies checksums only, so treat an unconfigured-key install as
+  checksum-only. See [Verify Release Artifacts](release/verify-release-artifacts.md).
+- **No SELinux policy.** `chv-nwd` uses network and namespace capabilities; an
+  enforcing SELinux host may need a local policy module. None is shipped.
+- **No firewalld configuration.** The packages neither open ports nor add
+  firewall rules. `preremove.sh` removes CHV-owned NAT state on removal, but
+  postinstall makes no firewall changes.
+- **No auto-start.** Units are installed but not enabled or started, and no
+  TLS, admin, or bootstrap token is created; see
+  [Post-install behavior](#post-install-behavior).
+- **No package-managed full purge.** `dpkg -P` removes registered conffiles,
+  but `/var/lib/chv`, `/var/log/chv`, and generated secrets (certs,
+  `encryption.env`, bootstrap token) require explicit cleanup. RPM has no
+  purge at all.
+
+## Related install documentation
+
+- [Install path router](install/README.md)
+- [Quickstart](install/quickstart.md)
+- [Debian / Ubuntu packages](install/debian-ubuntu.md)
+- [RHEL / Rocky / AlmaLinux packages](install/rhel-rocky-alma.md)
+- [Upgrade](install/upgrade.md)
+- [Troubleshooting](install/troubleshooting.md)
+- [Uninstall](install/uninstall.md)
 
 ## Building Packages Locally
 

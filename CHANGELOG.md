@@ -27,6 +27,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   qualification state. `README.md`, `docs/DEPLOYMENT.md`, and
   `docs/install/from-github-release.md` now link those canonical pages for
   installation paths and release state.
+- **Advanced package installs, upgrade, and troubleshooting now have their own
+  runbooks.** [`docs/install/debian-ubuntu.md`](docs/install/debian-ubuntu.md)
+  and [`docs/install/rhel-rocky-alma.md`](docs/install/rhel-rocky-alma.md)
+  document the layout-only package path end to end; new
+  [`docs/install/upgrade.md`](docs/install/upgrade.md) covers backups, the
+  ordered restart, and historical transitions, and new
+  [`docs/install/troubleshooting.md`](docs/install/troubleshooting.md) maps
+  install and bring-up symptoms to checks. `docs/PACKAGING.md`,
+  [`docs/install/uninstall.md`](docs/install/uninstall.md), and
+  [`docs/install/channels.md`](docs/install/channels.md) were corrected to
+  match package behavior (conffiles, removal, signatures, and channel
+  ordering).
+- **The installer's closing banner now describes the bootstrap token
+  accurately.** It is one-time; the API-seeded path leaves its expiry unset,
+  and only the sqlite fallback sets a one-hour expiry. `scripts/install.sh`
+  previously claimed a fixed one-hour validity for both paths.
 
 ## [0.4.0-rc.12] - 2026-12-03
 

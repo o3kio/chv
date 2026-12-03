@@ -1,6 +1,6 @@
 # Quickstart & Installation Documentation Refresh — Analysis and Plan
 
-- **Status:** Phases 0–1 implemented (2026-12-03); Phases 2–3 proposed
+- **Status:** Phases 0–2 implemented (2026-12-03); Phase 3 proposed
 - **Date:** 2026-12-03
 - **Scope:** `README.md` install/development sections, `docs/install/`, the install
   sections of `docs/DEPLOYMENT.md`, install-facing parts of `docs/PACKAGING.md`,
@@ -35,6 +35,18 @@
 | Legacy bridge cleanup | Corrected: the seeded path removes CHV's legacy `chvbr0`, persisted config, and NAT rules; `INSTALL_CHV_NO_BRIDGE=1` skips forwarding/NAT and therefore guest egress. |
 | Package tier | Package install/upgrade/remove mechanics are `[CI-VERIFIED]`; their manual TLS/auth/edge configuration is `[CODE-SUPPORTED, UNQUALIFIED]`, not a turnkey path. |
 | Still open | `install.sh` minimum-version guard (decision 3), full package-mode bootstrap (decision 1), the remaining Phase 2 rewrites, and Phase 3 runtime/link evidence. The quick-install removal path was pulled into Phase 1 because the quickstart links to it. |
+
+### Phase 2 disposition (2026-12-03)
+
+| Finding / deliverable | Disposition in the Phase 2 PR |
+|---|---|
+| Package guides were layout-only warnings without a full path | `docs/install/debian-ubuntu.md` and `docs/install/rhel-rocky-alma.md` now cover prerequisites, artifact download/verification, install, the manual TLS/auth/bootstrap steps and the first-admin limitation, ordered first start, verification, upgrade, removal, and troubleshooting. |
+| No upgrade runbook | New `docs/install/upgrade.md` covers backups, package upgrade, the ordered restart (control plane → stord/nwd → agent), historical transitions, re-run/wipe/quick-install semantics, verification, and rollback limits. |
+| No symptom-based troubleshooting page | New `docs/install/troubleshooting.md` maps gateway, uplink, port, UI, login, enrollment, GPG, arm64, VMM pin, re-run, version-floor, `/dev/net/tun`, secret/certificate, and missing-`chvctl` symptoms to checks. |
+| Package lifecycle and channel truth | `docs/PACKAGING.md`, `docs/install/uninstall.md`, and `docs/install/channels.md` were corrected for conffile/removal behavior, generated-secret preservation, restart order, signing state, `~` version ordering, and the package dependency split. |
+| `jwt_secret` fallback contradiction | Corrected: every installed unit mounts `/etc/chv` read-only, so the shared `/etc/chv/jwt_secret` fallback cannot be written on package, `install.sh`, or `quick-install.sh` hosts. The installers write a matching strong secret at install time; a broken config must set the matching values explicitly. |
+| Cross-links and changelog | `README.md`, `docs/DEPLOYMENT.md`, `docs/install/from-github-release.md`, and `CHANGELOG.md` now link the new pages and describe the Phase 2 deliverables. |
+| Still open | Phase 3 link/truth checks, runtime evidence for the `0.3.0`/no-WebUI claim, and final consistency review. |
 
 ---
 
@@ -399,8 +411,8 @@ Keep the current structure but add the missing working path:
   - Ubuntu 22.04 amd64 — supported build target
   - Debian 12 — package build target
   - arm64 — unsupported (fail-closed)
-- Prerequisites: root, `/dev/kvm`, Cloud Hypervisor **and** `ch-remote`
-  v53.0, firmware, base image, free ports.
+- Prerequisites: root, `/dev/kvm`, Cloud Hypervisor **v53.0** (`ch-remote`
+  53.0 is optional and diagnostic only), firmware, base image, free ports.
 - Download with `ASSET_VERSION` (keep current correct logic).
 - Verify checksums + link to signatures/SBOM/attestations.
 - Install packages.
@@ -709,7 +721,7 @@ of the quickstart should not change.
 | Admin seeded | yes, forced rotation | yes, forced rotation | **no** (operator must seed) |
 | Bootstrap token | yes, one-time | yes, one-time | **no** (operator must create) |
 | Default network + test VM | yes (`dev-vm-1`) | **no** | **no** |
-| VMM | v53.0 pinned/replaced | v53.0 pinned/replaced | operator must pre-stage v53.0 + `ch-remote` |
+| VMM | v53.0 pinned/replaced | v53.0 pinned/replaced | operator must pre-stage v53.0 (`ch-remote` optional, diagnostic only) |
 | Version floor | current artifact | v0.4.0 | current package |
 | Re-run | refuses with data; `--wipe` | upgrades in place; `--force` for foreign layouts | package upgrade |
 | Tier | qualified path | `[CONTAINER-VERIFIED]` | advanced / non-turnkey |

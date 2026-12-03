@@ -186,7 +186,10 @@ is the hand-built path.
 
 ## Upgrade
 
-Download the new release and install over the existing packages. Config files and persistent data are preserved.
+The canonical procedure, including backups, configuration merges, and the
+ordered restart, is [Upgrade CHV](upgrade.md). In short, install the new
+packages over the old ones, then restart the control plane, node daemons, and
+agent in that order:
 
 ```bash
 # ASSET_VERSION is the published filename version: X.Y.Z for stable,
@@ -204,12 +207,21 @@ sudo rpm -U chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
             chv-node-${ASSET_VERSION}-1.x86_64.rpm \
             chvctl-${ASSET_VERSION}-1.x86_64.rpm
 
-# Restart services
-sudo systemctl restart chv-controlplane chv-agent chv-stord chv-nwd
+# Restart in order: control plane, then node daemons, then agent.
+sudo systemctl restart chv-controlplane
+sudo systemctl restart chv-stord chv-nwd
+sudo systemctl restart chv-agent
 ```
+
+Config files marked `config|noreplace` are preserved, services are not
+restarted automatically, and database migrations run when the control plane
+starts. A tarball `install.sh` host has no in-place upgrade: its re-run refuses
+while data exists, and `--wipe` is a destructive rebuild.
 
 ## See also
 
 - [Channels](channels.md) — choosing between stable, RC, nightly, and PR artifacts
+- [Upgrade](upgrade.md) — backups, config merge, and ordered restart
+- [Troubleshooting](troubleshooting.md) — install and bring-up failures
 - [Uninstall](uninstall.md) — safe removal and data cleanup
 - [Verify Release Artifacts](../release/verify-release-artifacts.md) — signatures and attestations

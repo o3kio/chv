@@ -628,9 +628,13 @@ printf '%s' "$BOOTSTRAP_TOKEN" | sudo tee /etc/chv/bootstrap.token
 sudo chmod 640 /etc/chv/bootstrap.token
 sudo chown root:chv /etc/chv/bootstrap.token
 
-# Insert token hash into SQLite database (stop the control plane first —
-# manual writes to the live database are unsafe; see OPERATIONS.md
-# "Live Database Access")
+# Insert token hash into SQLite database (manual writes to the live database
+# are unsafe; see OPERATIONS.md "Live Database Access"). On a fresh host the
+# database does not exist yet: start the control plane, wait for /health so
+# migrations finish, then stop it before the offline insert.
+sudo systemctl start chv-controlplane
+curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
+  http://127.0.0.1:8080/health >/dev/null
 sudo systemctl stop chv-controlplane
 TOKEN_HASH=$(printf '%s' "$BOOTSTRAP_TOKEN" | sha256sum | awk '{print $1}')
 EXPIRES=$(date -u -d "+1 hour" '+%Y-%m-%dT%H:%M:%SZ')
@@ -883,12 +887,19 @@ export default {
 
 ## Operations & Troubleshooting
 
+The consolidated install/upgrade runbooks are
+[Install troubleshooting](install/troubleshooting.md) and
+[Upgrade CHV](install/upgrade.md); this section keeps the day-2 essentials.
+
 ### Restart Services
+Restart the control plane first, the node daemons next, and the agent last.
+The agent's startup replay must reach the current `chv-nwd`; see
+[Upgrade CHV](install/upgrade.md#5-restart-in-order).
+
 ```bash
 sudo systemctl restart chv-controlplane
+sudo systemctl restart chv-stord chv-nwd
 sudo systemctl restart chv-agent
-sudo systemctl restart chv-stord
-sudo systemctl restart chv-nwd
 sudo systemctl restart nginx
 ```
 

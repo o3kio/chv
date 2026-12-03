@@ -58,7 +58,7 @@ been exercised end-to-end on a real host. The canonical envelope is
   only operator-facing mode.
 - **No arm64.** No arm64 artifact is published, and neither installer will
   proceed on an arm64 host.
-- **No package-only working stack.** A manual `.deb`/`.rpm` install ships the
+- **No turnkey package-only stack.** A manual `.deb`/`.rpm` install ships the
   layout and requires you to provision TLS, auth, and an edge; use an installer
   for a working host.
 - **No downgrade.** Upgrade is forward-only.
@@ -69,6 +69,9 @@ been exercised end-to-end on a real host. The canonical envelope is
   [current release status](../release/current-status.md).
 - **Every installer flag, environment variable, and trust decision:**
   [installer reference](installer-reference.md).
+- **Upgrading a package install or an all-in-one host:** [upgrade](upgrade.md).
+- **Diagnosing an install, first login, or networking failure:**
+  [troubleshooting](troubleshooting.md).
 - **Removing a deployment, including `--wipe`:** [uninstall](uninstall.md).
 - **Stable, RC, nightly, and PR channels:** [channels](channels.md).
 - **Full manual deployment and deep reference:**
