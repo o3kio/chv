@@ -2,11 +2,12 @@
 
 This guide deploys CHV on a single Linux host. The host runs the **control plane** (orchestration, API, Web UI) and Cloud Hypervisor (the VMM) as the VM runtime.
 
-> **Version:** 0.4.0; candidate `v0.4.0-rc.12` (published 2026-12-03; Stage C
-> window open, day 1 complete, not yet qualified).
-> `VERSION` holds the base `0.4.0` and the release tag carries the `-rc.N`
-> suffix<br>
-> **Target:** Ubuntu 22.04/24.04 LTS or equivalent Linux with KVM support<br>
+> **Version:** see the [current release status](release/current-status.md) for
+> the current stable and candidate tags, their qualification state, and the
+> version to install today. `VERSION` holds the base version; release tags
+> carry the `-rc.N` suffix.<br>
+> **Target:** Ubuntu 24.04 LTS amd64 (qualified); Ubuntu 22.04 LTS amd64 is
+> build-supported. Both need KVM, and the all-in-one installer is apt-based<br>
 > **Database:** SQLite (no external database service required)
 
 ---
@@ -18,291 +19,95 @@ This guide deploys CHV on a single Linux host. The host runs the **control plane
 3. [What Gets Installed](#what-gets-installed)
 4. [Build & Package a Release](#build--package-a-release)
 5. [Manual Deployment (Step-by-Step)](#manual-deployment-step-by-step)
-6. [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
-7. [Operations & Troubleshooting](#operations--troubleshooting)
+6. [Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing)
+7. [Serving the Web UI in package mode](#serving-the-web-ui-in-package-mode)
+8. [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
+9. [Operations & Troubleshooting](#operations--troubleshooting)
 
 ---
 
 ## Quick Start (One-Liner Install)
 
-Run the all-in-one installer on a fresh Ubuntu server with root access. Pin the current candidate until `0.4.0` is stable:
+The qualified path for a fresh Ubuntu 24.04 amd64 host with `/dev/kvm` and root.
+It installs the four CHV daemons (`chv-controlplane`, `chv-agent`,
+`chv-stord`, `chv-nwd`), a proxy-only nginx edge on `:80`, self-signed TLS
+material, a seeded `admin` (forced password rotation),
+the default network, and a `dev-vm-1` VM (created with desired state `Running`;
+the installer does not wait for guest boot).
+
+Pin the current candidate until `0.4.0` is stable:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
 ```
 
-`v0.4.0-rc.12` was published on 2026-12-03 as the stable-base candidate and its
-Stage C field window opened that day (2026-12-03T12:16:44Z), but it is not yet
-qualified — the 21–30 day window is incomplete. `0.3.0` remains the latest
-stable, and unpinned `install.sh` installs `0.3.0`; that release predates the
-current binary-served WebUI and proxy-only nginx shape, and its control plane
-does not serve static assets, so an unpinned run does not produce the current
-WebUI. Until `0.4.0` is stable, the pinned command above is the quickstart
-command.
+Unpinned, the installer resolves the latest **stable** release, which is `0.3.0`
+today. That release predates the binary-served WebUI and proxy-only nginx
+shape, so an unpinned run installs the API and agents without the current
+WebUI. The installer requires `bash` (`set -o pipefail`); do not replace
+`bash -s` with `sh -`.
 
-rc.12 supersedes rc.11 before its Stage C window completed: rc.11's release
-preflight passed, but `pin-project-lite 0.2.18` was then yanked from crates.io,
-so `v0.4.0` cannot pass its own release preflight on rc.11's lockfile
-([#803](https://github.com/o3kio/chv/issues/803)). rc.12 carries only the
-`Cargo.lock` bump to 0.2.19; rc.11 stays published and is not rewritten.
-rc.12's exact-tag lanes passed (real-KVM 6/6, fresh-host 4/4) and day 1 of its
-field window is complete; the window is still running. rc.9 and rc.10 remain
-disqualified/terminated as described below and are not rewritten.
+- Prerequisites, first login, verification, and the seeded VM:
+  [install/quickstart.md](install/quickstart.md).
+- Every flag, environment variable, and trust check:
+  [install/installer-reference.md](install/installer-reference.md).
+- Current stable/candidate and qualification state:
+  [release/current-status.md](release/current-status.md).
 
-The installer script requires **bash**: it uses `set -o pipefail`, which `sh`
-(dash on Ubuntu) rejects. The old `curl … | sh -` form does not work — keep
-`bash -s`.
+**Disclosures:** x86_64/amd64 only. The installer pins Cloud Hypervisor and
+`ch-remote` to v53.0; `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` keeps host binaries
+that differ, producing an **OFF-PIN and UNQUALIFIED** install. Single host
+only: no multi-host, HA, backup/restore, or live migration.
 
-**Network defaults** (override with environment variables):
+### Network defaults
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name (used only when seeding is disabled) |
-| `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Default-network gateway IP / subnet |
-| `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Legacy bridge uplink (used only when seeding is disabled, i.e. `INSTALL_CHV_NO_SEED=1`) |
+With seeding enabled (the default), `chv-nwd` owns the `10.200.0.1` gateway on
+its own `br-<id>`; the installer keeps IPv4 forwarding and a subnet-wide NAT
+rule and fails unless exactly one interface owns the gateway (rc.6 blocker B3).
+`INSTALL_CHV_BRIDGE_IFACE` is used only for the legacy `INSTALL_CHV_NO_SEED=1`
+bridge path. For the seeded CIDR and legacy bridge overrides, use the tables in
+[install/quickstart.md § Install](install/quickstart.md#4-install); the full
+variable list is in
+[install/installer-reference.md](install/installer-reference.md#installsh-environment-variables).
 
-With seeding enabled (the default), the installer does **not** create the
-legacy `chvbr0` bridge: the default network is materialized by `chv-nwd` on
-its own `br-<id>` and is the single owner of `10.200.0.1`. The installer keeps
-IPv4 forwarding and the NAT rule for the subnet, and fails unless exactly one
-interface owns the gateway (rc.6 blocker B3). Set
-`INSTALL_CHV_NO_SEED=1` to keep the legacy bridge bootstrap instead.
+### What the installer does
 
-Example with a custom seeded-network CIDR (the uplink interface is not used
-while seeding is enabled; NAT is a subnet-wide MASQUERADE rule):
+1. Installs system dependencies (`nginx`, `qemu-kvm`, `bridge-utils`, `iptables`, etc.)
+2. Downloads and installs CHV binaries, Web UI assets, and database migrations
+3. Downloads and installs the pinned Cloud Hypervisor v53.0 and `ch-remote`
+4. Generates a self-signed TLS CA and service certificates
+5. Creates the default network through the API, so `chv-nwd` is the single owner of `10.200.0.1/24`
+6. Writes `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
+7. Installs systemd services for the four CHV daemons
+8. Creates a one-time bootstrap token at `/etc/chv/bootstrap.token`
+9. Configures nginx as a proxy-only edge (the control plane serves the static UI)
+10. Starts the services, enrolls the local agent, and seeds `dev-vm-1`
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | \
-  sudo INSTALL_CHV_BRIDGE_CIDR=192.168.100.1/24 \
-  bash -s
-```
+When the run completes (the services settle within about a minute), open
+`http://<host-ip>/` and log in as `admin` with the password in
+`/etc/chv/initial_admin_password` (mode 0600, root-owned, printed once).
+Rotation is forced on first login; protected API routes return
+`403 PASSWORD_CHANGE_REQUIRED` until you rotate.
 
-For the legacy bridge path, disable seeding and name the uplink explicitly:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | \
-  sudo INSTALL_CHV_NO_SEED=1 \
-  INSTALL_CHV_BRIDGE_IFACE=eth0 \
-  bash -s
-```
-
-### Installer behavior: release artifact, VMM pin, and firmware
-
-- **Architecture.** `scripts/install.sh` supports **x86_64 only**. On
-  `aarch64`/`arm64` it exits before installing dependencies or downloading
-  anything, because the release pipeline publishes `linux-amd64` artifacts
-  only (issue #647). Use an x86_64 host.
-- **Release tarball.** When downloading from GitHub, the installer fetches
-  `chv-<version>-linux-amd64.tar.gz` and its published `.sha256` sidecar, and
-  refuses to extract unless the digest matches. A release without a sidecar
-  (or with a mismatched one) aborts before anything is installed. When a
-  release signing key is configured, the sidecar's detached signature is
-  required as well (see [Release signature verification](#release-signature-verification-and-trust-model)).
-  The local `INSTALL_CHV_TARBALL_PATH` flow uses the operator's file; set
-  `INSTALL_CHV_TARBALL_SHA256` to verify it, otherwise the installer warns
-  loudly that the file is unverified.
-- **Cloud Hypervisor pin.** The installer requires major.minor **53.0** for
-  both `cloud-hypervisor` and its version-coupled `ch-remote` client. A
-  preinstalled binary at that pin is kept; any other version is replaced with
-  the pinned, digest-verified v53.0 static build (with a warning).
-  `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` keeps the host binaries instead,
-  producing an **off-pin, unqualified** install.
-- **Firmware.** `/root/CLOUDHV.fd` is used when present. Otherwise the
-  installer downloads the pinned rust-hypervisor-firmware 0.5.0 build to
-  `/var/lib/chv/hypervisor-fw` and verifies its sha256 digest (x86_64) before
-  installing it. Without firmware, VMs that request it fail to start with
-  `firmware not found`.
-- **Base OS image.** The installer accepts a pre-downloaded image only from
-  root-owned `/root/` locations; the previous attacker-writable `/tmp`
-  candidate is gone (#667). The mutable Ubuntu `noble/current` image is
-  downloaded over TLS. Set `INSTALL_CHV_BASE_IMAGE_SHA256` to verify the
-  image against an out-of-band digest; when unset the installer warns that
-  TLS to `cloud-images.ubuntu.com` is the only assurance.
-- **Version fallback.** If the GitHub API cannot be reached, the installer
-  warns explicitly and falls back to the `0.3.0` offline pin (the last stable
-  release; an RC pre-release does not move it) instead of silently claiming it
-  resolved the latest release.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `INSTALL_CHV_ALLOW_VMM_MISMATCH` | unset | Set to `1` to keep host `cloud-hypervisor` / `ch-remote` binaries whose major.minor is not `53.0`. Resulting install is off-pin and unqualified. |
-| `INSTALL_CHV_TARBALL_SHA256` | unset | Expected 64-hex sha256 of the local `INSTALL_CHV_TARBALL_PATH` tarball. When unset, local tarballs are used with a clear unverified warning. |
-| `CHV_RELEASE_GPG_PUBKEY` | unset | ASCII-armored release signing public key. When set, a detached signature for the tarball checksum sidecar is required and verified; missing/invalid signatures are fatal. |
-| `INSTALL_CHV_GPG_PUBKEY_FILE` | unset | Path to the ASCII-armored release public key (alternative to `CHV_RELEASE_GPG_PUBKEY`). |
-| `INSTALL_CHV_BASE_IMAGE_SHA256` | unset | Expected 64-hex sha256 of the Ubuntu noble base image (existing, pre-downloaded, or freshly downloaded). |
-
-#### Release signature verification and trust model
-
-The release pipeline must publish this asset for every tarball:
-
-| Asset | Format |
-|-------|--------|
-| `chv-<version>-linux-amd64.tar.gz.sha256` | Sidecar generated by `sha256sum` (already published) |
-| `chv-<version>-linux-amd64.tar.gz.sha256.sig` | **Detached, ASCII-armored GnuPG signature over the `.sha256` sidecar** |
-
-`scripts/install.sh` verifies in this order when a public key is configured:
-
-1. Download the tarball and its `.sha256` sidecar (missing sidecar is fatal).
-2. Download `chv-<version>-linux-amd64.tar.gz.sha256.sig`, import the configured
-   public key into a throwaway keyring, and run `gpg --verify` over the
-   sidecar. A missing or invalid signature is fatal.
-3. Verify the tarball digest against the now-signature-covered sidecar.
-
-A `SHA256SUMS.sig` fallback is accepted **only** if that same `SHA256SUMS`
-file actually lists the tarball. Current releases list packages only, so
-`SHA256SUMS.sig` is not a substitute for signing the tarball sidecar.
-
-When neither `CHV_RELEASE_GPG_PUBKEY` nor `INSTALL_CHV_GPG_PUBKEY_FILE` is
-set, the installer still fails closed on a missing or mismatched checksum, but
-prints an explicit warning that the release is **unsigned**: a checksum
-downloaded alongside the artifact over TLS proves transport integrity, not
-authority or provenance. Operators who need authenticity must obtain the
-public key and fingerprint through an out-of-band channel (for example the
-published release-verification documentation or a signed announcement), not
-from the same release page.
-
-Signing is a release-pipeline responsibility: releases from `v0.4.0-rc.10`
-onward publish `*.sha256.sig`, and a key-configured install fails closed if
-that signature is missing or invalid. `v0.4.0-rc.9` and earlier were unsigned.
-GitHub artifact attestations are a separate provenance signal and do not
-replace the GPG signature check in the installer.
-
-> **Release source:** the one-liner resolves the latest **stable** GitHub
-> release and downloads its tarball. v0.3.0 is that release today (published,
-> not a pre-release; its assets include the `chv-0.3.0-linux-amd64.tar.gz`
-> tarball with a `.sha256` sidecar alongside the `.deb`/`.rpm` packages), so
-> this resolution leg is live — tagged releases are the artifact source, and
-> the rolling `nightly` pre-release is never selected. The current release
-> candidate `v0.4.0-rc.12` is a GitHub pre-release, so the stable resolver
-> correctly skips it; install it by pinning `0.4.0-rc.12` explicitly. The
-> `get.cellhv.com` hosting surface is **not stood up** (the name does not
-> resolve); see
-> [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
-> for the optional future design. Use the raw-URL commands above, or
-> [Quick Install](#quick-install-single-command-from-github-releases) below.
-
-The installer will:
-
-1. Install system dependencies (`nginx`, `qemu-kvm`, `bridge-utils`, `iptables`, etc.)
-2. Download and install CHV binaries, Web UI assets, and database migrations
-3. Download and install the Cloud Hypervisor VMM
-4. Generate a self-signed TLS CA
-5. Create the default network through the API, which makes `chv-nwd` the single
-   owner of the `10.200.0.1/24` gateway on `br-<id>` (the legacy `chvbr0`
-   bridge is skipped while seeding; forwarding and NAT are still configured)
-6. Write `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
-7. Install systemd services for all four CHV daemons
-8. Create a one-time bootstrap token (saved to `/etc/chv/bootstrap.token`)
-9. Configure nginx as a proxy-only edge for the Web UI and API (the control plane serves the static UI)
-10. Start all services and wait for the local agent to enroll as a compute node
-
-After ~60 seconds, open the printed IP address in your browser.  
-Default login: **admin / (random password)**. The bootstrap password is written
-to `/etc/chv/initial_admin_password` (mode 0600, root-owned) and printed once
-in the install output. You will be required to change it on first login.
+**Release artifact and trust:** the remote tarball's `.sha256` sidecar is
+always required and verified. Set `CHV_RELEASE_GPG_PUBKEY` or
+`INSTALL_CHV_GPG_PUBKEY_FILE` to require a detached signature over that
+sidecar; without a key the install is checksum-only and explicitly unsigned.
+Local tarballs verify only `INSTALL_CHV_TARBALL_SHA256`; local directories
+have no authenticity check. See
+[install/installer-reference.md](install/installer-reference.md) and
+[Verify Release Artifacts](release/verify-release-artifacts.md).
 
 ---
 
 ## Quick Install (single command, from GitHub releases)
 
-> **Deployment status:** [CONTAINER-VERIFIED]. The fresh-host qualification
-> lane installed the published release with this one-liner in a clean Ubuntu
-> noble container and asserted bring-up, login, enrollment, WebUI and metrics.
-> The `v0.4.0-rc.1` lane
-> ([42042149140](https://github.com/o3kio/chv/actions/runs/42042149140))
-> established the path; the `v0.4.0-rc.5` lane
-> ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210))
-> re-established it after the rc.2–rc.4 installer defects, with all four legs
-> green and the quick leg in candidate mode (node enrolled, admin credential
-> persisted across a control-plane restart, WAL retained). See the
-> [rc.1 evidence report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md)
-> and the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md).
-> The rc.5 lane is evidence for the #727 installer fixes only. rc.6 fixed the
-> restart defect but is **disqualified as the field/stable base** by its own
-> clean install (B1–B5: no `/dev/net/tun` device allowance, swallowed
-> `vm.boot` failure, duplicate default gateway, unwritable dnsmasq lease
-> file, and a `--wipe` identity conflict; B7: the install record named
-> `0.3.0` while installing the rc artifact); rc.7 fixes those but is itself
-> **disqualified as the field/stable base** by its pre-window upgrade drill
-> (B8: dnsmasq could not bind UDP/67 without `CAP_NET_BIND_SERVICE`; B9: an
-> nwd restart lost the topology table and the next policy update failed
-> `NOT_FOUND`/`DISPATCH_FAILED`). rc.8 fixes B8/B9 and adds the durable nwd
-> journals, persistent DHCP reservations, and `--wipe` durable-state cleanup.
-> **No rc.6, rc.7, or rc.8 post-publication lane has run**, and rc.8 is not
-> the stable base: `v0.4.0-rc.10`, cut from `main` on 2026-11-30, supersedes it
-> and its own lanes passed (exact-tag real-KVM 6/6, fresh-host 4/4, §6.4
-> pre-window drills), but its Stage C window was terminated on 2026-12-02
-> (#798). `v0.4.0-rc.11` carried the #798 fix and opened its window on
-> 2026-12-02, but its window was superseded before completion by the yanked
-> `pin-project-lite 0.2.18`; `v0.4.0-rc.12` is the current candidate:
-> published 2026-12-03, its exact-tag lanes passed, and its clean install
-> opened the Stage C window that day. rc.12 is not yet qualified. `v0.4.0-rc.9`
-> is disqualified by its own clean-install drill (see below). The container
-> shares the host kernel/network namespace and has no `/dev/kvm`, so this is
-> not bare-metal evidence. `scripts/install.sh` remains the qualified
-> (KVM-verified) deployment path.
->
-> **Do not install `v0.4.0-rc.2`, or use the `v0.4.0-rc.3` or `v0.4.0-rc.4`
-> quick installers.** rc.2 and the rc.3 quick installer have a
-> blocker-class clean-install data-loss defect: a direct `sqlite3` write
-> unlinked the WAL the live control plane still held open, so API writes
-> acknowledged after install (including the first-login password rotation
-> and created users) were lost on the next restart or upgrade. `v0.4.0-rc.3`
-> fixed the `scripts/install.sh` tarball/package path (#722) and
-> `v0.4.0-rc.4` fixed that quick-installer defect (#725), but rc.4's quick
-> installer has two more: it can complete with no enrolled node, and a
-> documented re-run destroys the enrolled agent identity. Both are fixed in
-> `v0.4.0-rc.5` (#727) and retained through rc.8. The rc.4 tarball/package
-> and upgrade path is unaffected and passed its lane. See the
-> [rc.5 release notes](release/v0.4.0-rc.5-release-notes.md) §2.
->
-> **Do not use `v0.4.0-rc.5` or `v0.4.0-rc.6` as the stable base.** On rc.5,
-> `systemctl restart chv-agent` with a running VM killed the VMM after
-> `TimeoutStopSec`, and a plain stop/start could remove `/run/chv` and wedge
-> the node. **rc.6 fixed the restart, drain, and removal paths (#732)** but
-> its default clean install could not boot a VM with a NIC, could report a
-> failed boot as success, routed guest traffic to the wrong bridge, could not
-> serve DHCP, and could not complete a second `--wipe` install. **rc.7 fixes
-> B1–B5 and B7 but is disqualified by B8/B9; rc.8 fixes B8/B9.** rc.9 is
-> disqualified by its own pre-window clean-install drill: on a fresh seeded
-> install the single-owner gateway gate ran before the installer's VM attach
-> could materialize the default network, so the install exited 1 with
-> `found 0 (none)`. **rc.10 (cut 2026-11-30) fixes that ordering and makes
-> every seeding failure fail the install with its cause**; its exact-tag
-> real-KVM lane (6/6), fresh-host lane (4/4) and §6.4 pre-window drills passed,
-> but its Stage C field window was **terminated on 2026-12-02** by a lifecycle
-> state divergence that does not self-heal
-> ([#798](https://github.com/o3kio/chv/issues/798)), so it is not the stable
-> base. `v0.4.0-rc.11` carried the #798 fix and opened its window on
-> 2026-12-02, but was superseded before completion because `pin-project-lite
-> 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
-> lockfile ([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12`
-> carries the one-line `Cargo.lock` fix (0.2.19), published on 2026-12-03; its
-> exact-tag lanes passed and its clean install opened the Stage C window that
-> day, with day 1 complete. rc.12 is not yet qualified. The [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md),
-> [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md), and
-> [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md) state the
-> evidence boundary. The rc.5 post-publication lane
-> ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210))
-> passed all four legs; see the
-> [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md).
->
-> **Upgrading from rc.6 or earlier:** a package upgrade does not edit host
-> network configuration. The legacy `chvbr0` from those installers survives
-> and keeps the duplicate `10.200.0.1/24` route, so remove it once after the
-> upgrade (`ip link del chvbr0`; delete
-> `/etc/network/interfaces.d/chvbr0`, `/etc/systemd/network/10-chvbr0.netdev`,
-> `/etc/systemd/network/11-chvbr0.network`, and any `12-*.network` containing
-> `Bridge=chvbr0`). A plain installer re-run refuses while persistent data
-> exists, so perform the removal manually; a full `install.sh --wipe`
-> (destructive) is the alternative if the deployment is expendable. A clean
-> rc.8 install does this automatically.
-
-A curl-pipe-bash installer for trying CHV on a fresh Linux host — one
-command yields the control plane with the WebUI served by the binary
-itself (#447 D3 shape — `[webui]` enabled, **no nginx involved**), plus
-the local agent enrolled against it (`chv-agent` + `chv-stord` +
-`chv-nwd`), systemd units, and config under `/etc/chv`.
+A lab path for a fresh Linux host. It prefers `.deb`/`.rpm` packages and falls
+back to the release tarball; the control plane serves the WebUI itself on
+`:8080` with **no nginx and no TLS edge**. It seeds the admin and bootstrap
+token but no default network, base image, or test VM, and the `/ws/` serial
+console does not work. Tier: `[CONTAINER-VERIFIED]`; `scripts/install.sh`
+above remains the qualified path.
 
 Pin the current candidate until `0.4.0` is stable:
 
@@ -310,114 +115,17 @@ Pin the current candidate until `0.4.0` is stable:
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
 ```
 
-The unpinned command currently resolves `0.3.0` and fails closed because
-`scripts/quick-install.sh` requires v0.4.0+. It becomes the quickstart form only
-after `0.4.0` is stable. A dry run of the pinned candidate changes nothing on
-the host:
+The unpinned command resolves `0.3.0` and fails closed because the script
+requires v0.4.0+. A dry run of the pinned candidate changes nothing on the
+host:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12 --dry-run
-
-# After 0.4.0 is stable, the unpinned form resolves the latest stable:
-# curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s
 ```
 
-The script (`scripts/quick-install.sh`, issue #482) resolves the latest
-**stable** tagged release via the GitHub API (nightly is deliberately not
-supported), detects architecture (amd64/arm64) and distro family
-(.deb on Debian-family, .rpm on RH-family, release tarball fallback
-elsewhere), downloads the matching release assets, and verifies them
-against the release's `SHA256SUMS` (packages) or the tarball's `.sha256`
-sidecar — a missing asset or checksum mismatch aborts before anything is
-installed. It then installs the artifacts, generates TLS material and
-`/etc/chv/*.toml`, seeds the bootstrap token (via the loopback-only
-`/internal/bootstrap-token` route) and the bootstrap admin user, enables
-and starts the four systemd services, and waits for the local agent's
-enrollment.
-
-**Minimum supported release: v0.4.0.** The quick path configures the
-package-serving shape where the control plane serves the WebUI itself
-(#447 D3) and exposes its own metrics listener. Earlier releases predate
-that shape, so the script refuses them (`--version 0.3.0` fails closed)
-rather than install a host with a 404 UI. While v0.3.0 remains the latest
-stable during the v0.4.0-rc.N window, pin the pre-release explicitly:
-`--version 0.4.0-rc.12`.
-
-After it completes, open `http://<host-ip>:8080/` and log in as
-**admin** with the password from `/etc/chv/initial_admin_password`
-(printed once, mode 0600, root-only; rotation is forced on first login).
-
-### Disclosed judgments and limits
-
-- **`http_bind` is `0.0.0.0:8080`, plain HTTP.** With no nginx edge, the
-  control plane's own listener is the only front door. Static assets are
-  unauthenticated by design (the login page must load); every API route
-  keeps its auth. Do not expose this port to untrusted networks — put an
-  edge proxy in front (see "Serving the Web UI in package mode") if you
-  need TLS or remote access with a hardened posture.
-- **The serial console (`/ws/`) does not work on this path.** The control
-  plane binary does not proxy `/ws/` (the #447 decision,
-  maintainer-ratified 2026-10-07) and this path installs no edge. VM
-  lifecycle works from the WebUI; the console needs an edge proxy.
-- **arm64 hosts fail closed today.** Both install paths target x86_64. The
-  quick installer resolves architecture-specific asset names (`arm64` for
-  `.deb`, `aarch64` for `.rpm`, `linux-arm64` for the tarball) and aborts at
-  asset resolution before running `dpkg`/`rpm`, because the release pipeline
-  publishes linux-amd64 assets only. `scripts/install.sh` likewise exits
-  before downloading on arm64. This is a pipeline gap, not a host problem.
-- **Idempotency.** A re-run upgrades artifacts in place; config under
-  `/etc/chv`, certs, the database, and the bootstrap/admin secrets are
-  never overwritten. An existing deployment this script did not configure
-  (packages deployed by hand, or `install.sh`) is refused unless `--force`
-  is given — `install.sh`'s `/opt/chv/ui` layout and nginx edge are never
-  silently converted. A control-plane database without configuration (a
-  partial or hand-managed state) is likewise refused unless `--force`:
-  fresh config would mint a new `jwt_secret` against a live database and
-  invalidate existing sessions and agent tokens.
-- **VMM pin.** The same v53.0 policy as `install.sh` applies: a preinstalled
-  `cloud-hypervisor` or `ch-remote` at major.minor 53.0 is kept; any other
-  version is replaced with the pinned, digest-verified static build.
-  `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` keeps the host binaries instead, making
-  the install off-pin and unqualified.
-- **Uninstall.** `sudo scripts/quick-install.sh --uninstall` removes the
-  software and preserves `/etc/chv` and `/var/lib/chv`;
-  `--uninstall --purge` also removes data and config (the `chv` and
-  `chv-stord` users are retained, matching
-  [docs/install/uninstall.md](install/uninstall.md)).
-- **No bridge/NAT bootstrap, no base image, no seeded test VM.** This
-  path stops at "enrolled node + WebUI". Networks and images are created
-  from the WebUI/API (or use the qualified `install.sh` path for its
-  dev-resource seeding).
-
-### Tier-label gate
-
-The label moved [CODE-SUPPORTED, UNQUALIFIED] → [CONTAINER-VERIFIED] when the
-fresh-host end-to-end smoke tracked in #556 passed: the published one-liner
-was run on a clean Ubuntu noble container and asserted package install,
-config generation, service bring-up, agent enrollment, WebUI serving, and all
-four `/metrics` listeners (run
-[42042149140](https://github.com/o3kio/chv/actions/runs/42042149140), tag
-`v0.4.0-rc.1`). The label remains [CONTAINER-VERIFIED] after the rc.5 re-run
-([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210), tag
-`v0.4.0-rc.5`), which passed all four legs after the rc.4 quick-install defect
-was fixed. That run is installer evidence only. rc.5 was superseded by rc.6
-for the agent-restart defect; rc.6 is disqualified by its clean-install
-blocker report, rc.7 is disqualified by B8/B9, and rc.8 fixes B8/B9. rc.9 is
-disqualified by its own clean-install drill, and rc.10 (cut 2026-11-30)
-supersedes it as an artifact; rc.10's exact-tag real-KVM lane (6/6), fresh-host
-lane (4/4) and §6.4 pre-window drills passed, but its Stage C window was
-**terminated on 2026-12-02** by the superseded-lifecycle-operation defect
-([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is not the stable base;
-`v0.4.0-rc.11` carried the fix and reopened the 21–30 day window on 2026-12-02,
-but was superseded before completion by the yanked `pin-project-lite 0.2.18`.
-`v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19); it was published on
-2026-12-03, its exact-tag lanes passed, and its clean install opened the Stage
-C window that day (day 1 complete, window still running, not yet qualified).
-**No rc.6, rc.7, or rc.8
-post-publication lane has run.** This is the same gate shape as
-the container package-smoke leg
-that ran in #549 (2026-10-08). The scope is the container contract — not
-bare-metal behavior and not guest execution.
+See [install/quickstart.md](install/quickstart.md) for the mode comparison and
+[install/installer-reference.md](install/installer-reference.md) for flags,
+uninstall/purge, and the 0.4.0 floor.
 
 ---
 
@@ -439,7 +147,7 @@ bare-metal behavior and not guest execution.
 │           │                        └─► chv-nwd   (daemon)   │
 │      nginx :80 (proxy edge — the binary serves the UI)      │
 │  ┌─────────────────────────────────────────────────────┐    │
-│  │  br-<id> (10.200.0.1/24) ─NAT─► ens19 ──► internet │    │
+│  │  br-<id> (10.200.0.1/24) ─NAT─► uplink ──► internet │    │
 │  │  (chv-nwd owns the seeded default network)          │    │
 │  └─────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────┘
@@ -1232,9 +940,14 @@ ip -o -4 addr show | grep '10.200.0.1/'   # exactly one interface must match
 ip -o link show type bridge | grep -E 'br-|chvbr0'
 
 # Upgraded from rc.6 or earlier? The legacy chvbr0 is still there and owns
-# the same address. If the grep above prints two interfaces, remove it
-# (see the upgrade note above; a plain installer re-run refuses while
-# persistent data exists).
+# the same address. If the grep above prints two interfaces, remove it once:
+#   sudo ip link del dev chvbr0
+#   sudo rm -f /etc/network/interfaces.d/chvbr0 \
+#              /etc/systemd/network/10-chvbr0.netdev \
+#              /etc/systemd/network/11-chvbr0.network
+#   # and any /etc/systemd/network/12-*.network containing Bridge=chvbr0
+# A plain installer re-run refuses while persistent data exists; use --wipe
+# only if the deployment is expendable. See docs/install/uninstall.md.
 
 # Legacy bridge (only when INSTALL_CHV_NO_SEED=1)
 ip addr show chvbr0

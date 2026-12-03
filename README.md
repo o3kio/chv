@@ -36,7 +36,7 @@ CHV is a Linux-first, cloud-image-first virtualization platform for sovereign pr
 
 ## Current Phase
 
-**Version:** `0.4.0` (latest candidate `v0.4.0-rc.12`, published 2026-12-03 with its Stage C field window open since 2026-12-03T12:16:44Z and day 1 complete; not yet qualified — the 21–30 day window is incomplete — while `0.3.0` remains the latest stable)<br>
+**Version:** `0.4.0` — see the [current release status](./docs/release/current-status.md) for the current candidate, the stable release, and qualification state.<br>
 **Phase:** Early-to-MVP transitioning to stability
 
 The project has a solid Phase 1 foundation (Rust control plane, SQLite store, certificate enrollment, gRPC services) and a functional SvelteKit Web UI. Active work is tracked in the [Phased Implementation Plan](./PHASED_IMPLEMENTATION_PLAN.md) covering stability hardening, feature completion, and production readiness.
@@ -110,68 +110,39 @@ The project has a solid Phase 1 foundation (Rust control plane, SQLite store, ce
 
 ## Install
 
-**Supported today:** one host, Cloud Hypervisor v53.0, Ubuntu amd64. No multi-host, HA, or backup/restore — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).
+**Supported today:** one host, Cloud Hypervisor v53.0 (plus matching `ch-remote`), Ubuntu 24.04 amd64 (Ubuntu 22.04 amd64 is build-supported). No multi-host, HA, backup/restore, or live migration — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope) and the [current release status](./docs/release/current-status.md).
 
-The all-in-one installer is the qualified deployment path on a fresh Ubuntu amd64 host. Until `0.4.0` is stable, pin the current candidate:
+**Just want a working host?** Follow the [installation quickstart](./docs/install/quickstart.md). On a fresh Ubuntu 24.04 amd64 host with `/dev/kvm` and root, the qualified all-in-one installer is one command. Pin the current candidate until `0.4.0` is stable:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
 ```
 
-`0.3.0` is still the latest stable, so unpinned `install.sh` resolves `0.3.0`. That release predates the current binary-served WebUI and proxy-only nginx shape: its control plane does not serve static assets, so an unpinned run installs the API and agents without the current WebUI. Pin an rc until `0.4.0` is stable.
+`0.3.0` is still the latest stable, so unpinned `install.sh` resolves `0.3.0`. That release predates the current binary-served WebUI and proxy-only nginx shape: its control plane does not serve static assets, so an unpinned run installs the API and agents without the current WebUI. Pin an rc until `0.4.0` is stable. See [current release status](./docs/release/current-status.md) for what is qualified and what is not.
 
 The installer requires **bash** (it uses `set -o pipefail`); do not replace `bash -s` with `sh -`.
 
-CHV is also distributed as `.deb` and `.rpm` packages. Choose the guide for your distribution:
-
-| Distribution | Guide |
-|--------------|-------|
-| Debian, Ubuntu | [`docs/install/debian-ubuntu.md`](./docs/install/debian-ubuntu.md) |
-| RHEL, Rocky Linux, AlmaLinux | [`docs/install/rhel-rocky-alma.md`](./docs/install/rhel-rocky-alma.md) |
-| Other / Tarball | [`docs/install/from-github-release.md`](./docs/install/from-github-release.md) |
-| In-guest monitoring agent (optional) | [`docs/install/guest-monitor-agent.md`](./docs/install/guest-monitor-agent.md) |
-
-Quick package install (Debian/Ubuntu):
-
-```bash
-VERSION="<version>"
-# GitHub rewrites RC asset filenames: X.Y.Z-rc.N -> X.Y.Z.rc.N.
-ASSET_VERSION="${VERSION/-rc./.rc.}"
-BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
-curl -sLO "${BASE_URL}/chv-controlplane_${ASSET_VERSION}_amd64.deb"
-curl -sLO "${BASE_URL}/chv-node_${ASSET_VERSION}_amd64.deb"
-curl -sLO "${BASE_URL}/chvctl_${ASSET_VERSION}_amd64.deb"
-sudo dpkg -i \
-  chv-controlplane_${ASSET_VERSION}_amd64.deb \
-  chv-node_${ASSET_VERSION}_amd64.deb \
-  chvctl_${ASSET_VERSION}_amd64.deb
-
-# chv-node depends on wireguard-tools, which a minimal host may not have;
-# let apt resolve it before relying on the install:
-sudo apt-get install -f
-sudo systemctl daemon-reload
-# Do not start the services yet: the packages ship no TLS certs, auth
-# secrets, bootstrap token, or admin user (the postinst mints only the
-# credential-encryption key), and leave [webui] disabled. See the
-# distribution guides below for the manual configuration path.
-```
-
-RPM assets use the same `ASSET_VERSION` rewrite: `chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm` (see the RHEL guide).
+| I want… | Start here |
+|---------|------------|
+| One host, fastest working stack (qualified path) | [Installation quickstart](./docs/install/quickstart.md) |
+| One host without nginx, binary-served UI (lab tier) | [`quick-install.sh`](./docs/install/quickstart.md#choosing-installsh-vs-quick-installsh) |
+| Manual `.deb` packages with my own TLS/edge | [Debian / Ubuntu](./docs/install/debian-ubuntu.md) |
+| Manual `.rpm` packages | [RHEL / Rocky / AlmaLinux](./docs/install/rhel-rocky-alma.md) |
+| Offline or local tarball install | [From GitHub Releases](./docs/install/from-github-release.md) |
+| Every installer flag, env var, and trust check | [Installer reference](./docs/install/installer-reference.md) |
+| Compare all install paths and tiers | [Installation overview](./docs/install/README.md) |
+| Monitor guests from inside the VM | [Guest monitor agent](./docs/install/guest-monitor-agent.md) |
 
 Packages provide the layout only: they install no TLS certificates, auth
 secrets (the shipped `jwt_secret` is a `<replace-me>` placeholder; the postinst
 mints only the credential-encryption key at `/etc/chv/encryption.env`),
 bootstrap token, or admin user, and `[webui] enabled = false` by default. The
-distribution guides
-([Debian/Ubuntu](./docs/install/debian-ubuntu.md),
-[RHEL/Rocky/Alma](./docs/install/rhel-rocky-alma.md)) cover the package layout
-and the manual configuration path, but package-only installs do not seed an
-admin login and are not a turnkey deployment. Use `scripts/install.sh` or
-`scripts/quick-install.sh` for a working deployment.
+distribution guides cover the manual configuration path, but package-only
+installs do not seed an admin login and are not a turnkey deployment.
 
 See [`docs/install/channels.md`](./docs/install/channels.md) for stable, RC, nightly, and PR artifact channels.
 
-## Development
+## Build from Source
 
 ### Prerequisites
 
@@ -179,7 +150,7 @@ See [`docs/install/channels.md`](./docs/install/channels.md) for stable, RC, nig
 - [Node.js](https://nodejs.org/) 22.17+ and npm
 - `protobuf-compiler` (for regenerating `gen/rust/` from `proto/`)
 
-### Quick Start
+### Build and Test
 
 ```bash
 # Build the entire workspace
@@ -236,7 +207,8 @@ cargo build --workspace
 | [`docs/PACKAGING.md`](./docs/PACKAGING.md) | Package layout for `chvctl`, `chv-controlplane`, and `chv-node` |
 | [`docs/runbooks/`](./docs/runbooks) | Disaster-recovery and restore runbooks |
 | [`docs/GAP_ANALYSIS.md`](./docs/GAP_ANALYSIS.md) | Specification-versus-implementation gap analysis |
-| [`docs/install/`](./docs/install) | Installation guides (Debian, RHEL, channels, uninstall) |
+| [`docs/install/`](./docs/install) | Installation guides: choose a path, quickstart, installer reference, packages, uninstall |
+| [`docs/release/current-status.md`](./docs/release/current-status.md) | The single source for the current stable/candidate release and qualification status |
 | [`docs/release/`](./docs/release) | Release process, versioning, and artifact verification |
 | [`docs/governance/`](./docs/governance) | Repository governance: branch protection and hardening records |
 | [`docs/prompts/`](./docs/prompts) | Bounded execution prompt packs (CellHV Core, production readiness, ADR-022) |

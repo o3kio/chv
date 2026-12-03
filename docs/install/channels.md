@@ -18,7 +18,7 @@ Stable releases are tagged with SemVer versions, for example `v1.2.3`.
 - **Quality:** Full CI pipeline passes, container smoke tests pass, lifecycle tests pass, changelog entry required.
 - **Artifacts:** `.deb`, `.rpm`, tarball, checksums, SBOM, build provenance attestation.
 - **Support:** Best-effort community support; no backport or support SLA is committed.
-- **Upgrade path:** Forward upgrades are the only supported direction. The qualified path preserves persistent data and configs; rollback is not qualified.
+- **Upgrade path:** Forward upgrades are the only supported direction. Package upgrades preserve data and conffiles on package-installed hosts. The all-in-one installer has no in-place upgrade: a re-run refuses while persistent data exists, and `--wipe` rebuilds. Rollback is not qualified. See the [installer reference](installer-reference.md#re-run-vs---wipe).
 
 ### Install stable
 

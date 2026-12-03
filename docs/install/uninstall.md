@@ -97,6 +97,26 @@ networking stays down until you re-run the installer's network setup or
 restore the uplink configuration. For a supported removal, remove
 `chv-node`, `chv-controlplane`, and `chvctl` together.
 
+## Quick-install removal (`quick-install.sh`)
+
+A host installed with `scripts/quick-install.sh` has its own removal path; do
+not use `scripts/install.sh --wipe` on it.
+
+```bash
+sudo ./scripts/quick-install.sh --uninstall          # remove software, keep data
+sudo ./scripts/quick-install.sh --uninstall --purge  # also remove data and config
+```
+
+`--uninstall` stops and disables the four services, terminates CHV-owned VMMs,
+deletes `chv-nwd`'s bridges, taps, namespaces, and nftables state, removes the
+packages/binaries/units, `/usr/share/chv`, the CHV nginx site (if an edge was
+present), and preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
+state). `--purge` also removes `/etc/chv`, `/var/lib/chv`, `/var/log/chv`, and
+`/run/chv`. The `chv` and `chv-stord` service users are retained in both cases.
+
+When curl-piping, append the flags after `--`, for example
+`... | sudo bash -s -- --uninstall --purge`.
+
 ## Complete removal (destructive)
 
 > **⚠️ WARNING:** This procedure permanently destroys all CHV data. Back up anything you need before proceeding.
@@ -120,6 +140,14 @@ install crash-loop on `Identity(Conflict)` (rc.6 blocker B5).
 This path is **destructive**: back up first if the deployment must be
 recoverable. A plain re-run without `--wipe` still refuses to proceed when
 persistent data is present.
+
+`--wipe` is not a zero-residue host wipe. It deliberately preserves
+`/var/lib/chv/images` (including imported images), `/var/lib/chv/hypervisor-fw`,
+and `/var/lib/chv/monitoring/monitoring.db` (see
+[#797](https://github.com/o3kio/chv/issues/797)); it also leaves the `chv` and
+`chv-stord` users, installed apt packages and nginx, and the Cloud Hypervisor
+binaries in place. Remove those explicitly if the host must return to a clean
+state.
 
 ### 1. Stop services
 
