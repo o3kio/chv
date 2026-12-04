@@ -146,11 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installer, run 47094636952). A clean `install.sh --wipe` from the published
   tarball (`install_rc=0`) opened the window at 2026-12-03T12:16:44Z; day 1
   reproduced the #798 fix (10/10), all six §6.4 drills, the agent-restart
-  probes, and the bounded workload, with 0 failed operations. rc.12 is **not
-  yet qualified**: the 21–30 day window is incomplete, no later day is
-  claimed, and `v0.4.0` remains untagged pending the window and the
-  second-custodian key recovery. rc.12 replaced the install pin that pointed
-  at rc.11; rc.11 remains published and unrewritten. The GitHub release record
+  probes, and the bounded workload, with 0 failed operations. rc.12 was **not
+  qualified**: the window closed on day 1 (2026-12-04) when #815/#816 landed
+  on `main`, no later day is claimed, and `v0.4.0` remains untagged pending a
+  completed rc.13 window and the second-custodian key recovery. rc.12 replaced
+  the install pin that pointed at rc.11; rc.11 remains published and
+  unrewritten. The GitHub release record
   was initially created with the pre-release flag unset; that metadata was
   corrected on 2026-12-03T13:14Z (tag object, 15 assets, signatures,
   provenance and `published_at` unchanged, `releases/latest` back to
