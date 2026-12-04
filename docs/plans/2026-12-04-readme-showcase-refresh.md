@@ -1,6 +1,6 @@
 # README Showcase Refresh — Public-Interest Plan
 
-- **Status:** Accepted — Phases 1–3 implemented; Phase 4 in progress (PR #813)
+- **Status:** Accepted — Phases 1–4 complete; PR #813 merged as `7093ebc8`; 30/60/90-day review pending
 - **Date:** 2026-12-04
 - **Scope:** `README.md`, `docs/assets/readme/`, a reproducible screenshot harness under `scripts/screenshots/`, and a provenance record
 - **Out of scope:** product behavior changes, a hosted live demo, a marketing-site redesign, and new claims about supported deployment topologies
@@ -313,31 +313,37 @@ size budget.
 - Record the baseline and the 30/60/90-day metrics.
 - Add "refresh README screenshots" to the RC/stable release checklist.
 
-**Phase 4 status (2026-12-04):** The merge is pending review and CI on PR #813.
-The 1280×640 social preview is checked in as
-`docs/assets/readme/social-preview.png`; uploading it is a manual repository
-setting because GitHub has no API for it. The About description, homepage
-(`https://cellhv.com`), and topics already match the product. The screenshot
-refresh is now part of
+**Phase 4 status (2026-12-04):** Merged as `7093ebc8` (PR #813). The 1280×640
+social preview is checked in as `docs/assets/readme/social-preview.png`;
+uploading it is still a manual repository setting because GitHub has no API for
+it. The About description, homepage (`https://cellhv.com`), and topics already
+match the product. The screenshot refresh is now part of
 [`docs/release/release-process.md`](../release/release-process.md) §4. The
 baseline is recorded in §10; the 30/60/90-day review is still ahead.
 
 ## 9. Validation checklist
 
-- [ ] `make docs-check` passes; all new relative image paths resolve.
-- [ ] `git diff --check` passes.
-- [ ] The README renders on GitHub desktop and a narrow/mobile viewport with no
+- [x] `make docs-check` passes; all new relative image paths resolve.
+- [x] `git diff --check` passes.
+- [x] The README renders on GitHub desktop and a narrow/mobile viewport with no
       horizontal scroll.
-- [ ] Every image has descriptive alt text; decorative images are marked empty.
-- [ ] Images are lazy-loaded below the fold and total under ~1.5 MB.
-- [ ] No secrets, tokens, certificates, real hostnames, real IPs, or personal
+- [x] Every image has descriptive alt text; decorative images are marked empty.
+- [x] Total image payload is under ~1.5 MB. GitHub strips `loading` from README
+      HTML, so lazy-loading is controlled by GitHub, not this repository.
+- [x] No secrets, tokens, certificates, real hostnames, real IPs, or personal
       data are visible.
-- [ ] Every screenshot is either real or labeled as a demo environment.
-- [ ] No screenshot claims a capability that is not in the current release.
-- [ ] The install command matches `docs/install/quickstart.md` and the current
+- [x] Every screenshot is either real or labeled as a demo environment.
+- [x] No screenshot claims a capability that is not in the current release.
+- [x] The install command matches `docs/install/quickstart.md` and the current
       candidate in `docs/release/current-status.md`.
-- [ ] The README status line cannot be read as "stable 0.4.0 is released".
-- [ ] `PROVENANCE.md` matches the committed image bytes.
+- [x] The README status line cannot be read as "stable 0.4.0 is released".
+- [x] `PROVENANCE.md` matches the committed image bytes.
+
+Verified against the merged tree on 2026-12-04: GitHub rendered the README at
+1280 px and 390 px with `scrollWidth == innerWidth`, every screenshot and the
+diagram have alt text, the image payload is ~646 KiB including the social card
+(~486 KiB in the README), and the committed SHA-256 values are recorded in
+`PROVENANCE.md`.
 
 ## 10. Measurement
 
@@ -347,8 +353,10 @@ Baseline captured on 2026-12-04:
 |---|---|
 | GitHub stars | 8 |
 | Forks | 2 |
+| Watchers | 0 |
 | 14-day views / unique visitors | 389 / 67 |
 | 14-day clones / unique cloners | 5,450 / 456 (automation-heavy; do not overinterpret) |
+| Release-asset downloads (cumulative) | 479 (v0.3.0: 120; candidate RCs: 319; nightly: 40) |
 
 Review at 30, 60, and 90 days:
 

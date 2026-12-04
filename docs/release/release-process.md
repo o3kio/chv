@@ -88,8 +88,9 @@ node scripts/screenshots/social-preview.mjs
 ```
 
 Update `docs/assets/readme/PROVENANCE.md` in the same change with the CHV
-version, source commit, capture time, and any changed limitations; regenerate
-the social preview card too so it does not keep an older dashboard. Run
+version, source commit, capture time, any changed limitations, and the new
+SHA-256 values; regenerate the social preview card too so it does not keep an
+older dashboard. Run
 `make docs-check` and inspect every published image for real names, addresses,
 tokens, or states this release cannot produce before committing. The harness is
 an operator-run local tool against a real control-plane database — it is not
