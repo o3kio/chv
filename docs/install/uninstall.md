@@ -7,7 +7,7 @@ which path owns which files.
 
 | Path | Use when | Data outcome |
 |---|---|---|
-| [`scripts/install.sh --wipe`](#complete-removal-destructive) | You want to rebuild an all-in-one `install.sh` host. This is a destructive reset, **not a removal**. | Destroys deployment state and reinstalls; leaves users, packages, images, pre-migration DB backups, the monitoring DB, and Cloud Hypervisor binaries. |
+| [`scripts/install.sh --wipe`](#complete-removal-destructive) | You want to rebuild an all-in-one `install.sh` host. This is a destructive reset, **not a removal**. | Destroys deployment state and reinstalls; leaves users, packages, images, pre-migration DB backups, and Cloud Hypervisor binaries. |
 | [`scripts/quick-install.sh --uninstall [--purge]`](#quick-install-removal-quick-installsh) | The host was installed by `quick-install.sh`. | Keeps `/etc/chv` and `/var/lib/chv`; `--purge` removes data and config. |
 | [Package remove (`dpkg -r` / `rpm -e`)](#standard-removal-data-preserved) | A `.deb`/`.rpm` host; you intend to reinstall or keep the data. | Preserves data; Debian `-r` preserves conffiles, RPM saves modified configs as `.rpmsave`. |
 | [Package purge (`dpkg -P`)](#package-purge-debian-only) | A Debian package host; you want the registered conffiles gone. | Removes registered conffiles; `/var/lib/chv`, logs, and generated files remain. |
@@ -28,12 +28,12 @@ final step.
 |---|---|---|---|
 | Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
 | `/etc/chv` (configs, certs, secrets, bootstrap token) | Removed | Preserved | Removed |
-| `/var/lib/chv` (DB, VM/agent state, images) | Partly: agent VM state (`agent/vms`, `agent/*.img`), cache, storage, control-plane DB, and agent certs removed; images, `hypervisor-fw`, pre-migration DB backups, and monitoring DB preserved | Preserved | Removed |
+| `/var/lib/chv` (DB, VM/agent state, images) | Partly: agent VM state (`agent/vms`, `agent/*.img`), cache, storage, control-plane DB, monitoring DB, and agent certs removed; images, `hypervisor-fw`, and pre-migration DB backups preserved | Preserved | Removed |
 | Core authority state (`core.db*`, lease, node-cache) | Removed | Preserved | Removed with `/var/lib/chv` |
 | `/var/log/chv` | Removed | Preserved | Removed |
 | `/opt/chv` (installer UI tree) | Removed (`/opt/chv/ui`; empty parent may remain) | Removed | Removed |
 | `/usr/local/share/chv/migrations` (installer operational migrations) | Removed | Removed | Removed |
-| `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Not touched | Not removed by script | Not removed by script |
+| `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Removed | Not removed by script | Not removed by script |
 | `/usr/share/chv` (package UI/migrations tree) | Not touched | Removed | Removed |
 | nginx CHV site (`sites-available`/`sites-enabled`) | Removed | Removed | Removed |
 | Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
@@ -241,12 +241,15 @@ persistent data is present.
 
 `--wipe` is not a zero-residue host wipe. It deliberately preserves
 `/var/lib/chv/images` (including imported images), `/var/lib/chv/hypervisor-fw`,
-`/var/lib/chv/backups` (pre-migration control-plane DB snapshots, last 10 kept),
-and `/var/lib/chv/monitoring/monitoring.db` (see
-[#797](https://github.com/o3kio/chv/issues/797)); it also leaves the `chv` and
-`chv-stord` users, installed apt packages and nginx, and the Cloud Hypervisor
-binaries in place. Remove those explicitly if the host must return to a clean
-state.
+and `/var/lib/chv/backups` (pre-migration control-plane DB snapshots, last 10
+kept); it also leaves the `chv` and `chv-stord` users, installed apt packages
+and nginx, and the Cloud Hypervisor binaries in place. Remove those explicitly
+if the host must return to a clean state.
+
+The monitoring telemetry store (`/var/lib/chv/monitoring`) is removed, not
+preserved: it is disposable telemetry keyed to the retired node identity, so it
+goes with the rest of the wiped deployment state
+([#797](https://github.com/o3kio/chv/issues/797)).
 
 ### 1. Stop services
 
