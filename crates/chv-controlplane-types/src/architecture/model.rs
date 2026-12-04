@@ -261,4 +261,34 @@ mod tests {
         let back: ArchitectureVersion = serde_json::from_str(&json).unwrap();
         assert_eq!(v, back);
     }
+
+    #[test]
+    fn timestamps_serialize_as_rfc3339_strings() {
+        // Without an explicit serde adapter, `time` serializes an
+        // `OffsetDateTime` as a component array. Keep the API wire format a
+        // string so existing clients (and the UI's `new Date()`) keep working.
+        let v = ArchitectureVersion {
+            id: ArchitectureVersionId::new("v-1").unwrap(),
+            architecture_id: ArchitectureId::new("topo-1").unwrap(),
+            version_number: 1,
+            yaml_content: "apiVersion: chv.kubedo.io/v1alpha1\n".to_string(),
+            design_graph_json: None,
+            normalized_model_json: None,
+            change_summary: None,
+            created_by: None,
+            created_at: sample_ts(),
+        };
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            json["created_at"],
+            serde_json::json!("2026-06-13T10:00:00Z")
+        );
+
+        // Legacy chrono wire spelling (`+00:00`) denotes the same instant and
+        // must still deserialize.
+        let mut legacy = json;
+        legacy["created_at"] = serde_json::json!("2026-06-13T10:00:00+00:00");
+        let back: ArchitectureVersion = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.created_at, sample_ts());
+    }
 }

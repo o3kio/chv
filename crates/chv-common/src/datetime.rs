@@ -14,6 +14,10 @@ use time::OffsetDateTime;
 /// `time` trims trailing fractional zeros, so `...00.500Z` becomes
 /// `...00.5Z`; that is still RFC 3339 and denotes the same instant.
 pub fn format_rfc3339(value: OffsetDateTime) -> String {
+    // Normalize the offset as well as the instant. SQLite stores these as
+    // text and compares them lexicographically, so a non-UTC offset would
+    // sort incorrectly against the `Z` rows the schema uses.
+    let value = value.to_offset(time::UtcOffset::UTC);
     match value.format(&Rfc3339) {
         Ok(text) => text,
         // `OffsetDateTime` values are always formattable; keep the fallback
@@ -52,6 +56,16 @@ mod tests {
     #[test]
     fn formats_utc_with_z() {
         let instant = datetime!(2026-06-13 10:00:00 UTC);
+        assert_eq!(format_rfc3339(instant), "2026-06-13T10:00:00Z");
+    }
+
+    #[test]
+    fn formatting_normalizes_non_utc_offsets() {
+        let instant = time::OffsetDateTime::parse(
+            "2026-06-13T12:00:00+02:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("offset timestamp parses");
         assert_eq!(format_rfc3339(instant), "2026-06-13T10:00:00Z");
     }
 

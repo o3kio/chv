@@ -44,7 +44,9 @@ time = { workspace = true }
 hmac = "0.13"
 sha2 = { workspace = true }
 croner = { version = "5", default-features = false, features = ["jiff"] }
-jiff = "1"
+# UTC-only conversion for croner; the default features would pull the full
+# system/bundled timezone database, which CHV never queries.
+jiff = { version = "1", default-features = false, features = ["std"] }
 dashmap = { workspace = true }
 metrics = { workspace = true }
 # Prometheus remote-write v1 export body: hand-defined prost messages

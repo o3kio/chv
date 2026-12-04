@@ -23,9 +23,19 @@ const BACKUP_EXECUTION_FENCED: bool = true;
 /// parser is configured to require seconds rather than croner's default
 /// optional-seconds mode. The error shape is part of the operator-facing
 /// contract: callers surface the original expression and the parser detail.
+///
+/// Two croner defaults differ from the previous `cron 0.17` behavior and
+/// would silently change existing schedules, so both are matched explicitly:
+///
+/// * `alternative_weekdays(true)` restores `1 = Sunday … 7 = Saturday`;
+///   croner's default is Vixie numbering (`0/7 = Sunday, 1 = Monday`).
+/// * `dom_and_dow(true)` requires both restricted day fields to match;
+///   croner's default is the Vixie "either matches" rule.
 fn parse_cron(expression: &str) -> Result<croner::Cron, ChvError> {
     CronParser::builder()
         .seconds(Seconds::Required)
+        .alternative_weekdays(true)
+        .dom_and_dow(true)
         .build()
         .parse(expression)
         .map_err(|e| ChvError::Internal {
@@ -574,6 +584,30 @@ mod tests {
             .expect("next occurrence exists");
 
         assert_eq!(next, datetime!(2026-06-14 02:00:00 UTC));
+    }
+
+    #[test]
+    fn numeric_weekday_uses_sunday_first_numbering() {
+        // `cron 0.17` numbered 1 = Sunday … 7 = Saturday, and schedules are
+        // operator-supplied. 2026-06-13 is a Saturday, so `dow 1` must fire
+        // on Sunday 2026-06-14, not Monday.
+        let cron = parse_cron("0 0 2 * * 1").expect("numeric weekday schedule parses");
+        let next = next_occurrence(&cron, datetime!(2026-06-13 10:00:00 UTC))
+            .expect("next occurrence exists");
+
+        assert_eq!(next, datetime!(2026-06-14 02:00:00 UTC));
+    }
+
+    #[test]
+    fn restricted_day_of_month_and_weekday_must_both_match() {
+        // 2026-02-13 is a Friday (dow 6 in Sunday-first numbering). With
+        // cron 0.17's "both must match" rule the next 02:00 run is
+        // 2026-02-13; an OR rule would pick Friday 2026-02-06 instead.
+        let cron = parse_cron("0 0 2 13 * 6").expect("dom+dow schedule parses");
+        let next = next_occurrence(&cron, datetime!(2026-02-01 00:00:00 UTC))
+            .expect("next occurrence exists");
+
+        assert_eq!(next, datetime!(2026-02-13 02:00:00 UTC));
     }
 
     #[test]
