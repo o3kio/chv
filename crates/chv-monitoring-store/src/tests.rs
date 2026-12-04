@@ -439,6 +439,93 @@ async fn size_budget_evicts_oldest_raw_first() {
     assert_eq!(s.raw_sample_count().await.unwrap(), 0);
 }
 
+/// #796: the node-ingest and maintenance ticks write the same store on
+/// the same 60 s cadence. Both must take SQLite's write lock at BEGIN,
+/// so one waits for the other instead of a deferred read snapshot
+/// failing to upgrade (`SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`).
+///
+/// A held write transaction forces the two paths to contend. With
+/// deferred transactions both read a snapshot and then one loses the
+/// upgrade; with `BEGIN IMMEDIATE` both block at the start and then
+/// serialize cleanly. The test waits until both spawned tasks hold a
+/// pool connection and are parked on the gate, so neither can start
+/// late and pass vacuously.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ingest_and_maintenance_serialize_without_busy() {
+    let (_dir, s) = store().await;
+    s.ingest_node_batch("node-1", &batch("seed", 0, vec![node_gauge(T0, 0.5)]), T0)
+        .await
+        .unwrap();
+
+    // Hold the single writer slot so both paths must contend for it.
+    let gate = s.pool().begin_with("BEGIN IMMEDIATE;").await.unwrap();
+
+    let ingest = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            s.ingest_node_batch(
+                "node-1",
+                &batch("seed", 1, vec![node_gauge(T0 + 1_000, 0.6)]),
+                T0 + 1_000,
+            )
+            .await
+        })
+    };
+    let maintenance = {
+        let s = s.clone();
+        tokio::spawn(async move { s.run_maintenance(T0 + 2_000).await })
+    };
+
+    // Both writers must have acquired a connection and be parked on the
+    // write lock before the gate opens; otherwise the race window is not
+    // exercised and the old code could pass vacuously. The gate, ingest, and
+    // maintenance hold one connection each, so a full pool with no idle
+    // connection means both spawned paths reached BEGIN IMMEDIATE.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if s.pool().size() >= 3 && s.pool().num_idle() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both writers must reach the write lock before the gate opens");
+    assert!(
+        !ingest.is_finished(),
+        "ingest must wait for the writer, not finish early"
+    );
+    assert!(
+        !maintenance.is_finished(),
+        "maintenance must wait for the writer, not finish early"
+    );
+
+    gate.commit().await.unwrap();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), ingest)
+        .await
+        .expect("ingest timed out")
+        .expect("ingest task panicked")
+        .unwrap_or_else(|e| panic!("ingest must not fail under concurrent maintenance: {e}"));
+    assert!(outcome.is_committed(), "ingest outcome: {outcome:?}");
+
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), maintenance)
+        .await
+        .expect("maintenance timed out")
+        .expect("maintenance task panicked")
+        .unwrap_or_else(|e| panic!("maintenance must not fail under concurrent ingest: {e}"));
+    assert!(
+        report.rollup_windows >= 1,
+        "maintenance still computes rollups: {report:?}"
+    );
+
+    assert_eq!(
+        s.raw_sample_count().await.unwrap(),
+        2,
+        "both writes committed"
+    );
+}
+
 #[tokio::test]
 async fn current_reports_latest_with_staleness() {
     let (_dir, s) = store().await;
