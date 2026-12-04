@@ -20,8 +20,8 @@ FROM rust:1.98.1-bookworm AS builder
 
 # tonic-prost-build/prost-build 0.14 do not vendor a protoc: every
 # gen/rust/*/build.rs shells out to the system compiler. aws-lc-sys (reached
-# from chv-controlplane via rustls/object_store, verified with `cargo tree -i
-# aws-lc-sys`) needs cmake at build time. The workspace has no openssl-sys in
+# from chv-controlplane via rustls and aws-sdk-s3, verified with `cargo tree
+# -i aws-lc-sys`) needs cmake at build time. The workspace has no openssl-sys in
 # its build graph, so libssl-dev is deliberately not installed.
 # The pinned Cloud Hypervisor/ch-remote static assets are x86_64-only, so the
 # image is amd64-only. Check in the first stage so a wrong-arch build fails

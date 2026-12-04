@@ -82,6 +82,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while both paths run to prove they complete. The eviction loop's size probe
   reads on its own transaction instead of borrowing a second pool connection,
   so it cannot wait on the lock it already holds.
+- **S3 retention deletes now use `aws-sdk-s3`, removing `object_store` and its
+  unmaintained `humantime` dependency
+  ([#756](https://github.com/o3kio/chv/issues/756)).** The delete-only S3
+  shipper keeps sigv4 signing, path-style requests (including the default AWS
+  endpoint, matching `object_store`), leading/trailing-slash and duplicate
+  separator normalization, and `S3 delete failed:` error mapping. Credentials
+  come from explicit backup-destination config or
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` only; a
+  missing credential is a construction-time `Internal` error.
+  `AWS_ENDPOINT_URL_S3`/`AWS_ENDPOINT` are still honored when no endpoint is
+  configured. Object keys containing `.` or `..` segments are now rejected
+  locally instead of being sent, because `object_store` used to
+  percent-encode those segments and a literal `..` could be path-normalized
+  by an intermediary onto a different object. The
+  `RUSTSEC-2026-0542` advisory ignore was removed; the chrono advisory
+  (`RUSTSEC-2026-0543`) remains tracked by #755.
+
+  **Operational change:** ambient network credential discovery is gone. The
+  previous `object_store` backend honored `AWS_WEB_IDENTITY_TOKEN_FILE`/
+  `AWS_ROLE_ARN` (EKS IRSA), `AWS_CONTAINER_CREDENTIALS_*` (ECS task roles),
+  and EC2 IMDS, in addition to `~/.aws` profiles. Control planes that relied
+  on those mechanisms must now supply an explicit key pair (backup
+  destination config or the static `AWS_*` variables). This is deliberate:
+  retention deletes are destructive, so they should not inherit unvetted
+  host credentials. Backup deletions fail closed and retry while credentials
+  are absent.
 
 ### Security
 - **The advisory gate keeps its full dependency scope under cargo-deny
@@ -91,7 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its documented ignore look stale, failing `cargo deny (advisories)` with
   `advisory-not-detected`. `sha2` is also un-yanked from `0.11.2` to `0.11.3`,
   which the same gate rejected with `error[yanked]` after the previous lockfile
-  update.
+  update. The `humantime` entry itself was later removed in #756 when the S3
+  shipper moved to `aws-sdk-s3`.
 
 ## [0.4.0-rc.12] - 2026-12-03
 

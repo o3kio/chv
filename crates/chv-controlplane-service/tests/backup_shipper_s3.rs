@@ -1,5 +1,5 @@
-//! Mock-S3 integration tests for the `object_store`-backed S3 shipper
-//! (issue #177: rust-s3 replacement).
+//! Mock-S3 integration tests for the `aws-sdk-s3`-backed S3 shipper
+//! (issue #177: rust-s3 replacement; issue #756: object_store replacement).
 //!
 //! These tests stand up an in-process HTTP server that plays a minimal
 //! S3-compatible endpoint and verify the shipper's observable wiring:
@@ -8,7 +8,7 @@
 //! `Ok(())`, and an S3 error response maps to an `Internal` error.
 //!
 //! Non-goal: verifying sigv4 signature correctness itself — that is
-//! object_store's responsibility and is covered by its own test suite.
+//! `aws-sdk-s3`'s responsibility and is covered by its own test suite.
 
 use std::sync::{Arc, Mutex};
 

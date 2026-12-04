@@ -110,9 +110,11 @@ nix = { version = "0.31", features = ["term", "ioctl", "process", "fs"] }
 crc32fast = "1"
 moka = { version = "0.12", features = ["future"] }
 aes-gcm = "0.11"
-object_store = { version = "0.14", default-features = false, features = ["aws", "http"] }
-# URL parsing/validation for operator-supplied endpoints (object_store
-# panics on malformed S3 endpoints instead of returning an error, #677).
+# AWS-maintained S3 client used only for retention deletes. `time`-based
+# (no chrono) and no humantime in its dependency tree.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+# URL parsing/validation for operator-supplied endpoints (malformed S3
+# endpoints must be rejected before the client is used, #677).
 url = "2.5"
 # Shared Kubedo stretched-L2 fabric provider (ADR-021), pinned to tag v0.2.0.
 fabric-plan = { git = "https://github.com/o3kio/fabric", tag = "v0.2.0" }

@@ -757,7 +757,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_endpoint_keeps_row_without_panicking() {
-        // Regression for #677: the endpoint used to reach object_store, whose
+        // Regression for #677: the endpoint used to reach the S3 client, whose
         // sigv4 request builder panicked on the space, aborting retention
         // cleanup. Credentials keep the test on the signing path (otherwise
         // construction fails earlier while resolving the credential chain).
