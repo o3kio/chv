@@ -152,14 +152,32 @@ impl MonitoringStore {
     /// Current size of the main database file in bytes (WAL excluded —
     /// it is checkpointed by maintenance and bounded separately).
     pub async fn db_size_bytes(&self) -> Result<u64, MonitoringStoreError> {
-        let (page_count, page_size): (i64, i64) = sqlx::query(
-            "SELECT (SELECT page_count FROM pragma_page_count), (SELECT page_size FROM pragma_page_size)",
-        )
-        .map(|row: sqlx::sqlite::SqliteRow| (row.get::<i64, _>(0), row.get::<i64, _>(1)))
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(page_count.unsigned_abs() * page_size.unsigned_abs())
+        db_size_from(&self.pool).await
     }
+
+    /// Size probe for a pass that already holds a connection. The eviction
+    /// loop must not borrow a second pool connection while its write
+    /// transaction holds the write lock: with ingest writers queued behind
+    /// it, the pool can be exhausted and every waiter times out (#796).
+    pub(crate) async fn db_size_bytes_tx(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<u64, MonitoringStoreError> {
+        db_size_from(&mut *conn).await
+    }
+}
+
+async fn db_size_from<'e, E>(executor: E) -> Result<u64, MonitoringStoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let (page_count, page_size): (i64, i64) = sqlx::query(
+        "SELECT (SELECT page_count FROM pragma_page_count), (SELECT page_size FROM pragma_page_size)",
+    )
+    .map(|row: sqlx::sqlite::SqliteRow| (row.get::<i64, _>(0), row.get::<i64, _>(1)))
+    .fetch_one(executor)
+    .await?;
+    Ok(page_count.unsigned_abs() * page_size.unsigned_abs())
 }
 
 #[cfg(test)]

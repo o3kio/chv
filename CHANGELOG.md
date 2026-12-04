@@ -72,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`cache`/`storage`) and removes the stale monitoring migration set with the
   control-plane migrations; no other `--wipe` semantics changed. Docs that
   claimed the monitoring DB survived a wipe were corrected.
+- **Monitoring ingest and maintenance no longer collide on the SQLite write
+  lock ([#796](https://github.com/o3kio/chv/issues/796)).** The node-batch
+  ingest transaction, the maintenance pass, and the maintenance eviction loop
+  now start with `BEGIN IMMEDIATE`, taking the write lock before their first
+  read instead of upgrading a deferred snapshot. Concurrent 60 s ticks
+  serialize instead of returning `SQLITE_BUSY` (5) /
+  `SQLITE_BUSY_SNAPSHOT` (517), and a regression test holds a write transaction
+  while both paths run to prove they complete. The eviction loop's size probe
+  reads on its own transaction instead of borrowing a second pool connection,
+  so it cannot wait on the lock it already holds.
 
 ### Security
 - **The advisory gate keeps its full dependency scope under cargo-deny

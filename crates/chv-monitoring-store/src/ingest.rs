@@ -89,7 +89,11 @@ impl MonitoringStore {
         now_ms: u64,
     ) -> Result<IngestOutcome, MonitoringStoreError> {
         let digest = batch_digest(batch);
-        let mut tx = self.pool.begin().await?;
+        // Take SQLite's write/reserved lock up front. A deferred
+        // transaction that reads and later upgrades can lose the race
+        // against the maintenance pass (SQLITE_BUSY / _SNAPSHOT); both
+        // monitoring writers serialize on BEGIN IMMEDIATE instead.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
 
         // 1. Dedup: the same (sender, boot_id, sequence) is either an
         //    identical retry (previous outcome) or a conflict.

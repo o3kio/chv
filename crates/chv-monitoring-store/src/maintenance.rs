@@ -52,7 +52,10 @@ impl MonitoringStore {
         now_ms: u64,
     ) -> Result<MaintenanceReport, MonitoringStoreError> {
         let mut report = MaintenanceReport::default();
-        let mut tx = self.pool.begin().await?;
+        // Serialize with ingest up front: a deferred read-then-write
+        // transaction would lose the 60 s race with ingestion and fail
+        // with SQLITE_BUSY_SNAPSHOT (517).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
 
         let last_pass: Option<String> =
             sqlx::query_scalar("SELECT value FROM monitoring_meta WHERE key = ?")
@@ -183,7 +186,7 @@ impl MonitoringStore {
         tx.commit().await?;
         let mut size = self.db_size_bytes().await?;
         if size > self.config.max_db_bytes {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
             loop {
                 let oldest: Option<i64> =
                     sqlx::query_scalar("SELECT MIN(observed_at_ms) FROM monitoring_samples")
@@ -202,8 +205,11 @@ impl MonitoringStore {
                     break;
                 }
                 tx.commit().await?;
-                tx = self.pool.begin().await?;
-                size = self.db_size_bytes().await?;
+                tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                // Probe on the transaction's own connection: a second pool
+                // connection here can deadlock behind the write lock we
+                // already hold when ingest writers fill the pool (#796).
+                size = self.db_size_bytes_tx(&mut tx).await?;
                 if size <= self.config.max_db_bytes {
                     break;
                 }
