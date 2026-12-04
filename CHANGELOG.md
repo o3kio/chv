@@ -69,8 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   six-field backup schedules. The parser keeps `cron 0.17`'s Sunday-first
   weekday numbering (`1 = Sunday … 7 = Saturday`) and its "both restricted
   day fields must match" rule, so existing numeric weekday and
-  day-of-month/day-of-week schedules do not shift. Serialized timestamps and
-  SQLite text remain
+  day-of-month/day-of-week schedules do not shift. Inverted weekday ranges
+  (`FRI-MON`, `7-1`) now wrap instead of being rejected; such schedules never
+  ran under `cron 0.17`. Serialized timestamps and SQLite text remain
   RFC 3339: `time` emits `Z` and trims trailing fractional zeros where chrono
   emitted `+00:00` or fixed-width fractions, which denotes the same instant.
   `RUSTSEC-2026-0543` was removed from `deny.toml` and `.cargo/audit.toml`.

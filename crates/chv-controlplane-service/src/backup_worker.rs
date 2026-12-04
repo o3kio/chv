@@ -31,6 +31,11 @@ const BACKUP_EXECUTION_FENCED: bool = true;
 ///   croner's default is Vixie numbering (`0/7 = Sunday, 1 = Monday`).
 /// * `dom_and_dow(true)` requires both restricted day fields to match;
 ///   croner's default is the Vixie "either matches" rule.
+///
+/// The same `alternative_weekdays` setting also makes inverted weekday ranges
+/// wrap (`FRI-MON`, `7-1`). `cron 0.17` rejected those as invalid, so
+/// previously-dead schedules with such a range now fire; schedules that were
+/// valid under `cron 0.17` keep their meaning.
 fn parse_cron(expression: &str) -> Result<croner::Cron, ChvError> {
     CronParser::builder()
         .seconds(Seconds::Required)
