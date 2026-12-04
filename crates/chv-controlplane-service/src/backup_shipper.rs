@@ -78,17 +78,22 @@ impl S3Shipper {
         // set them host-wide for unrelated tooling on a CHV control-plane
         // host. Validate the selected endpoint up front so a malformed
         // destination is reported even when credentials are also missing.
-        let endpoint = endpoint
-            .filter(|e| !e.is_empty())
-            .or_else(|| non_empty_env("AWS_ENDPOINT_URL_S3"))
-            .or_else(|| non_empty_env("AWS_ENDPOINT"));
-        if let Some(endpoint) = &endpoint {
-            // Validate at the construction boundary, not only at the
-            // `shipper_from_destination` call site: every path that
-            // constructs an S3 client must reject a malformed endpoint
-            // before it reaches the HTTP client (#677).
-            validate_s3_endpoint(endpoint)?;
-        }
+        let endpoint = match endpoint {
+            // An explicit but empty endpoint is a configuration error, not
+            // an invitation to fall back to ambient AWS_* redirection.
+            Some(endpoint) => {
+                validate_s3_endpoint(&endpoint)?;
+                Some(endpoint)
+            }
+            None => {
+                let endpoint =
+                    non_empty_env("AWS_ENDPOINT_URL_S3").or_else(|| non_empty_env("AWS_ENDPOINT"));
+                if let Some(endpoint) = &endpoint {
+                    validate_s3_endpoint(endpoint)?;
+                }
+                endpoint
+            }
+        };
 
         // Credential chain: explicit config keys win; otherwise read the
         // standard AWS_* environment variables. The previous rust-s3 default
@@ -121,19 +126,19 @@ impl S3Shipper {
         let mut config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(region))
-            .credentials_provider(credentials);
+            .credentials_provider(credentials)
+            // object_store always used path-style addressing, including for
+            // the default AWS endpoint (`https://s3.{region}.amazonaws.com/
+            // {bucket}`). Keep that wire behavior: buckets whose names
+            // contain dots would otherwise fail TLS hostname verification
+            // under virtual-hosted addressing, and some S3-compatible
+            // providers only implement path-style.
+            .force_path_style(true);
 
         if let Some(endpoint) = &endpoint {
             // Plain-http endpoints (e.g. a local MinIO) are accepted as-is
             // by the SDK when supplied via `endpoint_url`.
-            config = config
-                .endpoint_url(endpoint)
-                // Custom endpoints keep path-style addressing
-                // (`/{bucket}/{key}`), matching object_store's behavior and
-                // the mock-S3 tests. The default AWS endpoint stays
-                // virtual-hosted style, which is what object_store used for
-                // AWS.
-                .force_path_style(true);
+            config = config.endpoint_url(endpoint);
         }
 
         let client = aws_sdk_s3::Client::from_conf(config.build());
@@ -411,18 +416,22 @@ mod tests {
     fn test_s3_shipper_new_validates_endpoint_at_construction_boundary() {
         // Defense in depth for #677: validation inside the constructor, not
         // only in `shipper_from_destination`, so a future in-crate caller
-        // cannot hand the HTTP client a panicking endpoint.
-        let result = S3Shipper::new(
-            "bucket".to_string(),
-            "us-east-1".to_string(),
-            Some("not a url".to_string()),
-            None,
-            None,
-        );
-        match result {
-            Err(ChvError::InvalidArgument { field, .. }) => assert_eq!(field, "destination"),
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("malformed endpoint must be rejected"),
+        // cannot hand the HTTP client a panicking endpoint. An explicit
+        // empty endpoint is rejected rather than treated as "unset" and
+        // silently replaced by ambient AWS_* redirection.
+        for endpoint in ["not a url", ""] {
+            let result = S3Shipper::new(
+                "bucket".to_string(),
+                "us-east-1".to_string(),
+                Some(endpoint.to_string()),
+                None,
+                None,
+            );
+            match result {
+                Err(ChvError::InvalidArgument { field, .. }) => assert_eq!(field, "destination"),
+                Err(other) => panic!("unexpected error for {endpoint:?}: {other}"),
+                Ok(_) => panic!("malformed endpoint {endpoint:?} must be rejected"),
+            }
         }
     }
 
