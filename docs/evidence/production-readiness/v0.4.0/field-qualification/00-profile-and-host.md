@@ -3,18 +3,17 @@
 **Campaign:** `v0.4.0` field qualification (Prompt 06)
 **Host label:** `field-host-1` (internal hostname and management addresses withheld)
 **Recorded:** 2026-11-06 (UTC)
-**Updated:** 2026-12-03 (rc.12 published, clean-installed, and one day into
-its Stage C window; the rc.11 window was superseded before completion by a
-yanked dependency)
-**Status:** **`v0.4.0-rc.12` is the stable-base candidate, published
-2026-12-03T11:17:04Z, clean-installed on 2026-12-03, and one day into its
-Stage C window.** The window opened 2026-12-03T12:16:44Z after `install_rc=0`;
-the exact-tag real-KVM lane passed 6/6 and the fresh-host lane passed 4/4, and
-day-1 verification (10/10 #798 stop→start races, all six §6.4 drills, the
+**Updated:** 2026-12-04 (rc.12 superseded after #815/#816 landed on `main`;
+its Stage C window closed on day 1)
+**Status:** **`v0.4.0-rc.12` is superseded as the stable-base candidate.** It
+was published 2026-12-03T11:17:04Z and clean-installed on 2026-12-03; the
+window opened 2026-12-03T12:16:44Z after `install_rc=0`. The exact-tag
+real-KVM lane passed 6/6 and the fresh-host lane passed 4/4, and day-1
+verification (10/10 #798 stop→start races, all six §6.4 drills, the
 agent-restart probes, and the bounded workload) completed with 0 failed
-operations. rc.12 is **not yet qualified**: the 21–30 day window is
-incomplete, no later day is claimed, and `v0.4.0` remains untagged pending the
-window and the second-custodian key recovery. The rc.11
+operations. The window **closed on 2026-12-04** when #815/#816 landed on
+`main`; rc.12 is not qualified, no later day is claimed, and a new
+`v0.4.0-rc.13` window is required before `v0.4.0` can be tagged. The rc.11
 Stage C window opened 2026-12-02T17:32:33Z and was **superseded before
 completion** because `pin-project-lite 0.2.18` was yanked from crates.io and
 `v0.4.0` cannot pass its release preflight on rc.11's lockfile; rc.11 stays
@@ -51,8 +50,8 @@ published `v0.4.0-rc.7` pre-window upgrade/restart drill then reproduced B8
 (dnsmasq cannot bind UDP/67 without `CAP_NET_BIND_SERVICE`) and B9 (an nwd
 restart loses the topology table, so the next policy update fails
 `NOT_FOUND` / `DISPATCH_FAILED`). rc.6 and rc.7 are disqualified as the
-field/stable base. `v0.4.0-rc.9` is the current candidate and stable base,
-**published on 2026-11-30 and verified** (verified tag signature, tarball
+field/stable base. `v0.4.0-rc.9` was the candidate and stable base at that
+point, **published on 2026-11-30 and verified** (verified tag signature, tarball
 sidecar, eight package digests, SLSA provenance; identity below); it supersedes
 rc.8, which
 is no longer the stable base (2026-11-29 amendment). See

@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.12] - 2026-12-03
 
+> **Superseded 2026-12-04.** [#815](https://github.com/o3kio/chv/pull/815)
+> (#797) and [#816](https://github.com/o3kio/chv/pull/816) (#796) landed on
+> `main` after this cut, so rc.12's Stage C window closed on day 1 without
+> qualification. rc.12 remains published and unrewritten; a new
+> `v0.4.0-rc.13` is required.
+>
 > **Candidate superseding rc.11 before its field window completed.** On
 > 2026-12-02, after rc.11's release preflight passed, crates.io yanked
 > `pin-project-lite 0.2.18`, which `Cargo.lock` still pinned. Because the
@@ -140,11 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installer, run 47094636952). A clean `install.sh --wipe` from the published
   tarball (`install_rc=0`) opened the window at 2026-12-03T12:16:44Z; day 1
   reproduced the #798 fix (10/10), all six §6.4 drills, the agent-restart
-  probes, and the bounded workload, with 0 failed operations. rc.12 is **not
-  yet qualified**: the 21–30 day window is incomplete, no later day is
-  claimed, and `v0.4.0` remains untagged pending the window and the
-  second-custodian key recovery. rc.12 replaced the install pin that pointed
-  at rc.11; rc.11 remains published and unrewritten. The GitHub release record
+  probes, and the bounded workload, with 0 failed operations. rc.12 was **not
+  qualified**: the window closed on day 1 (2026-12-04) when #815/#816 landed
+  on `main`, no later day is claimed, and `v0.4.0` remains untagged pending a
+  completed rc.13 window and the second-custodian key recovery. rc.12 replaced
+  the install pin that pointed at rc.11; rc.11 remains published and
+  unrewritten. The GitHub release record
   was initially created with the pre-release flag unset; that metadata was
   corrected on 2026-12-03T13:14Z (tag object, 15 assets, signatures,
   provenance and `published_at` unchanged, `releases/latest` back to
