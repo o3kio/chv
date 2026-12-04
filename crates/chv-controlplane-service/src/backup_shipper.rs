@@ -78,53 +78,26 @@ impl S3Shipper {
         // set them host-wide for unrelated tooling on a CHV control-plane
         // host. Validate the selected endpoint up front so a malformed
         // destination is reported even when credentials are also missing.
-        let endpoint = match endpoint {
-            // An explicit but empty endpoint is a configuration error, not
-            // an invitation to fall back to ambient AWS_* redirection.
-            Some(endpoint) => {
-                validate_s3_endpoint(&endpoint)?;
-                Some(endpoint)
-            }
-            None => {
-                let endpoint =
-                    non_empty_env("AWS_ENDPOINT_URL_S3").or_else(|| non_empty_env("AWS_ENDPOINT"));
-                if let Some(endpoint) = &endpoint {
-                    validate_s3_endpoint(endpoint)?;
-                }
-                endpoint
-            }
-        };
+        let endpoint = resolve_endpoint(endpoint, non_empty_env)?;
 
         // Credential chain: explicit config keys win; otherwise read the
-        // standard AWS_* environment variables. The previous rust-s3 default
-        // chain also consulted ~/.aws/credentials profiles and IMDS, and
-        // object_store's from_env() followed the same SDK-style chain; both
-        // are intentionally unsupported now. An S3 destination without
-        // usable credentials fails here rather than falling back to network
-        // credential discovery on the control-plane host.
-        let session_token = non_empty_env("AWS_SESSION_TOKEN");
-        let (access_key, secret_key) = match (non_empty(access_key), non_empty(secret_key)) {
-            (Some(ak), Some(sk)) => (ak, sk),
-            _ => match (
-                non_empty_env("AWS_ACCESS_KEY_ID"),
-                non_empty_env("AWS_SECRET_ACCESS_KEY"),
-            ) {
-                (Some(ak), Some(sk)) => (ak, sk),
-                _ => {
-                    return Err(ChvError::Internal {
-                        reason: "S3 shipper requires credentials: set access_key/secret_key \
-                                 (explicit config) or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY; \
-                                 IMDS and profile discovery are disabled"
-                            .to_string(),
-                    })
-                }
-            },
-        };
+        // standard AWS_* environment variables. The previous rust-s3 and
+        // object_store backends also performed network credential discovery
+        // (IMDS/EC2 instance roles, ECS task roles, EKS pod identity, web
+        // identity/IRSA) and consulted ~/.aws profiles. Those are
+        // intentionally unsupported now: an S3 destination without usable
+        // static credentials fails at construction instead of silently
+        // signing destructive DELETEs with ambient host credentials.
+        let (access_key, secret_key, session_token) =
+            resolve_credentials(access_key, secret_key, non_empty_env)?;
 
         let credentials = Credentials::new(access_key, secret_key, session_token, None, "chv");
 
         let mut config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
+            // Pin the SDK behavior version instead of `latest()` so a
+            // `cargo update` cannot silently change retry/timeout semantics.
+            // Bump deliberately when adopting a newer aws-sdk-s3.
+            .behavior_version(BehaviorVersion::v2026_11_17())
             .region(Region::new(region))
             .credentials_provider(credentials)
             // object_store always used path-style addressing, including for
@@ -160,20 +133,80 @@ fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().and_then(|v| non_empty(Some(v)))
 }
 
+/// Resolve the S3 endpoint: explicit configuration wins over ambient AWS
+/// redirection. An explicitly supplied empty value is a configuration error,
+/// not a request to consult the environment.
+fn resolve_endpoint(
+    endpoint: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, ChvError> {
+    let endpoint = match endpoint {
+        Some(endpoint) => Some(endpoint),
+        None => env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT")),
+    };
+
+    if let Some(endpoint) = &endpoint {
+        // Validate at the construction boundary, not only at the
+        // `shipper_from_destination` call site: every path that constructs
+        // an S3 client must reject a malformed endpoint before it reaches
+        // the HTTP client (#677).
+        validate_s3_endpoint(endpoint)?;
+    }
+
+    Ok(endpoint)
+}
+
+/// Resolve static S3 credentials. Explicit configuration wins; otherwise the
+/// standard static `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` pair is
+/// used. Deliberately no IMDS/ECS/EKS/web-identity/profile discovery: a
+/// destructive DELETE must not silently inherit ambient host credentials.
+fn resolve_credentials(
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(String, String, Option<String>), ChvError> {
+    let pair = match (non_empty(access_key), non_empty(secret_key)) {
+        (Some(ak), Some(sk)) => Some((ak, sk)),
+        _ => match (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
+            (Some(ak), Some(sk)) => Some((ak, sk)),
+            _ => None,
+        },
+    };
+
+    let (access_key, secret_key) = pair.ok_or_else(|| ChvError::Internal {
+        reason: "S3 shipper requires credentials: set access_key/secret_key \
+                 (explicit config) or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY; \
+                 IMDS, ECS/EKS, web-identity, and profile discovery are disabled"
+            .to_string(),
+    })?;
+
+    Ok((access_key, secret_key, env("AWS_SESSION_TOKEN")))
+}
+
 /// Normalize an object key the way `object_store::path::Path` did: strip
 /// leading/trailing separators and drop empty segments (`a//b` -> `a/b`).
-fn normalize_key(remote_path: &str) -> String {
-    remote_path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+/// Reject `.`/`..` segments: object_store percent-encoded them so an
+/// intermediary could not path-normalize a DELETE onto a different object;
+/// the SDK does not, so refuse them instead of risking the wrong key.
+fn normalize_key(remote_path: &str) -> Result<String, ChvError> {
+    let mut segments = Vec::new();
+    for segment in remote_path.split('/').filter(|segment| !segment.is_empty()) {
+        if segment == "." || segment == ".." {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "S3 delete failed: refusing key with '.' or '..' segment: {remote_path}"
+                ),
+            });
+        }
+        segments.push(segment);
+    }
+    Ok(segments.join("/"))
 }
 
 #[async_trait::async_trait]
 impl BackupShipper for S3Shipper {
     async fn delete(&self, remote_path: &str) -> Result<(), ChvError> {
-        let key = normalize_key(remote_path);
+        let key = normalize_key(remote_path)?;
         if key.is_empty() {
             return Err(ChvError::Internal {
                 reason: "S3 delete failed: empty object key".to_string(),
@@ -452,5 +485,94 @@ mod tests {
                 result.err()
             );
         }
+    }
+
+    fn env_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn test_resolve_endpoint_precedence() {
+        let env = env_from(&[
+            ("AWS_ENDPOINT_URL_S3", "https://service.example"),
+            ("AWS_ENDPOINT", "https://generic.example"),
+        ]);
+
+        assert_eq!(
+            resolve_endpoint(None, env).expect("env endpoint"),
+            Some("https://service.example".to_string()),
+            "AWS_ENDPOINT_URL_S3 must win over AWS_ENDPOINT"
+        );
+
+        let env = env_from(&[("AWS_ENDPOINT", "https://generic.example")]);
+        assert_eq!(
+            resolve_endpoint(None, env).expect("generic env endpoint"),
+            Some("https://generic.example".to_string())
+        );
+
+        // Explicit configuration (including empty values) must not fall back
+        // to ambient AWS_* redirection.
+        let env = env_from(&[("AWS_ENDPOINT_URL_S3", "https://ambient.example")]);
+        assert_eq!(
+            resolve_endpoint(Some("https://explicit.example".to_string()), env)
+                .expect("explicit endpoint"),
+            Some("https://explicit.example".to_string())
+        );
+
+        let env = env_from(&[("AWS_ENDPOINT_URL_S3", "https://ambient.example")]);
+        assert!(resolve_endpoint(Some(String::new()), env).is_err());
+    }
+
+    #[test]
+    fn test_resolve_credentials_precedence_and_missing() {
+        let env = env_from(&[
+            ("AWS_ACCESS_KEY_ID", "env-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "env-sk"),
+            ("AWS_SESSION_TOKEN", "env-token"),
+        ]);
+
+        assert_eq!(
+            resolve_credentials(Some("ak".into()), Some("sk".into()), env)
+                .expect("explicit credentials"),
+            (
+                "ak".to_string(),
+                "sk".to_string(),
+                Some("env-token".to_string())
+            )
+        );
+
+        // A partial explicit pair falls back to the environment pair, as the
+        // previous from_env()-seeded builder did.
+        let env = env_from(&[
+            ("AWS_ACCESS_KEY_ID", "env-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "env-sk"),
+        ]);
+        assert_eq!(
+            resolve_credentials(Some("ak".into()), None, env).expect("env credentials"),
+            ("env-ak".to_string(), "env-sk".to_string(), None)
+        );
+
+        let env = env_from(&[]);
+        assert!(resolve_credentials(None, None, env).is_err());
+        assert!(resolve_credentials(Some("ak".into()), None, env_from(&[])).is_err());
+    }
+
+    #[test]
+    fn test_normalize_key_matches_object_store_and_rejects_dot_segments() {
+        assert_eq!(
+            normalize_key("backups//node/artifact.db").unwrap(),
+            "backups/node/artifact.db"
+        );
+        assert_eq!(
+            normalize_key("/backups/node/artifact.db/").unwrap(),
+            "backups/node/artifact.db"
+        );
+        assert!(normalize_key("").unwrap().is_empty());
+        assert!(normalize_key("backups/../artifact.db").is_err());
+        assert!(normalize_key("backups/./artifact.db").is_err());
     }
 }
