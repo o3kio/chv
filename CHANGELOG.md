@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.12] - 2026-12-03
 
+> **Superseded 2026-12-04.** [#815](https://github.com/o3kio/chv/pull/815)
+> (#797) and [#816](https://github.com/o3kio/chv/pull/816) (#796) landed on
+> `main` after this cut, so rc.12's Stage C window closed on day 1 without
+> qualification. rc.12 remains published and unrewritten; a new
+> `v0.4.0-rc.13` is required.
+>
 > **Candidate superseding rc.11 before its field window completed.** On
 > 2026-12-02, after rc.11's release preflight passed, crates.io yanked
 > `pin-project-lite 0.2.18`, which `Cargo.lock` still pinned. Because the

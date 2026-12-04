@@ -72,8 +72,9 @@ was yanked and `v0.4.0` cannot pass its release preflight on rc.11's lockfile
 not rewritten. `v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19), was
 published on 2026-12-03, passed its exact-tag real-KVM (6/6) and fresh-host
 (4/4) lanes, and opened its Stage C window with a clean install at
-2026-12-03T12:16:44Z; day 1 is complete. The 21–30 day window is still running,
-so rc.12 is not yet qualified. There is **no stable `v0.4.0`**.
+2026-12-03T12:16:44Z; day 1 completed, then the window closed on 2026-12-04
+when #815/#816 landed on `main`. rc.12 is not qualified and a new
+`v0.4.0-rc.13` is required. There is **no stable `v0.4.0`**.
 
 **Current envelope:** single host only; Cloud Hypervisor v53.0; local-file and
 LVM storage qualified; backup/restore hard-fenced (`501 NOT_IMPLEMENTED`);

@@ -1,10 +1,12 @@
 # 02 — Operations log (Stage C windows)
 
-**Current window:** open since 2026-12-03T12:16:44Z on `v0.4.0-rc.12`
-(published 2026-12-03), after a clean install from the published tarball
-(`install_rc=0`). Day 1 is complete; the 21–30 day window is still running, so
-rc.12 is not yet qualified. `v0.4.0` remains untagged.
-**Previous windows:** the rc.11 window opened 2026-12-02T17:32:33Z on
+**Current window:** none. The rc.12 window opened 2026-12-03T12:16:44Z on
+`v0.4.0-rc.12` (published 2026-12-03), after a clean install from the
+published tarball (`install_rc=0`), completed day 1, and **closed on
+2026-12-04** when #815/#816 landed on `main`. rc.12 is not qualified and
+`v0.4.0` remains untagged; a new rc.13 window is required.
+**Previous windows:** the rc.12 window's day-1 entries below are retained as
+rc.12 evidence and are not transferred. The rc.11 window opened 2026-12-02T17:32:33Z on
 `field-host-1` and was **superseded on 2026-12-03 before completion** because
 `pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release
 preflight on rc.11's lockfile

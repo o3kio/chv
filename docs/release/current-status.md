@@ -115,7 +115,7 @@ See the
 | rc.9 | **Disqualified** by its own clean-install drill. |
 | rc.10 | Superseded; Stage C window terminated on day 2 by [#798](https://github.com/o3kio/chv/issues/798). |
 | rc.11 | Superseded before window completion by the yanked `pin-project-lite 0.2.18` ([#803](https://github.com/o3kio/chv/issues/803)). |
-| rc.12 | **Current candidate**; published; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C day 1 complete; **not qualified**. |
+| rc.12 | Superseded 2026-12-04; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C window closed on day 1 without qualification (post-rc.12 fixes #815/#816). |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the

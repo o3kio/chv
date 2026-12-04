@@ -20,7 +20,8 @@ superseded banner.
 `v0.4.0-rc.12` was published on 2026-12-03 with only
 the lockfile bump to 0.2.19; a clean install from the published tarball
 (`install_rc=0`) opened its Stage C window at 2026-12-03T12:16:44Z, and day 1
-is complete. rc.12 is not yet qualified: the 21–30 day window is incomplete.
+completed. The window closed on 2026-12-04 when #815/#816 landed on `main`;
+rc.12 is not qualified and a new `v0.4.0-rc.13` is required.
 
 All three deployments were installed from published release artifacts only;
 there were no source builds, local patches, or unreleased images.
@@ -328,10 +329,11 @@ Captured at 2026-12-01T11:10:03Z:
 > opened 2026-12-02T17:32:33Z and is retained as rc.11 evidence, not as the
 > live window. rc.11 stays published and is not rewritten; `pin-project-lite
 > 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
-> lockfile ([#803](https://github.com/o3kio/chv/issues/803)). The live
-> candidate is `v0.4.0-rc.12`, published 2026-12-03 and clean-installed at
-> 2026-12-03T12:16:44Z (see the header and the rc.12 section above); it is not
-> yet qualified because its window is still running.
+> lockfile ([#803](https://github.com/o3kio/chv/issues/803)).
+> `v0.4.0-rc.12` was published 2026-12-03 and clean-installed at
+> 2026-12-03T12:16:44Z, but it was **superseded on 2026-12-04** when #815/#816
+> landed on `main`; its window closed without qualification and a new
+> `v0.4.0-rc.13` is required (see the header and the rc.12 section above).
 
 The rc.11 deployment is a fresh `install.sh --wipe` on the same field host,
 from the published rc.11 tarball. The rc.10 monitoring store was removed
