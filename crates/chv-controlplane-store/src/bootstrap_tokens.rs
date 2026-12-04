@@ -51,7 +51,7 @@ impl BootstrapTokenRepository {
         // For multi-use tokens, just check expiry — no consumption needed.
         if !row.one_time_use {
             if let Some(expires_at) = row.expires_at {
-                if expires_at < chrono::Utc::now() {
+                if expires_at < time::OffsetDateTime::now_utc() {
                     return Ok(BootstrapTokenValidation::Expired);
                 }
             }
@@ -72,7 +72,10 @@ impl BootstrapTokenRepository {
                 // The atomic UPDATE didn't match. Determine why for a helpful response.
                 if row.used_at.is_some() {
                     Ok(BootstrapTokenValidation::AlreadyUsed)
-                } else if row.expires_at.is_some_and(|e| e < chrono::Utc::now()) {
+                } else if row
+                    .expires_at
+                    .is_some_and(|e| e < time::OffsetDateTime::now_utc())
+                {
                     Ok(BootstrapTokenValidation::Expired)
                 } else {
                     // Raced with another consumer — token was used between our SELECT and UPDATE.
@@ -96,8 +99,8 @@ struct BootstrapTokenRow {
     token_hash: String,
     one_time_use: bool,
     #[allow(dead_code)]
-    used_at: Option<chrono::DateTime<chrono::Utc>>,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    used_at: Option<time::OffsetDateTime>,
+    expires_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

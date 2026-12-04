@@ -43,7 +43,7 @@ sha2 = { workspace = true }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
 bcrypt = { workspace = true }
-chrono = "0.4"
+time = { workspace = true }
 metrics = { workspace = true }
 tokio-util = { version = "0.7.18", features = ["io"] }
 moka = { workspace = true }

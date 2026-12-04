@@ -515,7 +515,8 @@ impl Orchestrator {
                 if new_retry_count <= MAX_DISPATCH_RETRIES {
                     // Schedule retry with exponential backoff: 10s, 20s, 40s
                     let backoff_secs = 10i64 * (1 << (new_retry_count - 1));
-                    let next_retry = chrono::Utc::now() + chrono::Duration::seconds(backoff_secs);
+                    let next_retry =
+                        time::OffsetDateTime::now_utc() + time::Duration::seconds(backoff_secs);
                     let op_id = OperationId::new(row.operation_id.clone()).map_err(|e| {
                         ChvError::Internal {
                             reason: format!("invalid operation_id: {e}"),
@@ -526,7 +527,7 @@ impl Orchestrator {
                         .mark_for_retry(
                             &op_id,
                             new_retry_count,
-                            &next_retry.to_rfc3339(),
+                            &chv_common::datetime::format_rfc3339(next_retry),
                             &e.to_string(),
                             now_unix_ms(),
                         )
@@ -541,7 +542,7 @@ impl Orchestrator {
                         info!(
                             operation_id = %row.operation_id,
                             retry = new_retry_count,
-                            next_retry_at = %next_retry.to_rfc3339(),
+                            next_retry_at = %chv_common::datetime::format_rfc3339(next_retry),
                             "operation scheduled for retry"
                         );
                     }
@@ -840,9 +841,10 @@ impl Orchestrator {
             if let Some(last_redrive_at) = row.last_redrive_at.as_deref() {
                 let attempt = row.redrive_count.max(1) as u32;
                 let backoff_secs = 10i64 * (1 << (attempt - 1));
-                match chrono::DateTime::parse_from_rfc3339(last_redrive_at) {
+                match chv_common::datetime::parse_rfc3339(last_redrive_at) {
                     Ok(last)
-                        if chrono::Utc::now() < last + chrono::Duration::seconds(backoff_secs) =>
+                        if time::OffsetDateTime::now_utc()
+                            < last + time::Duration::seconds(backoff_secs) =>
                     {
                         continue;
                     }
@@ -5353,7 +5355,7 @@ mod tests {
             1,
             1,
             "Failed",
-            &chrono::Utc::now().to_rfc3339(),
+            &chv_common::datetime::format_rfc3339(time::OffsetDateTime::now_utc()),
         )
         .await;
 

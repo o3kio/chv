@@ -3,11 +3,12 @@
 use crate::architectures::*;
 use crate::test_util::TestDb;
 use crate::StoreError;
-use chrono::{Duration, Utc};
 use chv_controlplane_types::architecture::{
     ArchitectureId, ArchitecturePlanId, ArchitectureStatus, ArchitectureVersionId, DriftStatus,
     FleetCheckStatus, InventorySnapshotId, PlanMode, PlanStatus, RunStatus, ValidationStatus,
 };
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 fn aid(s: &str) -> ArchitectureId {
     ArchitectureId::new(s).unwrap()
@@ -448,7 +449,7 @@ async fn cascade_delete_topology_removes_plans() {
         plan_json: None,
         summary_json: None,
         created_by: None,
-        expires_at: Utc::now() + Duration::minutes(15),
+        expires_at: OffsetDateTime::now_utc() + Duration::minutes(15),
     })
     .await
     .unwrap();
@@ -617,7 +618,7 @@ async fn plan_create_get_list() {
     .await
     .unwrap();
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let plan = repo
         .create(PlanCreateInput {
             id: pid("plan-1"),
@@ -674,7 +675,7 @@ async fn plan_update_status_marks_confirmed() {
         plan_json: None,
         summary_json: None,
         created_by: None,
-        expires_at: Utc::now() + Duration::minutes(15),
+        expires_at: OffsetDateTime::now_utc() + Duration::minutes(15),
     })
     .await
     .unwrap();
@@ -748,7 +749,7 @@ async fn apply_run_create_get_list_update() {
         .update(ApplyRunUpdateInput {
             id: ArchitectureApplyRunIdNew("run-1"),
             status: Some(RunStatus::Running),
-            started_at: Some(Utc::now()),
+            started_at: Some(OffsetDateTime::now_utc()),
             finished_at: None,
             task_id: Some("task-abc".to_string()),
             result_json: None,
@@ -951,4 +952,41 @@ async fn set_validation_status_on_unknown_id_returns_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::NotFound { .. }));
+}
+
+#[tokio::test]
+async fn sqlx_time_decodes_legacy_numeric_offset_text() {
+    let db = TestDb::new().await;
+    // Legacy rows write UTC as `+00:00`; new rows write `Z`. Both are RFC 3339
+    // and both must decode to the same instant for legacy rows to stay readable.
+    let decoded: OffsetDateTime = sqlx::query_scalar("SELECT '2026-06-13T10:00:00+00:00'")
+        .fetch_one(&db.pool)
+        .await
+        .expect("legacy +00:00 text timestamp must decode");
+
+    assert_eq!(decoded, datetime!(2026-06-13 10:00:00 UTC));
+}
+
+#[tokio::test]
+async fn sqlx_time_round_trips_a_newly_written_instant() {
+    let db = TestDb::new().await;
+    let instant = datetime!(2026-06-13 10:00:00.123 UTC);
+
+    let encoded: String = sqlx::query_scalar("SELECT ?")
+        .bind(instant)
+        .fetch_one(&db.pool)
+        .await
+        .expect("time value encodes");
+    assert_eq!(
+        chv_common::datetime::parse_rfc3339(&encoded).expect("encoded RFC 3339 text parses"),
+        instant,
+        "encoded value must parse back to the same instant: {encoded}"
+    );
+
+    let decoded: OffsetDateTime = sqlx::query_scalar("SELECT ?")
+        .bind(instant)
+        .fetch_one(&db.pool)
+        .await
+        .expect("time value decodes");
+    assert_eq!(decoded, instant);
 }

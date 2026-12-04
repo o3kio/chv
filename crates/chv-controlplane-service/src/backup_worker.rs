@@ -4,9 +4,8 @@ use chv_controlplane_store::{
     BackupJobCreateInput, BackupJobStatusUpdateInput, BackupRepository, StorePool,
 };
 use chv_errors::ChvError;
-use cron::Schedule;
+use croner::parser::{CronParser, Seconds};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
@@ -17,6 +16,57 @@ const MAX_RETRIES: i64 = 3;
 /// job is left in a misleading `Pending`/`Running` state; the scheduler stops
 /// queueing new jobs even if a pre-fence schedule row is still enabled.
 const BACKUP_EXECUTION_FENCED: bool = true;
+
+/// Parse a backup schedule's cron expression.
+///
+/// CHV stores six-field expressions (a mandatory seconds field), so the
+/// parser is configured to require seconds rather than croner's default
+/// optional-seconds mode. The error shape is part of the operator-facing
+/// contract: callers surface the original expression and the parser detail.
+///
+/// Two croner defaults differ from the previous `cron 0.17` behavior and
+/// would silently change existing schedules, so both are matched explicitly:
+///
+/// * `alternative_weekdays(true)` restores `1 = Sunday … 7 = Saturday`;
+///   croner's default is Vixie numbering (`0/7 = Sunday, 1 = Monday`).
+/// * `dom_and_dow(true)` requires both restricted day fields to match;
+///   croner's default is the Vixie "either matches" rule.
+///
+/// The same `alternative_weekdays` setting also makes inverted weekday ranges
+/// wrap (`FRI-MON`, `7-1`). `cron 0.17` rejected those as invalid, so
+/// previously-dead schedules with such a range now fire; schedules that were
+/// valid under `cron 0.17` keep their meaning.
+fn parse_cron(expression: &str) -> Result<croner::Cron, ChvError> {
+    CronParser::builder()
+        .seconds(Seconds::Required)
+        .alternative_weekdays(true)
+        .dom_and_dow(true)
+        .build()
+        .parse(expression)
+        .map_err(|e| ChvError::Internal {
+            reason: format!("invalid cron expression '{expression}': {e}"),
+        })
+}
+
+/// First cron occurrence strictly after `reference_time`, in UTC.
+///
+/// croner evaluates against a `jiff` zoned instant; schedules are UTC, so
+/// the reference and result are round-tripped through a UTC zone and `time`
+/// stays the worker's datetime type.
+fn next_occurrence(
+    cron: &croner::Cron,
+    reference_time: time::OffsetDateTime,
+) -> Option<time::OffsetDateTime> {
+    jiff::Timestamp::from_second(reference_time.unix_timestamp())
+        .ok()
+        .and_then(|reference| {
+            let reference = reference.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            cron.find_next_occurrence(&reference, false).ok()
+        })
+        .and_then(|next| {
+            time::OffsetDateTime::from_unix_timestamp(next.timestamp().as_second()).ok()
+        })
+}
 
 /// Background worker that schedules backup jobs from cron expressions
 /// and executes pending backup jobs against node agents.
@@ -91,7 +141,7 @@ impl BackupWorker {
                 reason: format!("failed to list enabled backup schedules: {e}"),
             })?;
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         for schedule in schedules {
             if let Err(e) = self.process_schedule(&schedule, now).await {
@@ -109,27 +159,17 @@ impl BackupWorker {
     async fn process_schedule(
         &self,
         schedule: &chv_controlplane_store::BackupScheduleRow,
-        now: chrono::DateTime<chrono::Utc>,
+        now: time::OffsetDateTime,
     ) -> Result<(), ChvError> {
-        let cron =
-            Schedule::from_str(&schedule.cron_expression).map_err(|e| ChvError::Internal {
-                reason: format!(
-                    "invalid cron expression '{}': {e}",
-                    schedule.cron_expression
-                ),
-            })?;
+        let cron = parse_cron(&schedule.cron_expression)?;
 
         let last_run = schedule
             .last_run_at
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
+            .and_then(|s| chv_common::datetime::parse_rfc3339(s).ok());
 
         let reference_time = last_run.unwrap_or_else(|| {
-            schedule
-                .created_at
-                .parse::<chrono::DateTime<chrono::Utc>>()
-                .unwrap_or(now)
+            chv_common::datetime::parse_rfc3339(&schedule.created_at).unwrap_or(now)
         });
 
         // Retention is independent of the execution fence and of whether this
@@ -140,8 +180,8 @@ impl BackupWorker {
         // fenced. Run it for every schedule on every scheduler pass.
         self.enforce_retention(schedule).await;
 
-        // Find the next occurrence after the reference time
-        let next_due = cron.after(&reference_time).next();
+        // Find the next occurrence after the reference time.
+        let next_due = next_occurrence(&cron, reference_time);
 
         if let Some(due_time) = next_due {
             if due_time <= now {
@@ -159,7 +199,7 @@ impl BackupWorker {
 
                 // Optimistic locking: claim the schedule run atomically before creating the job.
                 // This prevents duplicate job creation when multiple backup workers run concurrently.
-                let now_str = now.to_rfc3339();
+                let now_str = chv_common::datetime::format_rfc3339(now);
                 let claimed = self
                     .backup_repo
                     .try_claim_schedule_run(
@@ -344,7 +384,7 @@ impl BackupWorker {
             reason: format!("failed to claim pending backup jobs: {e}"),
         })?;
 
-        let now_str = chrono::Utc::now().to_rfc3339();
+        let now_str = chv_common::datetime::format_rfc3339(time::OffsetDateTime::now_utc());
         let retryable: Vec<chv_controlplane_store::BackupJobRow> = sqlx::query_as(
             "UPDATE backup_jobs SET status = 'Running', started_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
              WHERE job_id IN ( \
@@ -375,13 +415,14 @@ impl BackupWorker {
                 let new_retry_count = job.retry_count + 1;
                 if new_retry_count <= MAX_RETRIES {
                     let backoff_secs = 60i64 * (1 << (new_retry_count - 1)); // 60s, 120s, 240s
-                    let next_retry = chrono::Utc::now() + chrono::Duration::seconds(backoff_secs);
+                    let next_retry =
+                        time::OffsetDateTime::now_utc() + time::Duration::seconds(backoff_secs);
                     if let Err(retry_err) = self
                         .backup_repo
                         .mark_for_retry(
                             &job.job_id,
                             new_retry_count,
-                            &next_retry.to_rfc3339(),
+                            &chv_common::datetime::format_rfc3339(next_retry),
                             &e.to_string(),
                         )
                         .await
@@ -395,13 +436,13 @@ impl BackupWorker {
                         info!(
                             job_id = %job.job_id,
                             retry = new_retry_count,
-                            next_retry_at = %next_retry.to_rfc3339(),
+                            next_retry_at = %chv_common::datetime::format_rfc3339(next_retry),
                             "backup job scheduled for retry"
                         );
                     }
                 } else {
                     // Permanently failed
-                    let now = chrono::Utc::now().to_rfc3339();
+                    let now = chv_common::datetime::format_rfc3339(time::OffsetDateTime::now_utc());
                     if let Err(update_err) = self
                         .backup_repo
                         .update_job_status(&BackupJobStatusUpdateInput {
@@ -539,6 +580,53 @@ impl BackupWorker {
 mod tests {
     use super::*;
     use crate::backup_shipper::BackupShipper;
+    use time::macros::datetime;
+
+    #[test]
+    fn six_field_schedule_selects_the_next_utc_occurrence() {
+        let cron = parse_cron("0 0 2 * * *").expect("six-field schedule parses");
+        let next = next_occurrence(&cron, datetime!(2026-06-13 10:00:00 UTC))
+            .expect("next occurrence exists");
+
+        assert_eq!(next, datetime!(2026-06-14 02:00:00 UTC));
+    }
+
+    #[test]
+    fn numeric_weekday_uses_sunday_first_numbering() {
+        // `cron 0.17` numbered 1 = Sunday … 7 = Saturday, and schedules are
+        // operator-supplied. 2026-06-13 is a Saturday, so `dow 1` must fire
+        // on Sunday 2026-06-14, not Monday.
+        let cron = parse_cron("0 0 2 * * 1").expect("numeric weekday schedule parses");
+        let next = next_occurrence(&cron, datetime!(2026-06-13 10:00:00 UTC))
+            .expect("next occurrence exists");
+
+        assert_eq!(next, datetime!(2026-06-14 02:00:00 UTC));
+    }
+
+    #[test]
+    fn restricted_day_of_month_and_weekday_must_both_match() {
+        // 2026-02-13 is a Friday (dow 6 in Sunday-first numbering). With
+        // cron 0.17's "both must match" rule the next 02:00 run is
+        // 2026-02-13; an OR rule would pick Friday 2026-02-06 instead.
+        let cron = parse_cron("0 0 2 13 * 6").expect("dom+dow schedule parses");
+        let next = next_occurrence(&cron, datetime!(2026-02-01 00:00:00 UTC))
+            .expect("next occurrence exists");
+
+        assert_eq!(next, datetime!(2026-02-13 02:00:00 UTC));
+    }
+
+    #[test]
+    fn invalid_schedule_keeps_internal_error_shape() {
+        let err = parse_cron("not a cron expression").expect_err("must reject");
+        let prefix = "invalid cron expression 'not a cron expression': ";
+        match err {
+            ChvError::Internal { reason } => {
+                assert!(reason.starts_with(prefix), "unexpected reason: {reason}");
+                assert!(reason.len() > prefix.len(), "parser detail is missing");
+            }
+            other => panic!("expected ChvError::Internal, got {other:?}"),
+        }
+    }
 
     struct AlwaysOkShipper;
     #[async_trait::async_trait]
@@ -711,7 +799,7 @@ mod tests {
         };
 
         worker
-            .process_schedule(&schedule, chrono::Utc::now())
+            .process_schedule(&schedule, time::OffsetDateTime::now_utc())
             .await
             .expect("process schedule");
 

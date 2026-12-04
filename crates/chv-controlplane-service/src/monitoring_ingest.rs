@@ -289,7 +289,7 @@ impl MonitoringIngestService for MonitoringIngestImplementation {
         &self,
         request: proto::NodeMetricBatchRequest,
     ) -> Result<proto::NodeMetricBatchResponse, ControlPlaneServiceError> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
 
         // 0. Store availability: disabled or degraded monitoring is a
         //    typed outcome, never an error.
@@ -549,7 +549,7 @@ pub async fn run_monitoring_maintenance(
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = ticker.tick() => {
-                let now_ms = chrono::Utc::now().timestamp_millis().unsigned_abs();
+                let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc()).unsigned_abs();
                 match store.run_maintenance(now_ms).await {
                     Ok(report) => {
                         if report.evicted_raw > 0 {

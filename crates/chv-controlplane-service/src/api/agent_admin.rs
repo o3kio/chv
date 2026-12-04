@@ -193,7 +193,7 @@ async fn list_agents(
     Json(req): Json<ListAgentsRequest>,
 ) -> Response {
     let limit = req.limit.unwrap_or(50).min(MAX_LIST_AGENTS);
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match st
         .service
         .repo()
@@ -265,7 +265,7 @@ async fn issue_claim(
     token: BearerToken,
     Json(req): Json<ClaimRequest>,
 ) -> Response {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match st
         .service
         .issue_claim(&req.vm_id, &token.0.username, now_ms)
@@ -313,7 +313,7 @@ async fn revoke_agent(
     token: BearerToken,
     Json(req): Json<AgentActionRequest>,
 ) -> Response {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match st
         .service
         .repo()
@@ -358,7 +358,7 @@ async fn force_rotation(
     token: BearerToken,
     Json(req): Json<AgentActionRequest>,
 ) -> Response {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match st.service.repo().set_rotation_pending(&req.agent_id).await {
         Ok(()) => {
             st.service
@@ -426,7 +426,7 @@ async fn reset_agent(
         Ok(()) => {
             st.service
                 .audit(
-                    chrono::Utc::now().timestamp_millis(),
+                    chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc()),
                     Some(&row.vm_id),
                     &token.0.username,
                     "monitoring_agent.conflict_cleared",

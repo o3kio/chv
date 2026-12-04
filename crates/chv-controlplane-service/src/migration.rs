@@ -557,16 +557,15 @@ async fn validate_preconditions(pool: &StorePool, state: &MigrationState) -> Res
             });
         }
         Some((Some(last_seen_str),)) => {
-            let last_seen =
-                chrono::NaiveDateTime::parse_from_str(&last_seen_str, "%Y-%m-%dT%H:%M:%SZ")
-                    .map_err(|e| ChvError::Internal {
-                        reason: format!(
-                            "failed to parse source node last_seen_at '{}': {e}",
-                            last_seen_str
-                        ),
-                    })?;
-            let now = chrono::Utc::now().naive_utc();
-            let age_secs = (now - last_seen).num_seconds();
+            let last_seen = chv_common::datetime::parse_rfc3339(&last_seen_str).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!(
+                        "failed to parse source node last_seen_at '{}': {e}",
+                        last_seen_str
+                    ),
+                }
+            })?;
+            let age_secs = (time::OffsetDateTime::now_utc() - last_seen).whole_seconds();
 
             if age_secs > SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS {
                 return Err(ChvError::BadRequest {
@@ -1562,12 +1561,12 @@ pub(crate) async fn wait_for_convergence(
                 // (bulk copy freezes them at 0 — bulk progress is
                 // invisible in this row). A row older than
                 // STALE_ROW_SECS means the agent stopped reporting.
-                // (Both the row's timestamp and `Utc::now()` come from
+                // (Both the row's timestamp and `OffsetDateTime::now_utc()` come from
                 // the same host, so only a forward clock step > 90 s
                 // during a healthy migration could false-fire this —
                 // fail-safe: it rolls back, it never corrupts.)
-                let row_age_secs = match chrono::DateTime::parse_from_rfc3339(&updated_at) {
-                    Ok(ts) => Some(chrono::Utc::now().signed_duration_since(ts).num_seconds()),
+                let row_age_secs = match chv_common::datetime::parse_rfc3339(&updated_at) {
+                    Ok(ts) => Some((time::OffsetDateTime::now_utc() - ts).whole_seconds()),
                     Err(e) => {
                         // The column is written by our own strftime
                         // ('%Y-%m-%dT%H:%M:%SZ'), so this should be

@@ -21,7 +21,6 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::Json;
-use chrono::{Duration, TimeZone, Utc};
 use chv_common::ManualClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
@@ -38,6 +37,8 @@ use chv_webui_bff::handlers::architectures::{
 use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
 use sqlx::sqlite::SqlitePoolOptions;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 // ---------------------------------------------------------------------------
 // Test scaffolding
@@ -145,8 +146,8 @@ impl MutationService for NoopMutations {
     }
 }
 
-fn t0() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 6, 15, 10, 0, 0).unwrap()
+fn t0() -> OffsetDateTime {
+    datetime!(2026-06-15 10:00:00 UTC)
 }
 
 async fn build_state_with_clock(clock: ManualClock) -> AppState {
@@ -400,7 +401,7 @@ async fn drift_force_refresh_skips_cache() {
     // second call needs `clock.now()` to be within TTL of the SQLite
     // `created_at` stamp. See `drift_cache_returns_cached_within_5_minutes`
     // for the full rationale.
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "force-1", CLEAN_YAML).await;
 
@@ -462,7 +463,7 @@ async fn drift_cache_returns_cached_within_5_minutes() {
     // drift cache is a wall-clock TTL; using a fixed `t0()` would race
     // with the runner's actual clock and the comparison would be
     // dominated by that skew, not the test-driven `clock.advance`.
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "cache-1", CLEAN_YAML).await;
 
@@ -507,7 +508,7 @@ async fn drift_cache_expires_after_5_minutes() {
     // companion `drift_cache_returns_cached_within_5_minutes` test for
     // the rationale. The expire-after-TTL behavior depends on the BFF
     // clock advancing past `created_at + DRIFT_CACHE_TTL_SECS`.
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "expire-1", CLEAN_YAML).await;
 
@@ -689,7 +690,7 @@ async fn drift_increments_metrics_per_status() {
     let handle = ensure_metrics_installed();
     // Anchor to wall clock so the second call hits the cache (see
     // `drift_cache_returns_cached_within_5_minutes`).
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "metrics-1", CLEAN_YAML).await;
 
@@ -830,13 +831,15 @@ async fn drift_emits_structured_tracing() {
 //     age == TTL     → recompute (NOT cache_hit)
 //
 // SQLite stamps `created_at` at wall-clock at row insert (truncated to
-// whole seconds). We anchor the clock with a wall-clock `Utc::now()` so the
-// signed duration uses comparable timestamps, then read the persisted row
-// to get its actual `created_at` and call `clock.set(created_at + delta)`
-// to land on a precise age. This sidesteps the millisecond skew between
-// `ManualClock::new(Utc::now())` and the SQLite-stamped insert time.
+// whole seconds). We anchor the clock with a wall-clock
+// `OffsetDateTime::now_utc()` so the signed duration uses comparable
+// timestamps, then read the persisted row to get its actual `created_at`
+// and call `clock.set(created_at + delta)` to land on a precise age. This
+// sidesteps the millisecond skew between
+// `ManualClock::new(OffsetDateTime::now_utc())` and the SQLite-stamped
+// insert time.
 
-async fn read_latest_created_at(state: &AppState, arch: &ArchitectureId) -> chrono::DateTime<Utc> {
+async fn read_latest_created_at(state: &AppState, arch: &ArchitectureId) -> OffsetDateTime {
     let history = state
         .drift_reports
         .list_for_architecture(arch)
@@ -850,7 +853,7 @@ async fn read_latest_created_at(state: &AppState, arch: &ArchitectureId) -> chro
 
 #[tokio::test]
 async fn drift_cache_returns_cached_at_ttl_minus_one_sec() {
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "boundary-in-1", CLEAN_YAML).await;
 
@@ -893,7 +896,7 @@ async fn drift_cache_returns_cached_at_ttl_minus_one_sec() {
 
 #[tokio::test]
 async fn drift_cache_expires_at_exactly_ttl() {
-    let clock = ManualClock::new(Utc::now());
+    let clock = ManualClock::new(OffsetDateTime::now_utc());
     let state = build_state_with_clock(clock.clone()).await;
     let arch_id = create_arch_with_yaml(&state, "boundary-out-1", CLEAN_YAML).await;
 

@@ -11,9 +11,9 @@
 
 use crate::architecture::model::{ArchitectureId, ArchitectureVersionId};
 use crate::domain::IdentifierError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 use crate::architecture::drift::arch_id_newtype;
 
@@ -126,8 +126,10 @@ pub struct NetboxProjectionConfig {
     pub custom_field_prefix: String,
     /// Optional NetBox site label for projected devices.
     pub site_name: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// One projection run record. `plan_json`/`result_json`/`summary_json`
@@ -149,23 +151,26 @@ pub struct NetboxProjectionRun {
     /// Retries so far; incremented on each `mark_failed`.
     pub attempt_count: i64,
     pub requested_by: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
     /// Earliest time an auto-retried (requeued) run may be claimed
     /// again; `None` for fresh runs and terminal states. Set by the
     /// store's `requeue` to `now + backoff`.
-    pub next_attempt_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub next_attempt_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
-    fn sample_ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-08T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn sample_ts() -> OffsetDateTime {
+        datetime!(2026-10-08 10:00:00 UTC)
     }
 
     #[test]

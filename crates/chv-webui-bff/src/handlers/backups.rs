@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use crate::router::AppState;
 use crate::BffError;
-use chrono::Utc;
 use chv_controlplane_store::{
     BackupJobCreateInput, BackupJobUpdateInput, BackupRestoreCreateInput,
     BackupScheduleCreateInput, BackupScheduleUpdateInput,
@@ -1008,7 +1007,7 @@ pub async fn create_backup_job_api(
         "retention": input.retention_count,
         "destination": input.destination,
         "enabled": true,
-        "created_at": Utc::now().to_rfc3339(),
+        "created_at": chv_common::datetime::format_rfc3339(time::OffsetDateTime::now_utc()),
     })))
 }
 

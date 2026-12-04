@@ -1,9 +1,9 @@
 //! Topology and version domain models.
 
 use crate::domain::IdentifierError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 macro_rules! arch_id_newtype {
     ($name:ident, $field_name:literal) => {
@@ -149,9 +149,12 @@ pub struct ArchitectureTopology {
     /// Optimistic-concurrency token. PUTs must echo the value they read; the
     /// store enforces `WHERE version_number = ?` and bumps it on success.
     pub version_number: i64,
-    pub archived_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Immutable per-save version record.
@@ -165,17 +168,17 @@ pub struct ArchitectureVersion {
     pub normalized_model_json: Option<String>,
     pub change_summary: Option<String>,
     pub created_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
-    fn sample_ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-13T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn sample_ts() -> OffsetDateTime {
+        datetime!(2026-06-13 10:00:00 UTC)
     }
 
     #[test]
@@ -257,5 +260,35 @@ mod tests {
         let json = serde_json::to_string(&v).unwrap();
         let back: ArchitectureVersion = serde_json::from_str(&json).unwrap();
         assert_eq!(v, back);
+    }
+
+    #[test]
+    fn timestamps_serialize_as_rfc3339_strings() {
+        // Without an explicit serde adapter, `time` serializes an
+        // `OffsetDateTime` as a component array. Keep the API wire format a
+        // string so existing clients (and the UI's `new Date()`) keep working.
+        let v = ArchitectureVersion {
+            id: ArchitectureVersionId::new("v-1").unwrap(),
+            architecture_id: ArchitectureId::new("topo-1").unwrap(),
+            version_number: 1,
+            yaml_content: "apiVersion: chv.kubedo.io/v1alpha1\n".to_string(),
+            design_graph_json: None,
+            normalized_model_json: None,
+            change_summary: None,
+            created_by: None,
+            created_at: sample_ts(),
+        };
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            json["created_at"],
+            serde_json::json!("2026-06-13T10:00:00Z")
+        );
+
+        // Legacy chrono wire spelling (`+00:00`) denotes the same instant and
+        // must still deserialize.
+        let mut legacy = json;
+        legacy["created_at"] = serde_json::json!("2026-06-13T10:00:00+00:00");
+        let back: ArchitectureVersion = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.created_at, sample_ts());
     }
 }

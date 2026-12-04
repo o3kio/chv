@@ -10,7 +10,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::Json;
-use chrono::{Duration, TimeZone, Utc};
 use chv_common::ManualClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
@@ -27,6 +26,8 @@ use chv_webui_bff::handlers::architectures::{
 use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
 use sqlx::sqlite::SqlitePoolOptions;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 // ---------------------------------------------------------------------------
 // Test scaffolding
@@ -134,8 +135,8 @@ impl MutationService for NoopMutations {
     }
 }
 
-fn t0() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap()
+fn t0() -> OffsetDateTime {
+    datetime!(2026-06-13 10:00:00 UTC)
 }
 
 async fn build_state_with_clock(clock: ManualClock) -> AppState {

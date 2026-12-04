@@ -3,9 +3,9 @@
 use crate::architecture::model::{ArchitectureId, ArchitectureVersionId};
 use crate::architecture::plan::{ArchitecturePlanId, InventorySnapshotId};
 use crate::domain::IdentifierError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 macro_rules! arch_id_newtype {
     ($name:ident, $field_name:literal) => {
@@ -121,14 +121,18 @@ pub struct ArchitectureApplyRun {
     pub plan_id: Option<ArchitecturePlanId>,
     pub task_id: Option<String>,
     pub status: RunStatus,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
     pub requested_by: Option<String>,
     pub result_json: Option<String>,
     pub logs_ref: Option<String>,
     pub error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Drift report record.
@@ -141,17 +145,17 @@ pub struct ArchitectureDriftReport {
     pub status: DriftStatus,
     pub summary_json: Option<String>,
     pub findings_json: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
-    fn sample_ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-13T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn sample_ts() -> OffsetDateTime {
+        datetime!(2026-06-13 10:00:00 UTC)
     }
 
     #[test]

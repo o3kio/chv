@@ -101,7 +101,7 @@ pub async fn apply_plan(
     if is_expired(plan_record, clock) {
         return Err(ApplyError::PlanExpired {
             plan_id: ctx.plan_id.to_string(),
-            expires_at: plan_record.expires_at.to_rfc3339(),
+            expires_at: chv_common::datetime::format_rfc3339(plan_record.expires_at),
         });
     }
 
@@ -319,7 +319,7 @@ pub async fn apply_plan(
     }
 
     // ── 6. Per-change idempotent operation enqueue ────────────────────
-    let now_ms = clock.now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(clock.now());
     let mut queued_operations: Vec<OperationId> = Vec::new();
     let mut skipped_operations: Vec<OperationId> = Vec::new();
 

@@ -20,14 +20,14 @@ chv-controlplane-types = { path = "../chv-controlplane-types" }
 # service validate class strings against, never a local copy.
 chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 aes-gcm = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { workspace = true }
 hex = { workspace = true }
 metrics = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true, default-features = false, features = ["uuid", "chrono"] }
+sqlx = { workspace = true, default-features = false, features = ["uuid", "time"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -77,7 +77,7 @@ CREATE INDEX IF NOT EXISTS bootstrap_tokens_expires_at_idx ON bootstrap_tokens (
 Create `crates/chv-controlplane-store/src/bootstrap_tokens.rs`:
 ```rust
 use crate::{StoreError, StorePool};
-use chrono::Utc;
+use time::OffsetDateTime;
 
 const VALIDATE_TOKEN_SQL: &str = r#"
 SELECT
@@ -152,8 +152,8 @@ fn sha256(input: &str) -> String {
 struct BootstrapTokenRow {
     token_hash: String,
     one_time_use: bool,
-    used_at: Option<chrono::DateTime<chrono::Utc>>,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    used_at: Option<time::OffsetDateTime>,
+    expires_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,7 +177,7 @@ Modify `crates/chv-controlplane-store/Cargo.toml` to add:
 ```toml
 sha2 = "0.10"
 hex = "0.4"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { workspace = true }
 ```
 
 **Step 5: Write integration test**

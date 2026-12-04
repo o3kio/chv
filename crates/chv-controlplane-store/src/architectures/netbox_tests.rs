@@ -163,8 +163,9 @@ async fn netbox_config_upsert_is_idempotent_and_refreshes_updated_at() {
     assert_eq!(updated.retention_policy, NetboxRetentionPolicy::Delete);
     assert!(updated.enable_post_apply);
     assert_eq!(updated.site_name, None);
-    assert!(updated.updated_at.timestamp() > 1_577_836_800); // 2020-01-01
-                                                             // created_at is not touched by the update path.
+    // updated_at is after 2020-01-01; created_at is not touched by the
+    // update path.
+    assert!(updated.updated_at.unix_timestamp() > 1_577_836_800);
     assert_eq!(
         updated.created_at,
         repo.get(&aid("topo-1")).await.unwrap().unwrap().created_at
@@ -868,13 +869,13 @@ async fn netbox_run_requeue_sets_exponential_backoff_and_gates_claim() {
         repo.mark_failed(&claimed.id, Some("netbox unreachable".to_string()), None)
             .await
             .unwrap();
-        let before = chrono::Utc::now();
+        let before = time::OffsetDateTime::now_utc();
         let requeued = repo.requeue(&claimed.id).await.unwrap();
-        let after = chrono::Utc::now();
+        let after = time::OffsetDateTime::now_utc();
         assert_eq!(requeued.attempt_count, attempt);
         let next = requeued.next_attempt_at.expect("backoff scheduled");
-        let scheduled = next.timestamp() - before.timestamp();
-        let slack = (after - before).num_seconds() + 1;
+        let scheduled = next.unix_timestamp() - before.unix_timestamp();
+        let slack = (after - before).whole_seconds() + 1;
         assert!(
             (expected_backoff_secs..=expected_backoff_secs + slack).contains(&scheduled),
             "attempt {attempt}: expected ~{expected_backoff_secs}s backoff, got {scheduled}s"
@@ -899,7 +900,7 @@ async fn netbox_run_requeue_sets_exponential_backoff_and_gates_claim() {
 /// The backoff schedule is exponential and capped at 30 minutes.
 #[test]
 fn retry_backoff_schedule_is_exponential_and_capped() {
-    let secs = |attempt| retry_backoff(attempt).num_seconds();
+    let secs = |attempt| retry_backoff(attempt).whole_seconds();
     assert_eq!(secs(0), 30);
     assert_eq!(secs(1), 60);
     assert_eq!(secs(2), 120);
@@ -1201,7 +1202,7 @@ async fn netbox_run_reclaim_stale_running_fails_only_old_running_runs() {
         .await
         .unwrap();
 
-    let before = chrono::Utc::now() - chrono::Duration::minutes(15);
+    let before = time::OffsetDateTime::now_utc() - time::Duration::minutes(15);
     let reclaimed = repo.reclaim_stale_running(before).await.unwrap();
     assert_eq!(reclaimed.len(), 1, "only the stale running run");
     assert_eq!(reclaimed[0].id, nid("netrun-stale"));

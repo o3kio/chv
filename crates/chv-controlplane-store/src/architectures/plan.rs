@@ -28,7 +28,7 @@ pub struct PlanCreateInput {
     pub created_by: Option<String>,
     /// Application code computes this as `created_at + 15min` per
     /// ADR-004-Designer.
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: time::OffsetDateTime,
 }
 
 #[derive(Clone, Debug)]

@@ -242,7 +242,7 @@ impl Agent {
             return TickOutcome::Unauthorized;
         }
 
-        let now_ms = chrono_like_now_ms();
+        let now_ms = system_now_unix_ms();
         let envelope = self.build_envelope(&credential, now_ms).await;
         let samples = envelope.samples.len();
         if let Err(e) = self.spool.push(SpoolEntry {
@@ -686,7 +686,7 @@ fn generate_csr() -> (String, String) {
     (csr, key.serialize_pem())
 }
 
-fn chrono_like_now_ms() -> i64 {
+fn system_now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

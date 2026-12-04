@@ -344,7 +344,12 @@ pub async fn run_migrations(
                             "failed to create backup directory, continuing without backup"
                         );
                     } else {
-                        let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+                        let timestamp_format = time::macros::format_description!(
+                            "[year][month][day][hour][minute][second]"
+                        );
+                        let timestamp = time::OffsetDateTime::now_utc()
+                            .format(&timestamp_format)
+                            .unwrap_or_default();
                         let db_filename = Path::new(db_path)
                             .file_name()
                             .and_then(|n| n.to_str())

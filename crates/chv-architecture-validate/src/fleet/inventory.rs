@@ -2,8 +2,8 @@
 //! the I/O boundary. Implementations live in `chv-architecture-reconcile`;
 //! tests in this crate construct snapshots directly.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use super::FleetError;
 
@@ -55,7 +55,8 @@ pub trait InventoryProvider: Send + Sync {
 pub struct InventorySnapshot {
     /// When the snapshot was captured (validator-side wall clock at the end
     /// of [`capture`]; provider methods are not asked to supply timestamps).
-    pub captured_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub captured_at: OffsetDateTime,
     /// Free-form tag describing the source (e.g. `"sqlite"`, `"mock"`).
     pub source: String,
     pub nodes: Vec<NodeInfo>,
@@ -166,7 +167,7 @@ pub async fn capture<P: InventoryProvider + ?Sized>(
     let network_facts_complete = provider.network_facts_complete().await?;
     let deploy_allowed = provider.caller_can_deploy().await?;
     Ok(InventorySnapshot {
-        captured_at: Utc::now(),
+        captured_at: OffsetDateTime::now_utc(),
         source: source.into(),
         nodes,
         networks,

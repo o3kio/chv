@@ -417,7 +417,7 @@ async fn add_apply_run(
             task_id: None,
             status,
             requested_by: None,
-            started_at: Some(chrono::Utc::now()),
+            started_at: Some(time::OffsetDateTime::now_utc()),
         })
         .await
         .expect("apply run created");
@@ -1005,7 +1005,7 @@ async fn partial_failure_aborts_and_retry_resumes_without_duplicate_create() {
     assert!(error.contains("status 500"), "unexpected error: {error}");
     assert!(
         run.next_attempt_at
-            .is_some_and(|at| at > chrono::Utc::now()),
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc()),
         "retry backoff scheduled in the future: {:?}",
         run.next_attempt_at
     );
@@ -1136,7 +1136,7 @@ async fn auth_failure_fails_run_with_retryable_error() {
     assert!(!error.contains(TOKEN), "error message must be token-free");
     assert!(run
         .next_attempt_at
-        .is_some_and(|at| at > chrono::Utc::now()));
+        .is_some_and(|at| at > time::OffsetDateTime::now_utc()));
 
     let events = audit_events(&db, "netrun-1").await;
     assert!(
@@ -1180,7 +1180,7 @@ async fn netbox_outage_fails_run_requeues_with_backoff_and_worker_survives() {
     assert!(error.contains("unreachable"), "unexpected error: {error}");
     assert!(run
         .next_attempt_at
-        .is_some_and(|at| at > chrono::Utc::now()));
+        .is_some_and(|at| at > time::OffsetDateTime::now_utc()));
 
     // The worker keeps ticking, but the backoff gates the claim: the
     // requeued run is not re-processed until the backoff elapses.
@@ -1206,7 +1206,7 @@ async fn netbox_outage_fails_run_requeues_with_backoff_and_worker_survives() {
     assert_eq!(run.attempt_count, 2);
     assert!(run
         .next_attempt_at
-        .is_some_and(|at| at > chrono::Utc::now()));
+        .is_some_and(|at| at > time::OffsetDateTime::now_utc()));
 }
 
 /// A foreign VLAN squatting on the desired VLAN's natural key (vid) is a
@@ -1550,7 +1550,7 @@ async fn reclamation_fails_stale_running_run_and_leaves_fresh_alone() {
     assert!(
         stale
             .next_attempt_at
-            .is_some_and(|at| at > chrono::Utc::now()),
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc()),
         "requeued run must be backoff-gated: {:?}",
         stale.next_attempt_at
     );
@@ -2413,9 +2413,8 @@ async fn post_apply_failure_leaves_apply_run_succeeded() {
         .await
         .expect("apply run lookup");
     assert_eq!(apply.status, RunStatus::Succeeded);
-    let seeded_finished_at = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:01:00Z")
-        .expect("seeded finished_at parses")
-        .with_timezone(&chrono::Utc);
+    let seeded_finished_at = chv_common::datetime::parse_rfc3339("2025-01-01T00:01:00Z")
+        .expect("seeded finished_at parses");
     assert_eq!(
         apply.finished_at,
         Some(seeded_finished_at),

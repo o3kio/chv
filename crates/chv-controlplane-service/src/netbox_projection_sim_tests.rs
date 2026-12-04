@@ -1209,7 +1209,7 @@ async fn netbox_outage_never_changes_the_apply_result_inner(backend: &NetboxBack
     assert!(!error.contains(TOKEN), "the error is token-free");
     assert!(
         run.next_attempt_at
-            .is_some_and(|at| at > chrono::Utc::now()),
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc()),
         "retry backoff scheduled in the future: {:?}",
         run.next_attempt_at
     );
@@ -1227,9 +1227,8 @@ async fn netbox_outage_never_changes_the_apply_result_inner(backend: &NetboxBack
         .await
         .expect("apply run lookup");
     assert_eq!(apply.status, RunStatus::Succeeded);
-    let seeded_finished_at = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:01:00Z")
-        .expect("seeded finished_at parses")
-        .with_timezone(&chrono::Utc);
+    let seeded_finished_at = chv_common::datetime::parse_rfc3339("2025-01-01T00:01:00Z")
+        .expect("seeded finished_at parses");
     assert_eq!(
         apply.finished_at,
         Some(seeded_finished_at),
@@ -1386,7 +1385,7 @@ async fn partial_failure_requeues_and_retry_resumes_without_duplicate_create_inn
     assert!(!error.contains(TOKEN), "the error is token-free");
     assert!(
         run.next_attempt_at
-            .is_some_and(|at| at > chrono::Utc::now()),
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc()),
         "retry backoff scheduled in the future: {:?}",
         run.next_attempt_at
     );

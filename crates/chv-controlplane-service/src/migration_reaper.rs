@@ -1108,13 +1108,13 @@ impl MigrationReaper {
         let Some((Some(last_seen),)) = last_seen else {
             return Ok(None);
         };
-        let parsed = chrono::NaiveDateTime::parse_from_str(&last_seen, "%Y-%m-%dT%H:%M:%SZ")
-            .map_err(|e| ChvError::Internal {
+        let parsed =
+            chv_common::datetime::parse_rfc3339(&last_seen).map_err(|e| ChvError::Internal {
                 reason: format!(
                     "reaper: failed to parse source node last_seen_at '{last_seen}': {e}"
                 ),
             })?;
-        let age_secs = (chrono::Utc::now().naive_utc() - parsed).num_seconds();
+        let age_secs = (time::OffsetDateTime::now_utc() - parsed).whole_seconds();
         if age_secs < 0 {
             // A future timestamp means the clock moved backwards (or the
             // heartbeat writer's clock is ahead). It is not positive evidence

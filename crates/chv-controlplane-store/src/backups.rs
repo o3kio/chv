@@ -818,7 +818,9 @@ impl BackupRepository {
         schedule_id: &str,
         retention_days: i64,
     ) -> Result<Vec<BackupJobRow>, StoreError> {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(retention_days)).to_rfc3339();
+        let cutoff = chv_common::datetime::format_rfc3339_seconds(
+            time::OffsetDateTime::now_utc() - time::Duration::days(retention_days),
+        );
         sqlx::query_as::<_, BackupJobRow>(
             "SELECT job_id, vm_id, volume_id, schedule_id, status, backup_type, \
              target_path, storage_backend, created_at, started_at, completed_at, \

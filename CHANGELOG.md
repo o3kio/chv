@@ -60,7 +60,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separates the static checks run for these docs from the rc.12 runtime
   evidence they reuse, and names the claims that remain untested.
 
+### Changed
+- **The workspace now uses `time` instead of unmaintained `chrono`
+  ([#755](https://github.com/o3kio/chv/issues/755)).** `chrono::DateTime<Utc>`
+  became `time::OffsetDateTime` (`Utc::now()` → `OffsetDateTime::now_utc()`),
+  SQLite time mapping moved from sqlx's `chrono` feature to its `time` feature,
+  and `cron 0.17` was replaced by `croner 5` with its `jiff` feature for the
+  six-field backup schedules. The parser keeps `cron 0.17`'s Sunday-first
+  weekday numbering (`1 = Sunday … 7 = Saturday`) and its "both restricted
+  day fields must match" rule, so existing numeric weekday and
+  day-of-month/day-of-week schedules do not shift. Inverted weekday ranges
+  (`FRI-MON`, `7-1`) now wrap instead of being rejected; such schedules never
+  ran under `cron 0.17`. Serialized timestamps and SQLite text remain
+  RFC 3339: `time` emits `Z` and trims trailing fractional zeros where chrono
+  emitted `+00:00` or fixed-width fractions, which denotes the same instant.
+  `RUSTSEC-2026-0543` was removed from `deny.toml` and `.cargo/audit.toml`.
+
 ### Fixed
+- **Legacy SQLite timestamp rows still decode after the `time` migration
+  ([#755](https://github.com/o3kio/chv/issues/755)).** Rows written by chrono
+  use a `+00:00` offset while new rows use `Z`; both are RFC 3339. A regression
+  test proves the sqlx `time` decoder accepts the legacy spelling and that a
+  newly bound instant round-trips to the same instant.
 - **`install.sh --wipe` now removes the monitoring telemetry store
   ([#797](https://github.com/o3kio/chv/issues/797)).** `wipe_deployment()`
   regenerates the node identity but previously left
@@ -97,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   percent-encode those segments and a literal `..` could be path-normalized
   by an intermediary onto a different object. The
   `RUSTSEC-2026-0542` advisory ignore was removed; the chrono advisory
-  (`RUSTSEC-2026-0543`) remains tracked by #755.
+  (`RUSTSEC-2026-0543`) was subsequently removed by the chrono → time
+  migration (#755).
 
   **Operational change:** ambient network credential discovery is gone. The
   previous `object_store` backend honored `AWS_WEB_IDENTITY_TOKEN_FILE`/

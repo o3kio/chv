@@ -328,7 +328,9 @@ pub async fn get_vm_console_url(
     Ok(Json(json!({
         "vm_id": vm_id,
         "url": console_url,
-        "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339(),
+        "expires_at": chv_common::datetime::format_rfc3339(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        ),
     })))
 }
 ```

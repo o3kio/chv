@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, TimeZone, Utc};
 use chv_architecture_validate::fleet::{
     BackupTargetInfo, DatastoreInfo, ImageInfo, InventorySnapshot, NetworkInfo,
 };
@@ -17,6 +16,8 @@ use chv_controlplane_types::architecture::{
     PlanChange, PlanMode, PlanStatus, ResourceType, Risk,
 };
 use proptest::prelude::*;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 use super::diff::compute;
 use super::is_expired;
@@ -52,7 +53,7 @@ fn empty_arch() -> CHVArchitecture {
 
 fn empty_inv() -> InventorySnapshot {
     InventorySnapshot {
-        captured_at: Utc::now(),
+        captured_at: OffsetDateTime::now_utc(),
         source: "test".into(),
         nodes: vec![],
         networks: vec![],
@@ -238,7 +239,7 @@ fn risk_table_matches_action() {
 
 // ------------------ is_expired tests -------------------------
 
-fn sample_plan(expires_at: chrono::DateTime<Utc>) -> ArchitecturePlan {
+fn sample_plan(expires_at: OffsetDateTime) -> ArchitecturePlan {
     ArchitecturePlan {
         id: ArchitecturePlanId::new("plan-1").unwrap(),
         architecture_id: ArchitectureId::new("topo-1").unwrap(),
@@ -260,7 +261,7 @@ fn sample_plan(expires_at: chrono::DateTime<Utc>) -> ArchitecturePlan {
 
 #[test]
 fn is_expired_false_before_ttl() {
-    let now = Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap();
+    let now = datetime!(2026-06-13 10:00:00 UTC);
     let clock = ManualClock::new(now);
     let plan = sample_plan(now + Duration::minutes(5));
     assert!(!is_expired(&plan, &clock));
@@ -268,7 +269,7 @@ fn is_expired_false_before_ttl() {
 
 #[test]
 fn is_expired_true_after_ttl() {
-    let now = Utc.with_ymd_and_hms(2026, 6, 13, 10, 16, 0).unwrap();
+    let now = datetime!(2026-06-13 10:16:00 UTC);
     let clock = ManualClock::new(now);
     let plan = sample_plan(now - Duration::minutes(1));
     assert!(is_expired(&plan, &clock));
@@ -276,7 +277,7 @@ fn is_expired_true_after_ttl() {
 
 #[test]
 fn is_expired_clock_advance_flips_state() {
-    let now = Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap();
+    let now = datetime!(2026-06-13 10:00:00 UTC);
     let clock = ManualClock::new(now);
     let plan = sample_plan(now + Duration::minutes(15));
     assert!(!is_expired(&plan, &clock));

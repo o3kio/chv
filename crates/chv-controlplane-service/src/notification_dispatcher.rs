@@ -343,7 +343,7 @@ impl NotificationDispatcher {
                 _ = shutdown.changed() => break,
                 _ = ticker.tick() => {}
             }
-            let now_ms = chrono_now_ms();
+            let now_ms = now_unix_ms();
             if let Err(e) = self.dispatch_pass(now_ms).await {
                 tracing::warn!(error = %e, "notification dispatch pass failed");
             }
@@ -621,7 +621,7 @@ impl NotificationDispatcher {
 
 /// Wall-clock epoch milliseconds (the worker's clock; tests inject
 /// times via [`NotificationDispatcher::dispatch_pass`]).
-fn chrono_now_ms() -> i64 {
+fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

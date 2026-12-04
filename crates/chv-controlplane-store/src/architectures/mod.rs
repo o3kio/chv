@@ -34,30 +34,32 @@ pub use topology::{
 pub use version::{VersionCreateInput, VersionRepository};
 
 use crate::StoreError;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 /// Parses the `text` timestamp columns produced by
-/// `strftime('%Y-%m-%dT%H:%M:%SZ', ...)` back into chrono.
-fn parse_ts(value: &str, column: &'static str) -> Result<DateTime<Utc>, StoreError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| StoreError::InvalidConfiguration {
-            reason: format!("invalid timestamp in column {column}: {err} (value={value:?})"),
-        })
+/// `strftime('%Y-%m-%dT%H:%M:%SZ', ...)` back into an instant.
+fn parse_ts(value: &str, column: &'static str) -> Result<OffsetDateTime, StoreError> {
+    chv_common::datetime::parse_rfc3339(value).map_err(|err| StoreError::InvalidConfiguration {
+        reason: format!("invalid timestamp in column {column}: {err} (value={value:?})"),
+    })
 }
 
 fn parse_ts_opt(
     value: Option<&str>,
     column: &'static str,
-) -> Result<Option<DateTime<Utc>>, StoreError> {
+) -> Result<Option<OffsetDateTime>, StoreError> {
     match value {
         None => Ok(None),
         Some(v) => parse_ts(v, column).map(Some),
     }
 }
 
-/// Formats a chrono timestamp into the SQLite RFC3339-Z form used
-/// throughout the schema. The companion of [`parse_ts`].
-fn format_ts(value: DateTime<Utc>) -> String {
-    value.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+/// Formats a timestamp into the SQLite RFC3339-Z form used throughout the
+/// schema. The companion of [`parse_ts`].
+///
+/// Subsecond precision is truncated here to keep every store-written row in
+/// the same second-granularity shape as the legacy `strftime` columns, so
+/// lexicographic ordering stays chronological across old and new rows.
+fn format_ts(value: OffsetDateTime) -> String {
+    chv_common::datetime::format_rfc3339_seconds(value)
 }

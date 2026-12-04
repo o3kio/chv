@@ -27,6 +27,6 @@ test-http = []
 
 [dev-dependencies]
 serde_json = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"

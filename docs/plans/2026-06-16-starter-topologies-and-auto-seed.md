@@ -558,7 +558,9 @@ pub async fn seed_if_first_deployment(repo: &TopologyRepository) -> Result<SeedO
     }
 
     sqlx::query("UPDATE system_settings SET value = '1', updated_at = $1 WHERE key = 'seed_starters_completed'")
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(chv_common::datetime::format_rfc3339(
+            time::OffsetDateTime::now_utc(),
+        ))
         .execute(repo.pool())
         .await?;
 

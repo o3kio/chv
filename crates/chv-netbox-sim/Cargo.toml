@@ -15,7 +15,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # NetBox `created`/`last_updated` timestamps (microsecond ISO-8601 UTC);
 # same pin style as chv-netbox-adapter's dev-dependency.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { workspace = true }
 # Live-capture HTTP client for the qualification lane (`capture`:
 # LiveNetBox talks to a real NetBox REST API; the fixture recorder
 # and the composed suite's real-backend arm both use it). TLS via
