@@ -1,5 +1,5 @@
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use chv_errors::ChvError;
-use object_store::ObjectStoreExt;
 use tracing::{info, warn};
 
 /// Abstraction over backup artifact shipping targets.
@@ -49,16 +49,18 @@ impl BackupShipper for NfsShipper {
 // ── S3 Shipper ─────────────────────────────────────────────────────────────
 
 /// S3-compatible backup artifact shipper (retention deletes), backed by
-/// `object_store` (aws backend, sigv4-signed).
+/// `aws-sdk-s3` (AWS-maintained, sigv4-signed).
 ///
 /// Replaces the previous `rust-s3` implementation (issue #177): rust-s3
 /// 0.37 pinned `quick-xml` 0.38.4, which carries RUSTSEC-2026-0194 and
 /// RUSTSEC-2026-0195 (fixed in quick-xml >= 0.41). The only S3 operation
 /// CHV performs is deleting shipped backup artifacts during retention
-/// cleanup, which `object_store`'s `ObjectStore::delete` covers directly.
+/// cleanup, so this client exposes nothing beyond a single-object delete.
+/// It also replaces the short-lived `object_store` backend, whose
+/// `humantime` dependency carries RUSTSEC-2026-0542 (#756).
 pub struct S3Shipper {
     bucket_name: String,
-    store: object_store::aws::AmazonS3,
+    client: aws_sdk_s3::Client,
 }
 
 impl S3Shipper {
@@ -69,66 +71,119 @@ impl S3Shipper {
         access_key: Option<String>,
         secret_key: Option<String>,
     ) -> Result<Self, ChvError> {
-        // Seed from the environment (AWS_* variables) so deployments that
-        // relied on implicit credentials keep working, then apply explicit
-        // configuration on top. Note the previous rust-s3 default chain also
-        // consulted ~/.aws/credentials profiles and IMDS; only explicit
-        // config keys and environment variables are supported now.
-        //
-        // Environment note (standard AWS SDK semantics, but a behavioral
-        // delta vs rust-s3): from_env() also honors AWS_ENDPOINT /
-        // AWS_ENDPOINT_URL_S3, which retarget the client when no explicit
-        // endpoint is configured. Because retention cleanup issues
-        // destructive DELETEs, operators should treat those variables as
-        // authoritative redirection, not ambient noise — do not set them
-        // host-wide for unrelated tooling on a CHV control-plane host.
-        let mut builder = object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(&bucket)
-            .with_region(&region)
-            // Preserve the previous rust-s3 wire behavior: single-object
-            // `DELETE /key` requests (core S3 API, supported by every
-            // S3-compatible provider) instead of the bulk `POST /?delete`
-            // API, which not all providers implement.
-            .with_disable_bulk_delete(true);
-
+        // Endpoint resolution: explicit config wins, then the standard
+        // AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT variables. Because retention
+        // cleanup issues destructive DELETEs, operators should treat those
+        // variables as authoritative redirection, not ambient noise — do not
+        // set them host-wide for unrelated tooling on a CHV control-plane
+        // host. Validate the selected endpoint up front so a malformed
+        // destination is reported even when credentials are also missing.
+        let endpoint = endpoint
+            .filter(|e| !e.is_empty())
+            .or_else(|| non_empty_env("AWS_ENDPOINT_URL_S3"))
+            .or_else(|| non_empty_env("AWS_ENDPOINT"));
         if let Some(endpoint) = &endpoint {
             // Validate at the construction boundary, not only at the
-            // `shipper_from_destination` call site: object_store 0.14.2
-            // panics inside its URI parser when a malformed endpoint is
-            // first used, so every path that constructs an S3 client must
-            // reject it here (#677).
+            // `shipper_from_destination` call site: every path that
+            // constructs an S3 client must reject a malformed endpoint
+            // before it reaches the HTTP client (#677).
             validate_s3_endpoint(endpoint)?;
-            // Preserve the previous `Region::Custom` behavior: plain-http
-            // endpoints (e.g. a local MinIO) are allowed.
-            if endpoint.starts_with("http://") {
-                builder = builder.with_allow_http(true);
-            }
-            builder = builder.with_endpoint(endpoint);
         }
 
-        if let (Some(ak), Some(sk)) = (access_key, secret_key) {
-            builder = builder.with_access_key_id(ak).with_secret_access_key(sk);
+        // Credential chain: explicit config keys win; otherwise read the
+        // standard AWS_* environment variables. The previous rust-s3 default
+        // chain also consulted ~/.aws/credentials profiles and IMDS, and
+        // object_store's from_env() followed the same SDK-style chain; both
+        // are intentionally unsupported now. An S3 destination without
+        // usable credentials fails here rather than falling back to network
+        // credential discovery on the control-plane host.
+        let session_token = non_empty_env("AWS_SESSION_TOKEN");
+        let (access_key, secret_key) = match (non_empty(access_key), non_empty(secret_key)) {
+            (Some(ak), Some(sk)) => (ak, sk),
+            _ => match (
+                non_empty_env("AWS_ACCESS_KEY_ID"),
+                non_empty_env("AWS_SECRET_ACCESS_KEY"),
+            ) {
+                (Some(ak), Some(sk)) => (ak, sk),
+                _ => {
+                    return Err(ChvError::Internal {
+                        reason: "S3 shipper requires credentials: set access_key/secret_key \
+                                 (explicit config) or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY; \
+                                 IMDS and profile discovery are disabled"
+                            .to_string(),
+                    })
+                }
+            },
+        };
+
+        let credentials = Credentials::new(access_key, secret_key, session_token, None, "chv");
+
+        let mut config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(region))
+            .credentials_provider(credentials);
+
+        if let Some(endpoint) = &endpoint {
+            // Plain-http endpoints (e.g. a local MinIO) are accepted as-is
+            // by the SDK when supplied via `endpoint_url`.
+            config = config
+                .endpoint_url(endpoint)
+                // Custom endpoints keep path-style addressing
+                // (`/{bucket}/{key}`), matching object_store's behavior and
+                // the mock-S3 tests. The default AWS endpoint stays
+                // virtual-hosted style, which is what object_store used for
+                // AWS.
+                .force_path_style(true);
         }
 
-        let store = builder.build().map_err(|e| ChvError::Internal {
-            reason: format!("failed to create S3 client: {e}"),
-        })?;
+        let client = aws_sdk_s3::Client::from_conf(config.build());
 
         Ok(Self {
             bucket_name: bucket,
-            store,
+            client,
         })
     }
+}
+
+/// Return the value if it is present and non-empty.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
+}
+
+/// Read an environment variable, treating empty values as unset.
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|v| non_empty(Some(v)))
+}
+
+/// Normalize an object key the way `object_store::path::Path` did: strip
+/// leading/trailing separators and drop empty segments (`a//b` -> `a/b`).
+fn normalize_key(remote_path: &str) -> String {
+    remote_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[async_trait::async_trait]
 impl BackupShipper for S3Shipper {
     async fn delete(&self, remote_path: &str) -> Result<(), ChvError> {
-        // object_store paths are '/'-delimited segments without a leading
-        // separator; empty segments (leading/trailing '/') are skipped.
-        let path = object_store::path::Path::from(remote_path);
-        match self.store.delete(&path).await {
-            Ok(()) => {
+        let key = normalize_key(remote_path);
+        if key.is_empty() {
+            return Err(ChvError::Internal {
+                reason: "S3 delete failed: empty object key".to_string(),
+            });
+        }
+
+        match self
+            .client
+            .delete_object()
+            .bucket(&self.bucket_name)
+            .key(&key)
+            .send()
+            .await
+        {
+            Ok(_) => {
                 info!(
                     key = %remote_path,
                     bucket = %self.bucket_name,
@@ -146,19 +201,19 @@ impl BackupShipper for S3Shipper {
     }
 }
 
-/// ASCII characters that the `http` URI parser (used internally by
-/// `object_store`) rejects. `url::Url::parse` accepts most of them by
-/// percent-encoding, so they must be rejected explicitly: the raw endpoint
-/// string is what reaches `object_store`, not the normalized URL.
+/// ASCII characters that the underlying HTTP URI parser rejects.
+/// `url::Url::parse` accepts most of them by percent-encoding, so they must
+/// be rejected explicitly: the raw endpoint string is what reaches the S3
+/// client, not the normalized URL.
 const URI_ILLEGAL_CHARS: &[char] = &['"', '<', '>', '\\', '^', '`', '{', '|', '}'];
 
-/// Validate an operator-supplied S3 endpoint before it reaches `object_store`.
+/// Validate an operator-supplied S3 endpoint before it reaches the S3 client.
 ///
-/// `object_store` 0.14.2 feeds the endpoint into its HTTP request builder,
-/// where a malformed value (e.g. one containing a space) can panic inside the
-/// `http`/`url` parsers (`InvalidUriChar`) instead of returning an error
-/// (#677). A typo in a backup destination must surface as a normal
-/// configuration error so retention keeps the row for an operator to fix.
+/// A malformed value (e.g. one containing a space) must not reach the HTTP
+/// request builder, where it can panic inside the `http`/`url` parsers
+/// (`InvalidUriChar`) instead of returning an error (#677). A typo in a
+/// backup destination must surface as a normal configuration error so
+/// retention keeps the row for an operator to fix.
 fn validate_s3_endpoint(endpoint: &str) -> Result<(), ChvError> {
     let reject = |detail: String| ChvError::InvalidArgument {
         field: "destination".to_string(),
@@ -236,11 +291,11 @@ pub fn shipper_from_destination(
         }
 
         if let Some(endpoint) = endpoint.as_deref() {
-            // `S3Shipper::new` validates the endpoint before object_store
-            // sees it (malformed endpoints, including an empty value, panic
-            // in 0.14.2 instead of returning an error — #677). Kept here as
-            // an explicit fail-fast so the error is attributed to the
-            // destination before bucket/credential parsing.
+            // `S3Shipper::new` validates the endpoint before the S3 client
+            // sees it; malformed endpoints must return an error rather than
+            // reaching the HTTP parser (#677). Kept here as an explicit
+            // fail-fast so the error is attributed to the destination before
+            // bucket/credential parsing.
             validate_s3_endpoint(endpoint)?;
         }
 
@@ -322,8 +377,8 @@ mod tests {
 
     #[test]
     fn test_shipper_from_destination_rejects_malformed_s3_endpoint() {
-        // Regression for #677: these previously reached object_store, which
-        // panicked (InvalidUriChar) instead of returning an error.
+        // Regression for #677: these previously reached the HTTP URI parser,
+        // which panicked (InvalidUriChar) instead of returning an error.
         for endpoint in [
             "",
             "not a url",
@@ -356,7 +411,7 @@ mod tests {
     fn test_s3_shipper_new_validates_endpoint_at_construction_boundary() {
         // Defense in depth for #677: validation inside the constructor, not
         // only in `shipper_from_destination`, so a future in-crate caller
-        // cannot hand object_store a panicking endpoint.
+        // cannot hand the HTTP client a panicking endpoint.
         let result = S3Shipper::new(
             "bucket".to_string(),
             "us-east-1".to_string(),
@@ -374,7 +429,7 @@ mod tests {
     #[test]
     fn test_shipper_from_destination_accepts_http_and_https_endpoints() {
         // Construction is local (no network call); only the parsed config is
-        // handed to object_store.
+        // handed to the S3 client.
         for endpoint in ["http://127.0.0.1:9000", "https://s3.example.com"] {
             let destination = format!("s3://bucket/prefix?endpoint={endpoint}");
             let result = shipper_from_destination(

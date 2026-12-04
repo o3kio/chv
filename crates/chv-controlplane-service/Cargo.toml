@@ -54,9 +54,9 @@ snap = { workspace = true }
 futures = "0.3"
 semver = "1"
 toml = { workspace = true }
-object_store = { workspace = true }
-# Validates operator-supplied S3 endpoints before object_store sees them
-# (malformed values panic inside object_store, #677).
+aws-sdk-s3 = { workspace = true }
+# Validates operator-supplied S3 endpoints before the S3 client sees them
+# (malformed values must be rejected at the configuration boundary, #677).
 url = { workspace = true }
 x509-parser = { version = "0.18", features = ["verify"] }
 uuid = { workspace = true }
