@@ -16,8 +16,9 @@ is not a capability claim.
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
 `v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.12`
 (published 2026-12-03); its Stage C window opened 2026-12-03T12:16:44Z and
-day 1 is complete, but the 21–30 day window is still running and rc.12 is
-**not yet qualified**. rc.10's exact-tag and fresh-host lanes passed and
+day 1 completed, but the window was **superseded on 2026-12-04** when #815
+and #816 landed on `main`. rc.12 is **not qualified**; a new `v0.4.0-rc.13`
+is required. rc.10's exact-tag and fresh-host lanes passed and
 its §6.4 pre-window drills passed, but its Stage C field window was
 **terminated on 2026-12-02** by a lifecycle state divergence that does not
 self-heal ([#798](https://github.com/o3kio/chv/issues/798)). It is no longer
@@ -70,8 +71,8 @@ baseline are recorded in [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
 
 - Pass the stable-promotion gate in
   [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-  §7: a 21–30 day field campaign on the final candidate (`v0.4.0-rc.12` after
-  the 2026-12-03 amendment, starting from a clean install of it),
+  §7: a 21–30 day field campaign on the final candidate (`v0.4.0-rc.13` after
+  the 2026-12-04 amendment, starting from a clean install of it),
   zero blocker-class defects, an approved field report, and a support decision.
 - Complete the operator drills tracked in #738.
 - Give explicit residual dispositions for the audit crash window (#706), the

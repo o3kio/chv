@@ -89,8 +89,10 @@ sudo cat /etc/chv/initial_admin_password
 `releases/latest` currently resolves to. `v0.3.0` is the last stable release
 documented in the [current release status](docs/release/current-status.md), but
 it predates the binary-served Web UI and the proxy-only nginx shape.
-`v0.4.0-rc.12` is the current candidate and is **not** a qualified release.
-Check the status page before changing the pin.
+`v0.4.0-rc.12` is the latest published candidate, but it was superseded as the
+stable base on 2026-12-04 and is **not** a qualified release. A new
+`v0.4.0-rc.13` is required before `v0.4.0` can be qualified. Check the status
+page before changing the pin.
 
 The full prerequisites, verification steps, and teardown are in the
 [installation quickstart](docs/install/quickstart.md). Every installer flag and
@@ -100,7 +102,7 @@ environment variable is in the [installer reference](docs/install/installer-refe
 
 | Dimension | Current state |
 |---|---|
-| Status | **Technical Preview.** Current candidate: `v0.4.0-rc.12` (**not qualified**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged. |
+| Status | **Technical Preview.** Latest published candidate: `v0.4.0-rc.12` (superseded as stable base; `v0.4.0-rc.13` required; **not qualified**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged. |
 | Deployment | One Linux host. Ubuntu 24.04 x86_64/amd64 is qualified; Ubuntu 22.04 amd64 is build-supported. arm64 is not supported. |
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default. Network observed state is not reported yet (#794). |

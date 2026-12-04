@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-03. This page is the single source of release
+> **Last updated:** 2026-12-04. This page is the single source of release
 > truth. Update this page, not the quickstarts, when the candidate, evidence,
 > or qualification window changes.
 
@@ -9,21 +9,30 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Current candidate | **v0.4.0-rc.12**, published 2026-12-03. |
-| Candidate qualified? | **No.** The Stage C field window is still running. |
-| Stage C window | Opened 2026-12-03T12:16:44Z; 21–30 day window; **day 1 complete**; no later day is claimed. |
-| Stable `v0.4.0` | **Not tagged.** It remains gated on a completed window and the stable promotion gate. |
+| Latest published candidate | **v0.4.0-rc.12**, published 2026-12-03; **superseded as the stable base on 2026-12-04**. |
+| Candidate qualified? | **No.** rc.12's Stage C window was terminated on day 1 when post-rc.12 fixes landed on `main`. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: **not open**. |
+| Stable `v0.4.0` | **Not tagged.** It requires a completed rc.13 window and the stable promotion gate. |
 
-The plan's 21–30 day window, counted from the 2026-12-03T12:16:44Z open,
-gives an earliest close of 2026-12-24T12:16:44Z and a latest close of
-2027-01-02T12:16:44Z. Those are arithmetic bounds, not a completion claim. See
-the [field qualification plan](../plans/2026-11-05-v0.4.0-field-qualification.md).
+On 2026-12-04, two product fixes landed on `main` after rc.12:
+[#815](https://github.com/o3kio/chv/pull/815) (#797, `install.sh --wipe` removes
+the monitoring telemetry store) and
+[#816](https://github.com/o3kio/chv/pull/816) (#796, monitoring ingest and
+maintenance serialize on the SQLite write lock). `main` is therefore no longer
+the rc.12 tree plus documentation, and rc.12's Stage C window closed on day 1
+without a qualification claim. A new `v0.4.0-rc.13` must be cut from `main`
+and qualified over a fresh 21–30 day window; its arithmetic bounds start when
+that window opens. rc.12 stays published and is not rewritten, and its day-1
+evidence is not transferred. See the
+[field qualification plan](../plans/2026-11-05-v0.4.0-field-qualification.md).
 
 ## What should I install?
 
-Pin `0.4.0-rc.12` explicitly. The current stable `v0.3.0` predates the WebUI
-serving shape the current installer writes, and the quick installer refuses
-anything below `0.4.0`.
+Until `0.4.0-rc.13` is published, pin `0.4.0-rc.12` explicitly. It is the
+latest published candidate, but it no longer qualifies `v0.4.0`. Move the pin
+to `0.4.0-rc.13` as soon as that candidate is published. The current stable
+`v0.3.0` predates the WebUI serving shape the current installer writes, and the
+quick installer refuses anything below `0.4.0`.
 
 ```bash
 # Qualified installer path, pinned to the candidate.
