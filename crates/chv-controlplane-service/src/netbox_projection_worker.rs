@@ -160,8 +160,8 @@ impl NetboxProjectionWorker {
     }
 
     async fn reclaim_stale_runs(&self) -> Result<(), ChvError> {
-        let before =
-            chrono::Utc::now() - chrono::Duration::seconds(RUN_LEASE_TIMEOUT.as_secs() as i64);
+        let before = time::OffsetDateTime::now_utc()
+            - time::Duration::seconds(RUN_LEASE_TIMEOUT.as_secs() as i64);
         let reclaimed = self
             .run_repo
             .reclaim_stale_running(before)
@@ -797,7 +797,9 @@ impl NetboxProjectionWorker {
         details: &serde_json::Value,
     ) {
         let input = EventAppendInput {
-            occurred_unix_ms: chrono::Utc::now().timestamp_millis(),
+            occurred_unix_ms: chv_common::datetime::unix_timestamp_millis(
+                time::OffsetDateTime::now_utc(),
+            ),
             event_type: EventType::Audit,
             severity,
             resource_kind: None,

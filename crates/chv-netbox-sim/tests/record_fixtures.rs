@@ -712,7 +712,10 @@ fn update_readme(dir: &Path, real: bool, netbox_version: Option<&str>) {
          NOT a live capture)"
             .to_string()
     };
-    let date = chrono::Utc::now().format("%Y-%m-%d");
+    let date_format = time::macros::format_description!("[year]-[month]-[day]");
+    let date = time::OffsetDateTime::now_utc()
+        .format(&date_format)
+        .unwrap_or_default();
     let section = format!(
         "## Provenance\n\n\
          Recorded {date} from {source} by the qualification lane's\n\

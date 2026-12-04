@@ -7,7 +7,6 @@
 use super::types::{DriftFinding, DriftReport, DriftSummary};
 use super::{compute_drift, DriftStatus};
 
-use chrono::{DateTime, Utc};
 use chv_architecture_validate::fleet::{
     DatastoreInfo, ImageInfo, InventorySnapshot, NetworkInfo, NodeInfo,
 };
@@ -15,11 +14,11 @@ use chv_architecture_validate::model::{
     CHVArchitecture, Datastore, DatastoreType, Image, ImageFormat, Instance, InstanceNetwork,
     InstancePlacement, Metadata, Network, NetworkType, Role, Server, ServerResources, User,
 };
+use time::OffsetDateTime;
 
-fn ts() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+fn ts() -> OffsetDateTime {
+    chv_common::datetime::parse_rfc3339("2026-06-15T12:00:00Z")
         .expect("static rfc3339 timestamp parses")
-        .with_timezone(&Utc)
 }
 
 fn empty_baseline() -> CHVArchitecture {

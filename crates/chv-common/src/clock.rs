@@ -1,6 +1,6 @@
 //! Pluggable wall-clock abstraction.
 //!
-//! The CHV control plane uses [`chrono::DateTime<Utc>`] timestamps for plan
+//! The CHV control plane uses [`time::OffsetDateTime`] UTC instants for plan
 //! lifetimes (apply gating, expiry, drift) and apply-run bookkeeping. Tests
 //! that exercise time-sensitive logic must not depend on the real clock —
 //! they need to be able to advance time deterministically. This module
@@ -9,32 +9,33 @@
 //! * [`Clock`] — the abstraction. `Send + Sync + 'static` so it can be
 //!   shared across async tasks behind an `Arc<dyn Clock>`.
 //! * [`SystemClock`] — production implementation that returns
-//!   [`chrono::Utc::now`].
+//!   [`OffsetDateTime::now_utc`].
 //! * [`ManualClock`] — test implementation backed by an [`Arc<Mutex<…>>`]
 //!   so multiple references can advance the held instant.
 //!
 //! ```
 //! use chv_common::clock::{Clock, ManualClock};
-//! use chrono::{Duration, TimeZone, Utc};
+//! use time::macros::datetime;
+//! use time::Duration;
 //!
-//! let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+//! let start = datetime!(2026-01-01 00:00:00 UTC);
 //! let clock = ManualClock::new(start);
 //! assert_eq!(clock.now(), start);
 //! clock.advance(Duration::seconds(30));
 //! assert_eq!(clock.now(), start + Duration::seconds(30));
 //! ```
 
-use chrono::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
+use time::OffsetDateTime;
 
 /// Abstraction over the wall clock. Implementations must be cheap to call
 /// and free of side effects beyond reading time.
 pub trait Clock: Send + Sync + 'static {
     /// Current UTC instant according to this clock.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> OffsetDateTime;
 }
 
-/// Production [`Clock`] that returns [`chrono::Utc::now`].
+/// Production [`Clock`] that returns [`OffsetDateTime::now_utc`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -46,8 +47,8 @@ impl SystemClock {
 }
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
     }
 }
 
@@ -57,12 +58,12 @@ impl Clock for SystemClock {
 /// so a test fixture and the system under test can share one clock.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
-    inner: Arc<Mutex<DateTime<Utc>>>,
+    inner: Arc<Mutex<OffsetDateTime>>,
 }
 
 impl ManualClock {
     /// Construct a [`ManualClock`] starting at `initial`.
-    pub fn new(initial: DateTime<Utc>) -> Self {
+    pub fn new(initial: OffsetDateTime) -> Self {
         Self {
             inner: Arc::new(Mutex::new(initial)),
         }
@@ -74,7 +75,7 @@ impl ManualClock {
     ///
     /// Panics in tests if the inner mutex is poisoned. Production code does
     /// not use [`ManualClock`].
-    pub fn advance(&self, delta: chrono::Duration) {
+    pub fn advance(&self, delta: time::Duration) {
         let mut guard = self
             .inner
             .lock()
@@ -86,7 +87,7 @@ impl ManualClock {
     ///
     /// Panics in tests if the inner mutex is poisoned. Production code does
     /// not use [`ManualClock`].
-    pub fn set(&self, t: DateTime<Utc>) {
+    pub fn set(&self, t: OffsetDateTime) {
         let mut guard = self
             .inner
             .lock()
@@ -96,7 +97,7 @@ impl ManualClock {
 }
 
 impl Clock for ManualClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> OffsetDateTime {
         *self
             .inner
             .lock()
@@ -107,14 +108,15 @@ impl Clock for ManualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone};
+    use time::macros::datetime;
+    use time::Duration;
 
     #[test]
     fn system_clock_returns_recent_instants() {
         let clock = SystemClock::new();
-        let before = Utc::now();
+        let before = OffsetDateTime::now_utc();
         let observed = clock.now();
-        let after = Utc::now();
+        let after = OffsetDateTime::now_utc();
         assert!(
             observed >= before,
             "clock went backwards: {observed} < {before}"
@@ -127,7 +129,7 @@ mod tests {
 
     #[test]
     fn manual_clock_honors_advance() {
-        let start = Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap();
+        let start = datetime!(2026-06-13 10:00:00 UTC);
         let clock = ManualClock::new(start);
         assert_eq!(clock.now(), start);
         clock.advance(Duration::minutes(15));
@@ -141,8 +143,8 @@ mod tests {
 
     #[test]
     fn manual_clock_honors_set() {
-        let start = Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap();
-        let target = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+        let start = datetime!(2026-06-13 10:00:00 UTC);
+        let target = datetime!(2030-01-01 00:00:00 UTC);
         let clock = ManualClock::new(start);
         clock.set(target);
         assert_eq!(clock.now(), target);
@@ -150,7 +152,7 @@ mod tests {
 
     #[test]
     fn manual_clock_clones_share_instant() {
-        let start = Utc.with_ymd_and_hms(2026, 6, 13, 10, 0, 0).unwrap();
+        let start = datetime!(2026-06-13 10:00:00 UTC);
         let a = ManualClock::new(start);
         let b = a.clone();
         a.advance(Duration::minutes(5));

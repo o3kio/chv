@@ -8,9 +8,9 @@
 
 use crate::architecture::model::{ArchitectureId, ArchitectureVersionId};
 use crate::domain::IdentifierError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 macro_rules! arch_id_newtype {
     ($name:ident, $field_name:literal) => {
@@ -178,12 +178,16 @@ pub struct ArchitecturePlan {
     pub plan_json: Option<String>,
     pub summary_json: Option<String>,
     pub created_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Hard expiry; computed as `created_at + 15min` per ADR-004-Designer.
-    pub expires_at: DateTime<Utc>,
-    pub confirmed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub confirmed_at: Option<OffsetDateTime>,
     pub confirmed_by: Option<String>,
-    pub discarded_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub discarded_at: Option<OffsetDateTime>,
     /// Subject (user id) that discarded the plan. Recorded by the
     /// discard-plan handler in Phase 4 so audit logs and incident review
     /// can identify the actor without joining against an external table.
@@ -198,17 +202,17 @@ pub struct InventorySnapshot {
     pub snapshot_json: String,
     pub summary_json: Option<String>,
     pub captured_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
-    fn sample_ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-13T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn sample_ts() -> OffsetDateTime {
+        datetime!(2026-06-13 10:00:00 UTC)
     }
 
     #[test]

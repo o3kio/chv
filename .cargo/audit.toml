@@ -20,31 +20,11 @@
 # Removed 2026-09-29 (prompt 03 reconciliation, issue #230):
 #   RUSTSEC-2024-0370 (proc-macro-error 1.x) — crate left the graph entirely
 #     when tabled moved off it; superseded state (proc-macro-error2) also gone.
+#
+# There are currently no accepted advisory exceptions. Future entries must
+# carry the same (a)/(b)/(c) evidence as deny.toml: why the advisory is
+# non-applicable, the upstream tracking link, and the removal condition.
 ignore = [
-    # --- Unmaintained (no direct vulnerability) --------------------------
-    # These are not vulnerabilities. The ignores are required for a local
-    # `cargo audit`: this file's `[output] deny` list includes `unmaintained`
-    # and `warnings`, so an un-ignored one exits non-zero. The CI audit action
-    # parses `--json` and fails only on vulnerabilities, reporting
-    # non-critical advisories as warnings; cargo-deny is run with
-    # `--warn unmaintained` in security.yml. The entry below is the accepted
-    # exception for the known chrono advisory; it carries the documented
-    # (a)/(b)/(c) migration plan required by the ignore-list policy, and
-    # deny.toml repeats the same rationale. The advisory does not describe a
-    # defect — it records upstream maintenance status.
-
-    # RUSTSEC-2026-0543 — `chrono` is unmaintained (all versions).
-    #   (a) Non-applicable as a vulnerability: chrono is used for UTC
-    #       timestamps only (RFC 3339 text in SQLite, per
-    #       docs/specs/cellhv-core-local-store.md). No advisory-specific
-    #       exploit exists; the gate exists to force a migration.
-    #   (b) Upstream: https://github.com/chronotope/chrono/issues/1768
-    #       (`cron 0.17` and the 9 direct workspace crates also require
-    #       chrono, so rewriting the direct users alone would not remove it).
-    #   (c) Remove when cron and the direct users migrate to jiff/time.
-    #       `object_store` was removed from the graph in #756 and no longer
-    #       contributes a chrono edge. Tracking: #755.
-    "RUSTSEC-2026-0543",
 
     # Removed 2026-10-08 (#235 PR 2 — rustls-pemfile fully retired):
     # RUSTSEC-2025-0134 no longer requires an ignore — chv-stord-core's

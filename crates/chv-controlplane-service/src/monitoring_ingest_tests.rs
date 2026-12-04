@@ -209,7 +209,7 @@ fn vm_cores_sample(vm_id: &str, observed_at_ms: i64, value: f64) -> proto::Metri
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc())
 }
 
 #[tokio::test]

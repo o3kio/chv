@@ -35,6 +35,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub mod clock;
+pub mod datetime;
 pub mod firewall;
 pub mod hypervisor;
 pub mod migration_auth;

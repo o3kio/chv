@@ -267,9 +267,9 @@ impl From<ArchitectureTopology> for ArchitectureSummary {
             last_validation_status: t.last_validation_status,
             last_fleet_check_status: t.last_fleet_check_status,
             version_number: t.version_number,
-            created_at: t.created_at.to_rfc3339(),
-            updated_at: t.updated_at.to_rfc3339(),
-            archived_at: t.archived_at.map(|d| d.to_rfc3339()),
+            created_at: chv_common::datetime::format_rfc3339(t.created_at),
+            updated_at: chv_common::datetime::format_rfc3339(t.updated_at),
+            archived_at: t.archived_at.map(chv_common::datetime::format_rfc3339),
         }
     }
 }
@@ -944,8 +944,10 @@ pub struct PlanResponse {
     pub summary: chv_architecture_reconcile::PlanSummary,
     pub changes: Vec<PlanChange>,
     pub warnings: Vec<String>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: time::OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: time::OffsetDateTime,
 }
 
 /// Response for `discard-plan`.
@@ -1220,7 +1222,7 @@ async fn generate_plan_inner(
     let architecture_version = topo.version_number;
 
     let now = state.clock.now();
-    let expires_at = now + chrono::Duration::minutes(15);
+    let expires_at = now + time::Duration::minutes(15);
 
     if !blocking.is_empty() {
         // Failed-validation plan: persist with empty changes, warnings carry
@@ -1505,7 +1507,7 @@ pub async fn check_fleet_architecture(
     Ok(Json(CheckFleetResponse {
         status,
         inventory_snapshot_id: saved.id.into_inner(),
-        checked_at: snapshot.captured_at.to_rfc3339(),
+        checked_at: chv_common::datetime::format_rfc3339(snapshot.captured_at),
         findings,
     }))
 }
@@ -1836,7 +1838,10 @@ async fn apply_inner_core(
         run_id: outcome.run.id.as_str().to_string(),
         task_id: outcome.run.task_id.clone(),
         status: outcome.run.status.as_str().to_string(),
-        started_at: outcome.run.started_at.map(|d| d.to_rfc3339()),
+        started_at: outcome
+            .run
+            .started_at
+            .map(chv_common::datetime::format_rfc3339),
         architecture_id: architecture.id.into_inner(),
         architecture_version_id: plan_record.architecture_version_id.into_inner(),
         plan_id: plan_id.into_inner(),
@@ -1979,11 +1984,7 @@ pub async fn get_architecture_drift(
             .most_recent_for_architecture(&architecture_id, scope.as_deref())
             .await?;
         if let Some(latest) = latest {
-            let age_secs = state
-                .clock
-                .now()
-                .signed_duration_since(latest.created_at)
-                .num_seconds();
+            let age_secs = (state.clock.now() - latest.created_at).whole_seconds();
             // A negative `age_secs` means the persisted `created_at` is
             // ahead of the configured clock — typically a `ManualClock`
             // running behind `strftime('now')`, but also a defensible
@@ -2030,7 +2031,7 @@ pub async fn get_architecture_drift(
                     findings,
                     summary,
                     baseline_version_id: latest.baseline_version_id.into_inner(),
-                    computed_at: latest.created_at.to_rfc3339(),
+                    computed_at: chv_common::datetime::format_rfc3339(latest.created_at),
                     cache_hit: true,
                     error_message: None,
                 }));
@@ -2141,7 +2142,7 @@ pub async fn get_architecture_drift(
                 findings: report.findings,
                 summary: report.summary,
                 baseline_version_id: persisted.baseline_version_id.into_inner(),
-                computed_at: persisted.created_at.to_rfc3339(),
+                computed_at: chv_common::datetime::format_rfc3339(persisted.created_at),
                 cache_hit: false,
                 error_message: None,
             }))
@@ -2185,7 +2186,7 @@ pub async fn get_architecture_drift(
                 findings: Vec::new(),
                 summary: empty_summary,
                 baseline_version_id: persisted.baseline_version_id.into_inner(),
-                computed_at: persisted.created_at.to_rfc3339(),
+                computed_at: chv_common::datetime::format_rfc3339(persisted.created_at),
                 cache_hit: false,
                 error_message: Some(message),
             }))
@@ -2273,13 +2274,13 @@ pub async fn list_architecture_runs(
             plan_id: r.plan_id.map(|p| p.into_inner()),
             task_id: r.task_id,
             status: r.status,
-            started_at: r.started_at.map(|d| d.to_rfc3339()),
-            finished_at: r.finished_at.map(|d| d.to_rfc3339()),
+            started_at: r.started_at.map(chv_common::datetime::format_rfc3339),
+            finished_at: r.finished_at.map(chv_common::datetime::format_rfc3339),
             requested_by: r.requested_by,
             result_json: r.result_json,
             error_message: r.error_message,
-            created_at: r.created_at.to_rfc3339(),
-            updated_at: r.updated_at.to_rfc3339(),
+            created_at: chv_common::datetime::format_rfc3339(r.created_at),
+            updated_at: chv_common::datetime::format_rfc3339(r.updated_at),
         })
         .collect();
 

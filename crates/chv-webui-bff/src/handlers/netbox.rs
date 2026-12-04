@@ -146,7 +146,7 @@ impl From<NetboxProjectionConfig> for NetboxConfigResponse {
             enable_post_apply: c.enable_post_apply,
             custom_field_prefix: c.custom_field_prefix,
             site_name: c.site_name,
-            updated_at: c.updated_at.to_rfc3339(),
+            updated_at: chv_common::datetime::format_rfc3339(c.updated_at),
         }
     }
 }
@@ -1227,9 +1227,9 @@ fn run_summary_dto(r: NetboxProjectionRun) -> NetboxRunSummaryDto {
         error_message: r.error_message,
         attempt_count: r.attempt_count,
         requested_by: r.requested_by,
-        started_at: r.started_at.map(|d| d.to_rfc3339()),
-        finished_at: r.finished_at.map(|d| d.to_rfc3339()),
-        created_at: r.created_at.to_rfc3339(),
+        started_at: r.started_at.map(chv_common::datetime::format_rfc3339),
+        finished_at: r.finished_at.map(chv_common::datetime::format_rfc3339),
+        created_at: chv_common::datetime::format_rfc3339(r.created_at),
     }
 }
 
@@ -1256,10 +1256,10 @@ fn run_detail_dto(r: NetboxProjectionRun) -> NetboxRunDetailDto {
         error_message: r.error_message,
         attempt_count: r.attempt_count,
         requested_by: r.requested_by,
-        started_at: r.started_at.map(|d| d.to_rfc3339()),
-        finished_at: r.finished_at.map(|d| d.to_rfc3339()),
-        next_attempt_at: r.next_attempt_at.map(|d| d.to_rfc3339()),
-        created_at: r.created_at.to_rfc3339(),
+        started_at: r.started_at.map(chv_common::datetime::format_rfc3339),
+        finished_at: r.finished_at.map(chv_common::datetime::format_rfc3339),
+        next_attempt_at: r.next_attempt_at.map(chv_common::datetime::format_rfc3339),
+        created_at: chv_common::datetime::format_rfc3339(r.created_at),
     }
 }
 
@@ -1323,7 +1323,7 @@ async fn emit_netbox_event(
     details: Value,
 ) {
     let input = EventAppendInput {
-        occurred_unix_ms: state.clock.now().timestamp_millis(),
+        occurred_unix_ms: chv_common::datetime::unix_timestamp_millis(state.clock.now()),
         event_type: EventType::Audit,
         severity,
         resource_kind: None,

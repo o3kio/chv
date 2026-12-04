@@ -106,7 +106,8 @@ impl Fixture {
         // to a real rustls verifier. (Everything after enrollment —
         // ingest, rotation, rate windows — runs on caller-supplied
         // timestamps, which the store treats consistently.)
-        let enroll_now = chrono::Utc::now().timestamp_millis();
+        let enroll_now =
+            chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
         let (csr, agent_key) = test_csr();
         let claim = service
             .issue_claim(&vm_id, "op-user", enroll_now)
@@ -926,7 +927,7 @@ async fn tls_round_trip_enroll_ingest_and_unauthenticated() {
     // 1. Ingest without a client certificate: the TLS layer lets the
     //    connection through (browsers connect like this), the handler
     //    must refuse.
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     let envelope = fx.envelope(50, now);
     let body = serde_json::to_string(&wire_envelope(&envelope)).unwrap();
     let (status, error_body) =
@@ -987,7 +988,11 @@ async fn tls_round_trip_enroll_ingest_and_unauthenticated() {
     //    is the credential — no client certificate needed.
     let claim = fx
         .service
-        .issue_claim(&fx.vm_id, "op-user", chrono::Utc::now().timestamp_millis())
+        .issue_claim(
+            &fx.vm_id,
+            "op-user",
+            chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc()),
+        )
         .await
         .unwrap();
     // Revoke the existing agent so the VM may enroll a replacement.
@@ -996,7 +1001,7 @@ async fn tls_round_trip_enroll_ingest_and_unauthenticated() {
         .revoke_agent(
             &fx.agent_id,
             "op-user",
-            chrono::Utc::now().timestamp_millis(),
+            chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc()),
         )
         .await
         .unwrap();

@@ -10,8 +10,8 @@
 //!   identifiers.
 //! - Status enums use `serde(rename_all = "snake_case")` to match the
 //!   on-the-wire enum strings used by the YAML/API contracts.
-//! - Timestamps are [`chrono::DateTime<chrono::Utc>`]; the SQLite layer
-//!   parses the `text` columns back into chrono.
+//! - Timestamps are [`time::OffsetDateTime`]; the SQLite layer
+//!   parses the `text` columns back into UTC instants.
 
 mod drift;
 mod finding;

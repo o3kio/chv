@@ -1,6 +1,5 @@
 //! Unit + integration tests for [`super::apply_plan`].
 
-use chrono::{Duration, Utc};
 use chv_common::clock::{Clock, ManualClock};
 use chv_controlplane_store::{
     test_util::TestDb, ApplyRunRepository, OperationRepository, PlanCreateInput, PlanRepository,
@@ -12,6 +11,7 @@ use chv_controlplane_types::architecture::{
     ArchitectureVersionId, PlanAction, PlanChange, PlanMode, PlanStatus, ResourceType, Risk,
 };
 use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceId, ResourceKind};
+use time::{Duration, OffsetDateTime};
 
 use super::{apply_plan, ApplyContext, ApplyError, ConfirmationToken};
 use crate::plan::{Plan, PlanSummary};
@@ -84,7 +84,7 @@ async fn fixture(plan_status: PlanStatus, plan_mode: PlanMode) -> Fixture {
     // does not accept arbitrary statuses for the initial row in this
     // codebase. We then transition via update_status to land the test
     // plan in the requested status.
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let initial_status = match plan_status {
         PlanStatus::Draft => PlanStatus::Draft,
         _ => PlanStatus::Draft,
@@ -264,7 +264,7 @@ async fn apply_plan_idempotent_on_retry() {
             error_message: None,
             observed_generation: None,
             updated_by: Some("test".to_string()),
-            updated_unix_ms: f.clock.now().timestamp_millis(),
+            updated_unix_ms: chv_common::datetime::unix_timestamp_millis(f.clock.now()),
         })
         .await
         .expect("mark op succeeded");

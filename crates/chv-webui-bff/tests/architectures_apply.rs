@@ -23,7 +23,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::Json;
-use chrono::{Duration, TimeZone, Utc};
 use chv_common::ManualClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
@@ -44,6 +43,8 @@ use chv_webui_bff::handlers::architectures::{
 use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
 use sqlx::sqlite::SqlitePoolOptions;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 // ---------------------------------------------------------------------------
 // Test scaffolding
@@ -152,8 +153,8 @@ impl MutationService for NoopMutations {
     }
 }
 
-fn t0() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 6, 15, 10, 0, 0).unwrap()
+fn t0() -> OffsetDateTime {
+    datetime!(2026-06-15 10:00:00 UTC)
 }
 
 async fn build_state_with_clock(clock: ManualClock) -> AppState {
@@ -1142,9 +1143,7 @@ async fn list_runs_unknown_architecture_returns_404() {
 /// Just-under boundary: at T0 + 15 min - 1 ms the plan is still fresh.
 #[tokio::test]
 async fn architecture_apply_accepts_plan_at_just_under_ttl_boundary() {
-    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-16T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let t0 = chv_common::datetime::parse_rfc3339("2026-06-16T12:00:00Z").unwrap();
     let clock = ManualClock::new(t0);
     let state = build_state_with_clock(clock.clone()).await;
     seed_capable_host(&state).await;
@@ -1185,9 +1184,7 @@ async fn architecture_apply_accepts_plan_at_just_under_ttl_boundary() {
 /// At-exact boundary: at T0 + 15 min the plan is still fresh (strict `>`).
 #[tokio::test]
 async fn architecture_apply_accepts_plan_at_exact_ttl_boundary() {
-    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-16T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let t0 = chv_common::datetime::parse_rfc3339("2026-06-16T12:00:00Z").unwrap();
     let clock = ManualClock::new(t0);
     let state = build_state_with_clock(clock.clone()).await;
     seed_capable_host(&state).await;
@@ -1229,9 +1226,7 @@ async fn architecture_apply_accepts_plan_at_exact_ttl_boundary() {
 /// Just-over boundary: at T0 + 15 min + 1 ms the plan is expired.
 #[tokio::test]
 async fn architecture_apply_rejects_plan_one_ms_past_ttl_boundary() {
-    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-16T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let t0 = chv_common::datetime::parse_rfc3339("2026-06-16T12:00:00Z").unwrap();
     let clock = ManualClock::new(t0);
     let state = build_state_with_clock(clock.clone()).await;
     seed_capable_host(&state).await;

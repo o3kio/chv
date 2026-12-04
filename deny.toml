@@ -29,21 +29,16 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # indicate an upstream-acknowledged problem. Unmaintained advisories are
 # warnings in this gate: security.yml passes `--warn unmaintained` as the
 # standing policy so a new one is visible while vulnerabilities still fail.
-# The CI audit action also treats them as non-fatal warnings, but a local
-# `cargo audit` exits non-zero on them because `.cargo/audit.toml`'s
-# `[output] deny` list includes `unmaintained` and `warnings`. Both files
-# therefore ignore the same chrono advisory with the same evidence; it carries
-# the documented (a)/(b)/(c) migration plan required by the ignore-list
-# policy. Do not add an unmaintained ignore without the same evidence.
+# The CI audit action also treats them as non-fatal warnings. There are
+# currently no accepted advisory exceptions; do not add one without the
+# documented (a)/(b)/(c) evidence required below.
 yanked = "deny"
 
 # cargo-deny 0.22.0 (PR #924) changed the default scope from "all" to
 # "workspace", which stops reporting unmaintained advisories for transitive
 # dependencies that still ship in the binary. Keep the previous policy
 # explicit: report them, then let security.yml's `--warn unmaintained` keep
-# them visible without failing the gate. The documented chrono ignore below
-# depends on this scope (without it, RUSTSEC-2026-0543 is reported as
-# `advisory-not-detected` and fails the gate).
+# them visible without failing the gate.
 unmaintained = "all"
 
 # Fail when an ignore entry no longer matches any advisory in the actual
@@ -79,40 +74,11 @@ unused-ignored-advisory = "deny"
 #   RUSTSEC-2026-0204 (crossbeam-epoch) — crossbeam-epoch 0.9.21 is outside
 #     the advisory's affected range.
 ignore = [
-    # --- Unmaintained (no direct vulnerability) --------------------------
-    # cargo-deny and the CI audit action report these as non-fatal warnings;
-    # a local `cargo audit` fails on them (see `.cargo/audit.toml`). The
-    # entry below suppresses the known chrono advisory in both gates; it
-    # records upstream maintenance status, not a defect.
-
-    # RUSTSEC-2026-0543 — `chrono` is unmaintained (all versions).
-    #   (a) Non-applicable as a vulnerability: chrono is used for UTC
-    #       timestamps only (RFC 3339 text in SQLite, per
-    #       docs/specs/cellhv-core-local-store.md). No advisory-specific
-    #       exploit exists; the gate exists to force a migration.
-    #   (b) Upstream: https://github.com/chronotope/chrono/issues/1768
-    #       (`cron 0.17` and the 9 direct workspace crates also require
-    #       chrono, so rewriting the direct users alone would not remove it).
-    #   (c) Remove when cron and the direct users migrate to jiff/time.
-    #       `object_store` was removed from the graph in #756 and no longer
-    #       contributes a chrono edge. Tracking: #755.
-    "RUSTSEC-2026-0543",
-
-    # Removed 2026-10-08 (#235 PR 2 — rustls-pemfile fully retired from the
-    # graph): RUSTSEC-2025-0134 no longer requires an exception — the last
-    # three rustls-pemfile sites (chv-stord-core's migration receiver TLS
-    # config + the two migration mTLS test files) migrated to
-    # rustls-pki-types' folded-in PEM parser (available via the
-    # `rustls::pki_types` re-export, `alloc`-gated), and the dependency was
-    # dropped from `chv-stord-core/Cargo.toml`. PR 1 of #235 had already
-    # removed the transitive edge (tonic 0.14 uses rustls-pki-types
-    # directly); with the direct edge gone the crate is absent from
-    # Cargo.lock entirely.
-    #
-    # Removed 2026-10-01 (issue #177 resolved — rust-s3 replaced first by
-    # object_store 0.14, then by aws-sdk-s3 in #756): RUSTSEC-2026-0194 and
-    # RUSTSEC-2026-0195 no longer require exceptions — quick-xml now resolves
-    # to 0.41.0, which is outside both advisories' affected ranges.
+    # No accepted advisory exceptions. Every future entry MUST document:
+    #   (a) why the advisory is non-applicable to CHV's runtime / threat model,
+    #   (b) a link to the upstream tracking issue (or "no upstream fix" with
+    #       rationale),
+    #   (c) the removal condition (target version, milestone, or upstream event).
 ]
 
 # -----------------------------------------------------------------------------

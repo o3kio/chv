@@ -191,7 +191,7 @@ async fn build_state() -> AppState {
 /// 200-path side of the test stable.
 async fn build_state_manual() -> AppState {
     let mut s = build_state().await;
-    s.clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+    s.clock = Arc::new(ManualClock::new(time::OffsetDateTime::now_utc()));
     s
 }
 

@@ -1,9 +1,9 @@
 //! Unit tests for fleet checks. One per finding code (13) plus a happy
 //! path and an `ALL_CODES` membership test.
 
-use chrono::Utc;
 use chv_controlplane_types::architecture::Severity;
 use std::collections::BTreeMap;
+use time::OffsetDateTime;
 
 use crate::codes;
 use crate::fleet::{
@@ -49,7 +49,7 @@ fn empty_inv() -> InventorySnapshot {
     // the incomplete-inventory severity downgrade explicitly flip the
     // relevant `*_complete` flag to false.
     InventorySnapshot {
-        captured_at: Utc::now(),
+        captured_at: OffsetDateTime::now_utc(),
         source: "test".into(),
         nodes: vec![],
         networks: vec![],

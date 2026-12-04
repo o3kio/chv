@@ -154,7 +154,7 @@ async fn enroll(
         )
         .into_response();
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     let remote_ip = peer.remote_addr.map(|a| a.ip().to_string());
     match service
         .redeem_claim(
@@ -235,7 +235,7 @@ async fn ingest(
         }
     };
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match service.ingest_batch(&credential, &envelope, now_ms).await {
         Ok(GuestIngestOutcome::Accepted {
             samples,
@@ -357,7 +357,7 @@ async fn rotate(
                 .into_response()
         }
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
     match service
         .rotate_credential(&credential, &req.csr_pem, now_ms)
         .await

@@ -461,7 +461,7 @@ pub async fn revoke_node_certificate(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if let Some(value) = expires_at {
-        chrono::DateTime::parse_from_rfc3339(value).map_err(|e| {
+        chv_common::datetime::parse_rfc3339(value).map_err(|e| {
             BffError::BadRequest(format!(
                 "expires_at must be RFC 3339, e.g. 2027-01-01T00:00:00Z: {e}"
             ))

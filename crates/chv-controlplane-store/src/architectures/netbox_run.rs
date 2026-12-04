@@ -12,12 +12,12 @@
 
 use crate::architectures::{format_ts, parse_ts, parse_ts_opt};
 use crate::{StoreError, StorePool};
-use chrono::{DateTime, Utc};
 use chv_controlplane_types::architecture::{
     ArchitectureId, ArchitectureVersionId, NetboxProjectionMode, NetboxProjectionRun,
     NetboxProjectionRunId, NetboxProjectionRunStatus, NetboxProjectionTrigger,
 };
 use sqlx::Row;
+use time::OffsetDateTime;
 
 const ENTITY: &str = "netbox_projection_run";
 
@@ -35,12 +35,12 @@ pub const MAX_ATTEMPTS: i64 = 5;
 /// 5 → 960s, ≥6 → 1800s (capped; 30·2⁶ = 1920s exceeds the cap). The
 /// cap only matters if [`MAX_ATTEMPTS`] is ever raised past 6; with the
 /// current bound the reachable schedule tops out at 960s.
-pub(crate) fn retry_backoff(attempt_count: i64) -> chrono::Duration {
+pub(crate) fn retry_backoff(attempt_count: i64) -> time::Duration {
     const BASE_SECS: i64 = 30;
     const CAP_SECS: i64 = 30 * 60;
     let exponent = attempt_count.clamp(0, 6) as u32;
     let secs = BASE_SECS.saturating_mul(1_i64 << exponent).min(CAP_SECS);
-    chrono::Duration::seconds(secs)
+    time::Duration::seconds(secs)
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +175,7 @@ impl NetboxProjectionRunRepository {
             "#,
         )
         .bind(architecture_id.as_str())
-        .bind(format_ts(chrono::Utc::now()))
+        .bind(format_ts(time::OffsetDateTime::now_utc()))
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_run).transpose()
@@ -289,7 +289,7 @@ impl NetboxProjectionRunRepository {
         // CAS guards make the count immutable between the two reads.
         let current = self.get(run_id).await?;
         let attempt_count = current.as_ref().map(|run| run.attempt_count).unwrap_or(0);
-        let next_attempt_at = chrono::Utc::now() + retry_backoff(attempt_count);
+        let next_attempt_at = time::OffsetDateTime::now_utc() + retry_backoff(attempt_count);
 
         let row = sqlx::query(
             r#"
@@ -367,7 +367,7 @@ impl NetboxProjectionRunRepository {
     /// re-enters idempotently via the external-id match.
     pub async fn reclaim_stale_running(
         &self,
-        before: DateTime<Utc>,
+        before: OffsetDateTime,
     ) -> Result<Vec<NetboxProjectionRun>, StoreError> {
         let rows = sqlx::query(
             r#"

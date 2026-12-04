@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
 use chv_architecture_validate::fleet::{
     BackupTargetInfo, DatastoreInfo, ImageInfo, InventorySnapshot, NetworkInfo,
 };
@@ -19,11 +18,12 @@ use chv_architecture_validate::model::{
     Metadata, Network, NetworkType, Role, Template, User,
 };
 use chv_controlplane_types::architecture::{PlanAction, PlanMode, ResourceType};
+use time::OffsetDateTime;
 
 use super::{build_plan, compute};
 
-fn ts() -> chrono::DateTime<Utc> {
-    Utc::now()
+fn ts() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
 }
 
 fn modelled_arch() -> CHVArchitecture {

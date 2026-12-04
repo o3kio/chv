@@ -1,9 +1,9 @@
 //! Topology and version domain models.
 
 use crate::domain::IdentifierError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 macro_rules! arch_id_newtype {
     ($name:ident, $field_name:literal) => {
@@ -149,9 +149,12 @@ pub struct ArchitectureTopology {
     /// Optimistic-concurrency token. PUTs must echo the value they read; the
     /// store enforces `WHERE version_number = ?` and bumps it on success.
     pub version_number: i64,
-    pub archived_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Immutable per-save version record.
@@ -165,17 +168,17 @@ pub struct ArchitectureVersion {
     pub normalized_model_json: Option<String>,
     pub change_summary: Option<String>,
     pub created_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
-    fn sample_ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-13T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn sample_ts() -> OffsetDateTime {
+        datetime!(2026-06-13 10:00:00 UTC)
     }
 
     #[test]

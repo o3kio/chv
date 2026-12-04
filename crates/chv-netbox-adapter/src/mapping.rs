@@ -937,12 +937,12 @@ fn natural_key_string(natural_key: &BTreeMap<String, String>) -> String {
 pub(crate) mod testsupport {
     use std::collections::BTreeMap;
 
-    use chrono::Utc;
     use chv_architecture_validate::fleet::{DatastoreInfo, InventorySnapshot, NodeInfo};
     use chv_architecture_validate::model::{
         CHVArchitecture, Instance, InstanceNetwork, InstancePlacement, InstanceResources, Metadata,
         Network, NetworkType, Server, ServerResources,
     };
+    use time::OffsetDateTime;
 
     use crate::mapping::{ProjectionConfigView, ProjectionInput};
 
@@ -1075,7 +1075,7 @@ pub(crate) mod testsupport {
     /// for `chv-node-01`.
     pub(crate) fn test_snapshot() -> InventorySnapshot {
         InventorySnapshot {
-            captured_at: Utc::now(),
+            captured_at: OffsetDateTime::now_utc(),
             source: "test".to_string(),
             nodes: vec![NodeInfo {
                 name: "chv-node-01".to_string(),

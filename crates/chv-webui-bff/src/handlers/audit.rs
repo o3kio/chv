@@ -210,12 +210,8 @@ fn clamp_limit(value: Option<i64>, default: i64, maximum: i64) -> i64 {
 }
 
 fn occurred_at(ms: i64) -> String {
-    use chrono::TimeZone;
-
-    chrono::Utc
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map(chv_common::datetime::format_rfc3339)
         .unwrap_or_default()
 }
 

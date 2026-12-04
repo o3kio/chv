@@ -2,13 +2,13 @@
 
 use crate::architectures::{format_ts, parse_ts, parse_ts_opt};
 use crate::{StoreError, StorePool};
-use chrono::{DateTime, Utc};
 use chv_controlplane_types::architecture::{
     ArchitectureApplyRun, ArchitectureApplyRunId, ArchitectureId, ArchitecturePlanId,
     ArchitectureVersionId, RunStatus,
 };
 use chv_controlplane_types::domain::IdentifierError;
 use sqlx::Row;
+use time::OffsetDateTime;
 
 const ENTITY: &str = "architecture_apply_run";
 
@@ -26,15 +26,15 @@ pub struct ApplyRunCreateInput {
     /// failure path always render a non-NULL `started_at` even when the
     /// run never reached `Running`. Pass `None` for runs that genuinely
     /// have not started yet (orchestrator-driven create).
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ApplyRunUpdateInput {
     pub id: ArchitectureApplyRunId,
     pub status: Option<RunStatus>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
     pub task_id: Option<String>,
     pub result_json: Option<String>,
     pub logs_ref: Option<String>,

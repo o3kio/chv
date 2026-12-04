@@ -11,7 +11,7 @@ chv-common = { path = "../chv-common" }
 chv-controlplane-store = { path = "../chv-controlplane-store" }
 chv-controlplane-types = { path = "../chv-controlplane-types" }
 async-trait = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+time = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"] }
