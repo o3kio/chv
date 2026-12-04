@@ -2455,15 +2455,17 @@ wipe_deployment() {
     # Remove replaceable deployment state. This includes the identity-bound
     # Core authority state (see remove_agent_authority_state): --wipe
     # deliberately discards the node identity, so retaining the old database
-    # would conflict with the regenerated one (B5).
+    # would conflict with the regenerated one (B5). The monitoring store is
+    # disposable telemetry keyed to that same retired identity (#797), so it
+    # goes with cache/storage rather than surviving an otherwise-clean wipe.
     rm -rf "${CHV_CONFIG_DIR}"
-    rm -rf "${CHV_DATA_DIR}/cache" "${CHV_DATA_DIR}/storage"
+    rm -rf "${CHV_DATA_DIR}/cache" "${CHV_DATA_DIR}/storage" "${CHV_DATA_DIR}/monitoring"
     rm -f "${CHV_DATA_DIR}/agent/agent.crt" "${CHV_DATA_DIR}/agent/agent.key" "${CHV_DATA_DIR}/agent/ca.crt"
     rm -f "${CHV_DATA_DIR}/controlplane.db"*
     rm -rf "${CHV_RUN_DIR}"
     rm -rf "${CHV_LOG_DIR}"
     rm -rf "${CHV_UI_DIR}"
-    rm -rf "${CHV_MIGRATIONS_DIR}"
+    rm -rf "${CHV_MIGRATIONS_DIR}" "${CHV_MONITORING_MIGRATIONS_DIR}"
     # Remove binaries
     rm -f /usr/bin/chv-controlplane /usr/bin/chv-agent \
           /usr/bin/chv-stord /usr/bin/chv-nwd
@@ -2613,9 +2615,10 @@ database, rerun with INSTALL_CHV_WIPE=1 (or --wipe/--fresh)."
     if [ "$INSTALL_CHV_WIPE" = "1" ]; then
         rm -rf "${CHV_DATA_DIR}/agent/vms" "${CHV_DATA_DIR}/agent/"*.img
         rm -f "${CHV_DB_PATH}" "${CHV_DB_PATH}-wal" "${CHV_DB_PATH}-shm" "${CHV_DB_PATH}-journal"
-        # Same identity-bound Core state as wipe_deployment (B5); calling it
-        # twice is harmless, but keeping it here makes the wipe contract hold
-        # even if the caller skips wipe_deployment.
+        # Same disposable monitoring state as wipe_deployment (#797); calling
+        # it twice is harmless, but keeping it here makes the store removal
+        # hold even if the caller skips wipe_deployment.
+        rm -rf "${CHV_DATA_DIR}/monitoring"
         remove_agent_authority_state
     fi
     # Remove old cache

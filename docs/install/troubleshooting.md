@@ -328,10 +328,10 @@ Persistent CHV data exists (/var/lib/chv/agent/vms, ...,
   all-in-one host, there is no supported data-preserving upgrade in this
   release.
 - **Rebuild:** re-run with `--wipe` (or `INSTALL_CHV_WIPE=1`). This destroys
-  the database, `/etc/chv` (including certificates and node identity), the
-  VMs, host network state, and Core authority state. It preserves
-  `/var/lib/chv/images`, `/var/lib/chv/hypervisor-fw`, and
-  `/var/lib/chv/monitoring/monitoring.db`. See the
+  the database, the monitoring telemetry store (`/var/lib/chv/monitoring`),
+  `/etc/chv` (including certificates and node identity), the VMs, host network
+  state, and Core authority state. It preserves `/var/lib/chv/images`,
+  `/var/lib/chv/hypervisor-fw`, and `/var/lib/chv/backups`. See the
   [wipe table](installer-reference.md#installsh-flags-and---wipe).
 
 `quick-install.sh` is different: re-running it on a host it configured

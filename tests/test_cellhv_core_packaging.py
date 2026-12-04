@@ -405,6 +405,45 @@ class CellHvCorePackagingTests(unittest.TestCase):
             remaining = sorted(p.name for p in agent.iterdir())
         self.assertEqual(remaining, ["agent.crt"])
 
+    def test_wipe_removes_disposable_monitoring_store(self):
+        # #797: --wipe regenerates the node identity, so the monitoring
+        # telemetry store keyed to the retired identity must not survive it.
+        # It is disposable by design and belongs with cache/storage.
+        installer = (ROOT / "scripts/install.sh").read_text()
+        wipe_body = re.search(
+            r"wipe_deployment\(\) \{(.*?)\n\}", installer, re.S
+        ).group(1)
+        disposable = [
+            line
+            for line in wipe_body.splitlines()
+            if line.strip().startswith("rm ") and "${CHV_DATA_DIR}/cache" in line
+        ]
+        self.assertEqual(len(disposable), 1, disposable)
+        self.assertIn("${CHV_DATA_DIR}/storage", disposable[0])
+        self.assertIn("${CHV_DATA_DIR}/monitoring", disposable[0])
+        # The control plane and agent are stopped before the store is unlinked.
+        self.assertLess(
+            wipe_body.index("systemctl stop"),
+            wipe_body.index("${CHV_DATA_DIR}/monitoring"),
+        )
+        # Wiping the DB without the migration set would leave files from a
+        # newer release to run against the fresh store.
+        self.assertIn('rm -rf "${CHV_MIGRATIONS_DIR}" "${CHV_MONITORING_MIGRATIONS_DIR}"', wipe_body)
+        # The wipe-gated branch in clean_previous_install() is a second line
+        # of defence when a caller skips wipe_deployment(); it must agree, and
+        # the removal must stay inside the gate so a plain re-run keeps the
+        # store. The second INSTALL_CHV_WIPE test in the function is that gate.
+        clean_body = re.search(
+            r"clean_previous_install\(\) \{(.*?)\n\}", installer, re.S
+        ).group(1)
+        gates = re.findall(
+            r'    if \[ "\$INSTALL_CHV_WIPE" = "1" \]; then\n(.*?)\n    fi',
+            clean_body,
+            re.S,
+        )
+        self.assertEqual(len(gates), 2, clean_body)
+        self.assertIn('rm -rf "${CHV_DATA_DIR}/monitoring"', gates[1])
+
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every
         # final removal path (install.sh wipe/uninstall, quick-install

@@ -67,10 +67,10 @@ A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/
 | CHV services and systemd units; running CHV VMMs; agent VM runtime state (`agent/vms`, `agent/*.img`) | The `chv` and `chv-stord` users and groups |
 | Host network state, bridges, namespaces, taps, NAT/nftables state | `/var/lib/chv/images` (including imported images) |
 | Core authority state (node identity, `core.db`, runtime-authority lease, node-cache archive) | `/var/lib/chv/hypervisor-fw` |
-| `/etc/chv` (config, certs, secrets, bootstrap token, admin password file) | `/var/lib/chv/monitoring/monitoring.db` |
-| `/var/lib/chv/cache` and `/var/lib/chv/storage` | Installed apt packages and nginx itself |
+| `/etc/chv` (config, certs, secrets, bootstrap token, admin password file) | — |
+| `/var/lib/chv/cache`, `/var/lib/chv/storage`, and `/var/lib/chv/monitoring` | Installed apt packages and nginx itself |
 | Legacy agent certificates and the control-plane database (including WAL/SHM) | `/var/lib/chv/backups` (pre-migration DB snapshots) |
-| `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, `/usr/local/share/chv/migrations`, CHV binaries | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
+| `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, `/usr/local/share/chv/migrations`, `/usr/local/share/chv/monitoring-migrations`, CHV binaries | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
 | The nginx CHV site and the CHV tmpfiles entry | — |
 
 ## `quick-install.sh` flags

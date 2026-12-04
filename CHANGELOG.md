@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separates the static checks run for these docs from the rc.12 runtime
   evidence they reuse, and names the claims that remain untested.
 
+### Fixed
+- **`install.sh --wipe` now removes the monitoring telemetry store
+  ([#797](https://github.com/o3kio/chv/issues/797)).** `wipe_deployment()`
+  regenerates the node identity but previously left
+  `/var/lib/chv/monitoring/` (including `monitoring.db` rows keyed to the
+  retired identity) in place, so a "clean" wipe kept telemetry that no
+  consumer owned and counted it against the monitoring budget. The store is
+  disposable telemetry, so the explicit wipe now deletes
+  `${CHV_DATA_DIR}/monitoring` with the other disposable state
+  (`cache`/`storage`) and removes the stale monitoring migration set with the
+  control-plane migrations; no other `--wipe` semantics changed. Docs that
+  claimed the monitoring DB survived a wipe were corrected.
+
 ### Security
 - **The advisory gate keeps its full dependency scope under cargo-deny
   0.22.** `deny.toml` now sets `advisories.unmaintained = "all"` explicitly;

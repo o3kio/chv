@@ -312,11 +312,12 @@ Persistent CHV data exists (...) Refusing to overwrite it on a re-run.
 ```
 
 `--wipe` is a destructive rebuild, not an upgrade. It destroys the
-control-plane database, `/etc/chv` (including certificates and node identity),
-the VMs, host network state, and Core authority state. It preserves
+control-plane database, the monitoring telemetry store
+(`/var/lib/chv/monitoring`), `/etc/chv` (including certificates and node
+identity), the VMs, host network state, and Core authority state. It preserves
 `/var/lib/chv/images`, `/var/lib/chv/hypervisor-fw`, and
-`/var/lib/chv/monitoring/monitoring.db`, plus the service users and installed
-packages. The full table is in the
+`/var/lib/chv/backups`, plus the service users and installed packages. The full
+table is in the
 [installer reference § `install.sh` flags and `--wipe`](installer-reference.md#installsh-flags-and---wipe).
 
 If the deployment must be recoverable, back up first and treat the rebuild as
