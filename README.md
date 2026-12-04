@@ -1,247 +1,173 @@
-# CHV
+![CHV — Cloud Hypervisor Virtualization](docs/assets/readme/chv-wordmark.svg)
 
-> Control plane for Cloud Hypervisor (the VMM) — lightweight virtualization and infrastructure evaluation.
+**Control plane for Cloud Hypervisor.** Run KVM-based virtual machines on the
+Linux host you control — lifecycle, serial console, storage, networking, and
+topology design from one Web UI and API.
 
-CHV is an open-source control plane and evaluation platform around **Cloud Hypervisor**. It is designed for teams exploring lightweight virtualization, KVM-based workloads, and infrastructure patterns beyond traditional hypervisor stacks.
+[![CI](https://github.com/o3kio/chv/actions/workflows/ci.yml/badge.svg)](https://github.com/o3kio/chv/actions/workflows/ci.yml)
+[![Latest tag](https://img.shields.io/github/v/release/o3kio/chv?include_prereleases&label=latest%20tag)](https://github.com/o3kio/chv/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-| Field   | Value                                  |
-| ------- | -------------------------------------- |
-| Status  | Technical Preview / Active Development |
-| License | Apache-2.0 core |
-| Website | [cellhv.com](https://cellhv.com)       |
+**Technical Preview** · [Release status](docs/release/current-status.md) · [Quick start](#quick-start) · [Documentation](#documentation) · [Architecture](docs/ARCHITECTURE.md)
 
-## What this is
+![CHV dashboard: fleet summary with one reporting host, three of five workloads running, and a live topology canvas linking the host to web, API, database, cache, and batch workloads](docs/assets/readme/dashboard-dark.png)
 
-CHV is a technical evaluation platform for lightweight virtualization and Cloud Hypervisor-based infrastructure.
+*Demo environment with example data. CHV currently ships as a single-host
+deployment; this image does not imply multi-host support.
+[Capture provenance](docs/assets/readme/PROVENANCE.md).*
 
-It focuses on:
+## Why CHV
 
-* Cloud Hypervisor-based VM lifecycle experiments
-* lightweight virtualization control-plane patterns
-* KVM-based workload evaluation
-* API-driven infrastructure management
-* reproducible technical evaluation
-* operator-friendly infrastructure workflows
+- **Run Cloud Hypervisor VMs from one control plane.** Create, start, stop, and
+  inspect workloads without hand-writing VMM commands or per-VM scripts.
+- **Design the topology before you apply it.** Start from a seeded topology,
+  validate it, and work through plan and drift views in the Architecture
+  Designer.
+- **Operate the stack from one place.** VM lifecycle, serial console, storage,
+  networking, tasks, events, and alerts share one UI and one API.
 
-## What this is not
+## Take a look
 
-CHV is not presented as a general VMware, Proxmox, or OpenStack replacement.
+### Fleet and workload lifecycle
 
-It is not a fully mature production virtualization platform yet. It is a technical-preview infrastructure product for teams that want to evaluate lightweight virtualization patterns before adopting or extending them.
+![CHV VM detail page for api-01: Running state, desired and observed state, 1 vCPU, 512 MiB RAM, and resource overview](docs/assets/readme/vm-detail-dark.png)
 
-It does not implement tenant-data backup or restore. That surface is hard-fenced (`501 NOT_IMPLEMENTED`) and tenant-data protection remains the operator's responsibility; see [`docs/DEPLOYMENT-ARCHITECTURE.md`](./docs/DEPLOYMENT-ARCHITECTURE.md) §7.
+The VM detail view combines desired and observed power state, resource
+allocation, and recent tasks so an operator can see what the control plane asked
+for and what the host reports. Health stays `Unknown` until agent-side health
+reporting lands.
 
+### Topology designer
 
-CHV is a Linux-first, cloud-image-first virtualization platform for sovereign private cloud and edge cloud environments. It provides API-driven VM lifecycle management built on [Cloud Hypervisor](https://www.cloudhypervisor.org/).
+![CHV Architecture Designer showing the Production Web Tier draft with host, network, datastore, image, template, and instance nodes](docs/assets/readme/architectures-dark.png)
 
-## Current Phase
+Build a topology from hosts, networks, datastores, images, templates, and
+instances. Starter topologies are seeded by the control plane, so the designer
+is useful before any workload exists. Validation, fleet check, plan, and drift
+are separate views over the same design.
 
-**Version:** `0.4.0` — see the [current release status](./docs/release/current-status.md) for the current candidate, the stable release, and qualification state.<br>
-**Phase:** Early-to-MVP transitioning to stability
+### Serial console
 
-The project has a solid Phase 1 foundation (Rust control plane, SQLite store, certificate enrollment, gRPC services) and a functional SvelteKit Web UI. Active work is tracked in the [Phased Implementation Plan](./PHASED_IMPLEMENTATION_PLAN.md) covering stability hardening, feature completion, and production readiness.
+![CHV serial console for api-01 connected and showing the Ubuntu login prompt](docs/assets/readme/vm-console-dark.png)
 
-## Architecture
+Open the guest serial console from the VM page. The browser connects through
+the same HTTP proxy edge that fronts the Web UI; the console is not a mock
+terminal.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                         Web UI                              │
-│                     (SvelteKit + Tailwind)                  │
-└─────────────────────────────┬───────────────────────────────┘
-                              │ HTTP / BFF
-┌─────────────────────────────▼───────────────────────────────┐
-│                   chv-controlplane                            │
-│         (Orchestration · SQLite · BFF HTTP · gRPC)          │
-│                        + chvctl CLI                           │
-└─────────────────────────────┬───────────────────────────────┘
-                              │ mTLS gRPC
-┌─────────────────────────────▼───────────────────────────────┐
-│                      chv-agent                                │
-│  (VM lifecycle · Cloud Hypervisor runtime · Serial console) │
-├─────────────────────────────┬───────────────────────────────┤
-│         chv-stord           │           chv-nwd             │
-│   (Volumes · Pools · Images)│  (Networks · Firewall · NAT)  │
-└─────────────────────────────┴───────────────────────────────┘
-```
+## How it works
 
-- **Backend / Control Plane**: Rust (Tokio, tonic, axum, sqlx/SQLite)
-- **Frontend**: SvelteKit 3 + Svelte 5 + TailwindCSS + Vite
-- **Contracts**: gRPC/protobuf
-- **Metrics**: Prometheus `/metrics` from every daemon (`chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`) on a dedicated, loopback-by-default `metrics_bind` listener — see [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md)
+![CHV runtime shape: browser to control plane to node agent, with Cloud Hypervisor, chv-stord, and chv-nwd on the host](docs/assets/readme/architecture-diagram.svg)
 
-## Repository Structure
+The browser talks to `chv-controlplane`, which owns desired state, the lifecycle
+journal, node enrollment, and the BFF API. On the host, `chv-agent` owns Cloud
+Hypervisor, the serial console, and observed state; `chv-stord` owns volumes and
+`chv-nwd` owns networks. The shipped envelope is one host with the control plane
+and agent co-located. Remote control-plane-to-agent transport is design-only
+(ADR-029).
 
-```
-.
-├── cmd/                    # Rust binaries
-│   ├── chv-agent/          # Node agent (VM lifecycle, Cloud Hypervisor runtime, serial console)
-│   ├── chv-controlplane/   # Control plane (orchestration, node mgmt, enrollment, BFF)
-│   ├── chv-nwd/            # Network daemon (bridge, netns, nftables, DHCP, DNS)
-│   └── chv-stord/          # Storage daemon (volumes, pools, images, snapshots)
-├── crates/                 # Rust library crates
-│   ├── chv-common/
-│   ├── chv-config/
-│   ├── chv-hypervisor-api/  # Hypervisor-neutral VMM adapter interface
-│   ├── chv-controlplane-*
-│   ├── chv-agent-*
-│   ├── cellhv-core-*        # CellHV Core single-node authority & journal crates
-│   ├── chv-nwd-core/
-│   ├── chv-stord-*
-│   ├── chv-webui-bff/
-│   ├── chv-errors/
-│   └── chv-observability/
-├── gen/rust/               # Generated Rust code from proto contracts
-├── proto/                  # Authoritative gRPC/protobuf contracts
-│   ├── controlplane/       # Control plane ↔ Agent
-│   ├── node/               # Agent ↔ Storage/Network
-│   └── webui/              # Web UI ↔ BFF
-├── ui/                     # SvelteKit Web UI
-│   └── src/
-│       ├── routes/         # Page routes
-│       └── lib/            # Components, stores, API clients
-├── scripts/                # Install and build scripts
-├── deploy/                 # Deployment artifacts (entrypoint, systemd)
-└── docs/                   # Specs, ADRs, design docs, and plans
-    ├── specs/adr/          # Architecture Decision Records
-    ├── specs/component/    # Component specifications
-    ├── plans/              # Sprint and implementation plans
-    └── examples/           # Example configs (TOML, nginx, systemd)
-```
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for data flow, boundaries, and
+the component specifications.
 
-## Install
+## Quick start
 
-**Supported today:** one host, Cloud Hypervisor v53.0 (`ch-remote` 53.0 is optional and diagnostic only), Ubuntu 24.04 amd64 (Ubuntu 22.04 amd64 is build-supported). No multi-host, HA, backup/restore, or live migration — see [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](./docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope) and the [current release status](./docs/release/current-status.md).
-
-**Just want a working host?** Follow the [installation quickstart](./docs/install/quickstart.md). On a fresh Ubuntu 24.04 amd64 host with `/dev/kvm` and root, the qualified all-in-one installer is one command. Pin the current candidate until `0.4.0` is stable:
+One Ubuntu 24.04 x86_64/amd64 host with a working `/dev/kvm`, root access,
+`bash`, the documented ports free, and outbound HTTPS. The qualified all-in-one
+path takes about 10–15 minutes.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
 ```
 
-`0.3.0` is still the latest stable, so unpinned `install.sh` resolves `0.3.0`. That release predates the current binary-served WebUI and proxy-only nginx shape: its control plane does not serve static assets, so an unpinned run installs the API and agents without the current WebUI. Pin an rc until `0.4.0` is stable. See [current release status](./docs/release/current-status.md) for what is qualified and what is not.
-
-The installer requires **bash** (it uses `set -o pipefail`); do not replace `bash -s` with `sh -`.
-
-| I want… | Start here |
-|---------|------------|
-| One host, fastest working stack (qualified path) | [Installation quickstart](./docs/install/quickstart.md) |
-| One host without nginx, binary-served UI (lab tier) | [`quick-install.sh`](./docs/install/quickstart.md#choosing-installsh-vs-quick-installsh) |
-| Manual `.deb` packages with my own TLS/edge | [Debian / Ubuntu](./docs/install/debian-ubuntu.md) |
-| Manual `.rpm` packages | [RHEL / Rocky / AlmaLinux](./docs/install/rhel-rocky-alma.md) |
-| Offline or local tarball install | [From GitHub Releases](./docs/install/from-github-release.md) |
-| Every installer flag, env var, and trust check | [Installer reference](./docs/install/installer-reference.md) |
-| Upgrade an existing package or all-in-one host | [Upgrade CHV](./docs/install/upgrade.md) |
-| Diagnose a failed install or bring-up | [Install troubleshooting](./docs/install/troubleshooting.md) |
-| Compare all install paths and tiers | [Installation overview](./docs/install/README.md) |
-| Monitor guests from inside the VM | [Guest monitor agent](./docs/install/guest-monitor-agent.md) |
-
-Packages provide the layout only: they install no TLS certificates, auth
-secrets (the shipped `jwt_secret` is a `<replace-me>` placeholder; the postinst
-mints only the credential-encryption key at `/etc/chv/encryption.env`),
-bootstrap token, or admin user, and `[webui] enabled = false` by default. The
-distribution guides cover the manual configuration path, but package-only
-installs do not seed an admin login and are not a turnkey deployment.
-
-See [`docs/install/channels.md`](./docs/install/channels.md) for stable, RC, nightly, and PR artifact channels.
-
-## Build from Source
-
-### Prerequisites
-
-- [Rust](https://rustup.rs/) — the toolchain is pinned by [`rust-toolchain.toml`](./rust-toolchain.toml) (currently 1.98.1); rustup installs it automatically.
-- [Node.js](https://nodejs.org/) 22.17+ and npm
-- `protobuf-compiler` (for regenerating `gen/rust/` from `proto/`)
-
-### Build and Test
+Open `http://<host-ip>/` and read the bootstrap admin password on the host:
 
 ```bash
-# Build the entire workspace
+sudo cat /etc/chv/initial_admin_password
+```
+
+**Why pin the version?** The pin avoids depending on whatever
+`releases/latest` currently resolves to. `v0.3.0` is the last stable release
+documented in the [current release status](docs/release/current-status.md), but
+it predates the binary-served Web UI and the proxy-only nginx shape.
+`v0.4.0-rc.12` is the current candidate and is **not** a qualified release.
+Check the status page before changing the pin.
+
+The full prerequisites, verification steps, and teardown are in the
+[installation quickstart](docs/install/quickstart.md). Every installer flag and
+environment variable is in the [installer reference](docs/install/installer-reference.md).
+
+## Scope and status
+
+| Dimension | Current state |
+|---|---|
+| Status | **Technical Preview.** Current candidate: `v0.4.0-rc.12` (**not qualified**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged. |
+| Deployment | One Linux host. Ubuntu 24.04 x86_64/amd64 is qualified; Ubuntu 22.04 amd64 is build-supported. arm64 is not supported. |
+| Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
+| Networking | One seeded network on `10.200.0.0/24` by default. Network observed state is not reported yet (#794). |
+| Not implemented | Multi-host, HA, live/concurrent-write migration, and tenant-data backup/restore. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
+
+The supported envelope and its exclusions are defined in
+[`docs/DEPLOYMENT-ARCHITECTURE.md` §7](docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).
+Security assumptions and operator responsibilities are in the
+[security-provisioning model](docs/DEPLOYMENT-ARCHITECTURE.md#4-security-provisioning-model)
+and the [operations runbook](docs/OPERATIONS.md). Report vulnerabilities through
+[`SECURITY.md`](SECURITY.md).
+
+## Documentation
+
+**Install**
+
+- [Installation quickstart](docs/install/quickstart.md) — one host, one command.
+- [Install path overview](docs/install/README.md) — compare all-in-one, quick
+  install, packages, and offline tarball.
+- [Installer reference](docs/install/installer-reference.md) — flags, paths,
+  trust checks, and overrides.
+
+**Operate**
+
+- [Operations runbook](docs/OPERATIONS.md) — day-2 tasks, monitoring, and
+  troubleshooting.
+- [Observability contract](docs/OBSERVABILITY.md) — metrics, SLIs/SLOs, logs,
+  and alerts.
+
+**Design**
+
+- [Architecture](docs/ARCHITECTURE.md) — system shape, data flow, and
+  boundaries.
+- [Architecture Decision Records](docs/specs/adr/) — the invariants behind the
+  agent, storage, network, and control-plane split.
+
+**Contribute**
+
+- [Contributing](CONTRIBUTING.md) — development setup, code style, and the PR
+  workflow.
+
+## Build from source
+
+Prerequisites: the pinned Rust toolchain (installed automatically by
+[rustup](https://rustup.rs/)), Node.js 22.17+, npm, and `protobuf-compiler`.
+
+```bash
+# Rust workspace (regenerates gen/rust from proto/)
 cargo build --workspace
 
-# Run all Rust tests (unit + integration)
-cargo nextest run --workspace --no-fail-fast
-# Doctests are not run by nextest
-cargo test --workspace --doc
-
-# Build the Web UI
+# Web UI
 cd ui && npm install && npm run build
-
-# Run the Web UI dev server
-cd ui && npm run dev
 ```
 
-### Makefile Shortcuts
+Run the local release checks with `make check` (formatting, clippy, workspace
+tests, release build, CLI version, and hosting templates), or see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the full test matrix, doctests, UI
+build, and release packaging.
 
-| Command | Description |
-|---------|-------------|
-| `make build` | Debug workspace build |
-| `make build-ui` | Install deps and build the UI |
-| `make build-release` | Release workspace build + UI |
-| `make test` | `cargo nextest` + doctests |
-| `make check` | Run local release checks |
-| `make package-local` | Build `.deb` and `.rpm` packages |
-| `make integration-kvm` | KVM smoke test via packages |
-| `make fmt` | Format all Rust code |
-| `make release` | Create a release tarball (`dist/`) |
-| `make dev-install` | Install systemd services for local development |
-| `make clean` | Clean build artifacts |
+## Contributing, security, and license
 
-### Proto Changes
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
+- Report vulnerabilities through the process in [`SECURITY.md`](SECURITY.md).
+- Participation is governed by the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+- CHV is licensed under the [Apache License 2.0](LICENSE).
+- Project site: [cellhv.com](https://cellhv.com?utm_source=github&utm_medium=readme).
 
-If you modify `.proto` files, regenerate the Rust bindings:
-
-```bash
-# The workspace uses tonic-build; typically a rebuild is sufficient:
-cargo build --workspace
-```
-
-## Key Documentation
-
-| Document | Purpose |
-|----------|---------|
-| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | System architecture, data flow, and boundaries |
-| [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) | Deploy CHV on a combined control-plane + hypervisor host |
-| [`docs/specs/adr/`](./docs/specs/adr) | Architecture Decision Records (41 ADRs; numbering ADR-001–ADR-029, with `001`–`006` reused across domains) |
-| [`docs/specs/component/`](./docs/specs/component) | Component specs (agent, stord, nwd) |
-| [`PHASED_IMPLEMENTATION_PLAN.md`](./PHASED_IMPLEMENTATION_PLAN.md) | Phased implementation roadmap |
-| [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) | Day-2 operations, monitoring, and troubleshooting |
-| [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md) | Observability contract: metrics, SLIs/SLOs, logs, and alerts |
-| [`docs/PACKAGING.md`](./docs/PACKAGING.md) | Package layout for `chvctl`, `chv-controlplane`, and `chv-node` |
-| [`docs/runbooks/`](./docs/runbooks) | Disaster-recovery and restore runbooks |
-| [`docs/GAP_ANALYSIS.md`](./docs/GAP_ANALYSIS.md) | Specification-versus-implementation gap analysis |
-| [`docs/install/`](./docs/install) | Installation guides: choose a path, quickstart, installer reference, packages, uninstall |
-| [`docs/release/current-status.md`](./docs/release/current-status.md) | The single source for the current stable/candidate release and qualification status |
-| [`docs/release/`](./docs/release) | Release process, versioning, and artifact verification |
-| [`docs/governance/`](./docs/governance) | Repository governance: branch protection and hardening records |
-| [`docs/prompts/`](./docs/prompts) | Bounded execution prompt packs (CellHV Core, production readiness, ADR-022) |
-| [`DESIGN.md`](./DESIGN.md) | Design system (typography, color, spacing, dark mode) |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history |
-| [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Development workflow, code style, and PR process |
-| [`SECURITY.md`](./SECURITY.md) | Security policy and vulnerability reporting |
-| [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) | Community code of conduct |
-| [`AGENTS.md`](./AGENTS.md) | Agent orientation and build rules (canonical for coding agents) |
-
-## CI / CD
-
-GitHub Actions runs on every push and PR:
-- `cargo check`, `cargo clippy -- -D warnings`, `cargo nextest run --workspace --no-fail-fast`, plus `cargo test --workspace --doc` for doctests
-- A blocking `cargo llvm-cov nextest` line-coverage floor (minimum 76%; reproducible `main` baseline 78.97%), with lcov artifact + job summary
-- UI `npm ci`, `npm run build`, `npm run check`, and Playwright tests against the mock BFF (`ui/tests/e2e/mock-bff.mjs`)
-- A real-BFF Playwright flow against a disposable-SQLite `chv-controlplane` (real router/auth/serialization), plus a fail-closed bad-credential case
-- `chvctl` smoke test and VERSION validation
-
-The nightly/weekly self-hosted `chv-kvm` lanes run the M4.3–M4.8 qualification
-scripts (m4.7 chaos nightly, the full sequence weekly). The exact split between
-PR, scheduled, and manual evidence — and what remains unverified — is documented
-in [`docs/dev/test-evidence-tiers.md`](./docs/dev/test-evidence-tiers.md).
-
-See [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and
-[`.github/workflows/nightly-kvm-qualification.yml`](./.github/workflows/nightly-kvm-qualification.yml).
-
-## Version
-
-Current version: `0.4.0` (see [`VERSION`](./VERSION))
-
-## Direction
-
-> Rust is the active backend and control-plane language for CHV. New backend work belongs in the Rust workspace (`/cmd`, `/crates`, `/gen/rust`), driven by the proto contracts in `/proto` and the specs in `/docs/specs`.
+Rust is the active backend and control-plane language. New backend work belongs
+in the Rust workspace (`cmd/`, `crates/`, `gen/rust/`), driven by the proto
+contracts in `proto/` and the specs in `docs/specs/`.

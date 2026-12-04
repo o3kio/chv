@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="96" viewBox="0 0 420 96" role="img" aria-label="CHV">
+  <rect x="4" y="16" width="64" height="64" rx="14" fill="#8f5a2a"/>
+  <text x="36" y="58" text-anchor="middle" fill="#fffaf3" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="700" letter-spacing="0.6">CHV</text>
+  <text x="84" y="55" fill="#8f5a2a" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.5">CHV</text>
+  <text x="85" y="76" fill="#6e7681" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" letter-spacing="1.4">CLOUD HYPERVISOR VIRTUALIZATION</text>
+</svg>

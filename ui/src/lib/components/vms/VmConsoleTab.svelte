@@ -30,9 +30,9 @@
 	}: Props = $props();
 </script>
 
-<SectionCard title="Direct Fabric Console" icon={Terminal}>
+<SectionCard title="Serial Console" icon={Terminal}>
 	{#if consoleLoading}
-		<p class="empty-hint">Establishing encrypted bypass tunnel...</p>
+		<p class="empty-hint">Connecting to the serial console...</p>
 	{:else if liveConsoleUrl && VmConsoleComponent}
 		<VmConsoleComponent
 			{vmId}

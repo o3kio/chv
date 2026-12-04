@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="440" viewBox="0 0 1040 440" role="img" aria-label="CHV architecture: browser to control plane to agent to Cloud Hypervisor, storage, and network services">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#58a6ff"/>
+    </marker>
+    <style>
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
+      .group { fill: none; stroke: #30363d; stroke-width: 1.2; stroke-dasharray: 4 4; }
+      .title { fill: #e6edf3; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 17px; font-weight: 650; }
+      .mono { fill: #c9d1d9; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+      .muted { fill: #8b949e; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; }
+      .label { fill: #8b949e; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; letter-spacing: .2px; }
+      .edge { stroke: #58a6ff; stroke-width: 1.8; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect width="1040" height="440" rx="16" fill="#0d1117"/>
+  <text x="28" y="38" class="title">CHV runtime shape</text>
+  <text x="28" y="58" class="muted">Browser → control plane → node agent. The agent runs the hypervisor; the storage and network daemons sit beside it on the host.</text>
+
+  <!-- Browser -->
+  <rect x="28" y="120" width="190" height="132" rx="10" class="panel"/>
+  <text x="46" y="150" class="mono" style="fill:#e6edf3;font-weight:600">Browser</text>
+  <text x="46" y="172" class="muted">SvelteKit Web UI</text>
+  <text x="46" y="192" class="muted">Fleet · VMs · console</text>
+  <text x="46" y="212" class="muted">Designer · tasks</text>
+  <rect x="46" y="226" width="154" height="1" fill="#30363d"/>
+  <text x="46" y="242" class="label">no direct agent access</text>
+
+  <!-- Control plane -->
+  <rect x="300" y="92" width="270" height="188" rx="10" class="panel"/>
+  <text x="320" y="122" class="mono" style="fill:#e6edf3;font-weight:600">chv-controlplane</text>
+  <text x="320" y="144" class="muted">BFF + desired state</text>
+  <text x="320" y="164" class="muted">Node enrollment</text>
+  <text x="320" y="184" class="muted">Lifecycle journal</text>
+  <rect x="320" y="200" width="230" height="28" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="332" y="219" class="mono" style="font-size:11.5px">SQLite · desired + observed</text>
+  <rect x="320" y="240" width="230" height="26" rx="6" fill="#1f2937" stroke="#30363d"/>
+  <text x="332" y="258" class="mono" style="font-size:11.5px;fill:#c98a4b">chv-webui-bff</text>
+
+  <!-- Agent group -->
+  <rect x="700" y="74" width="312" height="286" rx="12" class="group"/>
+  <rect x="718" y="92" width="276" height="92" rx="10" class="panel"/>
+  <text x="736" y="120" class="mono" style="fill:#e6edf3;font-weight:600">chv-agent</text>
+  <text x="736" y="142" class="muted">VM lifecycle · observed state</text>
+  <text x="736" y="162" class="muted">Serial console · telemetry</text>
+
+  <!-- Sidecars -->
+  <rect x="718" y="206" width="276" height="34" rx="8" class="panel"/>
+  <text x="732" y="228" class="mono" style="fill:#e6edf3">cloud-hypervisor</text>
+  <text x="918" y="228" class="label">VMs</text>
+
+  <rect x="718" y="250" width="276" height="34" rx="8" class="panel"/>
+  <text x="732" y="272" class="mono" style="fill:#e6edf3">chv-stord</text>
+  <text x="918" y="272" class="label">volumes</text>
+
+  <rect x="718" y="294" width="276" height="34" rx="8" class="panel"/>
+  <text x="732" y="316" class="mono" style="fill:#e6edf3">chv-nwd</text>
+  <text x="918" y="316" class="label">networking</text>
+
+  <!-- Arrows -->
+  <path d="M 218 186 L 294 186" class="edge"/>
+  <text x="222" y="176" class="label">HTTP(S) · BFF API</text>
+
+  <path d="M 570 186 L 694 186" class="edge"/>
+  <text x="580" y="160" class="label">local gRPC</text>
+  <text x="580" y="176" class="label">Unix socket</text>
+
+  <!-- Footnote -->
+  <text x="28" y="382" class="label">Shipped envelope: one Linux host with the control plane and agent co-located.</text>
+  <text x="28" y="402" class="label">Remote control-plane → agent transport is design-only (ADR-029). Colours are illustrative, not state.</text>
+</svg>

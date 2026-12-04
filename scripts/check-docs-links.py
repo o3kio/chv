@@ -28,6 +28,7 @@ DEFAULT_TARGETS = (
     "docs/DEPLOYMENT.md",
     "docs/PACKAGING.md",
     "docs/release/current-status.md",
+    "docs/assets/readme/PROVENANCE.md",
 )
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")

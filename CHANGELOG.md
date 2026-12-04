@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Documentation
+- **README now leads with a product tour built from real screenshots.** Four
+  dark-theme images come from the real SvelteKit UI and Rust BFF through the new
+  `scripts/screenshots/` harness; `docs/assets/readme/PROVENANCE.md` records the
+  capture command, sanitization, and limitations. The README keeps the
+  stable/candidate distinction, single-host envelope, and missing
+  backup/restore boundary explicit. The Architecture Designer subtitle and the
+  serial-console labels were corrected to match shipped behavior.
 - **Install quickstarts now pin the current candidate and require a working
   WebUI.** `README.md` and `docs/DEPLOYMENT.md` pin
   `INSTALL_CHV_VERSION=0.4.0-rc.12` until `0.4.0` is stable and explain that
