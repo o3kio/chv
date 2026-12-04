@@ -35,6 +35,27 @@ disposable copy. The "Production Web Tier" draft is a copy of the shipped
 | `architectures-dark.png` | `/architectures/demo-web-tier-draft` | Draft three-tier topology in the Architecture Designer | Draft metadata is demo data over a copy of the shipped starter graph; drift reports removed | The draft is intentionally left as a draft; it is not a validated or applied topology. |
 | `vm-console-dark.png` | `/vms/{vm_id}?tab=console` | Live serial console of `api-01` at the Ubuntu login prompt | VM display name replaced | The guest hostname is the VM ID because the demo image was not customized. No credentials were entered. |
 
+## Social preview card
+
+`social-preview.png` is a 1280×640 composition, not a separate product capture.
+It embeds `chv-wordmark.svg` and the real `dashboard-dark.png` from this
+directory — the same 2026-12-04T12:00:00Z capture produced by
+`CHV_SOURCE_DB=/var/lib/chv/controlplane.db CHV_CAPTURE_NOW=2026-12-04T12:00:00Z scripts/screenshots/run.sh --publish`
+(see the Capture record above). The card adds
+only the product line and the truthful scope line "Technical Preview · Single
+host · Apache-2.0"; it adds no UI, metrics, hosts, or release claims.
+
+Regenerate it with:
+
+```bash
+node scripts/screenshots/social-preview.mjs
+```
+
+The card is deterministic on the same host and font set; another host can differ
+in text rasterization. See
+[`scripts/screenshots/README.md`](../../../scripts/screenshots/README.md) for the
+command and the manual GitHub upload step.
+
 ## Sanitization checks
 
 - No real usernames, email addresses, API tokens, certificates, customer names,

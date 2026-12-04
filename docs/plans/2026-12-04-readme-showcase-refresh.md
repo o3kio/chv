@@ -1,6 +1,6 @@
 # README Showcase Refresh — Public-Interest Plan
 
-- **Status:** Accepted — implemented; screenshots regenerated from the checked-in harness (2026-12-04)
+- **Status:** Accepted — Phases 1–3 implemented; Phase 4 in progress (PR #813)
 - **Date:** 2026-12-04
 - **Scope:** `README.md`, `docs/assets/readme/`, a reproducible screenshot harness under `scripts/screenshots/`, and a provenance record
 - **Out of scope:** product behavior changes, a hosted live demo, a marketing-site redesign, and new claims about supported deployment topologies
@@ -238,6 +238,7 @@ docs/assets/readme/
 ├── vm-console-dark.png
 ├── observability-dark.png        # only when the data is real
 ├── architecture-diagram.svg
+├── social-preview.png            # 1280x640 GitHub repository card
 └── PROVENANCE.md
 ```
 
@@ -311,6 +312,15 @@ size budget.
 - Set the GitHub social preview and confirm the About/topics.
 - Record the baseline and the 30/60/90-day metrics.
 - Add "refresh README screenshots" to the RC/stable release checklist.
+
+**Phase 4 status (2026-12-04):** The merge is pending review and CI on PR #813.
+The 1280×640 social preview is checked in as
+`docs/assets/readme/social-preview.png`; uploading it is a manual repository
+setting because GitHub has no API for it. The About description, homepage
+(`https://cellhv.com`), and topics already match the product. The screenshot
+refresh is now part of
+[`docs/release/release-process.md`](../release/release-process.md) §4. The
+baseline is recorded in §10; the 30/60/90-day review is still ahead.
 
 ## 9. Validation checklist
 

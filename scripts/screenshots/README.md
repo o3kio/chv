@@ -97,6 +97,26 @@ instead of publishing a stale one. Update
 [`PROVENANCE.md`](../../docs/assets/readme/PROVENANCE.md) in the same change with
 the version, commit, capture time, and any visible limitations.
 
+## Social preview
+
+GitHub's 1280×640 repository social preview card is composed from the same real
+assets, not from new imagery:
+
+```bash
+node scripts/screenshots/social-preview.mjs
+```
+
+The script renders `chv-wordmark.svg` and `dashboard-dark.png` with Playwright
+(Chromium, dark theme, fixed 1280×640 viewport, animations disabled) and writes
+`docs/assets/readme/social-preview.png`. It resolves Playwright from `ui/` and
+works from any directory. Rendering is deterministic on the same host and font
+set; other hosts can differ in text rasterization. Re-run it after republishing
+`dashboard-dark.png` so the card matches the current capture.
+
+GitHub has no API for the repository social preview. Upload the PNG manually:
+**Settings → General → Social preview → Edit → Upload an image**, then confirm
+the card appears in a link preview.
+
 ## Refresh procedure
 
 1. Rebuild the UI (`cd ui && npm ci && npm run build`).
