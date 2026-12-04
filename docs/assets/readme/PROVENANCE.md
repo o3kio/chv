@@ -17,7 +17,7 @@ disposable copy. The "Production Web Tier" draft is a copy of the shipped
 |---|---|
 | Capture date | 2026-12-04T12:00:00Z (fixed clock) |
 | CHV version | `VERSION` 0.4.0; candidate `v0.4.0-rc.12` (not qualified) |
-| Source commit | This change, based on `main` at `14c24554` |
+| Capture source commit | `dcfe7c70`, based on `main` at `14c24554` |
 | Operator | Maintainer, via the checked-in harness |
 | Command | `CHV_SOURCE_DB=/var/lib/chv/controlplane.db CHV_CAPTURE_NOW=2026-12-04T12:00:00Z scripts/screenshots/run.sh --publish` |
 | UI | `ui/build` from the same checkout |
@@ -34,6 +34,22 @@ disposable copy. The "Production Web Tier" draft is a copy of the shipped
 | `vm-detail-dark.png` | `/vms/{vm_id}` | Running VM `api-01`, desired state, allocation, resource overview | VM display name replaced; NIC IP/MAC set to documentation values; requester fields set to `admin` | Safety integrity is `Unknown` because the agent does not report observed VM health yet. The real VM ID is visible in the header; it is not a secret. |
 | `architectures-dark.png` | `/architectures/demo-web-tier-draft` | Draft three-tier topology in the Architecture Designer | Draft metadata is demo data over a copy of the shipped starter graph; drift reports removed | The draft is intentionally left as a draft; it is not a validated or applied topology. |
 | `vm-console-dark.png` | `/vms/{vm_id}?tab=console` | Live serial console of `api-01` at the Ubuntu login prompt | VM display name replaced | The guest hostname is the VM ID because the demo image was not customized. No credentials were entered. |
+
+## Committed image hashes
+
+SHA-256 of the checked-in files on `main` at merge commit `7093ebc8`:
+
+| File | SHA-256 |
+|---|---|
+| `dashboard-dark.png` | `4f593e74beee5d8ab871e8e8e95b967ea1f73645bd5d7b92156b21614d281b46` |
+| `vm-detail-dark.png` | `7e7cf2b379b2bffa68d01625e8622d59378c8bd3d2dd18873d4a0c18b88518d6` |
+| `architectures-dark.png` | `f16471e44f985800a755099a173f95d62988789110bba0f57efa9dd92bbba03c` |
+| `vm-console-dark.png` | `f4aca6b464bdd2d35689cace6fffd1262f4b0773ee3627ed231643a30f47fcea` |
+| `social-preview.png` | `0761b44bc5782410d6cdd33a0d9811c9cce086c20bdbd9e8cc38f0e2b14c4331` |
+| `chv-wordmark.svg` | `7b198eabed2ffc6e420aae0969000ad8305f356634b31690789e3970ddcd8239` |
+| `architecture-diagram.svg` | `34eceaac0948c1caeaaf94a18b9718864eb8eb2ef7cdc49a196497dc64548bf5` |
+
+Regenerating an image changes its hash. Update this table in the same change.
 
 ## Social preview card
 
@@ -77,6 +93,6 @@ command and the manual GitHub upload step.
 ## Refreshing these images
 
 Run the harness twice with the same `CHV_CAPTURE_NOW`, compare file names,
-dimensions, and content, then publish with `--publish`. Update this file in the
-same change. The full procedure is in
+dimensions, and content, then publish with `--publish`. Update this file and the
+committed hashes in the same change. The full procedure is in
 [`scripts/screenshots/README.md`](../../../scripts/screenshots/README.md).
