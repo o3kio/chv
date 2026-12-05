@@ -344,7 +344,7 @@ where
 async fn compute_usage_payload(state: &AppState, user_id: &str) -> Result<Value, BffError> {
     // Count VMs owned by user
     let vm_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM vms v
+        r#"SELECT COUNT(*) FROM live_vms v
            JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
            WHERE vds.requested_by = ?"#,
     )
@@ -363,6 +363,7 @@ async fn compute_usage_payload(state: &AppState, user_id: &str) -> Result<Value,
              COALESCE(SUM(vds.cpu_count), 0),
              COALESCE(SUM(vds.memory_bytes), 0)
            FROM vm_desired_state vds
+           JOIN live_vms v ON v.vm_id = vds.vm_id
            WHERE vds.requested_by = ?"#,
     )
     .bind(user_id)
@@ -494,7 +495,7 @@ pub async fn check_quota(
 
     // Count current usage
     let vm_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM vms v
+        r#"SELECT COUNT(*) FROM live_vms v
            JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
            WHERE vds.requested_by = ?"#,
     )
@@ -513,6 +514,7 @@ pub async fn check_quota(
              COALESCE(SUM(vds.cpu_count), 0),
              COALESCE(SUM(vds.memory_bytes), 0)
            FROM vm_desired_state vds
+           JOIN live_vms v ON v.vm_id = vds.vm_id
            WHERE vds.requested_by = ?"#,
     )
     .bind(user_id)

@@ -23,6 +23,12 @@
 ## Responsibilities
 - converge topology from desired state
 - attach and detach VM NICs
+- release a VM NIC's DHCP reservation when its tap is detached (#792):
+  `DetachVmNicRequest.vm_mac` names the reservation to drop from
+  `dnsmasq-<network>.hosts`, the rewrite is atomic and fsynced, and dnsmasq
+  is reloaded with `SIGHUP`. An empty `vm_mac`, a missing hosts file, or an
+  already-removed MAC is a successful no-op, so duplicate detaches are safe.
+  Whole-network teardown keeps its separate `remove_hosts` path.
 - expose policy application through a typed local API
 - preserve topology where possible across daemon restart
 - publish health and namespace state

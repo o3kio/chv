@@ -56,7 +56,7 @@ pub async fn list_volumes(
             ) AS last_task
         FROM volumes v
         LEFT JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-        LEFT JOIN vms ON vds.attached_vm_id = vms.vm_id
+        LEFT JOIN live_vms vms ON vds.attached_vm_id = vms.vm_id
         LEFT JOIN volume_observed_state vos ON v.volume_id = vos.volume_id
         ORDER BY v.volume_id
         LIMIT ? OFFSET ?
@@ -141,7 +141,7 @@ pub async fn get_volume(
             ) AS last_task
         FROM volumes v
         LEFT JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-        LEFT JOIN vms ON vds.attached_vm_id = vms.vm_id
+        LEFT JOIN live_vms vms ON vds.attached_vm_id = vms.vm_id
         LEFT JOIN volume_observed_state vos ON v.volume_id = vos.volume_id
         WHERE v.volume_id = $1
         "#,

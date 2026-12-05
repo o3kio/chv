@@ -486,6 +486,12 @@ struct LegacyAttachments {
 struct LegacyNicAttachment {
     nic_id: String,
     network_id: String,
+    /// #792: post-#792 caches carry the guest MAC on the attachment so a
+    /// post-restart delete can release the DHCP reservation. The importer
+    /// does not need it (the spec's `nics[].mac_address` is authoritative),
+    /// but `deny_unknown_fields` requires the field be declared.
+    #[serde(default, rename = "mac_address")]
+    _mac_address: String,
 }
 
 #[derive(Deserialize)]

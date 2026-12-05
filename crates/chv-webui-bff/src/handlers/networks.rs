@@ -55,7 +55,7 @@ pub async fn list_networks(
             -- attached_vms mirrors the delete gate's liveness predicate
             -- (#356): only VMs that are not being deleted count.
             (SELECT COUNT(*) FROM vm_nic_desired_state nv
-             JOIN vms v ON v.vm_id = nv.vm_id
+             JOIN live_vms v ON v.vm_id = nv.vm_id
              LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
              WHERE nv.network_id = n.network_id
                AND (vds.desired_status IS NULL OR vds.desired_status != 'Deleting')) AS attached_vms,
@@ -184,7 +184,7 @@ pub async fn get_network(
                           COALESCE(vos.runtime_status, 'unknown') AS runtime_status,
                           nv.ip_address, nv.mac_address
                    FROM vm_nic_desired_state nv
-                   JOIN vms v ON nv.vm_id = v.vm_id
+                   JOIN live_vms v ON nv.vm_id = v.vm_id
                    LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
                    LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
                    WHERE nv.network_id = ?
@@ -407,7 +407,7 @@ pub async fn delete_network(
     let attached_count: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM vm_nic_desired_state nv
-        JOIN vms v ON v.vm_id = nv.vm_id
+        JOIN live_vms v ON v.vm_id = nv.vm_id
         LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
         WHERE nv.network_id = ?
           AND (vds.desired_status IS NULL OR vds.desired_status != 'Deleting')
@@ -462,7 +462,7 @@ pub async fn delete_network(
         DELETE FROM vm_nic_desired_state
         WHERE network_id = ?
           AND vm_id NOT IN (
-              SELECT v.vm_id FROM vms v
+              SELECT v.vm_id FROM live_vms v
               JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
               WHERE vds.desired_status != 'Deleting'
           )

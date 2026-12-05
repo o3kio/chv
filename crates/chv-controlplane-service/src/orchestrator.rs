@@ -272,7 +272,9 @@ impl Orchestrator {
         }
 
         // Update ADR-009 gauges
-        let vm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+        // #792: `live_vms` excludes VMs whose DeleteVm reached terminal
+        // Succeeded (the retained `vms` row is an internal tombstone).
+        let vm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
             .fetch_one(&self.pool)
             .await
             .unwrap_or(0);
@@ -1521,24 +1523,50 @@ impl Orchestrator {
                 } else {
                     result.result.map(|r| r.human_summary)
                 };
-                self.operation_repo
-                    .update_status(&OperationStatusUpdateInput {
-                        operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                            ChvError::Internal {
-                                reason: format!("invalid operation_id: {e}"),
-                            }
-                        })?,
-                        status: final_status,
-                        error_code: None,
-                        error_message,
-                        observed_generation: None,
-                        updated_by: Some("orchestrator".into()),
-                        updated_unix_ms: now_unix_ms(),
-                    })
-                    .await
-                    .map_err(|e| ChvError::Internal {
-                        reason: format!("failed to mark operation terminal: {e}"),
-                    })?;
+                let status_update = OperationStatusUpdateInput {
+                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                        ChvError::Internal {
+                            reason: format!("invalid operation_id: {e}"),
+                        }
+                    })?,
+                    status: final_status,
+                    error_code: None,
+                    error_message,
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                };
+
+                // #792: a succeeded VM delete is the completion hook for the
+                // volume-retention contract — mark the operation terminal and
+                // detach (never delete) the VM's volumes in one transaction.
+                // A failed delete takes the ordinary status path and leaves
+                // attachments untouched, so the failure never lies.
+                if accepted && row.operation_type == "DeleteVm" {
+                    let cleared = self
+                        .operation_repo
+                        .complete_delete_vm_succeeded(&status_update, &row.resource_id)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to complete DeleteVm {} and detach its volumes: {e}",
+                                row.operation_id
+                            ),
+                        })?;
+                    info!(
+                        operation_id = %row.operation_id,
+                        vm_id = %row.resource_id,
+                        detached_volume_attachments = cleared,
+                        "VM delete succeeded; volumes detached and retained"
+                    );
+                } else {
+                    self.operation_repo
+                        .update_status(&status_update)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!("failed to mark operation terminal: {e}"),
+                        })?;
+                }
 
                 // For successful resize, apply the new size to volumes.capacity_bytes
                 if accepted && row.operation_type == "ResizeVolume" {
@@ -2969,6 +2997,197 @@ mod tests {
             kept.is_empty(),
             "a newer start supersedes an older undelivered delete"
         );
+    }
+
+    /// #792 completion hook, success arm: a `DeleteVm` the agent acks OK
+    /// must mark the operation `Succeeded` AND clear every
+    /// `volume_desired_state.attached_vm_id` pointing at the VM in the same
+    /// transaction — while retaining the volume rows/backing files. Only the
+    /// attachment pointer and the generation bump change; the succeeded
+    /// delete is hidden from `live_vms`.
+    #[tokio::test]
+    async fn succeeded_delete_vm_detaches_and_retains_attached_volumes() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-792").await;
+        seed_vm(&pool, "vm-792", "node-792").await;
+        seed_volume(&pool, "vol-792", "node-792").await;
+        seed_volume(&pool, "vol-unrelated", "node-792").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-792', 5, 'Attached', 'vm-792'), \
+                    ('vol-unrelated', 5, 'Attached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-del-792",
+            "vm",
+            "vm-792",
+            "DeleteVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-792", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, ..) = op_row(&pool, "op-del-792").await;
+        assert_eq!(status, "Succeeded", "the OK ack is terminal Succeeded");
+
+        let (attached, generation): (Option<String>, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-792'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("attached volume row");
+        assert_eq!(
+            attached, None,
+            "the deleted VM's volume attachment must be cleared"
+        );
+        assert_eq!(generation, 6, "the detach bumps desired_generation once");
+
+        let retained: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-792'")
+                .fetch_one(&pool)
+                .await
+                .expect("count retained volume");
+        assert_eq!(retained, 1, "the volume row (and backing) is retained");
+
+        let (unrelated_attached, unrelated_generation): (Option<String>, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-unrelated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("unrelated volume row");
+        assert_eq!(unrelated_attached, None);
+        assert_eq!(
+            unrelated_generation, 5,
+            "an unrelated volume is never touched"
+        );
+
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms WHERE vm_id = 'vm-792'")
+            .fetch_one(&pool)
+            .await
+            .expect("count live vms");
+        assert_eq!(live, 0, "a succeeded delete is hidden from live_vms");
+    }
+
+    /// #792 failure arm: a `DeleteVm` the agent refuses must go terminal
+    /// `Failed` (UNSUPPORTED_BY_AGENT) and leave the volume attachment
+    /// untouched, and the VM must stay visible (the tombstone predicate only
+    /// excludes terminal `Succeeded`).
+    #[tokio::test]
+    async fn failed_delete_vm_keeps_volume_attachment_and_stays_visible() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-792f").await;
+        seed_vm(&pool, "vm-792f", "node-792f").await;
+        seed_volume(&pool, "vol-792f", "node-792f").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-792f', 5, 'Attached', 'vm-792f')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-del-792f",
+            "vm",
+            "vm-792f",
+            "DeleteVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            // #792: reuse the delete knob; Unimplemented is a terminal
+            // refusal the tick's retry arm deliberately bypasses.
+            delete_status: tonic::Status::unimplemented("vm delete is unsupported"),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-792f", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, ..) = op_row(&pool, "op-del-792f").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("UNSUPPORTED_BY_AGENT"));
+
+        let (attached, generation): (Option<String>, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-792f'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("volume row");
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-792f"),
+            "a failed delete must not detach the volume"
+        );
+        assert_eq!(
+            generation, 5,
+            "a failed delete must not bump the generation"
+        );
+
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms WHERE vm_id = 'vm-792f'")
+            .fetch_one(&pool)
+            .await
+            .expect("count live vms");
+        assert_eq!(live, 1, "a failed delete stays visible");
     }
 
     /// #798: non-lifecycle rows (and the newest lifecycle row itself) are
@@ -5779,6 +5998,10 @@ mod tests {
         /// `delete_status` (OK by default) so tests can pin the
         /// volume_id/class the CP threaded — and the terminal
         /// fast-fail on a refusal (the core-managed posture).
+        ///
+        /// #792: `delete_status` also gates DeleteVm acks so the
+        /// succeeded-delete completion hook (volume detach+retain) can
+        /// be pinned on both the success and failure arms.
         delete_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DeleteVolumeRequest>>>,
         delete_status: tonic::Status,
         /// #355 PR 1: every ApplyNetworkPolicy request, answered with
@@ -5858,9 +6081,29 @@ mod tests {
 
         async fn delete_vm(
             &self,
-            _request: tonic::Request<proto::DeleteVmRequest>,
+            request: tonic::Request<proto::DeleteVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            // #792: answer with `delete_status` (OK by default) so the
+            // succeeded-delete completion hook can be exercised end-to-end.
+            // No existing test dispatched a VM delete through this mock, so
+            // sharing the volume-delete status knob is contained.
+            let inner = request.into_inner();
+            if self.delete_status.code() != tonic::Code::Ok {
+                return Err(self.delete_status.clone());
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: inner
+                        .meta
+                        .as_ref()
+                        .map(|m| m.operation_id.clone())
+                        .unwrap_or_default(),
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "vm deleted".to_string(),
+                }),
+            }))
         }
 
         async fn delete_volume(

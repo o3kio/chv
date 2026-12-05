@@ -42,7 +42,7 @@ use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
     ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_config_file, vm_pid_file, vm_runtime_dir,
     HostResourceController, NetworkUsageLookup, NoObservedAttachments, ObservedAttachmentSource,
-    DEFAULT_NIC_CIDR,
+    VmNicAttachmentRef, DEFAULT_NIC_CIDR,
 };
 use chv_hypervisor_api::{bridge_name_for_network, AlwaysInUse};
 use std::collections::HashMap;
@@ -128,8 +128,10 @@ struct VmSideEffects {
     /// attached; the flag is kept so the drain follows the same
     /// HostResourceController contract as the create-unwind path.
     volumes: Vec<(String, String, bool)>,
-    /// `nic_id`s, in attach order.
-    nics: Vec<String>,
+    /// Attached NICs (id, network, guest MAC), in attach order. The network
+    /// and MAC are threaded so the delete drain can release the matching
+    /// DHCP reservation (#792).
+    nics: Vec<VmNicAttachmentRef>,
     /// DISTINCT `network_id`s the VM's NICs attach to, in attach order
     /// (#356 N5) — the input to the last-detach teardown decision. In-memory
     /// like `nics`: after a daemon restart both are gone, so a delete simply
@@ -311,7 +313,7 @@ impl CloudHypervisorCoreRuntime {
         }
 
         let mut opened_volumes: Vec<(String, String, bool)> = Vec::new();
-        let mut attached_nic_ids: Vec<String> = Vec::new();
+        let mut attached_nic_ids: Vec<VmNicAttachmentRef> = Vec::new();
         let mut disks: Vec<VmDiskConfig> = Vec::new();
         let mut nics: Vec<VmNicConfig> = Vec::new();
 
@@ -535,7 +537,7 @@ impl CloudHypervisorCoreRuntime {
         vm_id: &str,
         op_id: &str,
         nics: &mut Vec<VmNicConfig>,
-        attached: &mut Vec<String>,
+        attached: &mut Vec<VmNicAttachmentRef>,
     ) -> Result<(), ChvError> {
         let network_id = network.network_ref.as_str();
         let nid = nic_id(vm_id, network_id);
@@ -611,13 +613,17 @@ impl CloudHypervisorCoreRuntime {
             .await?;
         nics.push(VmNicConfig {
             network_id: network_id.to_string(),
-            mac_address,
+            mac_address: mac_address.clone(),
             ip_address,
             tap_name: tap_handle,
             cidr,
             gateway,
         });
-        attached.push(nid);
+        attached.push(VmNicAttachmentRef {
+            nic_id: nid,
+            network_id: network_id.to_string(),
+            mac_address,
+        });
         Ok(())
     }
 
@@ -631,17 +637,23 @@ impl CloudHypervisorCoreRuntime {
         &self,
         vm_id: &str,
         vm_dir: &Path,
-        nics: &[String],
+        nics: &[VmNicAttachmentRef],
         volumes: &[(String, String, bool)],
         op_id: &str,
     ) {
-        for nic_id in nics.iter().rev() {
+        for nic in nics.iter().rev() {
             if let Err(e) = self
                 .resources
-                .detach_vm_nic(nic_id, vm_id, "", Some(op_id))
+                .detach_vm_nic(
+                    &nic.nic_id,
+                    vm_id,
+                    &nic.network_id,
+                    &nic.mac_address,
+                    Some(op_id),
+                )
                 .await
             {
-                warn!(vm_id, nic_id, error = %e, "create unwind: detach_vm_nic failed, continuing");
+                warn!(vm_id, nic_id = %nic.nic_id, error = %e, "create unwind: detach_vm_nic failed, continuing");
             }
         }
         for (volume_id, handle, attached) in volumes.iter().rev() {
@@ -767,13 +779,19 @@ impl CloudHypervisorCoreRuntime {
                     warn!(vm_id, volume_id, error = %e, "delete cleanup: close_detached_volume_sessions failed, continuing");
                 }
             }
-            for nic_id in &observed.nics {
+            for nic in &observed.nics {
                 if let Err(e) = self
                     .resources
-                    .detach_vm_nic(nic_id, vm_id, "", Some(op_id))
+                    .detach_vm_nic(
+                        &nic.nic_id,
+                        vm_id,
+                        &nic.network_id,
+                        &nic.mac_address,
+                        Some(op_id),
+                    )
                     .await
                 {
-                    warn!(vm_id, nic_id, error = %e, "delete cleanup: detach_nic failed, continuing");
+                    warn!(vm_id, nic_id = %nic.nic_id, error = %e, "delete cleanup: detach_nic failed, continuing");
                 }
             }
             // Deliberately NO last-detach network teardown on the fallback
@@ -813,13 +831,19 @@ impl CloudHypervisorCoreRuntime {
                 warn!(vm_id, volume_id, error = %e, "delete cleanup: close_detached_volume_sessions failed, continuing");
             }
         }
-        for nic_id in effects.nics.iter().rev() {
+        for nic in effects.nics.iter().rev() {
             if let Err(e) = self
                 .resources
-                .detach_vm_nic(nic_id, vm_id, "", Some(op_id))
+                .detach_vm_nic(
+                    &nic.nic_id,
+                    vm_id,
+                    &nic.network_id,
+                    &nic.mac_address,
+                    Some(op_id),
+                )
                 .await
             {
-                warn!(vm_id, nic_id, error = %e, "delete cleanup: detach_nic failed, continuing");
+                warn!(vm_id, nic_id = %nic.nic_id, error = %e, "delete cleanup: detach_nic failed, continuing");
             }
         }
         // #356 N5 — last-detach host teardown. Only after a SUCCESSFUL

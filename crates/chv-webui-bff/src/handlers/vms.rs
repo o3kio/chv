@@ -43,7 +43,11 @@ pub async fn list_vms(
     }
 
     let offset = (page - 1) * page_size;
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+    // #792: read from `live_vms`, the shared view that excludes VMs whose
+    // DeleteVm reached terminal Succeeded (the retained `vms` row is an
+    // internal idempotency/audit tombstone). In-flight and failed deletes
+    // remain visible.
+    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
         .fetch_one(&state.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to count vms: {}", e)))?;
@@ -80,7 +84,7 @@ pub async fn list_vms(
                  ORDER BY requested_at DESC LIMIT 1),
                 ''
             ) AS last_task
-        FROM vms v
+        FROM live_vms v
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
         LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
         LEFT JOIN (
@@ -171,7 +175,7 @@ pub async fn get_vm(
                  WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                  ELSE printf('%d B', vds.memory_bytes) END AS memory,
             COALESCE(snapshot_counts.snapshot_count, 0) AS snapshot_count
-        FROM vms v
+        FROM live_vms v
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
         LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
         LEFT JOIN (
@@ -1128,7 +1132,10 @@ pub async fn resize_vm(
         ));
     }
 
-    let exists = sqlx::query_scalar::<_, String>("SELECT vm_id FROM vms WHERE vm_id = ?")
+    // #792: a VM whose delete succeeded is an internal tombstone; it must
+    // not be mutable. (The delete handler deliberately keeps reading the
+    // physical `vms` row so a retried delete can replay its outcome.)
+    let exists = sqlx::query_scalar::<_, String>("SELECT vm_id FROM live_vms WHERE vm_id = ?")
         .bind(&vm_id)
         .fetch_optional(&state.pool)
         .await
@@ -1479,11 +1486,13 @@ pub async fn get_vm_console_url(
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
 
-    let node_id: Option<String> = sqlx::query_scalar("SELECT node_id FROM vms WHERE vm_id = ?")
-        .bind(&vm_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?;
+    // #792: no console for a VM whose delete succeeded (tombstone row).
+    let node_id: Option<String> =
+        sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
+            .bind(&vm_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?;
 
     let node_id = node_id.ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 

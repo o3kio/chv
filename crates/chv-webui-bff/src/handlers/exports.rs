@@ -43,8 +43,8 @@ pub async fn export_vm(
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     super::vms::require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
 
-    // Verify VM exists
-    let vm = sqlx::query_as::<_, VmRow>("SELECT display_name FROM vms WHERE vm_id = ?")
+    // Verify VM exists (#792: a succeeded-delete tombstone is not exportable)
+    let vm = sqlx::query_as::<_, VmRow>("SELECT display_name FROM live_vms WHERE vm_id = ?")
         .bind(&vm_id)
         .fetch_optional(&state.pool)
         .await

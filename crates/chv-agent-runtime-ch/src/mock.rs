@@ -300,6 +300,7 @@ impl HostResourceController for MockHostResourceController {
         nic_id: &str,
         _vm_id: &str,
         _network_id: &str,
+        _mac_address: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.begin_step("detach_nic")?;

@@ -404,6 +404,42 @@ For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).
 
+### Deleted VM Still Listed, Retained Volumes, or a Stale DHCP Reservation (#792)
+
+A VM delete is only "gone" once its `DeleteVm` operation reaches terminal
+`Succeeded`; until then (or after a terminal `Failed`) it stays visible — in
+flight as `Deleting`, on failure as `Failed`. If a VM still appears after the
+task is `Succeeded`, confirm the operation row:
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT operation_id, status FROM operations \
+   WHERE resource_kind='vm' AND operation_type='DeleteVm' AND resource_id='<vm_id>';"
+```
+
+The VM is hidden only for a `Succeeded` row; the physical `vms` row is
+deliberately retained as an idempotency/audit tombstone (a retried delete
+replays the original `200`, never a `500`).
+
+Deleting a VM **detaches but does not delete** its volumes. The
+`volume_desired_state.attached_vm_id` pointer is cleared (with the usual
+generation bump); the `volumes` row and its backing file survive until an
+explicit `volume delete`. List the retained volumes with `chvctl volume list`
+and free space with `chvctl volume delete <volume_id>` once the data is no
+longer needed.
+
+After a successful tap detach, nwd removes exactly the deleted VM's guest MAC
+line from `/var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts` and reloads dnsmasq.
+An empty MAC (legacy caller), a missing hosts file, or an already-removed MAC
+is a successful no-op, so a duplicate delete is safe. If a reservation is
+still served, inspect the hosts file and reload manually:
+
+```bash
+grep -n '<mac>' /var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts
+# remove only that line, then:
+kill -HUP "$(cat /run/chv/nwd/dnsmasq-<network>.pid)"
+```
+
 ### Web UI Blank or API Errors
 | Symptom | Fix |
 |---------|-----|

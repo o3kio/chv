@@ -1337,7 +1337,17 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             )
             .await
         {
-            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Ok(()) => {
+                // #792: the tap is gone (or was already absent); release this
+                // NIC's DHCP reservation. Empty `vm_mac` keeps legacy callers
+                // byte-compatible (no-op). A real I/O error fails the detach
+                // so the owning delete can retry instead of leaking the
+                // reservation.
+                if let Err(e) = crate::dhcp::remove_dhcp_host(&req.network_id, &req.vm_mac).await {
+                    return Ok(Response::new(Self::err_result(&e)));
+                }
+                Ok(Response::new(Self::ok_result()))
+            }
             Err(e) => Ok(Response::new(Self::err_result(&e))),
         }
     }

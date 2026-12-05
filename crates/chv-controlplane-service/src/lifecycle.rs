@@ -2174,8 +2174,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                 "destination_node_id must differ from source_node_id".into(),
             ));
         }
+        // #792: a succeeded-delete tombstone is not migratable.
         let vm_node_id: Option<String> =
-            sqlx::query_scalar("SELECT node_id FROM vms WHERE vm_id = ?")
+            sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(vm_id.as_str())
                 .fetch_optional(self.operation_repo.pool())
                 .await

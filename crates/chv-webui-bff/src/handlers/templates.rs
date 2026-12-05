@@ -186,6 +186,7 @@ pub async fn delete_vm_template(
     // Refuse deletion if any VMs reference this template's image
     let vm_count: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM vm_desired_state vds
+           JOIN live_vms v ON v.vm_id = vds.vm_id
            JOIN vm_templates t ON t.image_id IS NOT NULL AND vds.image_ref = t.image_id
            WHERE t.template_id = ?"#,
     )

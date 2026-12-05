@@ -62,6 +62,21 @@ SET
 WHERE operation_id = $1
 "#;
 
+/// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
+/// were attached to the VM. OpenStack/Cinder semantics: the instance
+/// disappears, its attached volumes are detached and retained, and an
+/// explicit `volume delete` remains the destructive action. The generation
+/// bump is the ordinary repo convention for a desired-state mutation.
+const CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL: &str = r#"
+UPDATE volume_desired_state
+SET
+    attached_vm_id = NULL,
+    desired_generation = desired_generation + 1,
+    updated_by = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE attached_vm_id = $1
+"#;
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
@@ -154,6 +169,63 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// #792 completion hook: mark a `DeleteVm` operation terminal
+    /// `Succeeded` and clear every `volume_desired_state` attachment to the
+    /// deleted VM in ONE transaction.
+    ///
+    /// The volume data is deliberately retained: only the attachment
+    /// pointer is cleared (plus the generation/updated_at bump every
+    /// desired-state mutation carries). The backing files and volume rows
+    /// stay until an explicit `volume delete`.
+    ///
+    /// Atomicity matters for truthfulness: a failed volume clear must not
+    /// leave a Succeeded delete whose volumes still look attached, and a
+    /// failed terminal write must not leave the operation claiming success.
+    /// On error the transaction rolls back, the operation stays
+    /// `Running`/retryable, and a later dispatch retries the idempotent
+    /// delete.
+    pub async fn complete_delete_vm_succeeded(
+        &self,
+        input: &OperationStatusUpdateInput,
+        vm_id: &str,
+    ) -> Result<u64, StoreError> {
+        if input.status != OperationStatus::Succeeded {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "complete_delete_vm_succeeded requires Succeeded, got {}",
+                    input.status.as_str()
+                ),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(UPDATE_OPERATION_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
+            .bind(vm_id)
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(cleared.rows_affected())
     }
 
     pub async fn mark_for_retry(

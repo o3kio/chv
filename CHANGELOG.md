@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Deleted VMs are hidden from operator surfaces and their volumes are
+  retained (#792).** Once a `DeleteVm` operation reaches terminal `Succeeded`,
+  the VM disappears from `GET /v1/vms/get`, the VM list, and the
+  overview/metrics counts, as well as the node/host, quota, template, and
+  network attachment views. The physical `vms` row is retained as an internal
+  tombstone so a retried delete replays the recorded 200 outcome instead of
+  surfacing a 500, and a delete that terminally fails stays visible as
+  `Failed`. Volumes attached to the deleted VM are detached — their
+  `volume_desired_state.attached_vm_id` is cleared with the usual generation
+  bump — but never deleted; the backing files remain until an explicit
+  `volume delete`. The VM's DHCP reservation is released by removing exactly
+  its guest MAC from `dnsmasq-<network>.hosts` after the tap detach, with an
+  empty MAC, a missing hosts file, or an already-removed MAC treated as a
+  successful no-op.
+- **BFF cache prefix invalidation now actually removes entries.** The
+  `moka` cache was built without `support_invalidation_closures`, so every
+  `invalidate("vms:" | "overview" | ...)` call silently failed and callers
+  could read a stale list or count for the cache TTL. Invalidation now runs
+  immediately, which is what makes delete completion visible on the next
+  read.
+
 ## [0.4.0-rc.13] - 2026-12-05
 
 ### Documentation
