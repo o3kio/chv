@@ -476,7 +476,11 @@ The workflow uses GitHub Environments for approval gating:
 | Package repo (stable) | `production-repo` | Gate repository publishing |
 | Package repo (RC) | `rc-repo` | Gate RC repository publishing |
 
-Configure these environments in **Settings → Environments** with required reviewers.
+All four environments have a required-reviewer protection rule listing both
+maintainers (`@zoorpha`, `@senolcolak`) with `prevent_self_review=false`, as of
+2026-12-05. Configure or change them in **Settings → Environments**; adding
+independent reviewers is deferred (see
+[`GOVERNANCE.md`](../../GOVERNANCE.md#release-authority)).
 
 ## Required secrets
 
