@@ -1,4 +1,5 @@
 use crate::{credential_crypto::CredentialEncryption, StoreError, StorePool};
+use std::path::Path;
 
 // ── Backup Jobs ────────────────────────────────────────────────────────────
 
@@ -310,6 +311,17 @@ impl BackupRepository {
         Self {
             pool,
             crypto: CredentialEncryption::from_key(key),
+        }
+    }
+
+    /// Production constructor keyed from a strict 0600 key file
+    /// (`CHV_ENCRYPTION_KEY_FILE` or `[secrets] credential_encryption_file`).
+    /// An invalid file logs an actionable error and leaves credential writes
+    /// fail-closed rather than falling back to a different secret.
+    pub fn new_with_key_file(pool: StorePool, path: &Path) -> Self {
+        Self {
+            pool,
+            crypto: CredentialEncryption::from_key_file(path),
         }
     }
 

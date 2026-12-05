@@ -91,48 +91,66 @@ cat /etc/chv/controlplane.toml
 # Ensure database path is correct
 # Ensure JWT secret is set (or CHV_JWT_SECRET env var)
 
-# Ensure the dedicated credential encryption key is present
-sudo cat /etc/chv/encryption.env   # CHV_ENCRYPTION_KEY=<64 hex chars>
-sudo stat -c '%a' /etc/chv/encryption.env   # must be 600
+# Ensure the dedicated credential encryption key file is present
+sudo stat -c '%a %U:%G' /etc/chv/encryption.key   # must be 600 chv:chv
+sudo sh -c 'test "$(tr -d "[:space:]" < /etc/chv/encryption.key | wc -c)" -eq 64' \
+  && echo "key file has 64 hex characters"        # never print the key itself
+sudo cat /etc/chv/encryption.env                  # CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key
 ```
 
-**Credential encryption key.** S3 backup credentials are encrypted at rest
-(AES-256-GCM) with the dedicated `CHV_ENCRYPTION_KEY` in
-`/etc/chv/encryption.env`, loaded by `chv-controlplane.service` via
-`EnvironmentFile`. Both install surfaces (`install.sh` and the package
-postinst) mint it automatically, so it exists on any host installed after
-that wiring; on a replacement host it is **not** part of the DB restore —
-copy it from the old host (or your secret backup) together with the
-database, because a restored DB without the matching key has unreadable S3
-credentials. If the file is lost, mint a fresh one:
+**Credential encryption key.** S3 backup credentials and NetBox API tokens are
+encrypted at rest (AES-256-GCM) with a dedicated key in
+`/etc/chv/encryption.key` (64 hex characters, mode `0600`, owned by the
+service user). `chv-controlplane.service` loads
+`CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key` from the
+`/etc/chv/encryption.env` compatibility shim via `EnvironmentFile`. Both
+install surfaces (`install.sh` and the package postinst) mint the key file
+automatically and never regenerate it on upgrade; on a host that still has the
+pre-#336 `CHV_ENCRYPTION_KEY=...` env file they migrate that value verbatim
+into the key file. On a replacement host the key file is **not** part of the DB
+restore — copy it from the old host (or your secret backup) together with the
+database, because a restored DB without the matching key has unreadable
+credentials. If the key is lost, mint a fresh one and re-enter the credentials:
 
 ```bash
-sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY=%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.env'
+sudo sh -c 'umask 077; printf "%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.key'
+sudo chown chv:chv /etc/chv/encryption.key
+sudo chmod 0600 /etc/chv/encryption.key
+sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n" > /etc/chv/encryption.env'
 sudo chmod 0600 /etc/chv/encryption.env
+sudo systemctl restart chv-controlplane
 ```
 
-**Legacy fallback hazard.** If `/etc/chv/encryption.env` is absent and
-`CHV_JWT_SECRET` is set (pre-fallback-wiring installs, or env-driven
-deployments), the control plane falls back to encrypting S3 credentials
-under the **JWT signing secret** and logs a startup warning saying so. This
-fallback is **deprecated**: it is retained only for backward compatibility
-with existing deployments, and a dedicated key is required for all new
-deployments. At startup, `chv-controlplane` logs the selected key source at
-INFO (dedicated key, including an explicit `[secrets] credential_encryption`
-key) or, for this fallback, a WARN prefixed `SECURITY WARNING: ...`, so the
-key source is never implicit. A set-but-whitespace-only key fails closed;
-unlike a fully unset `CHV_ENCRYPTION_KEY`, it does not fall back to
-`CHV_JWT_SECRET`.
+**JWT fallback removed (#336).** The control plane no longer falls back to
+`CHV_JWT_SECRET` when no dedicated key is configured. That fallback made
+routine JWT-secret rotation silently invalidate every stored S3 credential. A
+deployment with neither `CHV_ENCRYPTION_KEY_FILE` nor `CHV_ENCRYPTION_KEY` now
+fails closed: startup logs that credential writes are rejected, and existing
+`enc:` rows cannot be decrypted. At startup, `chv-controlplane` logs the
+selected key source at INFO (dedicated key, including an explicit
+`[secrets] credential_encryption`/`credential_encryption_file`) or a WARN when
+using the deprecated `CHV_ENCRYPTION_KEY` environment variable. A
+set-but-whitespace-only key still fails closed.
 
-On such a host, rotating `CHV_JWT_SECRET` — a routine, sanctioned action —
-invalidates every stored S3 credential: decryption fails closed
-(`AuthFailed`) and the credentials must be re-entered in the backup
-schedule settings. To migrate to a dedicated key without re-entry, copy the
-current `CHV_JWT_SECRET` value into `/etc/chv/encryption.env` (same
-derivation, so existing ciphertexts stay readable), restart
-`chv-controlplane`, and rotate `CHV_JWT_SECRET` freely afterwards — the
-encryption key no longer follows it. Alternatively, mint a fresh key as
-above and re-enter the S3 credentials once.
+**Migrating from the old JWT fallback.** If the old host encrypted its
+credentials under the JWT signing secret (its startup log showed the
+`SECURITY WARNING: ... CHV_JWT_SECRET fallback` line), set the new dedicated
+key to that same `CHV_JWT_SECRET` value to keep existing ciphertexts readable:
+
+```bash
+# On the old host, with the old JWT signing secret available in the root
+# shell (export CHV_JWT_SECRET first; never paste it into shell history),
+# copy it into the key file.
+sudo sh -c 'umask 077; test -n "$CHV_JWT_SECRET" && printf "%s\n" "$CHV_JWT_SECRET" > /etc/chv/encryption.key'
+sudo chown chv:chv /etc/chv/encryption.key
+sudo chmod 0600 /etc/chv/encryption.key
+sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n" > /etc/chv/encryption.env'
+sudo systemctl restart chv-controlplane
+```
+
+After that the encryption key no longer follows `CHV_JWT_SECRET`, so the JWT
+secret can be rotated freely. Alternatively, mint a fresh key as above and
+re-enter the S3/NetBox credentials once.
 
 ### 2e. Start Control Plane
 
@@ -287,7 +305,7 @@ curl -s "http://localhost:8080/v1/operations?status=Failed" \
 | VMs show `Unknown` state | Agent hasn't heartbeated yet | Wait 30s; check agent connectivity |
 | Backup schedules missing | Restored from old DB | Recreate schedules via API or UI |
 | `chvctl` returns `connection refused` | Control plane not listening | Check `controlplane.toml` bind addresses; check firewall |
-| S3 backups fail with auth errors after a DB restore | Restored credentials don't match the encryption key: the DB was encrypted with a different `CHV_ENCRYPTION_KEY`, or on the old host with the legacy `CHV_JWT_SECRET` fallback (check the old host's startup log for the fallback warning) | Restore the matching `/etc/chv/encryption.env` and restart `chv-controlplane`; if the original key is unrecoverable, re-enter the S3 credentials in the backup schedule settings (fail-closed `AuthFailed`, never silently corrupted) |
+| S3 backups fail with auth errors after a DB restore | Restored credentials don't match the encryption key: the DB was encrypted with a different `/etc/chv/encryption.key`, or on the old host under the removed `CHV_JWT_SECRET` fallback | Restore the matching `/etc/chv/encryption.key` and restart `chv-controlplane`; if the original key is unrecoverable, re-enter the S3/NetBox credentials (fail-closed `AuthFailed`, never silently corrupted). For pre-#336 fallback ciphertext, set the key to the old `CHV_JWT_SECRET` value first |
 | SQLite `database is locked` | Another process holds the lock | `fuser /var/lib/chv/controlplane.db`; kill stale processes |
 
 ## What Happens Under the Hood

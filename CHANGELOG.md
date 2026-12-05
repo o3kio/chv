@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Credential encryption now requires a dedicated key file, and the
+  `CHV_JWT_SECRET` fallback is gone (#336).** The control plane encrypts S3
+  credentials and NetBox API tokens with a key resolved in this order:
+  `[secrets] credential_encryption` > `[secrets] credential_encryption_file`
+  > `CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY` (deprecated, retained for
+  container/env deployments). The preferred source is a new
+  `/etc/chv/encryption.key` (exactly 64 hex characters, mode `0600`, owned by
+  the service user). Key files must be regular files — symlinks, directories,
+  special files, group/world permission bits, and empty/short/non-hex contents
+  fail closed with an actionable error that names the path and required mode.
+  `install.sh`, `quick-install.sh`, and the package postinst mint the key file
+  and migrate a legacy `CHV_ENCRYPTION_KEY=...` env file by copying the value
+  verbatim; `encryption.env` now only contains
+  `CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`. `CredentialKeySource`
+  now reports `DedicatedKey`/`DedicatedKeyFile`/`DedicatedKeyEnv` and no longer
+  has a JWT fallback. The JWT signing secret is never consulted.
+
+### Migration
+- A deployment with neither a dedicated key nor key file now **fails closed**
+  instead of silently encrypting under `CHV_JWT_SECRET`: credential writes are
+  rejected and previously encrypted rows cannot be decrypted. Operators whose
+  ciphertext was written under the old JWT fallback must set
+  `/etc/chv/encryption.key` to the old `CHV_JWT_SECRET` value (same
+  derivation, so existing ciphertexts stay readable), or mint a fresh key and
+  re-enter the S3/NetBox credentials. Pre-#335 hosts with only
+  `CHV_ENCRYPTION_KEY=...` in `/etc/chv/encryption.env` keep working and are
+  migrated automatically by the installers. See
+  [`docs/runbooks/control-plane-dr.md`](docs/runbooks/control-plane-dr.md).
+
 ## [0.4.0-rc.13] - 2026-12-05
 
 ### Documentation

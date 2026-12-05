@@ -3,7 +3,8 @@ use sqlx::SqlitePool;
 
 /// Deterministic credential cipher for repository tests that must exercise
 /// the encrypt path. Injected explicitly so tests never race on the
-/// process-global `CHV_ENCRYPTION_KEY` environment variable.
+/// process-global `CHV_ENCRYPTION_KEY` / `CHV_ENCRYPTION_KEY_FILE`
+/// environment variables.
 pub fn test_credential_encryption() -> CredentialEncryption {
     CredentialEncryption::with_key("chv-controlplane-store-test-encryption-key")
 }

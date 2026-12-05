@@ -433,12 +433,16 @@ Check the control-plane auth material:
 - Certificate paths in `controlplane.toml` and `agent.toml` must exist and be
   readable by the `chv` user. `ls -l /etc/chv/certs/` and `openssl x509 -in
   <cert> -noout -subject` are the quick checks.
-- `chv-controlplane.service` loads `/etc/chv/encryption.env` via
-  `EnvironmentFile`. If the file is missing, or the key is empty or
-  whitespace-only, the control plane logs a warning and rejects credential
-  writes (fail-closed) rather than storing them in plaintext. Fix the key
-  rather than deleting the file, and do not regenerate a key that already
-  protects stored credentials.
+- `chv-controlplane.service` loads
+  `CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key` from
+  `/etc/chv/encryption.env` via `EnvironmentFile`; the key itself lives in
+  `/etc/chv/encryption.key` (64 hex characters, mode `0600`, owned by `chv`).
+  If the key file is missing, empty, malformed, a symlink, or readable by
+  group/world, the control plane logs an error naming the path and rejects
+  credential writes (fail-closed) rather than storing them in plaintext. Fix
+  the key rather than deleting it, and do not regenerate a key that already
+  protects stored credentials. A legacy file that still contains
+  `CHV_ENCRYPTION_KEY=...` keeps working until the installer migrates it.
 
 Do not paste secret values into tickets or logs. The startup log names the
 failing key or path; use that, not the value.

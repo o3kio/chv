@@ -1365,6 +1365,7 @@ dependencies = [
  "chv-controlplane-types",
  "chv-hypervisor-api",
  "hex",
+ "libc",
  "metrics",
  "rand 0.10.4",
  "serde",

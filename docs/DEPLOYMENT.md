@@ -441,7 +441,8 @@ jwt_secret = "<generate with: openssl rand -base64 32>"
 user_jwt = "<generate with: openssl rand -hex 32>"
 console_jwt = "<generate once; use the SAME value in agent.toml>"
 agent_auth_token = "<generate once; use the SAME value in every served agent.toml>"
-# credential_encryption = "<optional; overrides CHV_ENCRYPTION_KEY>"
+# credential_encryption = "<optional explicit key; overrides credential_encryption_file>"
+# credential_encryption_file = "/etc/chv/encryption.key"  # preferred; 64 hex, mode 0600
 
 [security]
 # Fail-closed default. The local-dev bypass is refused while this is true.
@@ -580,25 +581,32 @@ metrics_bind = "127.0.0.1:9101"
 ### 8. Credential Encryption Key
 
 The control plane encrypts S3 backup credentials and NetBox API tokens at
-rest (AES-256-GCM). The key can be supplied either as
-`[secrets] credential_encryption` in `controlplane.toml` (#662) or through
-the `CHV_ENCRYPTION_KEY` environment variable; the explicit config value
-takes precedence. Generate the key once and never regenerate it — a database
-restored without the matching key cannot read stored credentials:
+rest (AES-256-GCM). The preferred key source is a dedicated file,
+`/etc/chv/encryption.key` (exactly 64 hex characters, mode `0600`, owned by
+the service user). Resolution order is: `[secrets] credential_encryption`
+(explicit key) > `[secrets] credential_encryption_file` >
+`CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY` (deprecated). Generate the
+key once and never regenerate it — a database restored without the matching
+key cannot read stored credentials:
 
 ```bash
-sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY=%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.env'
+sudo sh -c 'umask 077; printf "%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.key'
+sudo chown chv:chv /etc/chv/encryption.key
+sudo chmod 0600 /etc/chv/encryption.key
+sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n" > /etc/chv/encryption.env'
 sudo chmod 0600 /etc/chv/encryption.env
 ```
 
-`chv-controlplane.service` loads it via `EnvironmentFile`. If no usable key
-is configured (either the environment file is absent with no legacy
-`CHV_JWT_SECRET` fallback or `CHV_ENCRYPTION_KEY` is present but empty,
-and `[secrets] credential_encryption` is unset), the control plane logs a
-warning at startup and **rejects credential writes** (fail-closed): S3
-backup and NetBox credentials are never stored in plaintext. See
-OPERATIONS.md "Credential encryption key" for backup and rotation
-semantics.
+`chv-controlplane.service` loads the env shim via `EnvironmentFile`; the shim
+contains only the key-file path. If no usable key is configured (no explicit
+config key/file, no `CHV_ENCRYPTION_KEY_FILE`, and `CHV_ENCRYPTION_KEY` unset
+or empty), the control plane logs a warning at startup and **rejects
+credential writes** (fail-closed): S3 backup and NetBox credentials are never
+stored in plaintext. The `CHV_JWT_SECRET` fallback was removed (#336): a host
+that previously encrypted under the JWT signing secret must set the key file to
+that old secret value to keep existing ciphertexts readable, or re-enter the
+credentials. See OPERATIONS.md "Credential encryption key" for backup and
+rotation semantics.
 
 ### 9. systemd Services
 

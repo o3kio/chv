@@ -117,10 +117,13 @@ and ADR-026 for the enrollment flow and the security contract.
   `disk` and `chv` groups.
 - Creates the storage directories `/var/lib/chv/storage/localdisk` and
   `/var/lib/chv/storage/lvm` as `chv:chv-stord` mode `0770`.
-- Mints `/etc/chv/encryption.env` with a random `CHV_ENCRYPTION_KEY` when
-  `chv-controlplane` is installed. The key encrypts S3 credentials at rest.
-  The file is never regenerated; losing it makes stored credentials
-  unrecoverable.
+- Mints `/etc/chv/encryption.key` (64 hex chars, mode `0600`, owned by the
+  service user) when `chv-controlplane` is installed, and writes a
+  pointer-only `/etc/chv/encryption.env`
+  (`CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`). A legacy
+  `CHV_ENCRYPTION_KEY=...` env file is migrated verbatim. The key encrypts S3
+  credentials and NetBox API tokens at rest. The file is never regenerated;
+  losing it makes stored credentials unrecoverable.
 - Reloads systemd.
 
 The postinstall deliberately does **not**:
@@ -291,7 +294,7 @@ sudo dpkg -r chvctl chv-controlplane chv-node
 `dpkg -P` additionally removes the registered conffiles
 (`/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml`, and
 `chv.yaml`), but not `/var/lib/chv`, `/var/log/chv`, or generated files such as
-certs, `encryption.env`, and `bootstrap.token`.
+certs, `encryption.key`, `encryption.env`, and `bootstrap.token`.
 
 ### .rpm removal
 ```bash
@@ -332,8 +335,8 @@ RPM has no separate purge operation. Modified conffiles are left as
   [Post-install behavior](#post-install-behavior).
 - **No package-managed full purge.** `dpkg -P` removes registered conffiles,
   but `/var/lib/chv`, `/var/log/chv`, and generated secrets (certs,
-  `encryption.env`, bootstrap token) require explicit cleanup. RPM has no
-  purge at all.
+  `encryption.key`, `encryption.env`, bootstrap token) require explicit
+  cleanup. RPM has no purge at all.
 
 ## Related install documentation
 
