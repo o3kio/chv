@@ -26,6 +26,15 @@ const MAX_DISPATCH_RETRIES: i32 = 3;
 /// replaying it would apply an older desired state after a newer one.
 const SUPERSEDED_ERROR_CODE: &str = "SUPERSEDED";
 
+/// Terminal error code written when the agent's journaled-generation fence
+/// refused a dispatched intent and no newer intent is on record in this
+/// control plane (#801). Distinct from `SUPERSEDED` (a newer intent *is* on
+/// record and is named in the message) and from `AGENT_REJECTED` (the agent
+/// examined the request and refused it for any other reason): this code
+/// names the fail-closed restore/lost-journal-intent condition, where the
+/// intent can never apply but the evidence of what overtook it is missing.
+const STALE_GENERATION_ERROR_CODE: &str = "STALE_GENERATION";
+
 /// VM lifecycle operations whose intent is strictly ordered per VM. A
 /// newer accepted mutation supersedes an older undelivered one, whichever
 /// operation type either side is (#798).
@@ -163,6 +172,45 @@ async fn mark_superseded(
             ),
         })?;
     metrics::counter!("orchestrator_operations_superseded_total").increment(1);
+    Ok(())
+}
+
+/// Terminalise a row the agent's generation fence refused when no newer
+/// intent is on record here (#801).
+///
+/// The refusal is deterministic: the agent's journal already holds a
+/// generation above this row's offered intent, so re-dispatching the same
+/// intent can never succeed. Writing the cause explicitly keeps the
+/// fail-closed restore case visible in the operations journal instead of
+/// leaving the row to exhaust its retry budget on a refusal.
+async fn mark_stale_generation(
+    operation_repo: &OperationRepository,
+    row: &AcceptedOperationRow,
+    reason: &str,
+    updated_unix_ms: i64,
+) -> Result<(), ChvError> {
+    let operation_id =
+        OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+            reason: format!("invalid operation id {}: {e}", row.operation_id),
+        })?;
+    operation_repo
+        .update_status(&OperationStatusUpdateInput {
+            operation_id,
+            status: OperationStatus::Stale,
+            error_code: Some(STALE_GENERATION_ERROR_CODE.to_string()),
+            error_message: Some(format!("agent refused a stale generation: {reason}")),
+            observed_generation: None,
+            updated_by: Some("orchestrator".to_string()),
+            updated_unix_ms,
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!(
+                "failed to mark operation {} stale-generation: {e}",
+                row.operation_id
+            ),
+        })?;
+    metrics::counter!("orchestrator_operations_stale_generation_total").increment(1);
     Ok(())
 }
 
@@ -507,16 +555,45 @@ impl Orchestrator {
 
                 // #801: a dispatch the agent refused because a newer
                 // mutation already reached its journal must not consume the
-                // retry budget either. The node client flattens the
-                // `failed_precondition` refusal into `Internal`, so the
-                // refusal text cannot be classified here. Re-evaluate the
-                // ordering predicate instead: it is the same authoritative
-                // check the pre-dispatch discard applies, so a row that a
-                // newer accepted/succeeded lifecycle intent replaced is
-                // terminalised as `Stale` now. Rows that are still the
-                // newest intent (for example a transient transport failure)
-                // fall through to the ordinary retry arm unchanged.
+                // retry budget either. Re-evaluate the ordering predicate
+                // first: it is the same authoritative check the
+                // pre-dispatch discard applies, so a row that a newer
+                // accepted/succeeded lifecycle intent replaced is
+                // terminalised as `Stale` now (naming that intent). Rows
+                // that are still the newest intent (for example a
+                // transient transport failure) fall through to the arm
+                // below unchanged.
                 if self.terminalise_if_superseded(row).await {
+                    continue;
+                }
+
+                // #801: the agent's journaled-generation fence is
+                // deterministic for the offered intent, and the agent
+                // tags that refusal in status metadata (so this does not
+                // depend on message text). If no newer intent is on
+                // record here, this control plane's view is below the
+                // agent's journal high-water — for example after a
+                // database restore — and the row can never apply.
+                // Terminalise it `Stale` with its own cause instead of
+                // retrying a refused intent until the retry budget runs
+                // out.
+                if let ChvError::StaleGenerationRefused { reason } = &e {
+                    info!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        reason = %reason,
+                        "dispatch refused on the journaled-generation fence with no newer intent on record; marking Stale without retry"
+                    );
+                    if let Err(err) =
+                        mark_stale_generation(&self.operation_repo, row, reason, now_unix_ms())
+                            .await
+                    {
+                        error!(
+                            operation_id = %row.operation_id,
+                            error = %err,
+                            "failed to mark a fenced operation Stale after a dispatch failure"
+                        );
+                    }
                     continue;
                 }
 
@@ -671,14 +748,14 @@ impl Orchestrator {
     /// #801: terminalise a row whose dispatch failed *after* a newer
     /// lifecycle intent for the same VM was accepted or already applied.
     ///
-    /// The agent refuses a superseded submission with
-    /// `failed_precondition` (`stale generation`), but the node client
-    /// flattens every non-Unimplemented/InvalidArgument code into
-    /// `ChvError::Internal`, so the refusal cannot be classified by code at
-    /// this layer. The ordering predicate is authoritative instead: a row
-    /// that [`superseded_by`] already considers overtaken can never succeed
-    /// on a verbatim retry, so it is written terminal `Stale` (not `Failed`
-    /// — its intent was valid when accepted) with no retry re-armed.
+    /// The ordering predicate is authoritative here: a row that
+    /// [`superseded_by`] already considers overtaken can never succeed on a
+    /// verbatim retry, so it is written terminal `Stale` (not `Failed` —
+    /// its intent was valid when accepted) with no retry re-armed. This
+    /// runs for every dispatch failure, so it also covers refusals from
+    /// peers that predate the machine-readable marker. The fence refusal
+    /// itself is additionally typed (`StaleGenerationRefused`) and handled
+    /// by the caller when no newer intent is on record.
     ///
     /// Returns `true` when the row was handled and must skip the retry arm.
     /// A row that is still the newest intent (a transient transport error,
@@ -3464,6 +3541,127 @@ mod tests {
         assert_eq!(
             next_retry_at, None,
             "no backoff may be scheduled for a superseded dispatch"
+        );
+    }
+
+    /// #801: a fence refusal with **no** newer intent on record — the
+    /// control plane was restored below the agent's journal high-water, or
+    /// the journaled mutation's operation row is gone — is terminal too.
+    /// The agent marks that refusal in status metadata, so the row ends
+    /// `Stale`/`STALE_GENERATION` with the agent's cause preserved and no
+    /// retry armed. Without the marker this row would be retried as a
+    /// generic `Internal` until its budget ran out.
+    #[tokio::test]
+    async fn tick_marks_an_unmatched_fence_refusal_stale_generation() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-journal-ahead", "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-journal-ahead",
+            "StopVm",
+            "vm-journal-ahead",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = network_policy_mock_agent(tonic::Status::ok(""));
+        let mut refusal = tonic::Status::failed_precondition(
+            "stale generation for vm vm-journal-ahead: offered 100 is below journaled 101",
+        );
+        refusal.metadata_mut().insert(
+            chv_errors::REFUSAL_REASON_METADATA_KEY,
+            chv_errors::STALE_GENERATION_REFUSAL
+                .parse()
+                .expect("static ASCII"),
+        );
+        agent.stop_status = refusal;
+        spawn_mock_lifecycle_agent(&pattern, "node-a", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, _) =
+            op_row(&pool, "StopVm-journal-ahead").await;
+        assert_eq!(
+            status, "Stale",
+            "a refused intent with no newer intent on record can never apply"
+        );
+        assert_eq!(error_code.as_deref(), Some(STALE_GENERATION_ERROR_CODE));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("offered 100 is below journaled 101"),
+            "the agent's cause must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "the retry arm must not run");
+        assert_eq!(
+            next_retry_at, None,
+            "no backoff may be scheduled for a deterministic refusal"
+        );
+    }
+
+    /// #801 control: an **unmarked** `failed_precondition` is deliberately
+    /// not classified — several agent preconditions are explicitly
+    /// retryable — so the row must take the ordinary retry arm. This is
+    /// what keeps the marker from turning every precondition into a
+    /// terminal result.
+    #[tokio::test]
+    async fn tick_retries_an_unmarked_precondition_refusal() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-precondition", "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-precondition",
+            "StopVm",
+            "vm-precondition",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = network_policy_mock_agent(tonic::Status::ok(""));
+        agent.stop_status = tonic::Status::failed_precondition(
+            "create for this VM is incomplete (in flight or inspect-required); \
+             retry after it resolves",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-a", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, _) =
+            op_row(&pool, "StopVm-precondition").await;
+        assert_eq!(
+            status, "RetryPending",
+            "an unmarked precondition must stay retryable"
+        );
+        assert_ne!(
+            error_code.as_deref(),
+            Some(STALE_GENERATION_ERROR_CODE),
+            "an unmarked precondition must not be classified as a fence refusal"
+        );
+        assert_eq!(retry_count, 1, "the retry arm must run");
+        assert!(
+            next_retry_at.is_some(),
+            "a backoff must be scheduled for a retryable refusal"
         );
     }
 

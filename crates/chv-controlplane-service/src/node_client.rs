@@ -1,4 +1,4 @@
-use chv_errors::ChvError;
+use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::collections::HashMap;
 use std::path::Path;
@@ -178,6 +178,24 @@ where
                     field: method.to_string(),
                     reason: format!("{method} failed: {e}"),
                 },
+                // #801: the agent's journal already holds a higher
+                // generation than the intent we offered. The refusal is
+                // deterministic for this intent, and the agent marks it in
+                // response metadata precisely so it does not have to be
+                // re-derived here (or matched against the message text).
+                // The unmarked `FAILED_PRECONDITION` statuses stay
+                // `Internal`: several of them are explicitly retryable
+                // ("create is still in flight", cache lag).
+                tonic::Code::FailedPrecondition
+                    if e.metadata()
+                        .get(REFUSAL_REASON_METADATA_KEY)
+                        .and_then(|value| value.to_str().ok())
+                        == Some(STALE_GENERATION_REFUSAL) =>
+                {
+                    ChvError::StaleGenerationRefused {
+                        reason: format!("{method} failed: {e}"),
+                    }
+                }
                 _ => ChvError::Internal {
                     reason: format!("{method} failed: {e}"),
                 },
@@ -1885,7 +1903,10 @@ fn now_iso() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata};
+    use super::{
+        volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata, with_timeout,
+    };
+    use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
     use std::sync::Arc;
 
     /// #662: every dispatch request carries both the operation id and the
@@ -1924,6 +1945,56 @@ mod tests {
             .metadata()
             .get(chv_common::NODE_AUTH_METADATA_KEY)
             .is_none());
+    }
+
+    /// #801: a generation-fence refusal arrives as `FAILED_PRECONDITION`
+    /// with the machine-readable marker, so it stays typed on the way to
+    /// the orchestrator. Every *unmarked* `FAILED_PRECONDITION` — several
+    /// of which are explicitly retryable, e.g. "create is still in
+    /// flight" — keeps the historical `Internal` flattening and the
+    /// ordinary retry arm.
+    #[tokio::test]
+    async fn with_timeout_types_only_the_marked_stale_generation_refusal() {
+        let mut marked = tonic::Status::failed_precondition(
+            "stale generation for vm vm-1: offered 100 is below journaled 101",
+        );
+        marked.metadata_mut().insert(
+            REFUSAL_REASON_METADATA_KEY,
+            STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(marked) },
+            "agent",
+            "stop_vm",
+        )
+        .await
+        .expect_err("the refusal must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::StaleGenerationRefused { reason }
+                    if reason.contains("offered 100 is below journaled 101")
+            ),
+            "a marked fence refusal must be typed, got {err:?}"
+        );
+
+        let unmarked = tonic::Status::failed_precondition(
+            "create for this VM is incomplete (in flight or inspect-required); retry after it resolves",
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(unmarked) },
+            "agent",
+            "create_vm",
+        )
+        .await
+        .expect_err("the refusal must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::Internal { reason } if reason.contains("incomplete")
+            ),
+            "an unmarked retryable precondition must keep the historical flattening, got {err:?}"
+        );
     }
 
     /// The reaper parks a cancel that the agent rejects as `InvalidArgument`
