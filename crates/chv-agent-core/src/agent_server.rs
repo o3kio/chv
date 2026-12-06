@@ -4,7 +4,7 @@ use crate::migration_registry::{MigrationTaskRegistry, TransferWindow};
 use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime_dir};
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
-use chv_errors::ChvError;
+use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
@@ -1202,17 +1202,36 @@ async fn dispatch_create_redrive(
 /// just the ones that happen to carry the `Invalid` arm inline.
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
     match e {
-        cellhv_core_operations::AuthorityActorError::Service(err) => match err.class() {
-            cellhv_core_operations::ErrorClass::Invalid => {
-                Status::invalid_argument(err.to_string())
+        cellhv_core_operations::AuthorityActorError::Service(err) => {
+            // #801: the acceptance fence's refusal is deterministic — the
+            // offered generation is below the journal high-water — so tag
+            // it with a machine-readable reason. Every other precondition
+            // ("create is still in flight", cache lag) stays an untagged
+            // `failed_precondition`, which the control plane keeps
+            // retrying.
+            if err.is_stale_generation() {
+                let mut status = Status::failed_precondition(err.to_string());
+                status.metadata_mut().insert(
+                    REFUSAL_REASON_METADATA_KEY,
+                    STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
+                );
+                return status;
             }
-            cellhv_core_operations::ErrorClass::NotFound => Status::not_found(err.to_string()),
-            cellhv_core_operations::ErrorClass::Conflict => Status::already_exists(err.to_string()),
-            cellhv_core_operations::ErrorClass::Precondition => {
-                Status::failed_precondition(err.to_string())
+            match err.class() {
+                cellhv_core_operations::ErrorClass::Invalid => {
+                    Status::invalid_argument(err.to_string())
+                }
+                cellhv_core_operations::ErrorClass::NotFound => Status::not_found(err.to_string()),
+                cellhv_core_operations::ErrorClass::Conflict => {
+                    Status::already_exists(err.to_string())
+                }
+                cellhv_core_operations::ErrorClass::Precondition => {
+                    Status::failed_precondition(err.to_string())
+                }
+                _ => Status::internal(err.to_string()),
             }
-            _ => Status::internal(err.to_string()),
-        },
+        }
+
         // The actor is draining (shutdown) or its queue is gone: the caller
         // resolved ambiguity by retrying the same idempotent request, so
         // surface retryability instead of a 500.
@@ -8454,6 +8473,19 @@ mod tests {
         assert!(
             late.message().contains("stale generation"),
             "the refusal must come from the generation fence, not a version CAS: {late:?}"
+        );
+        // #801: the refusal is machine-readable, so the control plane can
+        // terminalise the operation instead of re-deriving the condition
+        // from its own journal (or matching this message text). The marker
+        // must be present on the fence refusal only — the retryable
+        // preconditions stay unmarked.
+        assert_eq!(
+            late.metadata()
+                .get(chv_errors::REFUSAL_REASON_METADATA_KEY)
+                .expect("the fence refusal must carry the refusal marker")
+                .to_str()
+                .unwrap(),
+            chv_errors::STALE_GENERATION_REFUSAL
         );
 
         // The newer intent survives: nothing regressed it back to Running.
