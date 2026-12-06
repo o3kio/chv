@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Documentation
+- **CODEOWNERS now uses the `@o3kio/devs` team (#665).** The `devs` team
+  was attached to `o3kio/chv` with write (`push`) permission and every entry
+  in `.github/CODEOWNERS` moved from the individual `@zoorpha` /
+  `@senolcolak` handles to the team. The team contains exactly the two
+  active maintainers, the team is visible, and `protect-main` still
+  requires code-owner review. `CODEOWNERS_TEAMS.md`, `GOVERNANCE.md`,
+  `MAINTAINERS.md`, and `REPOSITORY_HARDENING.md` record the verified state
+  and the rollback path.
 - **Release status now points at the published `v0.4.0-rc.14` candidate.**
   [`docs/release/current-status.md`](docs/release/current-status.md) records
   the rc.14 publication time, its artifact filenames, and that no rc.14

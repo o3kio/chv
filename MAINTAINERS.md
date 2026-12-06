@@ -4,12 +4,13 @@
 > changes take effect when they are recorded here. `.github/CODEOWNERS`
 > enforces review for paths; it does not define who is a maintainer.
 
-Last reviewed: 2026-11-03.
+Last reviewed: 2026-12-06.
 
 ## Current maintainers
 
 The repository has two maintainers. Both are repository administrators and both
-are listed as code owners on every path in `.github/CODEOWNERS`.
+are members of the `@o3kio/devs` team, which is the code owner on every path in
+`.github/CODEOWNERS`.
 
 | Maintainer | GitHub | Repository access | CODEOWNERS scope | Areas evidenced in the repository |
 | ---------- | ------ | ----------------- | ---------------- | --------------------------------- |
@@ -98,8 +99,9 @@ signed commits, resolved conversations, and the required status checks. See
    [`GOVERNANCE.md`](GOVERNANCE.md#contributor-ladder).
 2. The current maintainers approve the nomination unanimously.
 3. The organization owner grants repository access.
-4. Record the new maintainer in this file and update `.github/CODEOWNERS` in
-   the same pull request when the ownership scope changes.
+4. Record the new maintainer in this file, add them to the `@o3kio/devs` team,
+   and update `.github/CODEOWNERS` in the same pull request when the ownership
+   scope changes.
 5. Add the person to the security triage rota at the next weekly handoff.
 6. Complete the onboarding checks in
    [`GOVERNANCE.md`](GOVERNANCE.md#adding-a-maintainer).
@@ -147,7 +149,8 @@ a maintainer leaves, becomes emeritus, or is removed:
       [`docs/governance/KEY_ROTATION.md`](docs/governance/KEY_ROTATION.md).
 - [ ] Revoke package-repository, cloud, and self-hosted-runner access granted by
       the project.
-- [ ] Update `.github/CODEOWNERS` so every path has an active owner.
+- [ ] Remove the person from the `@o3kio/devs` team so every path keeps an
+      active owner, and update `.github/CODEOWNERS` if the scope changes.
 - [ ] Move the entry to emeritus status or remove it from active membership.
 - [ ] Review recent repository, environment, and release activity for
       unauthorized changes.
@@ -160,8 +163,9 @@ compromise.
 ## Changes to this file
 
 Submit a pull request. The change requires approval from the current
-maintainers. Membership changes and `.github/CODEOWNERS` changes belong in the
-same pull request so review enforcement never points at a former maintainer.
+maintainers. Membership changes, `@o3kio/devs` team changes, and `.github/CODEOWNERS`
+changes belong to the same change so review enforcement never points at a
+former maintainer.
 
 ## Related documents
 

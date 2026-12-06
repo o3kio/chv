@@ -1,27 +1,17 @@
-# CODEOWNERS team migration
+# CODEOWNERS team ownership
 
-> **Status (2026-12-05): TEAM CREATED, NOT ATTACHED, NOT MIGRATED.** The
-> `o3kio` organization now has one visible team, `devs`, with members
-> `@senolcolak` and `@zoorpha`. The team has no access to `o3kio/chv`:
-> `repos/o3kio/chv/teams` returns no teams and
-> `repos/o3kio/chv/teams/devs` returns `404`. `.github/CODEOWNERS` still uses
-> the individual handles `@zoorpha` and `@senolcolak`, and those handles remain
-> the effective code owners. Do not replace them with a team handle until the
-> team has repository write access and a test pull request confirms that
-> code-owner review still triggers.
+> **Status (2026-12-06): MIGRATED.** `.github/CODEOWNERS` names the visible
+> `@o3kio/devs` team on every path. The team is attached to `o3kio/chv` with
+> write (`push`) permission and contains both active maintainers,
+> `@senolcolak` and `@zoorpha`. The individual handles were removed after the
+> team permission was verified. The `protect-main` ruleset still requires
+> code-owner review.
 
-This document records the current team state, the intended team ownership, the
-exact migration steps, and the verification required before the repository
-switches from individual owners to teams.
+This document records the verified team state, what changed, how to re-verify
+it, and how to roll back. The historical migration plan is preserved at the end
+for context.
 
-The commands below require an organization owner account and a token with
-`admin:org` and `repo` scope. A repository administrator who is not an
-organization owner cannot create teams or grant team access.
-
-## Current team state (2026-12-05)
-
-The organization has exactly one team. It was verified with the commands and
-responses below; re-run them before acting on this section.
+## Current state (verified 2026-12-06)
 
 ```bash
 gh api orgs/o3kio/teams --jq '.[] | {slug, name, privacy}'
@@ -31,268 +21,131 @@ gh api orgs/o3kio/teams/devs/members --jq '.[].login'
 # senolcolak
 # zoorpha
 
-gh api orgs/o3kio/teams/devs --jq '{slug, privacy, permission}'
-# {"slug":"devs","privacy":"closed","permission":"pull"}
-
 gh api repos/o3kio/chv/teams --jq '.[] | {slug, permission}'
-# (no output: no team is attached to the repository)
-
-gh api repos/o3kio/chv/teams/devs
-# gh: Not Found (HTTP 404)
+# {"slug":"devs","permission":"push"}
 ```
 
 Read the results as follows:
 
-- `devs` is **visible** (`privacy: closed`) and has both maintainers as
-  members.
-- The `permission: pull` value on the team object is the team's default
-  permission for repositories it is added to. It is **not** repository access.
-  The empty `repos/o3kio/chv/teams` response and the `404` on the
-  team-repository endpoint show that the team is not attached to `o3kio/chv`.
-- Because the team is not attached, a `@o3kio/devs` entry in CODEOWNERS would
-  not be a valid code owner today. The individual handles stay in place.
+- `devs` is **visible** (`privacy: closed`); secret teams are not valid code
+  owners.
+- `permission: push` is repository write access — the minimum GitHub requires
+  for a team to act as a code owner.
+- Team membership matches [`MAINTAINERS.md`](../../MAINTAINERS.md). A team is
+  only a routing handle; maintainer status is still defined by that file.
+- The organization-level `permission: pull` on the team object is only the
+  default for newly added repositories. It is not this repository's access;
+  `repos/o3kio/chv/teams` is the authoritative check.
 
-The staged switch is deferred until after the project is announced broadly:
-
-1. Attach `devs` to the repository with write (`push`) permission.
-2. Re-run the verification in step 5 below and confirm `privacy: closed`,
-   `permissions.push: true`, and that no command returns `404`.
-3. Update `.github/CODEOWNERS` in the two phases in step 6 and verify review
-   routing with step 7.
-
-Do not attach the team, grant it write access, or swap CODEOWNERS ahead of that
-announcement. Additional reviewers beyond the two maintainers are also deferred
-to the same point; this document does not claim they exist.
-
-## Why the switch is staged
-
-GitHub silently ignores a CODEOWNERS entry that names a team that does not
-exist, is secret, or lacks write access. Replacing working individual handles
-with non-existent team handles would weaken review enforcement without a
-visible error.
-
-The current `.github/CODEOWNERS` owners are effective:
-
-- `@zoorpha` and `@senolcolak` are repository administrators.
-- Both are listed on every ownership path, including the default `*` entry.
-- The `protect-main` ruleset requires code-owner review, and that enforcement is
-  active.
-
-Keep those entries until the migration is verified.
-
-## Intended team handles
-
-The five handles below are the planned area split for the `o3kio`
-organization. None of them exists yet; `devs` is the only team, and it is not
-attached to the repository (see the current state above). The `@kubedoio/...`
-names in older repository comments are from a different organization and must
-not be used in this repository.
-
-Whether the switch uses the single `devs` team or splits review routing across
-these area teams is a decision to make at the staged switch after the broad
-announcement. This table is not evidence that any of these teams exists.
-
-| Intended team | Intended scope | Current individual owners |
-| ------------- | -------------- | ------------------------- |
-| `@o3kio/chv-admins` | Repository administration, CI, security policy, `.github/`, `SECURITY.md`, governance records, release settings | @zoorpha @senolcolak |
-| `@o3kio/chv-maintainers` | Rust backend, control plane, `cmd/`, `crates/`, `proto/`, `gen/rust/`, `ebpf/`, migrations | @zoorpha @senolcolak |
-| `@o3kio/chv-frontend` | Web UI and backend-for-frontend integration, `ui/` | @zoorpha @senolcolak |
-| `@o3kio/chv-ops` | Deployment, install, packaging, release engineering, `deploy/`, `scripts/`, `packaging/`, `docs/install/`, `docs/release/`, `Makefile`, `VERSION` | @zoorpha @senolcolak |
-| `@o3kio/chv-architecture` | ADRs, component specs, architecture and design documents, `docs/specs/adr/`, `docs/specs/component/`, `docs/ARCHITECTURE.md`, `DESIGN.md` | @zoorpha @senolcolak |
-
-The intended final CODEOWNERS keeps the current path granularity. The
-`@o3kio/chv-maintainers` team is the intended default for unmatched paths, and
-the more specific teams cover the paths in the table. The `@o3kio/chv-admins`
-team remains on administrative and governance paths.
-
-Initial membership must come from the active maintainers in
-[`MAINTAINERS.md`](../../MAINTAINERS.md). Do not add a person who is not a
-maintainer, and do not treat this table as a record of current team membership.
-
-## Migration steps
-
-### 1. Confirm the current state
-
-Run from a checkout of this repository:
-
-```bash
-gh api repos/o3kio/chv --jq '.owner.login'
-gh api orgs/o3kio/teams --jq '.[].slug'
-gh api repos/o3kio/chv/teams --jq '.[].slug'
-```
-
-The first command must print `o3kio`. The second must list the team slugs that
-exist (`devs` as of 2026-12-05). The third must list the teams attached to the
-repository; it is empty today. A team that appears in the organization list but
-not in the repository list is not a valid code owner.
-
-### 2. Create the teams
-
-Skip this step if the staged switch uses the existing `devs` team. Create each
-additional area team as a visible team (`privacy: closed`), not a secret team.
-Secret teams are not visible to the repository and do not work in CODEOWNERS.
-
-```bash
-gh api --method POST orgs/o3kio/teams \
-  -f name='CHV Admins' \
-  -f description='CHV repository administration and security policy' \
-  -f privacy='closed'
-
-gh api --method POST orgs/o3kio/teams \
-  -f name='CHV Maintainers' \
-  -f description='CHV Rust backend and control plane' \
-  -f privacy='closed'
-
-gh api --method POST orgs/o3kio/teams \
-  -f name='CHV Frontend' \
-  -f description='CHV Web UI and backend-for-frontend (BFF) integration' \
-  -f privacy='closed'
-
-gh api --method POST orgs/o3kio/teams \
-  -f name='CHV Ops' \
-  -f description='CHV deployment, packaging, and release engineering' \
-  -f privacy='closed'
-
-gh api --method POST orgs/o3kio/teams \
-  -f name='CHV Architecture' \
-  -f description='CHV ADRs, specs, and architecture' \
-  -f privacy='closed'
-```
-
-The resulting slugs must match the handles in the table:
-`chv-admins`, `chv-maintainers`, `chv-frontend`, `chv-ops`, and
-`chv-architecture`.
-
-### 3. Grant repository access
-
-This step is deferred until after the broad announcement. Do not attach `devs`
-or any other team to the repository before then.
-
-A team needs at least write (`push`) permission for GitHub to accept it as a
-code owner. The admin team may need a higher permission for repository
-settings.
-
-```bash
-gh api --method PUT orgs/o3kio/teams/devs/repos/o3kio/chv \
-  -f permission='push'
-
-for team in chv-admins chv-maintainers chv-frontend chv-ops chv-architecture; do
-  gh api --method PUT "orgs/o3kio/teams/${team}/repos/o3kio/chv" \
-    -f permission='push'
-done
-```
-
-Use `permission='admin'` for `chv-admins` only if its members need to manage
-repository settings. Do not grant admin to every team.
-
-GitHub team permissions are repository-wide, not path-scoped: any member of
-`chv-frontend`, `chv-ops`, or `chv-architecture` can push anywhere in the
-repository, including `crates/` and `.github/workflows/`. The path ownership
-table above controls review routing, not write access. Keep team membership
-restricted to the maintainers recorded in `MAINTAINERS.md`; a future reviewer
-or contributor must not be added to a team to express area ownership.
-
-### 4. Add members
-
-Add only the active maintainers recorded in `MAINTAINERS.md`:
-
-```bash
-gh api --method PUT orgs/o3kio/teams/chv-admins/memberships/<username> \
-  -f role='member'
-```
-
-Repeat for each team and each maintainer. Do not add an account that is not in
-`MAINTAINERS.md`.
-
-### 5. Verify team visibility and access
-
-Run these checks before editing CODEOWNERS:
-
-```bash
-gh api orgs/o3kio/teams --jq '.[] | {slug, privacy}'
-gh api orgs/o3kio/teams/devs --jq '{name, slug, privacy}'
-gh api orgs/o3kio/teams/devs/members --jq '.[].login'
-gh api orgs/o3kio/teams/devs/repos/o3kio/chv --jq '.permissions'
-gh api repos/o3kio/chv/teams --jq '.[] | {slug, permission}'
-```
-
-Required result:
-
-- `privacy` is `closed` for every team.
-- `permissions.push` is `true` (or `permissions.admin` is `true`) for every
-  team used as an owner.
-- Each team slug resolves; no command returns `404`.
-
-### 6. Update CODEOWNERS in two phases
-
-Do not replace all individual handles in one step.
-
-**Phase A — add team handles alongside the individuals.** For one section at a
-time, add the intended team to the existing owner line. For example:
-
-```text
-/crates/  @zoorpha @senolcolak @o3kio/chv-maintainers
-```
-
-The individual owners remain effective, so a missing or invisible team cannot
-remove review coverage.
-
-**Phase B — remove the individuals after verification.** After the verification
-in step 7 passes for that section, remove `@zoorpha` and `@senolcolak` from that
-line and leave the team handle. Repeat the verification for each section you
-change.
-
-### 7. Verify that code-owner review still triggers
-
-Open a draft pull request that touches a path covered by the migrated section.
-Do not merge it until all checks pass.
-
-```bash
-gh pr view <number> --json reviewRequests,reviewDecision
-```
-
-Confirm that the requested reviewers include the intended team. Then confirm
-that the live ruleset still requires code-owner review:
+`protect-main` still requires code-owner review:
 
 ```bash
 RULESET_ID=$(gh api repos/o3kio/chv/rulesets \
   --jq '.[] | select(.name=="protect-main") | .id')
 gh api "repos/o3kio/chv/rulesets/${RULESET_ID}" \
   --jq '.rules[] | select(.type=="pull_request") | .parameters.require_code_owner_review'
+# true
 ```
 
-The result must be `true`. Also confirm that the pull request shows a pending
-code-owner review, or that it receives one from the team. If the team does not
-appear, stop and restore the individual handles.
+## What changed
 
-### 8. Record completion
+| Date | Change |
+| ---- | ------ |
+| 2026-12-05 | Team `devs` created with `@senolcolak` and `@zoorpha`; not attached to the repository. CODEOWNERS stayed on individual handles. |
+| 2026-12-06 | Attached `devs` to `o3kio/chv` with `push` permission and verified the repository team list. |
+| 2026-12-06 | Replaced every `@zoorpha @senolcolak` entry in `.github/CODEOWNERS` with `@o3kio/devs`. |
 
-Only after every migrated section passes verification:
+The switch is safe because the team membership is exactly the two active
+maintainers. No path lost an effective owner, and no non-maintainer gained
+repository write access.
 
-1. Remove the individual handles that are no longer needed.
-2. Update this document's status blockquote and the header comment in
-   `.github/CODEOWNERS`.
-3. Update [`REPOSITORY_HARDENING.md`](REPOSITORY_HARDENING.md) and
-   [`BRANCH_PROTECTION.md`](BRANCH_PROTECTION.md) if their statements about
-   CODEOWNERS change.
-4. Keep the fallback instructions in this document in case a team is removed or
-   made secret later.
+## Re-verification
+
+Run this before changing team membership or CODEOWNERS, and after any team
+visibility or permission change:
+
+```bash
+gh api orgs/o3kio/teams/devs --jq '{slug, privacy}'
+gh api orgs/o3kio/teams/devs/members --jq '.[].login'
+gh api repos/o3kio/chv/teams --jq '.[] | {slug, permission}'
+```
+
+Required result: `privacy` is `closed`, the member list matches
+`MAINTAINERS.md`, and `permission` is `push` or `admin`. Any `404` or missing
+team means GitHub is silently ignoring the CODEOWNERS entry.
+
+Review routing is verified by opening a draft pull request that touches an
+owned path and checking that the team appears:
+
+```bash
+gh pr view <number> --json reviewRequests,reviewDecision
+```
+
+If the team does not appear, treat the migration as broken and follow the
+rollback below.
+
+## Adding or removing a maintainer
+
+The team is the single CODEOWNERS owner, so membership changes are the
+ownership change:
+
+1. Record the person in [`MAINTAINERS.md`](../../MAINTAINERS.md) first.
+2. Add or remove the person in the `devs` team
+   (`gh api --method PUT orgs/o3kio/teams/devs/memberships/<username> -f role=member`,
+   or the corresponding DELETE).
+3. Re-run the verification above and update `MAINTAINERS.md` if its access
+   notes change.
+4. Do not add a person to the team to express area interest alone; write access
+   is repository-wide.
 
 ## Rollback
 
-If a team is missing, secret, lacks write access, or does not trigger a review:
+If the team is removed, made secret, loses write access, or stops triggering
+code-owner review:
 
-1. Restore the individual handles in the affected CODEOWNERS section.
-2. Re-run the pull-request verification.
-3. Fix the team visibility or permission before trying again.
+1. Restore `@zoorpha @senolcolak` in `.github/CODEOWNERS` (both are repository
+   administrators, so the entries are immediately effective).
+2. Re-run the draft-pull-request check.
+3. Fix visibility or permission before retrying the team switch.
 
-A rollback is a repository change and must pass the same review and CI gates.
+A rollback is a repository change and passes the same review and CI gates.
+
+## Intended area teams (not created)
+
+Only `devs` exists. The earlier plan proposed splitting review routing by area.
+Those teams are **not** created, and this document does not claim otherwise:
+
+| Intended team | Intended scope |
+| ------------- | -------------- |
+| `@o3kio/chv-admins` | Repository administration, CI, security policy, `.github/`, `SECURITY.md`, governance records |
+| `@o3kio/chv-maintainers` | Rust backend, control plane, `cmd/`, `crates/`, `proto/`, `gen/rust/`, `ebpf/`, migrations |
+| `@o3kio/chv-frontend` | Web UI and backend-for-frontend integration, `ui/` |
+| `@o3kio/chv-ops` | Deployment, install, packaging, release engineering, `deploy/`, `scripts/`, `packaging/`, `docs/install/`, `docs/release/`, `Makefile`, `VERSION` |
+| `@o3kio/chv-architecture` | ADRs, component specs, architecture and design documents, `docs/specs/adr/`, `docs/specs/component/`, `docs/ARCHITECTURE.md`, `DESIGN.md` |
+
+Creating those teams is optional. If they are created, each must be visible and
+granted write access before its handle appears in CODEOWNERS, and the
+verification above must be repeated.
+
+## Historical migration plan
+
+The original staged plan is kept for context:
+
+1. Create visible teams; keep members restricted to `MAINTAINERS.md`.
+2. Grant write (`push`) access; teams are repository-wide, not path-scoped.
+3. Add team handles alongside the individual handles (Phase A).
+4. After verifying review routing, remove the individual handles (Phase B).
+5. Re-check `require_code_owner_review` on `protect-main`, open a draft PR, and
+   confirm the team appears in `reviewRequests`.
+
+This migration used the existing `devs` team instead of creating five area
+teams, and completed Phase A and Phase B in one change because the team
+membership is exactly the two existing code owners.
 
 ## Related documents
 
-- [`.github/CODEOWNERS`](../../.github/CODEOWNERS) — current enforcement file
+- [`.github/CODEOWNERS`](../../.github/CODEOWNERS) — enforcement file
 - [`GOVERNANCE.md`](../../GOVERNANCE.md) — ownership and bus-factor model
-- [`MAINTAINERS.md`](../../MAINTAINERS.md) — source of truth for maintainer
-  membership
+- [`MAINTAINERS.md`](../../MAINTAINERS.md) — maintainer membership source of truth
 - [`BRANCH_PROTECTION.md`](BRANCH_PROTECTION.md) — `protect-main` ruleset
-- [`REPOSITORY_HARDENING.md`](REPOSITORY_HARDENING.md) — CODEOWNERS checklist
+- [`REPOSITORY_HARDENING.md`](REPOSITORY_HARDENING.md) — hardening checklist
