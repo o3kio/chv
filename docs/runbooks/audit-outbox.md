@@ -122,8 +122,8 @@ Notable groups:
 
 - BFF VM lifecycle: the `pause`, `resume`, `delete`, and `migrate`
   actions of `POST /v1/vms/mutate` (dispatched through `MutationService`
-  without a ticket) and `/v1/vms/:vm_id/export`. See the VM power
-  specifics above for the adopted actions on the same route.
+  without adopting the ticket) and `/v1/vms/:vm_id/export`. See the VM
+  power specifics above for the adopted actions on the same route.
 - BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`
   (`volume.snapshot`), `/v1/volumes/restore-snapshot`

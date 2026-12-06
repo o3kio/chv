@@ -325,8 +325,8 @@ audited BFF mutation is direct-write. Notable groups:
 
 - BFF VM lifecycle: the `pause`, `resume`, `delete`, and `migrate`
   actions of `POST /v1/vms/mutate` (dispatched through `MutationService`
-  without a ticket; the power actions `start`, `stop`, `poweroff`, and
-  `restart` are adopted) and `/v1/vms/:vm_id/export`.
+  without adopting the ticket; the power actions `start`, `stop`,
+  `poweroff`, and `restart` are adopted) and `/v1/vms/:vm_id/export`.
 - BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`,
   `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` — they

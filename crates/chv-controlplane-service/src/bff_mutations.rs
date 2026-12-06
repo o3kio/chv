@@ -1815,8 +1815,9 @@ mod tests {
         assert_eq!(audit_id, ticket.audit_id());
         assert_eq!(status, chv_controlplane_store::AUDIT_OUTBOX_PENDING);
 
-        // `stop` on the same route is not adopted yet: it must not enqueue a
-        // second row (the middleware records that request directly).
+        // `stop` with no ticket (the unaudited router / a direct call) must
+        // not enqueue a second row; the middleware records that request
+        // directly.
         service
             .mutate_vm(
                 "vm-power".into(),
