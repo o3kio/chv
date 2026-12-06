@@ -8741,6 +8741,11 @@ mod tests {
     /// must come from [`spawn_shell_standin`]; the group kill is what
     /// stops the `sleep` child from outliving the test (nextest reports
     /// a surviving descendant as a leak).
+    ///
+    /// Called explicitly after the final assertion. A mid-test panic can
+    /// still leave the group until the `sleep` expires — the test has
+    /// already failed loudly at that point, and nextest reports the leak
+    /// next to the failure.
     async fn reap_shell_standin(child: &mut tokio::process::Child, pid: u32) {
         let _ = nix::sys::signal::killpg(
             nix::unistd::Pid::from_raw(pid as i32),
