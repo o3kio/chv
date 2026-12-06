@@ -505,6 +505,21 @@ impl Orchestrator {
                     continue;
                 }
 
+                // #801: a dispatch the agent refused because a newer
+                // mutation already reached its journal must not consume the
+                // retry budget either. The node client flattens the
+                // `failed_precondition` refusal into `Internal`, so the
+                // refusal text cannot be classified here. Re-evaluate the
+                // ordering predicate instead: it is the same authoritative
+                // check the pre-dispatch discard applies, so a row that a
+                // newer accepted/succeeded lifecycle intent replaced is
+                // terminalised as `Stale` now. Rows that are still the
+                // newest intent (for example a transient transport failure)
+                // fall through to the ordinary retry arm unchanged.
+                if self.terminalise_if_superseded(row).await {
+                    continue;
+                }
+
                 // Check current retry count
                 let retry_count: i32 =
                     sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
@@ -651,6 +666,61 @@ impl Orchestrator {
             }
         }
         rows
+    }
+
+    /// #801: terminalise a row whose dispatch failed *after* a newer
+    /// lifecycle intent for the same VM was accepted or already applied.
+    ///
+    /// The agent refuses a superseded submission with
+    /// `failed_precondition` (`stale generation`), but the node client
+    /// flattens every non-Unimplemented/InvalidArgument code into
+    /// `ChvError::Internal`, so the refusal cannot be classified by code at
+    /// this layer. The ordering predicate is authoritative instead: a row
+    /// that [`superseded_by`] already considers overtaken can never succeed
+    /// on a verbatim retry, so it is written terminal `Stale` (not `Failed`
+    /// — its intent was valid when accepted) with no retry re-armed.
+    ///
+    /// Returns `true` when the row was handled and must skip the retry arm.
+    /// A row that is still the newest intent (a transient transport error,
+    /// say) returns `false`. An unresolvable ordering also returns `false`:
+    /// falling back to the normal retry policy is safer than dropping a
+    /// possibly-current intent.
+    async fn terminalise_if_superseded(&self, row: &AcceptedOperationRow) -> bool {
+        match superseded_by(&self.pool, row).await {
+            Ok(Some(newer_operation_id)) => {
+                info!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    resource_id = %row.resource_id,
+                    newer_operation_id = %newer_operation_id,
+                    "dispatch failed after a newer lifecycle intent was accepted; marking Stale without retry"
+                );
+                if let Err(e) = mark_superseded(
+                    &self.operation_repo,
+                    row,
+                    &newer_operation_id,
+                    now_unix_ms(),
+                )
+                .await
+                {
+                    error!(
+                        operation_id = %row.operation_id,
+                        error = %e,
+                        "failed to mark superseded operation Stale after a dispatch failure"
+                    );
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                error!(
+                    operation_id = %row.operation_id,
+                    error = %e,
+                    "failed to resolve supersession after a dispatch failure"
+                );
+                false
+            }
+        }
     }
 
     async fn reap_stuck_operations(&self) -> Result<u64, ChvError> {
@@ -3065,6 +3135,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -3165,6 +3237,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -3290,6 +3364,144 @@ mod tests {
         assert_eq!(status, "Stale");
         assert_eq!(error_code, SUPERSEDED_ERROR_CODE);
         assert_eq!(retry_count, 1, "supersession must not re-arm the retry");
+    }
+
+    /// #801: the agent's journaled-generation fence refuses a superseded
+    /// dispatch with `failed_precondition`, but the node client flattens
+    /// that code into `Internal`, so the shared retry arm used to schedule
+    /// doomed backoff cycles before #798's next-tick discard caught the row.
+    /// The dispatch-failure path now re-checks the same authoritative
+    /// ordering predicate and terminalises the row `Stale` immediately.
+    #[tokio::test]
+    async fn dispatch_failure_after_a_newer_intent_is_stale_not_retried() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_lifecycle_op(&pool, "StopVm-fenced", "StopVm", "vm-fence", 100, "Running").await;
+        seed_lifecycle_op(
+            &pool,
+            "StartVm-newer",
+            "StartVm",
+            "vm-fence",
+            101,
+            "Accepted",
+        )
+        .await;
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let row = claimed_lifecycle_row("StopVm-fenced", "StopVm", "vm-fence", 100);
+        assert!(
+            orchestrator.terminalise_if_superseded(&row).await,
+            "a row a newer accepted intent overtook is terminalised, not retried"
+        );
+
+        let (status, error_code, _, retry_count, next_retry_at, _) =
+            op_row(&pool, "StopVm-fenced").await;
+        assert_eq!(status, "Stale");
+        assert_eq!(error_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        assert_eq!(retry_count, 0, "the retry arm must not run");
+        assert_eq!(next_retry_at, None, "no backoff may be scheduled");
+    }
+
+    /// #801: end-to-end through a real `tick()`, not just the helper. The
+    /// stop is claimed while it is still the newest intent; the agent then
+    /// answers with the flattened `failed_precondition` fence refusal and,
+    /// while that dispatch is in flight, a newer start is accepted. The
+    /// dispatch-error arm must terminalise the stop `Stale`/`SUPERSEDED`
+    /// instead of arming the retry backoff — the wiring the helper-level
+    /// tests cannot pin.
+    #[tokio::test]
+    async fn tick_marks_a_fenced_dispatch_stale_instead_of_retrying() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-fenced", "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-fenced",
+            "StopVm",
+            "vm-fenced",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = network_policy_mock_agent(tonic::Status::ok(""));
+        agent.stop_status = tonic::Status::failed_precondition(
+            "stale generation for vm vm-fenced: offered 100 is below journaled 101",
+        );
+        agent.supersede_on_stop = Some((pool.clone(), "vm-fenced".to_string(), 101));
+        spawn_mock_lifecycle_agent(&pattern, "node-a", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, _) =
+            op_row(&pool, "StopVm-fenced").await;
+        assert_eq!(status, "Stale", "the fenced dispatch must not retry");
+        assert_eq!(error_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("superseded by newer lifecycle operation vm-fenced-newer"),
+            "the newer intent must be named: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "the retry arm must not run");
+        assert_eq!(
+            next_retry_at, None,
+            "no backoff may be scheduled for a superseded dispatch"
+        );
+    }
+
+    /// #801 control: a dispatch failure with no newer intent must still take
+    /// the ordinary retry path — the re-check must never turn a transient
+    /// error into a terminal `Stale`.
+    #[tokio::test]
+    async fn dispatch_failure_without_a_newer_intent_is_left_to_retry() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-current",
+            "StopVm",
+            "vm-current",
+            100,
+            "Running",
+        )
+        .await;
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let row = claimed_lifecycle_row("StopVm-current", "StopVm", "vm-current", 100);
+        assert!(
+            !orchestrator.terminalise_if_superseded(&row).await,
+            "the newest intent must fall through to the retry arm"
+        );
+
+        let (status, _, _, retry_count, _, _) = op_row(&pool, "StopVm-current").await;
+        assert_eq!(status, "Running", "the row is left exactly as claimed");
+        assert_eq!(retry_count, 0);
     }
 
     /// #798: a defensively NULL-generation row (current accept paths always
@@ -3981,6 +4193,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4107,6 +4321,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4219,6 +4435,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4319,6 +4537,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4398,6 +4618,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4509,6 +4731,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4598,6 +4822,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4769,6 +4995,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -4864,6 +5092,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -5032,6 +5262,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -5078,6 +5310,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status,
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -5273,6 +5507,8 @@ mod tests {
             network_policy_status: tonic::Status::unimplemented(
                 "apply_network_policy is not served by this agent version",
             ),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -6026,6 +6262,18 @@ mod tests {
         network_policy_calls:
             std::sync::Arc<std::sync::Mutex<Vec<proto::ApplyNetworkPolicyRequest>>>,
         network_policy_status: tonic::Status,
+        /// #801: the status `stop_vm` answers with. `Unimplemented` by
+        /// default, which is exactly the previous hardcoded behavior; the
+        /// dispatch-failure ordering path needs a real refusal through a
+        /// real `tick()`.
+        stop_status: tonic::Status,
+        /// #801: when set, `stop_vm` first inserts a newer accepted
+        /// `StartVm` operation for the same VM at the given generation,
+        /// modelling a mutation accepted between the pre-dispatch
+        /// supersession check and the dispatch refusal. A pre-seeded newer
+        /// row would be discarded before dispatch and never reach the error
+        /// arm.
+        supersede_on_stop: Option<(chv_controlplane_store::StorePool, String, i64)>,
     }
 
     #[tonic::async_trait]
@@ -6084,7 +6332,27 @@ mod tests {
             &self,
             _request: tonic::Request<proto::StopVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            // #801: let the test insert the newer accepted intent while this
+            // dispatch is in flight, then answer exactly as the agent's
+            // journaled-generation fence does (`failed_precondition`, which
+            // the node client flattens to `Internal`).
+            if let Some((pool, vm_id, generation)) = &self.supersede_on_stop {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status, desired_generation, requested_at, updated_at) \
+                     VALUES (?, ?, 'vm', ?, 'StartVm', 'Accepted', ?, \
+                      '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                )
+                .bind(format!("{vm_id}-newer"))
+                .bind(format!("idem-{vm_id}-newer"))
+                .bind(vm_id)
+                .bind(generation)
+                .execute(pool)
+                .await
+                .expect("insert the newer accepted intent");
+            }
+            Err(self.stop_status.clone())
         }
 
         async fn reboot_vm(
@@ -6528,6 +6796,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -6625,6 +6895,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -6714,6 +6986,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -6969,6 +7243,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -7092,6 +7368,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
@@ -7213,6 +7491,8 @@ mod tests {
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),

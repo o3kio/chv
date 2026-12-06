@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Lifecycle ordering is fenced on the agent's journaled generation (#801).**
+  The #798 fix stopped the control plane from dispatching or retrying a
+  lifecycle intent a newer accepted mutation had overtaken, but a dispatch
+  RPC already in flight at the agent could still apply last: the agent's
+  optimism is an arrival-time version probe, so an older RPC released after
+  the newer mutation reads the post-newer version and passes the version
+  CAS. Every legacy lifecycle submission already carries the control plane's
+  monotonic `legacy_generation`; the Core journal now refuses a new
+  submission whose generation is below the highest already journaled for the
+  same VM (`StaleGeneration`, surfaced as `failed_precondition`) inside the
+  accepting transaction, before any desired state or operation is written.
+  Exact replays and create re-drives (the `requeue` primitive) are exempt, so
+  retries stay idempotent. A dispatch refused for this reason is marked
+  `Stale` by the orchestrator instead of consuming the retry budget.
+  Regression coverage holds the older `StartVm` at
+  the agent past a newer `StopVm`'s acceptance and asserts the stale start is
+  rejected and the newer stop's desired state survives.
 - **Network observed state is now reported from `nwd` topology (#794).** On
   core-managed deployments the agent never received the legacy network
   desired-state fragment, so `network_observed_state` stayed empty and

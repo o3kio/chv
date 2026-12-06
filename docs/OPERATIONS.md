@@ -1002,6 +1002,30 @@ was observed and how it was verified — it is recorded in the journal.
 
 ---
 
+### Superseded Lifecycle Operation (`stale generation`)
+
+A lifecycle dispatch that was already in flight when a newer mutation was
+accepted is refused by the agent's Core journal before it can write any
+desired state or journal an operation (#801). The control plane sees a
+`failed_precondition` whose message contains `stale generation for vm ...:
+offered N is below journaled M`.
+
+This is expected, fail-closed behaviour, not an outage: the newer accepted
+mutation is the intent that wins, and the superseded operation is marked
+`Stale` by the orchestrator — on the refused dispatch itself when a newer
+accepted intent for the same VM is on record, otherwise on the next tick.
+No operator action is required — confirm the VM shows the newer desired state
+and, if an automation retried the old intent, let the newer one stand.
+
+If **every** new mutation for a VM is refused this way (not just one in-flight
+dispatch), the control plane's generations have regressed below the agent's
+journaled high-water mark — typically a control-plane database restore that
+predates the agent's last accepted operations. Reconcile the control plane
+and the node journal per the disaster-recovery runbook instead of forcing
+the mutations through.
+
+---
+
 ## Maintenance Windows
 
 ### Graceful Node Drain
