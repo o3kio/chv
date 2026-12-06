@@ -4002,6 +4002,95 @@ async fn test_attach_volume_persists_attached_vm_id() {
     assert_eq!(vm_id, Some("vm-attach".to_string()));
 }
 
+/// #792 review: a volume must not be attached to a VM whose delete reached
+/// terminal Succeeded. The physical `vms` row survives as a tombstone, so
+/// without a `live_vms` check the FK would accept the write and the volume
+/// would be attached to an invisible VM.
+#[tokio::test]
+async fn test_attach_volume_rejects_succeeded_delete_tombstone() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-tomb', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-tomb', 'vm-tomb')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES ('vol-tomb', 'node-tomb', 'vol-tomb', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_by, desired_generation,
+            requested_at, created_at, updated_at)
+           VALUES ('op-del-tomb', 'op-del-tomb', 'vm', 'vm-tomb', 'DeleteVm',
+                   'Succeeded', 'test', 1,
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let node_repo = NodeRepository::new(pool.clone());
+    let op_repo = OperationRepository::new(pool.clone());
+    let event_repo = EventRepository::new(pool.clone());
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+    let service = LifecycleServiceImplementation::new(node_repo, op_repo, event_repo, desired_repo);
+
+    let req = proto::AttachVolumeRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-attach-tomb".into(),
+            requested_by: "test".into(),
+            target_node_id: "node-tomb".into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-tomb".into(),
+        volume: Some(proto::VolumeMutationSpec {
+            volume_id: "vol-tomb".into(),
+            vm_id: "vm-tomb".into(),
+            volume_spec_json: vec![],
+        }),
+    };
+
+    let err = service
+        .attach_volume(req)
+        .await
+        .expect_err("attach to a succeeded-delete tombstone must be rejected");
+    assert!(
+        matches!(err, ControlPlaneServiceError::NotFound(_)),
+        "expected NotFound-class rejection, got: {err:?}"
+    );
+
+    // Nothing was journaled and the volume was left detached.
+    let attach_ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attach_ops, 0, "a rejected attach journals no operation");
+    let attached: Option<Option<String>> =
+        sqlx::query_scalar("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
+            .bind("vol-tomb")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(
+        attached.flatten().is_none(),
+        "a rejected attach leaves the volume detached"
+    );
+}
+
 #[tokio::test]
 async fn test_detach_volume_clears_attached_vm_id() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;

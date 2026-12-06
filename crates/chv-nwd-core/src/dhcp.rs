@@ -1,7 +1,14 @@
 use chv_errors::ChvError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::info;
+
+/// Monotonic suffix for atomic-rewrite temp files, so two concurrent
+/// detaches of different VMs on the same network never collide on a name
+/// generated within the same millisecond.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const RUNTIME_DIR: &str = "/run/chv/nwd";
 
@@ -72,6 +79,159 @@ pub(crate) async fn remove_hosts(network_id: &str) -> Result<(), ChvError> {
     // reappear after a host crash, and a network re-created under the same id
     // would inherit the old MAC→IP map.
     sync_state_dir().await
+}
+
+/// Remove ONE VM NIC's MAC→IP reservation from a network's dnsmasq hosts file
+/// (#792). This is the per-attachment sibling of [`remove_hosts`], which owns
+/// whole-network teardown and must keep its semantics.
+///
+/// Behavior:
+/// - an empty `mac` is a no-op for legacy callers (they predate `vm_mac` on
+///   `DetachVmNicRequest`);
+/// - a missing hosts file, or a file with no matching MAC, is a successful
+///   no-op (duplicate detach / retried delete);
+/// - only lines whose first comma-separated field equals `mac`
+///   (case-insensitive) are removed; every other reservation is preserved
+///   byte-for-byte;
+/// - the rewrite is atomic (temp file in the state directory, fsync, rename,
+///   directory fsync) so a crash cannot truncate the remaining reservations;
+/// - a running dnsmasq is reloaded with `SIGHUP` after the rewrite.
+///
+/// Returns `true` when a line was removed. Real I/O errors fail closed so the
+/// delete that owns the detach can retry rather than silently leaking the
+/// reservation.
+pub(crate) async fn remove_dhcp_host(network_id: &str, mac: &str) -> Result<bool, ChvError> {
+    let mac = mac.trim();
+    if mac.is_empty() {
+        return Ok(false);
+    }
+    if network_id.is_empty()
+        || !network_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "network_id".to_string(),
+            reason: format!("network_id contains invalid characters: {network_id}"),
+        });
+    }
+
+    remove_dhcp_host_at(&hosts_path(network_id), network_id, mac).await
+}
+
+/// Path-injectable core of [`remove_dhcp_host`]. Split out so the file
+/// rewrite contract (matching, idempotency, atomic replace) is testable
+/// against a tempdir instead of the daemon's real state directory.
+async fn remove_dhcp_host_at(path: &Path, network_id: &str, mac: &str) -> Result<bool, ChvError> {
+    let mac = mac.trim();
+    if mac.is_empty() {
+        return Ok(false);
+    }
+    let content = match tokio::fs::read_to_string(path).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(ChvError::Io {
+                path: path.to_string_lossy().to_string(),
+                source: e,
+            })
+        }
+    };
+
+    let Some(rewritten) = remove_host_line(&content, mac) else {
+        return Ok(false);
+    };
+
+    write_hosts_atomically(path, &rewritten).await?;
+    reload_dnsmasq(network_id).await;
+    Ok(true)
+}
+
+/// Pure line filter for [`remove_dhcp_host`]: drop every reservation whose
+/// first field is `mac` and return the rewritten contents, or `None` when
+/// nothing matched. Kept pure so the matching/idempotency contract is unit
+/// testable without touching the real state directory.
+pub(crate) fn remove_host_line(content: &str, mac: &str) -> Option<String> {
+    let mac = mac.trim();
+    if mac.is_empty() {
+        return None;
+    }
+    let mut rewritten = String::with_capacity(content.len());
+    let mut removed = false;
+    for line_with_ending in content.split_inclusive('\n') {
+        let line = line_with_ending.trim_end_matches(['\n', '\r']);
+        let entry_mac = line.split(',').next().unwrap_or_default().trim();
+        if entry_mac.eq_ignore_ascii_case(mac) {
+            removed = true;
+        } else {
+            rewritten.push_str(line_with_ending);
+        }
+    }
+    removed.then_some(rewritten)
+}
+
+/// Atomic replacement for a hosts file: write a sibling temp file, fsync it,
+/// rename over the target, then fsync the directory so the rename survives a
+/// crash. The temp file is removed on any failure.
+async fn write_hosts_atomically(path: &Path, content: &str) -> Result<(), ChvError> {
+    let dir = path.parent().unwrap_or(Path::new(STATE_DIR));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "dnsmasq.hosts".to_string());
+    let tmp = dir.join(format!(
+        ".{file_name}.tmp.{}.{}.{}",
+        std::process::id(),
+        chv_common::now_unix_ms(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await
+            .map_err(|e| ChvError::Io {
+                path: tmp.to_string_lossy().to_string(),
+                source: e,
+            })?;
+        file.write_all(content.as_bytes())
+            .await
+            .map_err(|e| ChvError::Io {
+                path: tmp.to_string_lossy().to_string(),
+                source: e,
+            })?;
+        file.sync_all().await.map_err(|e| ChvError::Io {
+            path: tmp.to_string_lossy().to_string(),
+            source: e,
+        })?;
+        drop(file);
+
+        tokio::fs::rename(&tmp, path)
+            .await
+            .map_err(|e| ChvError::Io {
+                path: path.to_string_lossy().to_string(),
+                source: e,
+            })?;
+        // fsync the directory that actually holds the file so the rename is
+        // durable. (Not the global state dir: this is also the path used by
+        // the tempdir-backed unit tests.)
+        let dir_handle = tokio::fs::File::open(dir).await.map_err(|e| ChvError::Io {
+            path: dir.to_string_lossy().to_string(),
+            source: e,
+        })?;
+        dir_handle.sync_all().await.map_err(|e| ChvError::Io {
+            path: dir.to_string_lossy().to_string(),
+            source: e,
+        })
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 async fn sync_state_dir() -> Result<(), ChvError> {
@@ -531,5 +691,87 @@ mod tests {
             interface_name_for_network(existing, "0123456789abcdef0123456789abcdef"),
             "br-legacy0"
         );
+    }
+
+    // ----- #792: per-NIC DHCP reservation release on VM delete ----------
+
+    #[test]
+    fn remove_host_line_drops_only_the_matching_mac() {
+        let content = "02:00:00:00:00:01,10.0.1.10,vm-a\n02:00:00:00:00:02,10.0.1.11,vm-b\n";
+        let rewritten = remove_host_line(content, "02:00:00:00:00:01").expect("match");
+        assert_eq!(
+            rewritten, "02:00:00:00:00:02,10.0.1.11,vm-b\n",
+            "only the matching MAC line is dropped; the other is preserved"
+        );
+    }
+
+    #[test]
+    fn remove_host_line_is_idempotent_after_removal() {
+        let content = "02:00:00:00:00:02,10.0.1.11,vm-b\n";
+        assert!(
+            remove_host_line(content, "02:00:00:00:00:01").is_none(),
+            "an already-removed MAC matches nothing"
+        );
+        assert!(
+            remove_host_line(content, "").is_none(),
+            "an empty MAC is an explicit no-op"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_dhcp_host_at_removes_only_matching_mac_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dnsmasq-net-1.hosts");
+        tokio::fs::write(
+            &path,
+            "02:00:00:00:00:01,10.0.1.10,vm-a\n02:00:00:00:00:02,10.0.1.11,vm-b\n",
+        )
+        .await
+        .unwrap();
+
+        assert!(remove_dhcp_host_at(&path, "net-1", "02:00:00:00:00:01")
+            .await
+            .unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "02:00:00:00:00:02,10.0.1.11,vm-b\n"
+        );
+
+        // Duplicate detach (or a retried delete): already gone -> no-op.
+        assert!(!remove_dhcp_host_at(&path, "net-1", "02:00:00:00:00:01")
+            .await
+            .unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "02:00:00:00:00:02,10.0.1.11,vm-b\n",
+            "the idempotent retry leaves the file untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_dhcp_host_at_missing_file_is_a_successful_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dnsmasq-net-absent.hosts");
+        assert!(
+            !remove_dhcp_host_at(&path, "net-absent", "02:00:00:00:00:01")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_dhcp_host_empty_mac_is_a_noop() {
+        // The public entry point short-circuits before touching the FS, so a
+        // legacy caller's empty MAC never turns a detach into a failure.
+        assert!(!remove_dhcp_host("net-1", "").await.unwrap());
+        assert!(!remove_dhcp_host("net-1", "   ").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn remove_dhcp_host_rejects_path_traversal_network_id() {
+        let err = remove_dhcp_host("../etc", "02:00:00:00:00:01")
+            .await
+            .expect_err("path traversal must be rejected");
+        assert!(matches!(err, ChvError::InvalidArgument { .. }));
     }
 }

@@ -339,6 +339,165 @@ async fn operation_rows(state: &AppState, idempotency_key: &str) -> i64 {
         .expect("count operation rows")
 }
 
+/// #792: the orchestrator's terminal write is not reachable from a BFF test,
+/// so drive it directly on the operation row the delete handler journaled.
+async fn mark_delete_status(state: &AppState, vm_id: &str, status: &str) {
+    sqlx::query(
+        "UPDATE operations SET status = ? \
+         WHERE resource_kind = 'vm' AND resource_id = ? AND operation_type = 'DeleteVm'",
+    )
+    .bind(status)
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("mark delete status");
+    // A real convergence update would age out the BFF's short-lived caches;
+    // the test writes the row directly, so drop the cached list/overview.
+    state.cache.invalidate("vms:").await;
+    state.cache.invalidate("overview").await;
+}
+
+async fn get_vm(state: &AppState, token: &str, vm_id: &str) -> (StatusCode, serde_json::Value) {
+    post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        token,
+        &format!(r#"{{"vm_id":"{vm_id}"}}"#),
+    )
+    .await
+}
+
+async fn list_vm_ids(state: &AppState, token: &str) -> Vec<String> {
+    let (status, body) = post_with_token(state.clone(), "/v1/vms", token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "list vms body: {body}");
+    body["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v["vm_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// #792: once a `DeleteVm` reaches terminal `Succeeded`, the VM disappears
+/// from `GET /v1/vms/get`, the VM list, the overview count, and the metrics
+/// count — while the physical `vms` row is retained as an idempotency/audit
+/// tombstone. A delete retried after success replays 200, never 500.
+#[tokio::test]
+async fn succeeded_delete_hides_vm_from_get_list_and_counts() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-tomb", "10.99.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    // Visible before any delete converges.
+    assert!(
+        list_vm_ids(&state, &token).await.contains(&vm_id),
+        "a live VM is listed"
+    );
+    assert_eq!(
+        get_vm(&state, &token, &vm_id).await.0,
+        StatusCode::OK,
+        "a live VM is fetchable"
+    );
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+
+    // In flight (`Deleting`) the VM stays visible so the operator can watch
+    // the task — only terminal Succeeded hides it.
+    assert!(
+        list_vm_ids(&state, &token).await.contains(&vm_id),
+        "an in-flight delete stays visible as Deleting"
+    );
+
+    // Simulate the orchestrator's terminal write.
+    mark_delete_status(&state, &vm_id, "Succeeded").await;
+
+    let (status, body) = get_vm(&state, &token, &vm_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a succeeded delete must 404 on get; body: {body}"
+    );
+
+    assert!(
+        !list_vm_ids(&state, &token).await.contains(&vm_id),
+        "a succeeded delete must be hidden from the list"
+    );
+
+    let (status, body) = post_with_token(state.clone(), "/v1/overview", &token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "overview body: {body}");
+    assert_eq!(
+        body["vms_total"].as_i64(),
+        Some(0),
+        "overview must exclude the tombstone: {body}"
+    );
+
+    let (status, body) = post_with_token(state.clone(), "/v1/metrics", &token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "metrics body: {body}");
+    assert_eq!(
+        body["vms"]["total"].as_i64(),
+        Some(0),
+        "metrics must exclude the tombstone: {body}"
+    );
+
+    // The physical row survives as the tombstone anchor.
+    let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms WHERE vm_id = ?")
+        .bind(&vm_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("count retained vms");
+    assert_eq!(retained, 1, "the vms tombstone row is retained");
+
+    // A retried delete after success replays the recorded outcome (200, same
+    // task_id) — the retained row is exactly what lets the handler find it.
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retry after success must replay 200, never 500; body: {body}"
+    );
+    assert_eq!(body["task_id"].as_str(), Some(task_id.as_str()));
+}
+
+/// #792: a delete that terminally fails must NOT be hidden — the VM stays
+/// visible (and fetchable) so the operator can see the failure and retry.
+#[tokio::test]
+async fn failed_delete_keeps_vm_visible() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-fail", "10.99.1.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+
+    mark_delete_status(&state, &vm_id, "Failed").await;
+
+    let (status, body) = get_vm(&state, &token, &vm_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a failed delete must stay fetchable; body: {body}"
+    );
+    assert!(
+        list_vm_ids(&state, &token).await.contains(&vm_id),
+        "a failed delete must stay visible in the list"
+    );
+
+    let (status, body) = post_with_token(state.clone(), "/v1/metrics", &token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "metrics body: {body}");
+    assert_eq!(
+        body["vms"]["total"].as_i64(),
+        Some(1),
+        "a failed delete must still count as a VM: {body}"
+    );
+}
+
 /// The exact #406 reproduction shape: first delete 200, second delete
 /// of the same (retained) VM must replay the recorded outcome — 200
 /// with the recorded task_id — instead of the pre-fix

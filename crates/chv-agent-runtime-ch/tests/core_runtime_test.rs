@@ -17,6 +17,7 @@ use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
 use chv_hypervisor_api::resources::{
     vm_api_socket, vm_config_file, vm_pid_file, ObservedAttachmentSource, ObservedVmAttachments,
+    VmNicAttachmentRef,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -1091,7 +1092,11 @@ async fn delete_after_restart_drains_from_observed_attachments() {
             ("vol-0".to_string(), None),
             ("vol-1".to_string(), Some("handle-vol-1".to_string())),
         ],
-        nics: vec![format!("{vm_id}-net-0")],
+        nics: vec![VmNicAttachmentRef {
+            nic_id: format!("{vm_id}-net-0"),
+            network_id: "net-0".to_string(),
+            mac_address: "02:00:00:00:00:01".to_string(),
+        }],
     });
     let restarted = Arc::new(
         CloudHypervisorCoreRuntime::new(
@@ -1178,7 +1183,11 @@ async fn delete_after_restart_closes_the_detached_session() {
         .add_volume_session("vol-0", vm_id, "handle-vol-0");
     let source = TestAttachmentSource::new(ObservedVmAttachments {
         volumes: vec![("vol-0".to_string(), None)],
-        nics: vec![format!("{vm_id}-net-0")],
+        nics: vec![VmNicAttachmentRef {
+            nic_id: format!("{vm_id}-net-0"),
+            network_id: "net-0".to_string(),
+            mac_address: "02:00:00:00:00:01".to_string(),
+        }],
     });
     let restarted = Arc::new(
         CloudHypervisorCoreRuntime::new(
@@ -1281,7 +1290,11 @@ async fn tracked_delete_never_consults_the_fallback_source() {
     // a source that would return WRONG attachments if consulted.
     let source = TestAttachmentSource::new(ObservedVmAttachments {
         volumes: vec![("vol-bogus".to_string(), Some("handle-bogus".to_string()))],
-        nics: vec!["vm-tracked-net-bogus".to_string()],
+        nics: vec![VmNicAttachmentRef {
+            nic_id: "vm-tracked-net-bogus".to_string(),
+            network_id: "net-bogus".to_string(),
+            mac_address: "02:00:00:00:00:02".to_string(),
+        }],
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
@@ -1431,7 +1444,11 @@ async fn fallback_drain_cleanup_failures_do_not_fail_the_delete() {
 
         let source = TestAttachmentSource::new(ObservedVmAttachments {
             volumes: vec![("vol-0".to_string(), Some("handle-vol-0".to_string()))],
-            nics: vec!["vm-fail-net-0".to_string()],
+            nics: vec![VmNicAttachmentRef {
+                nic_id: "vm-fail-net-0".to_string(),
+                network_id: "net-0".to_string(),
+                mac_address: "02:00:00:00:00:03".to_string(),
+            }],
         });
         let restarted = Arc::new(
             CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir)
@@ -1576,9 +1593,13 @@ async fn delete_after_force_stop_is_idempotent() {
         !vm_api_socket(&vm_dir).exists(),
         "api socket must be removed"
     );
+    // #792 retain-and-detach contract: the runtime delete removes only the
+    // adapter-owned artifacts (pid/config/api socket). The volume backing file
+    // is storage/authority-owned and MUST survive — the control plane detaches
+    // the volume row but never deletes the backing.
     assert!(
         vm_dir.join("vol-0.img").exists(),
-        "storage-layer files must survive the runtime delete"
+        "storage-layer files (retained volume backing) must survive the runtime delete"
     );
 }
 

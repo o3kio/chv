@@ -62,6 +62,47 @@ SET
 WHERE operation_id = $1
 "#;
 
+/// #792 review: the delete completion update is guarded to the exact
+/// operation the orchestrator is completing — a `DeleteVm` for this VM that
+/// is still non-terminal. The generic status update only keys on
+/// `operation_id`, so a concurrent writer could terminalize (or replace) the
+/// row between the read and this write; the guard makes the terminal write
+/// and the volume detach conditional on actually winning that transition.
+const COMPLETE_DELETE_VM_STATUS_SQL: &str = r#"
+UPDATE operations
+SET
+    status = $3,
+    error_code = $4,
+    error_message = $5,
+    observed_generation = $6,
+    updated_by = $7,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    completed_at = CASE
+        WHEN $3 IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+        THEN strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
+        ELSE completed_at
+    END
+WHERE operation_id = $1
+  AND operation_type = 'DeleteVm'
+  AND resource_id = $2
+  AND status IN ('Accepted', 'Running', 'RetryPending')
+"#;
+
+/// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
+/// were attached to the VM. OpenStack/Cinder semantics: the instance
+/// disappears, its attached volumes are detached and retained, and an
+/// explicit `volume delete` remains the destructive action. The generation
+/// bump is the ordinary repo convention for a desired-state mutation.
+const CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL: &str = r#"
+UPDATE volume_desired_state
+SET
+    attached_vm_id = NULL,
+    desired_generation = desired_generation + 1,
+    updated_by = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE attached_vm_id = $1
+"#;
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
@@ -156,6 +197,78 @@ impl OperationRepository {
         Ok(())
     }
 
+    /// #792 completion hook: mark a `DeleteVm` operation terminal
+    /// `Succeeded` and clear every `volume_desired_state` attachment to the
+    /// deleted VM in ONE transaction.
+    ///
+    /// The volume data is deliberately retained: only the attachment
+    /// pointer is cleared (plus the generation/updated_at bump every
+    /// desired-state mutation carries). The backing files and volume rows
+    /// stay until an explicit `volume delete`.
+    ///
+    /// Atomicity matters for truthfulness: a failed volume clear must not
+    /// leave a Succeeded delete whose volumes still look attached, and a
+    /// failed terminal write must not leave the operation claiming success.
+    /// On error the transaction rolls back, the operation stays
+    /// `Running`/retryable, and a later dispatch retries the idempotent
+    /// delete.
+    ///
+    /// The status write is guarded to `DeleteVm` + this `resource_id` +
+    /// a non-terminal source status. If it affects no row (already terminal,
+    /// a different operation, or a concurrent writer won), the call rolls
+    /// back and returns `Ok(0)` **without** clearing attachments: only the
+    /// caller that actually performed the terminal transition may detach.
+    pub async fn complete_delete_vm_succeeded(
+        &self,
+        input: &OperationStatusUpdateInput,
+        vm_id: &str,
+    ) -> Result<u64, StoreError> {
+        if input.status != OperationStatus::Succeeded {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "complete_delete_vm_succeeded requires Succeeded, got {}",
+                    input.status.as_str()
+                ),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(COMPLETE_DELETE_VM_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(vm_id)
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        if updated.rows_affected() == 0 {
+            // The operation was already terminal, is not a DeleteVm for this
+            // VM, or a concurrent writer won the transition. Do not detach
+            // anything: this call did not complete the delete.
+            tx.rollback().await?;
+            return Ok(0);
+        }
+
+        let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
+            .bind(vm_id)
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(cleared.rows_affected())
+    }
+
     pub async fn mark_for_retry(
         &self,
         operation_id: &OperationId,
@@ -229,4 +342,135 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
     i64::try_from(generation.get()).map_err(|e| StoreError::InvalidConfiguration {
         reason: format!("generation out of range for bigint column: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::create_test_pool;
+
+    const VM_ID: &str = "vm-delete-guard";
+
+    async fn seed_delete_case(pool: &StorePool, operation_status: &str) {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, $1)")
+            .bind(VM_ID)
+            .execute(pool)
+            .await
+            .expect("seed vm");
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES ('vol-delete-guard', 'vol', 1024)",
+        )
+        .execute(pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-delete-guard', 5, 'Attached', $1)",
+        )
+        .bind(VM_ID)
+        .execute(pool)
+        .await
+        .expect("seed attachment");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES ('op-delete-guard', 'op-delete-guard', 'vm', $1,
+                       'DeleteVm', $2, 'tester', 1,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(VM_ID)
+        .bind(operation_status)
+        .execute(pool)
+        .await
+        .expect("seed operation");
+    }
+
+    fn completion_input() -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new("op-delete-guard".to_string()).expect("operation id"),
+            status: OperationStatus::Succeeded,
+            error_code: None,
+            error_message: None,
+            observed_generation: None,
+            updated_by: Some("tester".to_string()),
+            updated_unix_ms: 1_000,
+        }
+    }
+
+    async fn attached_vm(pool: &StorePool) -> Option<String> {
+        sqlx::query_scalar("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
+            .bind("vol-delete-guard")
+            .fetch_one(pool)
+            .await
+            .expect("read attachment")
+    }
+
+    async fn operation_status(pool: &StorePool) -> String {
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+            .bind("op-delete-guard")
+            .fetch_one(pool)
+            .await
+            .expect("read status")
+    }
+
+    /// #792 review: a completion attempt against an operation that is no
+    /// longer in a non-terminal source state must not detach volumes — that
+    /// call did not win the terminal transition.
+    #[tokio::test]
+    async fn guarded_completion_refuses_failed_or_already_succeeded_operation() {
+        for terminal in ["Failed", "Succeeded"] {
+            let pool = create_test_pool().await;
+            seed_delete_case(&pool, terminal).await;
+            let repo = OperationRepository::new(pool.clone());
+
+            let cleared = repo
+                .complete_delete_vm_succeeded(&completion_input(), VM_ID)
+                .await
+                .expect("guarded completion is a safe no-op");
+            assert_eq!(cleared, 0, "{terminal}: no row updated, nothing detached");
+            assert_eq!(
+                attached_vm(&pool).await.as_deref(),
+                Some(VM_ID),
+                "{terminal}: the volume attachment must survive"
+            );
+            assert_eq!(
+                operation_status(&pool).await,
+                terminal,
+                "{terminal}: the terminal status must not be rewritten"
+            );
+        }
+    }
+
+    /// The normal path still marks the operation Succeeded and detaches the
+    /// volume in one transaction.
+    #[tokio::test]
+    async fn guarded_completion_detaches_on_the_normal_path() {
+        let pool = create_test_pool().await;
+        seed_delete_case(&pool, "Running").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let cleared = repo
+            .complete_delete_vm_succeeded(&completion_input(), VM_ID)
+            .await
+            .expect("completion");
+        assert_eq!(cleared, 1, "the VM's one attachment is detached");
+        assert_eq!(attached_vm(&pool).await, None);
+        assert_eq!(operation_status(&pool).await, "Succeeded");
+        let completed_at: Option<String> =
+            sqlx::query_scalar("SELECT completed_at FROM operations WHERE operation_id = ?")
+                .bind("op-delete-guard")
+                .fetch_one(&pool)
+                .await
+                .expect("read completed_at");
+        assert!(
+            completed_at.is_some(),
+            "the terminal write sets completed_at"
+        );
+    }
 }

@@ -29,6 +29,7 @@ use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
 use chv_hypervisor_api::resources::ObservedAttachmentSource;
 use chv_hypervisor_api::resources::ObservedVmAttachments;
+use chv_hypervisor_api::resources::VmNicAttachmentRef;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -209,11 +210,15 @@ impl HostResourceController for AgentResourceController {
         nic_id: &str,
         vm_id: &str,
         network_id: &str,
+        mac_address: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let mut client = NwdClient::connect(&self.nwd_socket).await?;
+        // #792: the guest MAC is threaded so nwd can release exactly this
+        // NIC's DHCP reservation. An empty MAC (a source that predates the
+        // field) is an explicit no-op in nwd, never a failed detach.
         client
-            .detach_vm_nic(nic_id, vm_id, network_id, operation_id)
+            .detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
             .await
     }
 }
@@ -263,35 +268,67 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
         let cache = self.cache.lock().await;
         // Observed attachment axis first; the projected spec fragment is
         // the fallback (same precedence as cleanup_vm_resources).
-        let (volume_ids, nics): (Vec<String>, Vec<String>) = match cache.vm_attachment_state(vm_id)
-        {
-            Some(state) => (
-                state.volume_ids.clone(),
-                state.nics.iter().map(|nic| nic.nic_id.clone()).collect(),
-            ),
-            None => cache
+        let derived_nics = || {
+            cache
                 .vm_fragments
                 .get(vm_id)
                 .and_then(|fragment| std::str::from_utf8(&fragment.spec_json).ok())
                 .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
                 .map(|spec| {
-                    let volume_ids = spec
-                        .disks
-                        .iter()
-                        .map(|disk| disk.volume_id.clone())
-                        .collect();
-                    // The legacy-compatible nic id `{vm_id}-{network_id}`
-                    // is the same deterministic function the Core runtime
-                    // used at create time (`chv_hypervisor_api::nic_id`).
-                    let nics = spec
+                    // The legacy-compatible nic id `{vm_id}-{network_id}` is
+                    // the same deterministic function the Core runtime used
+                    // at create time (`chv_hypervisor_api::nic_id`).
+                    spec.nics
+                        .into_iter()
+                        .map(|nic| VmNicAttachmentRef {
+                            nic_id: format!("{vm_id}-{}", nic.network_id),
+                            network_id: nic.network_id,
+                            mac_address: nic.mac_address,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let (volume_ids, nics): (Vec<String>, Vec<VmNicAttachmentRef>) =
+            match cache.vm_attachment_state(vm_id) {
+                Some(state) => {
+                    // #792: prefer the MAC the attachment recorded; a cache
+                    // written before the field existed backfills from the
+                    // projected spec for the same nic id.
+                    let derived = derived_nics();
+                    let nics = state
                         .nics
                         .iter()
-                        .map(|nic| format!("{vm_id}-{}", nic.network_id))
+                        .map(|nic| {
+                            let mac_address = if nic.mac_address.is_empty() {
+                                derived
+                                    .iter()
+                                    .find(|d| d.nic_id == nic.nic_id)
+                                    .map(|d| d.mac_address.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                nic.mac_address.clone()
+                            };
+                            VmNicAttachmentRef {
+                                nic_id: nic.nic_id.clone(),
+                                network_id: nic.network_id.clone(),
+                                mac_address,
+                            }
+                        })
                         .collect();
-                    (volume_ids, nics)
-                })
-                .unwrap_or_default(),
-        };
+                    (state.volume_ids.clone(), nics)
+                }
+                None => {
+                    let volume_ids = cache
+                        .vm_fragments
+                        .get(vm_id)
+                        .and_then(|fragment| std::str::from_utf8(&fragment.spec_json).ok())
+                        .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+                        .map(|spec| spec.disks.into_iter().map(|disk| disk.volume_id).collect())
+                        .unwrap_or_default();
+                    (volume_ids, derived_nics())
+                }
+            };
         let volumes = volume_ids
             .into_iter()
             .map(|volume_id| {
@@ -337,10 +374,12 @@ mod tests {
                 VmNicAttachment {
                     nic_id: "vm-1-net-0".to_string(),
                     network_id: "net-0".to_string(),
+                    mac_address: String::new(),
                 },
                 VmNicAttachment {
                     nic_id: "vm-1-net-1".to_string(),
                     network_id: "net-1".to_string(),
+                    mac_address: String::new(),
                 },
             ],
         );
@@ -357,7 +396,18 @@ mod tests {
         );
         assert_eq!(
             attachments.nics,
-            vec!["vm-1-net-0".to_string(), "vm-1-net-1".to_string()]
+            vec![
+                VmNicAttachmentRef {
+                    nic_id: "vm-1-net-0".to_string(),
+                    network_id: "net-0".to_string(),
+                    mac_address: String::new(),
+                },
+                VmNicAttachmentRef {
+                    nic_id: "vm-1-net-1".to_string(),
+                    network_id: "net-1".to_string(),
+                    mac_address: String::new(),
+                },
+            ]
         );
     }
 
@@ -384,7 +434,14 @@ mod tests {
             attachments.volumes,
             vec![("vol-a".to_string(), None), ("vol-b".to_string(), None),]
         );
-        assert_eq!(attachments.nics, vec!["vm-2-net-x".to_string()]);
+        assert_eq!(
+            attachments.nics,
+            vec![VmNicAttachmentRef {
+                nic_id: "vm-2-net-x".to_string(),
+                network_id: "net-x".to_string(),
+                mac_address: "02:00:00:00:00:01".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Deleted VMs are hidden from operator surfaces and their volumes are
+  retained (#792).** Once a `DeleteVm` operation reaches terminal `Succeeded`,
+  the VM disappears from `GET /v1/vms/get`, the VM list, and the
+  overview/metrics counts, as well as the node/host, quota, template, and
+  network attachment views. The physical `vms` row is retained as an internal
+  tombstone so a retried delete replays the recorded 200 outcome instead of
+  surfacing a 500, and a delete that terminally fails stays visible as
+  `Failed`. Volumes attached to the deleted VM are detached — their
+  `volume_desired_state.attached_vm_id` is cleared with the usual generation
+  bump — but never deleted; the backing files remain until an explicit
+  `volume delete`. The VM's DHCP reservation is released by removing exactly
+  its guest MAC from `dnsmasq-<network>.hosts` after the tap detach, with an
+  empty MAC, a missing hosts file, or an already-removed MAC treated as a
+  successful no-op.
+- **Delete tombstones are excluded consistently from quota, attach, and
+  monitoring enrollment paths (#792 review).** Quota enforcement now joins
+  `live_vms`, so a succeeded delete frees a slot while a failed delete still
+  consumes it; `AttachVolume` rejects a target VM whose delete succeeded at
+  accept time and again inside the attachment write itself (closing the
+  accept-to-write race), and monitoring-agent claims/enrollment refuse
+  tombstones. The delete completion helper also guards its terminal operation
+  update to `DeleteVm`/`resource_id`/non-terminal status and detaches volumes
+  only when it wins that transition, and its success log now distinguishes
+  an actual detachment from a completion that detached nothing.
+- **BFF cache prefix invalidation now actually removes entries.** The
+  `moka` cache was built without `support_invalidation_closures`, so every
+  `invalidate("vms:" | "overview" | ...)` call silently failed and callers
+  could read a stale list or count for the cache TTL. Invalidation now runs
+  immediately, which is what makes delete completion visible on the next
+  read.
 ### Changed
 - **Credential encryption now requires a dedicated key file, and the
   `CHV_JWT_SECRET` fallback is gone (#336).** The control plane encrypts S3
@@ -36,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CHV_ENCRYPTION_KEY=...` in `/etc/chv/encryption.env` keep working and are
   migrated automatically by the installers. See
   [`docs/runbooks/control-plane-dr.md`](docs/runbooks/control-plane-dr.md).
+
 ### Documentation
 - **Release status now points at the published `v0.4.0-rc.13` candidate.**
   [`docs/release/current-status.md`](docs/release/current-status.md) records

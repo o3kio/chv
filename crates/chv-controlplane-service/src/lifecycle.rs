@@ -1079,6 +1079,28 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
+        // #792 review: never write an attachment onto a VM whose delete
+        // succeeded. The physical `vms` row survives as an internal
+        // tombstone, so the FK would happily accept it and the volume would
+        // be attached to an invisible VM. This runs after the accept-time
+        // class check (a class refusal is a more specific BadRequest) but
+        // before the operation is journaled. Detach deliberately does NOT
+        // enforce this: releasing a tombstoned VM's volume must stay
+        // idempotent.
+        let live_vm: Option<i64> = sqlx::query_scalar("SELECT 1 FROM live_vms WHERE vm_id = ?")
+            .bind(vm_id.as_str())
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!("failed to check vm liveness: {e}"))
+            })?;
+        if live_vm.is_none() {
+            return Err(ControlPlaneServiceError::NotFound(format!(
+                "vm {} not found",
+                vm_id.as_str()
+            )));
+        }
+
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
                 "AttachVolume",
@@ -2174,8 +2196,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                 "destination_node_id must differ from source_node_id".into(),
             ));
         }
+        // #792: a succeeded-delete tombstone is not migratable.
         let vm_node_id: Option<String> =
-            sqlx::query_scalar("SELECT node_id FROM vms WHERE vm_id = ?")
+            sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(vm_id.as_str())
                 .fetch_optional(self.operation_repo.pool())
                 .await

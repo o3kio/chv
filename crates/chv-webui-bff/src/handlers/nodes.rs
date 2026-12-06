@@ -218,7 +218,7 @@ pub async fn get_node(
                          WHEN vds.memory_bytes >= 1048576 THEN printf('%.1f MiB', CAST(vds.memory_bytes AS REAL)/1048576.0)
                          WHEN vds.memory_bytes >= 1024 THEN printf('%.1f KiB', CAST(vds.memory_bytes AS REAL)/1024.0)
                          ELSE printf('%d B', vds.memory_bytes) END AS memory
-                FROM vms v
+                FROM live_vms v
                 LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
                 LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
                 WHERE v.node_id = $1

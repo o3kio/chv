@@ -422,13 +422,28 @@ pub trait HostResourceController: Send + Sync + 'static {
     ) -> Result<(String, String), ChvError>; // (namespace_handle, tap_handle)
 
     /// Detach a NIC from a VM.
+    ///
+    /// `network_id` and `mac_address` are threaded so the detach can release
+    /// the NIC's DHCP reservation in nwd (#792). An empty `mac_address` is an
+    /// explicit no-op for older callers that only carried nic ids.
     async fn detach_vm_nic(
         &self,
         nic_id: &str,
         vm_id: &str,
         network_id: &str,
+        mac_address: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
+}
+
+/// One VM NIC attachment observed by a durable [`ObservedAttachmentSource`]
+/// (#792). Carries the network and guest MAC so a post-restart delete can
+/// detach the tap *and* release the matching DHCP reservation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmNicAttachmentRef {
+    pub nic_id: String,
+    pub network_id: String,
+    pub mac_address: String,
 }
 
 /// Durable answer to "does any VM other than `excluding_vm` still reference
@@ -473,8 +488,8 @@ pub struct ObservedVmAttachments {
     /// it: detach is keyed by volume + vm, and the drain then closes every
     /// detached session for the volume from stord's session table (#711).
     pub volumes: Vec<(String, Option<String>)>,
-    /// `nic_id`s, in attach order.
-    pub nics: Vec<String>,
+    /// Attached NICs (id + network + guest MAC), in attach order.
+    pub nics: Vec<VmNicAttachmentRef>,
 }
 
 impl ObservedVmAttachments {

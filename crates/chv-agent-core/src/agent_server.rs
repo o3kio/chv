@@ -1481,6 +1481,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .map(|nic| VmNicAttachment {
                     nic_id: format!("{}-{}", vm.vm_id, nic.network_id),
                     network_id: nic.network_id.clone(),
+                    mac_address: nic.mac_address.clone(),
                 })
                 .collect::<Vec<_>>();
             cache.observe_vm_attachment(&vm.vm_id, &volume_ids, &nics);
@@ -5522,6 +5523,7 @@ mod tests {
             &[VmNicAttachment {
                 nic_id: "vm-1-net-1".to_string(),
                 network_id: "net-1".to_string(),
+                mac_address: String::new(),
             }],
         );
         cache

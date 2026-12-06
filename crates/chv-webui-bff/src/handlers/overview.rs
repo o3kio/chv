@@ -42,7 +42,9 @@ pub async fn get_overview(
         0
     });
 
-    let vms_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM vms")
+    // #792: `live_vms` excludes succeeded-delete tombstones (the `vms` row
+    // is retained internally for idempotency/audit).
+    let vms_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM live_vms")
         .fetch_one(&state.pool)
         .await
         .unwrap_or_else(|e| {
@@ -55,7 +57,12 @@ pub async fn get_overview(
     // is not reported yet); desired-Running must not be counted as a
     // running workload on the overview.
     let vms_running = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM vm_observed_state WHERE runtime_status = 'Running' AND COALESCE(health_status, 'Unknown') != 'Unknown'",
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE vos.runtime_status = 'Running'
+          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        "#,
     )
     .fetch_one(&state.pool)
     .await

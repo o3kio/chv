@@ -172,7 +172,8 @@ impl MutationService for ControlPlaneMutationService {
     ) -> Result<MutateVmResponse, BffError> {
         // Look up the VM's node_id from the vms table.
         let node_id =
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM vms WHERE vm_id = ?")
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(&vm_id)
                 .fetch_one(&self.pool)
                 .await
@@ -286,7 +287,8 @@ impl MutationService for ControlPlaneMutationService {
         }
 
         let source_node_id =
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM vms WHERE vm_id = ?")
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(&vm_id)
                 .fetch_one(&self.pool)
                 .await
@@ -349,7 +351,8 @@ impl MutationService for ControlPlaneMutationService {
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
         let node_id =
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM vms WHERE vm_id = ?")
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(&vm_id)
                 .fetch_one(&self.pool)
                 .await
@@ -387,7 +390,8 @@ impl MutationService for ControlPlaneMutationService {
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
         let node_id =
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM vms WHERE vm_id = ?")
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
                 .bind(&vm_id)
                 .fetch_one(&self.pool)
                 .await

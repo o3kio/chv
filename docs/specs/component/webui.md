@@ -11,6 +11,19 @@ The SvelteKit frontend (`/ui`) that runs in the browser and communicates with th
 - Display real-time task status and operation history
 - Provide VM console access (VNC/serial via WebSocket)
 
+### VM Delete Semantics (#792)
+
+A VM delete is a two-phase operation. While the `DeleteVm` task is in flight
+the VM is still listed and shows `Deleting`. Once the task reaches terminal
+`Succeeded`, the BFF hides the VM from every operator surface — `GET
+/v1/vms/get` returns 404 and the VM is excluded from list, overview, metrics,
+node, quota, template, and network-attachment counts — even though the
+physical `vms` row is retained internally as an idempotency/audit tombstone.
+A delete that terminally `Failed` stays visible as `Failed` so the operator can
+inspect and retry. Deleting a VM detaches but does not delete its volumes: the
+volume rows and backing files remain, and an explicit `volume delete` is still
+the destructive action.
+
 ## State Architecture
 
 ### Single Source of Truth

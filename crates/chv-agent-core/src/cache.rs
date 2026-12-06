@@ -201,6 +201,11 @@ pub struct DesiredStateFragment {
 pub struct VmNicAttachment {
     pub nic_id: String,
     pub network_id: String,
+    /// #792: the guest MAC, used to release the NIC's DHCP reservation on
+    /// delete. Defaulted for caches written before this field existed; the
+    /// delete path falls back to the projected VmSpec when it is empty.
+    #[serde(default)]
+    pub mac_address: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,12 +563,20 @@ impl NodeCache {
             }
         }
         for nic in nics {
-            if !state
+            match state
                 .nics
-                .iter()
-                .any(|existing| existing.nic_id == nic.nic_id)
+                .iter_mut()
+                .find(|existing| existing.nic_id == nic.nic_id)
             {
-                state.nics.push(nic.clone());
+                Some(existing) => {
+                    // #792: fill the MAC for a cache written before the field
+                    // existed; never overwrite a recorded value with an empty
+                    // one.
+                    if existing.mac_address.is_empty() && !nic.mac_address.is_empty() {
+                        existing.mac_address = nic.mac_address.clone();
+                    }
+                }
+                None => state.nics.push(nic.clone()),
             }
         }
     }
@@ -780,6 +793,7 @@ impl NodeCache {
             .map(|network| VmNicAttachment {
                 nic_id: network.attachment_id.clone(),
                 network_id: network.network_ref.clone(),
+                mac_address: network.mac_address.clone().unwrap_or_default(),
             })
             .collect::<Vec<_>>();
         self.observe_vm_attachment(vm_id, &volume_ids, &nics);
@@ -1517,6 +1531,7 @@ mod tests {
             &[VmNicAttachment {
                 nic_id: "vm-1-net-1".to_string(),
                 network_id: "net-1".to_string(),
+                mac_address: String::new(),
             }],
         );
         let attachments = cache.vm_attachment_state("vm-1").unwrap();
@@ -1526,6 +1541,7 @@ mod tests {
             vec![VmNicAttachment {
                 nic_id: "vm-1-net-1".to_string(),
                 network_id: "net-1".to_string(),
+                mac_address: String::new(),
             }]
         );
 
@@ -1547,6 +1563,46 @@ mod tests {
         assert!(cache.vm_attachment_state("vm-1").is_none());
         assert!(cache.get_generation("vm", "vm-1").is_none());
         assert!(cache.get_fragment("vm", "vm-1").is_none());
+    }
+
+    #[test]
+    fn legacy_vm_nic_attachment_without_mac_deserializes_and_backfills() {
+        // A cache written before #792 has no `mac_address` field.
+        let legacy: VmNicAttachment =
+            serde_json::from_str(r#"{"nic_id":"nic-1","network_id":"net-1"}"#)
+                .expect("legacy attachment deserializes");
+        assert!(legacy.mac_address.is_empty());
+
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-1", &[], std::slice::from_ref(&legacy));
+        // A later projection of the same NIC fills the MAC.
+        cache.observe_vm_attachment(
+            "vm-1",
+            &[],
+            &[VmNicAttachment {
+                nic_id: "nic-1".to_string(),
+                network_id: "net-1".to_string(),
+                mac_address: "02:00:00:00:00:09".to_string(),
+            }],
+        );
+        assert_eq!(
+            cache.vm_attachment_state("vm-1").unwrap().nics[0].mac_address,
+            "02:00:00:00:00:09"
+        );
+        // An empty observation never erases a recorded MAC.
+        cache.observe_vm_attachment(
+            "vm-1",
+            &[],
+            &[VmNicAttachment {
+                nic_id: "nic-1".to_string(),
+                network_id: "net-1".to_string(),
+                mac_address: String::new(),
+            }],
+        );
+        assert_eq!(
+            cache.vm_attachment_state("vm-1").unwrap().nics[0].mac_address,
+            "02:00:00:00:00:09"
+        );
     }
 
     #[tokio::test]

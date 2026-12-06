@@ -1357,6 +1357,7 @@ async fn prepare_vm_resources(
         nic_attachments.push(VmNicAttachment {
             nic_id,
             network_id: nic.network_id.clone(),
+            mac_address: nic.mac_address.clone(),
         });
     }
 
@@ -2168,6 +2169,7 @@ pub(crate) async fn cleanup_vm_resources(
                     .map(|nic| VmNicAttachment {
                         nic_id: format!("{}-{}", vm_id, nic.network_id),
                         network_id: nic.network_id,
+                        mac_address: nic.mac_address,
                     })
                     .collect::<Vec<_>>();
                 (volume_ids, nics)
@@ -2184,14 +2186,30 @@ pub(crate) async fn cleanup_vm_resources(
                 state
                     .nics
                     .iter()
-                    .map(|nic| (nic.nic_id.clone(), nic.network_id.clone()))
+                    .map(|nic| {
+                        // #792: release the DHCP reservation with the MAC the
+                        // attachment recorded. A cache written before the MAC
+                        // field existed falls back to the projected VmSpec's
+                        // MAC for the same network.
+                        let mac_address = if nic.mac_address.is_empty() {
+                            derived_attachments
+                                .1
+                                .iter()
+                                .find(|derived| derived.network_id == nic.network_id)
+                                .map(|derived| derived.mac_address.clone())
+                                .unwrap_or_default()
+                        } else {
+                            nic.mac_address.clone()
+                        };
+                        (nic.nic_id.clone(), nic.network_id.clone(), mac_address)
+                    })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| {
                 derived_attachments
                     .1
                     .into_iter()
-                    .map(|nic| (nic.nic_id, nic.network_id))
+                    .map(|nic| (nic.nic_id, nic.network_id, nic.mac_address))
                     .collect::<Vec<_>>()
             });
 
@@ -2250,9 +2268,9 @@ pub(crate) async fn cleanup_vm_resources(
 
     if !nics.is_empty() {
         let mut nwd = NwdClient::connect(nwd_socket).await?;
-        for (nic_id, network_id) in &nics {
+        for (nic_id, network_id, mac_address) in &nics {
             if let Err(e) = nwd
-                .detach_vm_nic(nic_id, vm_id, network_id, operation_id)
+                .detach_vm_nic(nic_id, vm_id, network_id, mac_address, operation_id)
                 .await
             {
                 tracing::warn!(nic_id = %nic_id, vm_id = %vm_id, error = %e, "cleanup: detach_nic failed, continuing");

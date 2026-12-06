@@ -1192,7 +1192,8 @@ impl NwdClient {
         &mut self,
         nic_id: &str,
         vm_id: &str,
-        _network_id: &str,
+        network_id: &str,
+        vm_mac: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let req = DetachVmNicRequest {
@@ -1205,8 +1206,8 @@ impl NwdClient {
             }),
             nic_id: nic_id.to_string(),
             vm_id: vm_id.to_string(),
-            network_id: _network_id.to_string(),
-            vm_mac: String::new(),
+            network_id: network_id.to_string(),
+            vm_mac: vm_mac.to_string(),
         };
         let span = tracing::info_span!("detach_vm_nic", operation_id = operation_id.unwrap_or(""));
         self.inner
@@ -1816,7 +1817,13 @@ mod tests {
         }
     }
 
-    struct MockNwd;
+    #[derive(Default, Clone)]
+    struct MockNwd {
+        /// #792: every `detach_vm_nic` request, so the wire test can pin that
+        /// the guest MAC and network id are threaded (not left empty).
+        detach_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>>>,
+    }
     #[tonic::async_trait]
     impl NetworkService for MockNwd {
         async fn list_namespace_state(
@@ -1855,8 +1862,9 @@ mod tests {
         }
         async fn detach_vm_nic(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            self.detach_calls.lock().unwrap().push(req.into_inner());
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -2057,7 +2065,7 @@ mod tests {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
-                        MockNwd,
+                        MockNwd::default(),
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -2371,12 +2379,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("nwd.sock");
 
+        // #792: capture the request so the test pins that the agent threads
+        // the guest MAC and network id (nwd uses the MAC to drop exactly that
+        // DHCP reservation). An empty MAC would silently no-op the release.
+        let nwd = MockNwd::default();
+        let captured = nwd.detach_calls.clone();
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
         tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
-                        MockNwd,
+                        nwd,
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -2389,9 +2402,19 @@ mod tests {
         // the kernel backlog even before the task accepts.
         let mut client = NwdClient::connect(&socket).await.unwrap();
         let result = client
-            .detach_vm_nic("nic-1", "vm-1", "net-1", Some("op-1"))
+            .detach_vm_nic("nic-1", "vm-1", "net-1", "02:00:00:00:00:09", Some("op-1"))
             .await;
         assert!(result.is_ok());
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly one detach request");
+        assert_eq!(calls[0].nic_id, "nic-1");
+        assert_eq!(calls[0].vm_id, "vm-1");
+        assert_eq!(calls[0].network_id, "net-1");
+        assert_eq!(
+            calls[0].vm_mac, "02:00:00:00:00:09",
+            "the guest MAC must be threaded so nwd can release the DHCP reservation"
+        );
     }
 
     #[tokio::test]
@@ -2439,7 +2462,7 @@ mod tests {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
-                        MockNwd,
+                        MockNwd::default(),
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))

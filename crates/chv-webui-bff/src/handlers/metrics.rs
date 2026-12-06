@@ -10,7 +10,9 @@ pub async fn get_metrics(
     State(state): State<AppState>,
     axum::Json(_payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
-    let vm_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+    // #792: `live_vms` excludes succeeded-delete tombstones. Counts join it
+    // so a retained internal `vms` row is never reported as a live workload.
+    let vm_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
         .fetch_one(&state.pool)
         .await
         .unwrap_or(0);
@@ -20,24 +22,39 @@ pub async fn get_metrics(
     // power state is not reported yet), so counting by runtime_status
     // alone would present desired-Running as running workloads.
     let vm_running: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM vm_observed_state WHERE runtime_status = 'Running' AND COALESCE(health_status, 'Unknown') != 'Unknown'",
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE vos.runtime_status = 'Running'
+          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        "#,
     )
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
     let vm_stopped: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM vm_observed_state WHERE runtime_status = 'Stopped' AND COALESCE(health_status, 'Unknown') != 'Unknown'",
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE vos.runtime_status = 'Stopped'
+          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        "#,
     )
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
-    let vm_error: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE health_status = 'error'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0);
+    let vm_error: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE vos.health_status = 'error'
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
 
     let node_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
         .fetch_one(&state.pool)
@@ -70,7 +87,7 @@ pub async fn get_metrics(
             FROM vm_metrics
             GROUP BY vm_id
         ) latest ON m.vm_id = latest.vm_id AND m.collected_at = latest.latest
-        JOIN vms v ON v.vm_id = m.vm_id
+        JOIN live_vms v ON v.vm_id = m.vm_id
         JOIN vm_observed_state s ON s.vm_id = m.vm_id AND s.runtime_status = 'Running' AND COALESCE(s.health_status, 'Unknown') != 'Unknown'
         ORDER BY m.memory_bytes_used DESC
         LIMIT 10

@@ -13,6 +13,11 @@ impl BffCache {
             inner: Cache::builder()
                 .max_capacity(2000)
                 .time_to_live(ttl)
+                // Required for `invalidate_entries_if`; without it every
+                // prefix invalidation below fails with
+                // `PredicateError::InvalidationClosuresDisabled` and is
+                // silently dropped (the pre-#792 behavior).
+                .support_invalidation_closures()
                 .build(),
         }
     }
@@ -27,8 +32,21 @@ impl BffCache {
 
     pub async fn invalidate(&self, prefix: &str) {
         let prefix_owned = prefix.to_string();
-        self.inner
+        match self
+            .inner
             .invalidate_entries_if(move |k, _v| k.starts_with(&prefix_owned))
-            .ok();
+        {
+            Ok(_) => {
+                // Moka applies a predicate invalidation during its
+                // maintenance pass. Mutations call this right before
+                // returning to the client and the UI immediately re-reads,
+                // so drain the pending work now rather than waiting on the
+                // short TTL window (#792 retry-after-success reads).
+                self.inner.run_pending_tasks().await;
+            }
+            Err(e) => {
+                tracing::warn!(prefix, error = %e, "cache prefix invalidation failed");
+            }
+        }
     }
 }
