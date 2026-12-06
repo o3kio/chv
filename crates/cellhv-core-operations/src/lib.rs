@@ -284,9 +284,10 @@ impl OperationServiceError {
                 cellhv_core_store::StoreError::Conflict { .. }
                 | cellhv_core_store::StoreError::IdempotencyConflict { .. },
             ) => ErrorClass::Conflict,
-            Self::Store(cellhv_core_store::StoreError::StaleVersion { .. }) => {
-                ErrorClass::Precondition
-            }
+            Self::Store(
+                cellhv_core_store::StoreError::StaleVersion { .. }
+                | cellhv_core_store::StoreError::StaleGeneration { .. },
+            ) => ErrorClass::Precondition,
             Self::Store(_) | Self::Json(_) => ErrorClass::Internal,
         }
     }
@@ -1041,6 +1042,84 @@ mod tests {
         assert_eq!(
             accepted.operation.id.as_str(),
             "legacy:control-plane-node.v1:node:6:node-a:vm:4:vm-a:operation:5:op-42"
+        );
+    }
+
+    /// #801: a lifecycle submission whose control-plane generation is below
+    /// the VM's journaled high-water mark is a late older RPC that a newer
+    /// accepted mutation already superseded. Its arrival-time version probe
+    /// reads the POST-newer version, so the version CAS alone would accept
+    /// it and regress the desired state; the generation fence must refuse it
+    /// with a precondition and leave the newer intent intact.
+    #[test]
+    fn superseded_legacy_generation_is_refused_without_touching_desired_state() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
+        let legacy =
+            |command, operation: &str, key: &str, expected: u64, generation: u64| SubmitMutation {
+                operation_id: OperationId::new(operation).unwrap(),
+                metadata: OperationRequestMetadata {
+                    requested_by: "legacy-requester".to_owned(),
+                    external_operation_id: operation.to_owned(),
+                    request_unix_ms: 1_700_000_000_000,
+                    legacy_generation: Some(generation),
+                },
+                ..submission(command, operation, key, expected)
+            };
+
+        // gen 5 create, then the newer gen 9 stop (version 1 -> 2).
+        service
+            .submit(legacy(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-create",
+                "key-create",
+                1,
+                5,
+            ))
+            .unwrap();
+        service
+            .submit(legacy(
+                MutationCommand::StopVm {
+                    vm_id: vm_id.clone(),
+                },
+                "op-stop",
+                "key-stop",
+                1,
+                9,
+            ))
+            .unwrap();
+
+        // The late older start (gen 7) probes the post-stop version (2), so
+        // its CAS would pass; only the generation fence stops it.
+        let error = service
+            .submit(legacy(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "op-stale-start",
+                "key-stale-start",
+                2,
+                7,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationServiceError::Store(StoreError::StaleGeneration {
+                    offered: 7,
+                    journaled: 9,
+                    ..
+                })
+            ),
+            "unexpected: {error:?}"
+        );
+        assert_eq!(error.class(), ErrorClass::Precondition);
+        assert_eq!(
+            service.vm(&vm_id).unwrap().requested_power_state,
+            RequestedPowerState::Stopped,
+            "the superseded start must not regress the newer stop"
         );
     }
 

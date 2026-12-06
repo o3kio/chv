@@ -8387,6 +8387,87 @@ mod tests {
         }
     }
 
+    /// [`submit_meta`] with a distinct control-plane operation id, so one
+    /// test can journal several independent lifecycle tasks.
+    fn lifecycle_meta(operation_id: &str, desired_state_version: &str) -> proto::RequestMeta {
+        proto::RequestMeta {
+            operation_id: operation_id.to_string(),
+            ..submit_meta(desired_state_version)
+        }
+    }
+
+    /// #801 acceptance: the older RPC is held at the agent past the newer
+    /// mutation's acceptance. Its arrival-time version probe therefore sees
+    /// the post-newer version and the version CAS alone would let it apply
+    /// last; the journaled-generation fence must refuse it so the newer
+    /// desired state survives.
+    ///
+    /// "Held" is modeled by simply issuing the older handler call after the
+    /// newer mutation is accepted: the probe runs inside that call, exactly
+    /// as it does for an RPC that was delayed in flight.
+    #[tokio::test]
+    async fn late_older_lifecycle_rpc_cannot_regress_a_newer_accepted_mutation() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-race";
+        let spec = format!(
+            r#"{{"name":"{vm_id}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+
+        // Generation 1 create through the desired-state shim.
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(submit_meta("1"), vm_id, vm_id, &spec)),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        // The newer accepted mutation: stop at generation 9.
+        let newer = proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(proto::StopVmRequest {
+                meta: Some(lifecycle_meta("op-stop", "9")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(newer.is_ok(), "newer stop must be accepted: {newer:?}");
+
+        // The older StartVm (generation 7) was in flight when the stop was
+        // accepted; it is released only now, so its probe reads version 2.
+        let late = proto::lifecycle_service_server::LifecycleService::start_vm(
+            &server,
+            Request::new(proto::StartVmRequest {
+                meta: Some(lifecycle_meta("op-start", "7")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+            }),
+        )
+        .await;
+        let late = late.unwrap_err();
+        assert_eq!(
+            late.code(),
+            tonic::Code::FailedPrecondition,
+            "the superseded start must be refused, not applied last"
+        );
+        assert!(
+            late.message().contains("stale generation"),
+            "the refusal must come from the generation fence, not a version CAS: {late:?}"
+        );
+
+        // The newer intent survives: nothing regressed it back to Running.
+        let live = authority
+            .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .expect("VM must still be journaled");
+        assert_eq!(
+            live.requested_power_state,
+            cellhv_core_types::RequestedPowerState::Stopped,
+            "desired state must remain the newer stop"
+        );
+    }
+
     /// Claim and terminally fail the VM's latest journaled create through
     /// the execution capability — the #368 fixture shape (a transient
     /// effector failure with a public-safe code).

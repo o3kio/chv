@@ -54,6 +54,19 @@
 - stale desired-state generations must be rejected
 - generation values are monotonic decimal strings, non-numeric values are invalid
 
+Lifecycle ordering (#801): every control-plane lifecycle submission carries
+its acceptance generation (`legacy_generation`). The agent's Core journal
+refuses a new submission whose generation is below the highest already
+journaled for that VM (`StaleGeneration`, surfaced to the control plane as
+`failed_precondition`). This closes the in-flight-RPC residual left by #798:
+the arrival-time version probe reads the post-newer resource version, so
+optimistic concurrency alone cannot see the ordering. Exact replays are
+resolved before the fence and create re-drives use the dedicated requeue
+primitive, so only a genuinely superseded new submission is refused.
+Generations must remain monotonic per node; if they ever regress (for example
+a control-plane database restore below the journal's high-water), new
+mutations fail closed instead of silently reordering.
+
 ## Required capabilities
 - idempotent reconcile loop
 - local state recovery after restart/reboot

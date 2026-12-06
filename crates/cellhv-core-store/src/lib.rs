@@ -58,6 +58,13 @@ pub enum StoreError {
         expected: u64,
         actual: u64,
     },
+    #[error("stale generation for {kind} {id}: offered {offered} is below journaled {journaled}")]
+    StaleGeneration {
+        kind: &'static str,
+        id: String,
+        offered: u64,
+        journaled: u64,
+    },
     #[error("idempotency key {key} in scope {scope} has a different request fingerprint")]
     IdempotencyConflict { scope: String, key: String },
     #[error("invalid Core domain value: {0}")]
@@ -917,6 +924,45 @@ impl CoreStore {
         }
 
         validate_operation_for_acceptance(operation)?;
+        // #801: lifecycle-ordering fence. The agent's arrival-time
+        // optimistic-concurrency probe (`authority_vm_version_or_status`)
+        // reads the resource version *when the RPC arrives*. A lifecycle RPC
+        // that was already in flight when a newer mutation was accepted
+        // therefore reads the post-newer version, passes the version CAS,
+        // and would apply its older intent last — the residual #798 left
+        // open. The control plane's per-node generation is monotonic and
+        // rides every legacy submission (`request.metadata.legacy_generation`),
+        // so compare it with the VM's journaled high-water mark instead: a
+        // submission below it belongs to an intent a newer accepted mutation
+        // has already superseded. Exact replays are resolved above and
+        // create re-drives use `requeue_failed_create`, so only a genuinely
+        // stale *new* submission can be refused here. This is fail-closed:
+        // if generations ever regress (e.g. a control-plane database
+        // restore below the journal's high-water), new mutations for that VM
+        // surface as `StaleGeneration` instead of silently reordering.
+        if let Some(offered) = request.metadata.legacy_generation {
+            let journaled: Option<i64> = tx.query_row(
+                "SELECT max(legacy_generation) FROM operations WHERE vm_id=?1",
+                [operation.vm_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if let Some(journaled) = journaled {
+                let journaled = u64::try_from(journaled).map_err(|_| {
+                    StoreError::Integrity(format!(
+                        "negative journaled generation {journaled} for {}",
+                        operation.vm_id
+                    ))
+                })?;
+                if offered < journaled {
+                    return Err(StoreError::StaleGeneration {
+                        kind: "vm",
+                        id: operation.vm_id.to_string(),
+                        offered,
+                        journaled,
+                    });
+                }
+            }
+        }
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
         tx.execute(
             "INSERT INTO operations (operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
