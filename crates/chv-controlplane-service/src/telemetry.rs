@@ -11,7 +11,7 @@ use chv_controlplane_types::domain::{
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::str::FromStr;
-use tracing::warn;
+use tracing::{debug, warn};
 
 #[async_trait]
 pub trait TelemetryService: Send + Sync {
@@ -289,7 +289,8 @@ impl TelemetryService for TelemetryServiceImplementation {
             })?
         };
 
-        self.observed_state_repo
+        let upsert = self
+            .observed_state_repo
             .upsert_network(&NetworkObservedStateInput {
                 network_id,
                 observed_generation: gen,
@@ -299,7 +300,22 @@ impl TelemetryService for TelemetryServiceImplementation {
                 applied_unix_ms: None,
                 observed_unix_ms: request.reported_unix_ms,
             })
-            .await?;
+            .await;
+        match upsert {
+            Ok(()) => {}
+            // A stale nwd topology can outlive its `networks` row (hard delete
+            // or out-of-band churn), and the observed-state FK then maps to
+            // `NotFound`. Network observed state is best-effort: drop the
+            // report instead of returning NOT_FOUND, which the agent treats as
+            // retryable and would permanently wedge the head of its ordered
+            // telemetry queue.
+            Err(chv_controlplane_store::StoreError::NotFound { id, .. }) => {
+                // Debug, not warn: the agent re-reports the same stale nwd
+                // topology every tick, so a warning would spam the log.
+                debug!(network_id = %id, "dropping network observed state for unknown network");
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         Ok(proto::AckResponse {
             result: Some(proto::ResultMeta {

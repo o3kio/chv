@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Network observed state is now reported from `nwd` topology (#794).** On
+  core-managed deployments the agent never received the legacy network
+  desired-state fragment, so `network_observed_state` stayed empty and
+  networks rendered `unknown`/`Pending` while `/v1/overview` always showed
+  `0/N` healthy networks. The agent now reads `nwd`'s authoritative
+  `ListNamespaceState` each tick and reports `ensured` topologies as
+  `Ready`/`healthy`, everything else as `Pending`/`degraded`; fragment-only
+  networks are still reported alongside a partial topology, and fragments are
+  the sole source when `nwd` is unreachable or owns no topology. Observed
+  generation `0` (no fragment/ack) no longer erases a previously acked
+  generation. The overview/node/metrics/import/cluster health reads compare
+  `health_status` case-insensitively, so existing `Healthy` rows count.
+  Runtime and health are now truthful for core-managed networks, but
+  generation convergence for them remains a separate gap (no ack path), so
+  they may still be counted as drifted.
+
 ### Documentation
 - **CODEOWNERS now uses the `@o3kio/devs` team (#665).** The `devs` team
   was attached to `o3kio/chv` with write (`push`) permission and every entry

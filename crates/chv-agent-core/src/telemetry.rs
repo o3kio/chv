@@ -1,4 +1,6 @@
+use chv_nwd_api::chv_nwd_api::NamespaceState;
 use control_plane_node_api::control_plane_node_api as proto;
+use std::collections::{HashMap, HashSet};
 
 pub struct TelemetryReporter {
     node_id: String,
@@ -119,6 +121,126 @@ impl TelemetryReporter {
     }
 }
 
+/// Map nwd's authoritative namespace topology to network observed-state
+/// reports.
+///
+/// nwd reports `runtime_status` as `ensured` once a topology is materialized
+/// and `updating` while a reconciler is still converging it. The control
+/// plane and overview query expect lowercase health values, so the mapping
+/// emits `healthy`/`degraded` (not the legacy `Healthy`).
+///
+/// The observed generation comes from the network's desired-state fragment
+/// when the control plane has delivered one (legacy mode); core-managed
+/// deployments never receive that fragment, so an unseen network reports
+/// generation `"0"` while still updating runtime/health. Duplicate network ids
+/// are collapsed to a single report.
+pub fn network_state_reports_from_topology(
+    reporter: &TelemetryReporter,
+    items: &[NamespaceState],
+    fragment_generations: &HashMap<String, String>,
+) -> Vec<proto::NetworkStateReport> {
+    let mut seen = HashSet::new();
+    let mut reports = Vec::with_capacity(items.len());
+    for item in items {
+        if !seen.insert(item.network_id.as_str()) {
+            continue;
+        }
+        reports.push(network_state_report_from_topology_item(
+            reporter,
+            item,
+            fragment_generations,
+        ));
+    }
+    reports
+}
+
+fn network_state_report_from_topology_item(
+    reporter: &TelemetryReporter,
+    item: &NamespaceState,
+    fragment_generations: &HashMap<String, String>,
+) -> proto::NetworkStateReport {
+    let ensured = item.runtime_status.eq_ignore_ascii_case("ensured");
+    let (runtime_status, health_status) = if ensured {
+        ("Ready", "healthy")
+    } else {
+        ("Pending", "degraded")
+    };
+    let observed_generation = fragment_generations
+        .get(&item.network_id)
+        .map(String::as_str)
+        .unwrap_or("0");
+    reporter.network_state_report(
+        &item.network_id,
+        runtime_status,
+        observed_generation,
+        health_status,
+    )
+}
+
+/// Fragment-derived fallback used when nwd is unreachable or owns no topology.
+///
+/// Legacy deployments still receive network desired-state fragments, so those
+/// networks are reported as materialized. Reports are sorted by network id for
+/// deterministic dispatch.
+pub fn network_state_reports_from_fragments(
+    reporter: &TelemetryReporter,
+    fragment_generations: &HashMap<String, String>,
+) -> Vec<proto::NetworkStateReport> {
+    let mut reports: Vec<_> = fragment_generations
+        .iter()
+        .map(|(network_id, generation)| {
+            network_state_report_from_fragment(reporter, network_id, generation)
+        })
+        .collect();
+    reports.sort_by(|a, b| a.network_id.cmp(&b.network_id));
+    reports
+}
+
+fn network_state_report_from_fragment(
+    reporter: &TelemetryReporter,
+    network_id: &str,
+    generation: &str,
+) -> proto::NetworkStateReport {
+    reporter.network_state_report(network_id, "Ready", generation, "healthy")
+}
+
+/// Build one tick's network reports from both sources.
+///
+/// nwd's topology is authoritative for the networks it owns, but a fragment
+/// can still exist for a network nwd does not currently expose (for example a
+/// legacy desired-state network being materialized, or a partial nwd view).
+/// Reporting only topology would silently stop refreshing those legacy rows,
+/// so topology wins per network and fragment-only ids are appended. The final
+/// list is sorted by network id for deterministic dispatch.
+pub fn network_state_reports_for_tick(
+    reporter: &TelemetryReporter,
+    topology: &[NamespaceState],
+    fragment_generations: &HashMap<String, String>,
+) -> Vec<proto::NetworkStateReport> {
+    let mut covered = HashSet::new();
+    let mut reports = Vec::with_capacity(topology.len() + fragment_generations.len());
+    for item in topology {
+        if !covered.insert(item.network_id.as_str()) {
+            continue;
+        }
+        reports.push(network_state_report_from_topology_item(
+            reporter,
+            item,
+            fragment_generations,
+        ));
+    }
+    for (network_id, generation) in fragment_generations {
+        if covered.contains(network_id.as_str()) {
+            continue;
+        }
+        reports.push(network_state_report_from_fragment(
+            reporter, network_id, generation,
+        ));
+    }
+    reports.sort_by(|a, b| a.network_id.cmp(&b.network_id));
+    reports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +301,165 @@ mod tests {
         let event = rep.event_report(meta, "critical", "HealthAlert", "disk full");
         assert_eq!(event.severity, "critical");
         assert_eq!(event.summary, "disk full");
+    }
+
+    fn namespace_state(network_id: &str, runtime_status: &str) -> NamespaceState {
+        NamespaceState {
+            network_id: network_id.to_string(),
+            namespace_name: format!("ns-{network_id}"),
+            bridge_name: format!("br-{network_id}"),
+            runtime_status: runtime_status.to_string(),
+        }
+    }
+
+    #[test]
+    fn topology_ensured_maps_to_ready_and_healthy() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![namespace_state("net-1", "ensured")];
+        let reports = network_state_reports_from_topology(&rep, &items, &HashMap::new());
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].network_id, "net-1");
+        assert_eq!(reports[0].runtime_status, "Ready");
+        assert_eq!(reports[0].health_status, "healthy");
+    }
+
+    #[test]
+    fn topology_ensured_is_case_insensitive() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![namespace_state("net-1", "ENSURED")];
+        let reports = network_state_reports_from_topology(&rep, &items, &HashMap::new());
+        assert_eq!(reports[0].runtime_status, "Ready");
+        assert_eq!(reports[0].health_status, "healthy");
+    }
+
+    #[test]
+    fn topology_updating_maps_to_pending_and_degraded() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![namespace_state("net-1", "updating")];
+        let reports = network_state_reports_from_topology(&rep, &items, &HashMap::new());
+        assert_eq!(reports[0].runtime_status, "Pending");
+        assert_eq!(reports[0].health_status, "degraded");
+    }
+
+    #[test]
+    fn topology_unknown_status_maps_to_pending_and_degraded() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![namespace_state("net-1", "unknown")];
+        let reports = network_state_reports_from_topology(&rep, &items, &HashMap::new());
+        assert_eq!(reports[0].runtime_status, "Pending");
+        assert_eq!(reports[0].health_status, "degraded");
+    }
+
+    #[test]
+    fn topology_carries_fragment_generation() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![
+            namespace_state("net-known", "ensured"),
+            namespace_state("net-unseen", "ensured"),
+        ];
+        let fragments = HashMap::from([("net-known".to_string(), "7".to_string())]);
+        let reports = network_state_reports_from_topology(&rep, &items, &fragments);
+        let known = reports
+            .iter()
+            .find(|r| r.network_id == "net-known")
+            .expect("known network reported");
+        let unseen = reports
+            .iter()
+            .find(|r| r.network_id == "net-unseen")
+            .expect("unseen network reported");
+        assert_eq!(known.observed_generation, "7");
+        assert_eq!(unseen.observed_generation, "0");
+    }
+
+    #[test]
+    fn topology_deduplicates_by_network_id() {
+        let rep = TelemetryReporter::new("node-1");
+        let items = vec![
+            namespace_state("net-1", "ensured"),
+            namespace_state("net-1", "updating"),
+            namespace_state("net-2", "ensured"),
+        ];
+        let reports = network_state_reports_from_topology(&rep, &items, &HashMap::new());
+        assert_eq!(reports.len(), 2);
+        assert_eq!(
+            reports
+                .iter()
+                .find(|r| r.network_id == "net-1")
+                .expect("net-1 reported")
+                .runtime_status,
+            "Ready"
+        );
+    }
+
+    #[test]
+    fn tick_unions_topology_with_uncovered_fragments() {
+        let rep = TelemetryReporter::new("node-1");
+        let topology = vec![namespace_state("net-a", "ensured")];
+        let fragments = HashMap::from([
+            ("net-a".to_string(), "7".to_string()),
+            ("net-b".to_string(), "4".to_string()),
+        ]);
+        let reports = network_state_reports_for_tick(&rep, &topology, &fragments);
+        assert_eq!(reports.len(), 2);
+        // Deterministic ordering by network id.
+        assert_eq!(reports[0].network_id, "net-a");
+        assert_eq!(reports[0].runtime_status, "Ready");
+        assert_eq!(reports[0].health_status, "healthy");
+        assert_eq!(reports[0].observed_generation, "7");
+        assert_eq!(reports[1].network_id, "net-b");
+        assert_eq!(reports[1].runtime_status, "Ready");
+        assert_eq!(reports[1].health_status, "healthy");
+        assert_eq!(reports[1].observed_generation, "4");
+        // The topology-covered id is not emitted twice.
+        assert_eq!(
+            reports.iter().filter(|r| r.network_id == "net-a").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tick_deduplicates_topology_entries() {
+        let rep = TelemetryReporter::new("node-1");
+        let topology = vec![
+            namespace_state("net-a", "ensured"),
+            namespace_state("net-a", "updating"),
+            namespace_state("net-b", "updating"),
+        ];
+        let reports = network_state_reports_for_tick(&rep, &topology, &HashMap::new());
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].network_id, "net-a");
+        assert_eq!(reports[0].runtime_status, "Ready");
+        assert_eq!(reports[1].network_id, "net-b");
+        assert_eq!(reports[1].runtime_status, "Pending");
+    }
+
+    #[test]
+    fn tick_topology_updating_overrides_same_id_fragment() {
+        let rep = TelemetryReporter::new("node-1");
+        let topology = vec![namespace_state("net-a", "updating")];
+        let fragments = HashMap::from([("net-a".to_string(), "7".to_string())]);
+        let reports = network_state_reports_for_tick(&rep, &topology, &fragments);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].network_id, "net-a");
+        assert_eq!(reports[0].runtime_status, "Pending");
+        assert_eq!(reports[0].health_status, "degraded");
+        assert_eq!(reports[0].observed_generation, "7");
+    }
+
+    #[test]
+    fn fragment_fallback_reports_ready_and_healthy() {
+        let rep = TelemetryReporter::new("node-1");
+        let fragments = HashMap::from([
+            ("net-b".to_string(), "2".to_string()),
+            ("net-a".to_string(), "1".to_string()),
+        ]);
+        let reports = network_state_reports_from_fragments(&rep, &fragments);
+        assert_eq!(reports.len(), 2);
+        // Deterministically ordered by network id.
+        assert_eq!(reports[0].network_id, "net-a");
+        assert_eq!(reports[0].runtime_status, "Ready");
+        assert_eq!(reports[0].health_status, "healthy");
+        assert_eq!(reports[0].observed_generation, "1");
+        assert_eq!(reports[1].network_id, "net-b");
     }
 }

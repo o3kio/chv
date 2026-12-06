@@ -71,7 +71,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	];
 
 	function mapHealthTone(health: string): any {
-		switch (health) {
+		const h = health.trim().toLowerCase();
+		switch (h) {
 			case 'healthy': return 'healthy';
 			case 'warning': return 'warning';
 			case 'degraded': return 'degraded';
@@ -99,6 +100,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const vulnerableNetworks = $derived(items.filter(n => n.exposure === 'public').slice(0, 3));
+	const unhealthyNetworks = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy'));
 	const pageDef = getPageDefinition('/networks');
 </script>
 
@@ -125,8 +127,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 		/>
 		<CompactMetricCard 
 			label="Fabric Errors" 
-			value={items.filter(n => n.health !== 'healthy').length} 
-			color={items.filter(n => n.health !== 'healthy').length > 0 ? 'danger' : 'neutral'}
+			value={unhealthyNetworks.length}
+			color={unhealthyNetworks.length > 0 ? 'danger' : 'neutral'}
 		/>
 	</div>
 

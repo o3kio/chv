@@ -49,7 +49,7 @@ pub async fn get_metrics(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.health_status = 'error'
+        WHERE LOWER(vos.health_status) = 'error'
         "#,
     )
     .fetch_one(&state.pool)
@@ -62,7 +62,7 @@ pub async fn get_metrics(
         .unwrap_or(0);
 
     let node_online: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM node_observed_state WHERE health_status = 'healthy'",
+        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) = 'healthy'",
     )
     .fetch_one(&state.pool)
     .await
