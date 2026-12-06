@@ -7,12 +7,23 @@ use crate::error::BffError;
 
 #[async_trait]
 pub trait MutationService: Send + Sync {
+    /// Start/stop/reboot a VM.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox ticket (#706 PR 6).
+    /// For the start/stop/reboot family the in-process control-plane
+    /// adapter enqueues that row inside the power-state intent transaction,
+    /// so the evidence commits with the state change or not at all. The
+    /// remaining actions on this route (`pause`, `resume`, `delete`,
+    /// `migrate`) are not adopted yet and ignore it, leaving the middleware's
+    /// direct insert in place. `None` (unaudited router, direct test call)
+    /// behaves exactly like the pre-adoption path.
     async fn mutate_vm(
         &self,
         vm_id: String,
         action: String,
         force: bool,
         requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError>;
 
     async fn migrate_vm(

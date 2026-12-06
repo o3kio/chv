@@ -263,6 +263,7 @@ impl MutationService for RecordingMutations {
         action: String,
         force: bool,
         _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         self.record(format!("mutate_vm:{vm_id}:{action}:{force}"));
         Ok(vm_response(&vm_id))

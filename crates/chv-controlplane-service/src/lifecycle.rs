@@ -25,19 +25,30 @@ pub trait LifecycleService: Send + Sync {
         request: proto::CreateVmRequest,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` is the request's pre-minted audit-outbox row (#706 PR 6).
+    /// When present, the power-state intent write and the outbox enqueue
+    /// share one transaction, so the evidence commits with the state
+    /// change or not at all. The operation row and its `OperationStarted`
+    /// event are earlier, separate commits (residual window documented in
+    /// `docs/specs/component/audit-log.md`).
     async fn start_vm(
         &self,
         request: proto::StartVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::start_vm`].
     async fn stop_vm(
         &self,
         request: proto::StopVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::start_vm`].
     async fn reboot_vm(
         &self,
         request: proto::RebootVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn delete_vm(
@@ -831,6 +842,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn start_vm(
         &self,
         request: proto::StartVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -847,18 +859,21 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Running".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Running".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -869,6 +884,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn stop_vm(
         &self,
         request: proto::StopVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -890,18 +906,21 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Stopped".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Stopped".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -912,6 +931,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn reboot_vm(
         &self,
         request: proto::RebootVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -928,31 +948,34 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    // A reboot is an operation, not a destination: the
-                    // desired end-state of a successful reboot is a running
-                    // VM. Writing the transient "Rebooting" here stranded
-                    // the VM's desired state forever (nothing ever rewrote
-                    // it after the operation completed), and because the
-                    // BFF renders COALESCE(desired_power_state,
-                    // runtime_status), a rebooted VM displayed "Rebooting"
-                    // indefinitely — observed in the M2.5 qualification
-                    // where the journal showed RebootVm succeeded while the
-                    // API kept reporting Rebooting minutes later. The
-                    // in-flight reboot remains visible through the
-                    // operation/task surfaces; the power state reflects the
-                    // desired destination.
-                    desired_power_state: Some("Running".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        // A reboot is an operation, not a destination: the
+                        // desired end-state of a successful reboot is a running
+                        // VM. Writing the transient "Rebooting" here stranded
+                        // the VM's desired state forever (nothing ever rewrote
+                        // it after the operation completed), and because the
+                        // BFF renders COALESCE(desired_power_state,
+                        // runtime_status), a rebooted VM displayed "Rebooting"
+                        // indefinitely — observed in the M2.5 qualification
+                        // where the journal showed RebootVm succeeded while the
+                        // API kept reporting Rebooting minutes later. The
+                        // in-flight reboot remains visible through the
+                        // operation/task surfaces; the power state reflects the
+                        // desired destination.
+                        desired_power_state: Some("Running".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -981,16 +1004,19 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         self.persist_intent_and_accept(&operation_id, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Deleted".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Deleted".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    None,
+                )
                 .await
         })
         .await?;
@@ -1719,16 +1745,19 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         self.persist_intent_and_accept(&operation_id, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Paused".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Paused".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    None,
+                )
                 .await
         })
         .await?;
@@ -1757,16 +1786,19 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         self.persist_intent_and_accept(&operation_id, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Running".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Running".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    None,
+                )
                 .await
         })
         .await?;
@@ -1795,16 +1827,19 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         self.persist_intent_and_accept(&operation_id, || async {
             self.desired_state_repo
-                .set_vm_power_state(&VmPowerStatePatchInput {
-                    vm_id: vm_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    target_node_id: Some(node_id.clone()),
-                    desired_power_state: Some("Stopped".into()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_power_state(
+                    &VmPowerStatePatchInput {
+                        vm_id: vm_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        target_node_id: Some(node_id.clone()),
+                        desired_power_state: Some("Stopped".into()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    None,
+                )
                 .await
         })
         .await?;

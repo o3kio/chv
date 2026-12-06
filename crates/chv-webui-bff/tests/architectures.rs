@@ -48,6 +48,7 @@ impl MutationService for NoopMutations {
         _action: String,
         _force: bool,
         _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         unreachable!("mutate_vm not used in architecture tests")
     }
