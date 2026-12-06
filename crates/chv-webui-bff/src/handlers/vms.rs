@@ -4,6 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::handlers::hypervisor_settings::validate_vm_overrides;
 use crate::router::AppState;
 use crate::BffError;
@@ -374,6 +375,7 @@ pub async fn get_vm(
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -980,9 +982,8 @@ pub async fn create_vm(
     .map_err(|e| BffError::Internal(format!("failed to insert operation: {}", e)))?;
 
     tracing::info!(%vm_id, "create_vm: committing transaction");
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    // #706: the mutation and its audit evidence share this commit.
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     tracing::info!(%vm_id, "create_vm: transaction committed successfully");
     state.cache.invalidate("vms:").await;
@@ -999,6 +1000,7 @@ pub async fn create_vm(
 pub async fn delete_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -1123,9 +1125,8 @@ pub async fn delete_vm(
         .await);
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    // #706: the mutation and its audit evidence share this commit.
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     state.cache.invalidate("vms:").await;
     // The nic-row removal changes networks-scoped attached_vms counts
@@ -1144,6 +1145,7 @@ pub async fn delete_vm(
 pub async fn resize_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -1307,9 +1309,8 @@ pub async fn resize_vm(
         .await);
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    // #706: the mutation and its audit evidence share this commit.
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;

@@ -137,7 +137,7 @@ The crash window (a mutation commits before its audit row is written)
 remains open for the denial writer and for every mutation site not
 coupled to the audit outbox. The outbox closes it **only for the paths
 listed in [Adoption and residual status](#adoption-and-residual-status-706)**
-— 9 BFF routes and 16 gRPC RPCs. Every other audited path keeps the
+— 14 BFF routes and 16 gRPC RPCs. Every other audited path keeps the
 post-hoc insert and its crash window under #706. Nothing here claims the
 audit surface as a whole is crash-safe, and no claim is made for HA or
 multi-host operation.
@@ -301,6 +301,8 @@ not at all.
 | HTTP/BFF | `POST /v1/users/create`, `/v1/users/update`, `/v1/users/delete` | `create_user`, `update_user`, `delete_user` in `crates/chv-webui-bff/src/handlers/users.rs` call `commit_adopted_mutation` |
 | HTTP/BFF | `POST /v1/tokens/create`, `/v1/tokens/revoke` | `create_token`, `revoke_token` in `crates/chv-webui-bff/src/handlers/tokens.rs` |
 | HTTP/BFF | `POST /v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete` | `create_network`, `update_network`, `delete_network` in `crates/chv-webui-bff/src/handlers/networks.rs` |
+| HTTP/BFF | `POST /v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize` | `create_vm`, `delete_vm`, `resize_vm` in `crates/chv-webui-bff/src/handlers/vms.rs` call `commit_adopted_mutation` on the handler's own VM/volume/desired-state/operation transaction |
+| HTTP/BFF | `POST /v1/volumes/create`, `/v1/volumes/delete` | `create_volume`, `delete_volume` in `crates/chv-webui-bff/src/handlers/volumes.rs` call `commit_adopted_mutation` on the handler's own volume/desired-state/operation transaction |
 | HTTP/BFF | `POST /v1/vms/import` | `import_vm` in `crates/chv-webui-bff/src/handlers/imports.rs`: the **final** VM/volume/desired-state/operation transaction only; filesystem work precedes it |
 | gRPC `EnrollmentService` | `EnrollNode` | **final fail-closed write only**: `VtepRepository::register_fabric_identity` (`crates/chv-controlplane-store/src/vtep.rs`) when the node reports a fabric key, otherwise `append_version` (`nodes.rs`). Token consumption, node, and inventory rows commit earlier |
 | gRPC `EnrollmentService` | `RotateNodeCertificate`, `ReportBootstrapResult` | `rotate_certificate_serial` (or `update_certificate_serial` in insecure dev mode) / `upsert_bootstrap_result` in `crates/chv-controlplane-store/src/nodes.rs` |
@@ -316,13 +318,12 @@ BFF side lives in `record_privileged_mutation`
 **Still direct-write (crash window open).** These paths write the
 `audit_log` row after the handler/RPC returns, through the middleware or
 adapter emitter, with no retry. They are not outbox-coupled today. The
-only outbox-backed BFF routes are the nine listed above; every other
+only outbox-backed BFF routes are the fourteen listed above; every other
 audited BFF mutation is direct-write. Notable groups:
 
-- BFF VM lifecycle: `POST /v1/vms/create`, `/v1/vms/delete`,
-  `/v1/vms/resize`, `/v1/vms/mutate`, `/v1/vms/:vm_id/export`.
-- BFF volume lifecycle: `POST /v1/volumes/create`, `/v1/volumes/mutate`,
-  `/v1/volumes/delete`, `/v1/volumes/clone`.
+- BFF VM lifecycle: `POST /v1/vms/mutate` (start/stop/reboot/snapshot
+  actions dispatched through `MutationService`) and `/v1/vms/:vm_id/export`.
+- BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`,
   `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` — they
   call the same three service methods in-process with a `None` ticket

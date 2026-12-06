@@ -501,6 +501,137 @@ async fn adopted_commit_survives_a_crash_before_the_middleware_returns() {
     assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
 }
 
+/// #706 stage: the BFF VM/volume lifecycle routes that write their own
+/// SQLite transaction commit the audit-outbox row in that same
+/// transaction, so a crash after the handler returns cannot leave the
+/// mutation without evidence. Handlers are invoked directly (the
+/// middleware never runs), the same crash-window model as
+/// `adopted_commit_survives_a_crash_before_the_middleware_returns`.
+fn outbox_ticket(action: &str, path: &str) -> AuditOutboxTicket {
+    AuditOutboxTicket::from_payload(AuditLogInsert {
+        occurred_at_ms: 1_000,
+        actor_id: "u-admin".to_string(),
+        actor_username: "admin".to_string(),
+        actor_role: "admin".to_string(),
+        action: action.to_string(),
+        method: "POST".to_string(),
+        path: path.to_string(),
+        resource_kind: None,
+        resource_id: None,
+        outcome: "success".to_string(),
+        status_code: 200,
+        correlation_id: Some("outbox-route-correlation".to_string()),
+        operation_id: None,
+        source_ip: None,
+        metadata: r#"{"auth_source":"bearer_jwt"}"#.to_string(),
+    })
+}
+
+/// The FK target both create routes need; classless creates fail open on
+/// a node that never reported classes, so no inventory row is required.
+async fn seed_node(state: &AppState, node_id: &str) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(node_id)
+        .bind(node_id)
+        .bind(node_id)
+        .execute(&state.pool)
+        .await
+        .expect("seed node");
+}
+
+#[tokio::test]
+async fn volume_create_commits_audit_evidence_with_the_mutation() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    let ticket = outbox_ticket("volume.create", "/v1/volumes/create");
+
+    let response = chv_webui_bff::handlers::volumes::create_volume(
+        chv_webui_bff::BearerToken(claims("u-admin", "admin", "admin")),
+        axum::extract::State(state.clone()),
+        AuditTicket(Some(ticket.clone())),
+        axum::Extension(None::<String>),
+        axum::Json(serde_json::json!({
+            "display_name": "outbox-volume",
+            "node_id": "node-a",
+            "capacity_bytes": 1_048_576
+        })),
+    )
+    .await
+    .expect("volume create commits");
+    assert_eq!(response.0["accepted"], serde_json::json!(true));
+
+    assert_eq!(
+        scalar_count(
+            &state,
+            "SELECT COUNT(*) FROM volumes WHERE display_name = 'outbox-volume'"
+        )
+        .await,
+        1,
+        "the mutation is durable"
+    );
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "no direct audit row: the middleware never ran"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "exactly one outbox row");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    assert_eq!(outbox[0].audit_id, ticket.audit_id());
+
+    dispatch_audit_outbox(&state).await;
+    let rows = all_rows(&state).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "/v1/volumes/create");
+    assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
+}
+
+#[tokio::test]
+async fn vm_create_commits_audit_evidence_with_the_mutation() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    let ticket = outbox_ticket("vm.create", "/v1/vms/create");
+
+    let response = chv_webui_bff::handlers::vms::create_vm(
+        chv_webui_bff::BearerToken(claims("u-admin", "admin", "admin")),
+        axum::extract::State(state.clone()),
+        AuditTicket(Some(ticket.clone())),
+        axum::Extension(None::<String>),
+        axum::Json(serde_json::json!({
+            "display_name": "outbox-vm",
+            "node_id": "node-a",
+            "cpu_count": 1,
+            "memory_bytes": 1_073_741_824u64
+        })),
+    )
+    .await
+    .expect("vm create commits");
+    assert_eq!(response.0["accepted"], serde_json::json!(true));
+
+    assert_eq!(
+        scalar_count(
+            &state,
+            "SELECT COUNT(*) FROM vms WHERE display_name = 'outbox-vm'"
+        )
+        .await,
+        1,
+        "the mutation is durable"
+    );
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "no direct audit row: the middleware never ran"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "exactly one outbox row");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    assert_eq!(outbox[0].audit_id, ticket.audit_id());
+
+    dispatch_audit_outbox(&state).await;
+    let rows = all_rows(&state).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "/v1/vms/create");
+    assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
+}
+
 #[tokio::test]
 async fn handler_error_after_begin_rolls_back_without_an_outbox_row() {
     let state = build_state().await;

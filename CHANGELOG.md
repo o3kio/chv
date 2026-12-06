@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **BFF VM and volume lifecycle mutations now commit their audit evidence
+  atomically (#706).** `POST /v1/vms/create`, `/v1/vms/delete`,
+  `/v1/vms/resize`, `/v1/volumes/create`, and `/v1/volumes/delete` write
+  the mutation in one SQLite transaction; the audit-outbox row is now
+  enqueued inside that transaction (`commit_adopted_mutation`), so a crash
+  after the handler returns can no longer leave an unaudited mutation.
+  These join the nine BFF routes already outbox-backed (fourteen total);
+  the remaining direct-write surfaces are listed in
+  `docs/specs/component/audit-log.md`.
 - **Lifecycle ordering is fenced on the agent's journaled generation (#801).**
   The #798 fix stopped the control plane from dispatching or retrying a
   lifecycle intent a newer accepted mutation had overtaken, but a dispatch
