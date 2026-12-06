@@ -275,6 +275,19 @@ pub enum ErrorClass {
 }
 
 impl OperationServiceError {
+    /// True when the refusal is the journal's generation fence (#801):
+    /// the offered intent is older than the highest generation already
+    /// accepted for the same resource. Deterministic for that intent, so
+    /// the agent tags the RPC status with
+    /// [`chv_common::STALE_GENERATION_REFUSAL`] and the control plane
+    /// terminalises it instead of retrying.
+    pub fn is_stale_generation(&self) -> bool {
+        matches!(
+            self,
+            Self::Store(cellhv_core_store::StoreError::StaleGeneration { .. })
+        )
+    }
+
     pub fn class(&self) -> ErrorClass {
         match self {
             Self::Invalid(_) => ErrorClass::Invalid,

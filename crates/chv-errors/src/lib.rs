@@ -53,6 +53,16 @@ pub enum ChvError {
         got: String,
     },
 
+    /// A peer refused the offered intent because its journal already holds
+    /// a higher generation (#801). Unlike [`Self::StaleGeneration`] the
+    /// structured fields are not known here — the refusal arrives as a
+    /// `FAILED_PRECONDITION` status tagged with
+    /// [`STALE_GENERATION_REFUSAL`] — but the consequence is
+    /// the same and deterministic: this intent can never apply, so the
+    /// caller must terminalise it instead of retrying.
+    #[error("stale generation refused by peer: {reason}")]
+    StaleGenerationRefused { reason: String },
+
     #[error("control plane unavailable: {reason}")]
     ControlPlaneUnavailable { reason: String },
 
@@ -83,6 +93,22 @@ pub enum ChvError {
 }
 
 pub struct ErrorCode;
+
+/// gRPC **response-status** metadata key carrying a machine-readable
+/// refusal reason (#801).
+///
+/// The agent attaches it to a `FAILED_PRECONDITION` status when the cause
+/// is deterministic for the offered intent, so the control plane can act
+/// on it without string-matching the human-readable message. Absent on
+/// every other status (including retryable preconditions such as "create
+/// is still in flight"), which keeps `FAILED_PRECONDITION` itself
+/// unclassified.
+pub const REFUSAL_REASON_METADATA_KEY: &str = "chv-refusal-reason";
+
+/// [`REFUSAL_REASON_METADATA_KEY`] value: the offered intent's generation
+/// is below the receiving journal's high-water mark. The same intent can
+/// never apply, so callers must not retry it.
+pub const STALE_GENERATION_REFUSAL: &str = "stale-generation";
 
 #[allow(non_upper_case_globals)]
 impl ErrorCode {
@@ -123,6 +149,7 @@ impl ChvError {
             ChvError::Unimplemented { .. } => ErrorCode::UNIMPLEMENTED,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
+            ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::ControlPlaneUnavailable { .. } => ErrorCode::CONTROL_PLANE_UNAVAILABLE,
             ChvError::Io { .. } => ErrorCode::IO,
             ChvError::Timeout { .. } => ErrorCode::TIMEOUT,
@@ -175,6 +202,18 @@ impl From<ChvError> for tonic::Status {
             } => tonic::Status::failed_precondition(format!(
                 "stale generation on {resource} {id}: expected >= {expected}, got {got}"
             )),
+            // #801: keep the machine-readable marker on the way out, so a
+            // refusal relayed through another hop is still terminal for
+            // the receiving control plane instead of re-entering the
+            // retry arm as a generic `Internal`.
+            ChvError::StaleGenerationRefused { reason } => {
+                let mut status = tonic::Status::failed_precondition(reason.clone());
+                status.metadata_mut().insert(
+                    REFUSAL_REASON_METADATA_KEY,
+                    STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
+                );
+                status
+            }
             ChvError::BackendUnavailable { backend, .. } => {
                 tonic::Status::unavailable(format!("{backend} unavailable"))
             }
@@ -235,5 +274,40 @@ mod tests {
 
         let tonic_status = tonic::Status::from(err);
         assert_eq!(tonic_status.code(), tonic::Code::Unimplemented);
+    }
+
+    /// #801: the typed stale-generation refusal must keep its identity on
+    /// every rendering — the structured code (written into the operation
+    /// row), the Display text (operator-facing cause), and the tonic
+    /// round-trip, which must carry the machine-readable marker so a
+    /// relayed refusal stays terminal downstream.
+    #[test]
+    fn stale_generation_refused_preserves_identity_in_structured_renderings() {
+        let err = ChvError::StaleGenerationRefused {
+            reason:
+                "stop_vm failed: stale generation for vm vm-1: offered 100 is below journaled 101"
+                    .to_string(),
+        };
+
+        assert_eq!(err.error_code(), ErrorCode::STALE_GENERATION);
+        let (status, code, message) = err.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::STALE_GENERATION);
+        assert!(
+            message.contains("offered 100 is below journaled 101"),
+            "the refusal text must ride the Display rendering: {message}"
+        );
+
+        let tonic_status = tonic::Status::from(err);
+        assert_eq!(tonic_status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            tonic_status
+                .metadata()
+                .get(REFUSAL_REASON_METADATA_KEY)
+                .expect("refusal marker")
+                .to_str()
+                .unwrap(),
+            STALE_GENERATION_REFUSAL
+        );
     }
 }
