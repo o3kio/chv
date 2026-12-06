@@ -42,6 +42,14 @@ export type OverviewResponse = {
 	nodes_total?: number;
 	nodes_degraded?: number;
 	vms_running?: number;
+	/** #799: control-plane desired-Running projection (not an observation). */
+	vms_desired_running?: number;
+	/** #799: VMs an agent actually observed as Running. */
+	vms_observed_running?: number;
+	/** #799: live VMs with a real (non-Unknown) observation. */
+	vms_observed_known?: number;
+	/** #799: live VMs without an observation (`vms_total - known`). */
+	vms_observed_unknown?: number;
 	vms_total?: number;
 	active_tasks?: number;
 	unresolved_alerts?: number;
@@ -157,6 +165,12 @@ export type VmListItem = {
 	name: string;
 	node_id: string;
 	power_state: string;
+	/** #799: the control-plane desired power state (projection). */
+	desired_power_state?: string;
+	/** #799: the observed power state; null when there is no real observation. */
+	observed_power_state?: string | null;
+	/** #799: where `power_state` came from. */
+	power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
 	/** #368 P3: the agent-reported failure code when power_state is 'Failed'. */
 	last_error?: string;
 	health: string;
@@ -211,6 +225,12 @@ export type VmSummary = {
 	name: string;
 	node_id: string;
 	power_state: string;
+	/** #799: the control-plane desired power state (projection). */
+	desired_power_state?: string;
+	/** #799: the observed power state; null when there is no real observation. */
+	observed_power_state?: string | null;
+	/** #799: where `power_state` came from. */
+	power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
 	health: string;
 	cpu: string;
 	memory: string;

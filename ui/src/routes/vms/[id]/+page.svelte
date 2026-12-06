@@ -131,6 +131,17 @@
 		return 'unknown';
 	}
 
+	// #799: never present the CP projection as an observation — qualify
+	// the header label when `power_state` did not come from an observation.
+	function statusLabel(): string {
+		const summary = detail.summary;
+		const source = summary.power_state_source;
+		if (source && source !== 'observed') {
+			return `${summary.power_state} (${source})`;
+		}
+		return summary.power_state;
+	}
+
 	async function executeAction(action: string) {
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
@@ -225,7 +236,7 @@
 		<VmDetailHeader
 			title={detail.summary.name}
 			eyebrow={`VM ID ${detail.summary.vm_id}`}
-			statusLabel={detail.summary.power_state}
+			statusLabel={statusLabel()}
 			tone={normalizeTone(detail.summary.power_state)}
 			parentLabel="Virtual machines"
 			parentHref="/vms"

@@ -33,6 +33,14 @@ export type OverviewModel = {
 	nodes_total: number;
 	nodes_degraded: number;
 	vms_running: number;
+	/** #799: control-plane desired-Running projection (not an observation). */
+	vms_desired_running: number;
+	/** #799: VMs an agent actually observed as Running. */
+	vms_observed_running: number;
+	/** #799: live VMs with a real (non-Unknown) observation. */
+	vms_observed_known: number;
+	/** #799: live VMs without an observation (`vms_total - known`). */
+	vms_observed_unknown: number;
 	vms_total: number;
 	active_tasks: number;
 	unresolved_alerts: number;
@@ -54,6 +62,10 @@ const EMPTY_OVERVIEW: Omit<OverviewModel, 'state'> = {
 	nodes_total: 0,
 	nodes_degraded: 0,
 	vms_running: 0,
+	vms_desired_running: 0,
+	vms_observed_running: 0,
+	vms_observed_known: 0,
+	vms_observed_unknown: 0,
 	vms_total: 0,
 	active_tasks: 0,
 	unresolved_alerts: 0,
@@ -75,6 +87,10 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 		nodes_total: res.nodes_total ?? 0,
 		nodes_degraded: res.nodes_degraded ?? 0,
 		vms_running: res.vms_running ?? 0,
+		vms_desired_running: res.vms_desired_running ?? 0,
+		vms_observed_running: res.vms_observed_running ?? 0,
+		vms_observed_known: res.vms_observed_known ?? 0,
+		vms_observed_unknown: res.vms_observed_unknown ?? 0,
 		vms_total: res.vms_total ?? 0,
 		active_tasks: res.active_tasks ?? 0,
 		unresolved_alerts: res.unresolved_alerts ?? 0,
