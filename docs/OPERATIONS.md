@@ -1017,12 +1017,24 @@ accepted intent for the same VM is on record, otherwise on the next tick.
 No operator action is required — confirm the VM shows the newer desired state
 and, if an automation retried the old intent, let the newer one stand.
 
+The agent tags this refusal in gRPC status metadata
+(`chv-refusal-reason: stale-generation`), so the control plane classifies it
+without matching the message text. When **no** newer intent is on record here,
+the row is still terminal — `Stale` with error code `STALE_GENERATION` and the
+agent's cause in `error_message` — instead of being retried until its budget
+runs out. That shape is the fail-closed restore case below: the intent can
+never apply, and retrying it would only hide the condition. Every other
+`failed_precondition` (for example "create is still in flight") is *not*
+tagged and keeps the ordinary retry/backoff path.
+
 If **every** new mutation for a VM is refused this way (not just one in-flight
 dispatch), the control plane's generations have regressed below the agent's
 journaled high-water mark — typically a control-plane database restore that
 predates the agent's last accepted operations. Reconcile the control plane
 and the node journal per the disaster-recovery runbook instead of forcing
-the mutations through.
+the mutations through. The operations journal shows these rows as
+`Stale`/`STALE_GENERATION`; their `error_message` carries the agent's
+`offered N is below journaled M` text.
 
 ---
 

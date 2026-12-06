@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **A generation-fence refusal is now typed and terminal (#801 follow-up).**
+  The agent tags the journaled-generation refusal with
+  `chv-refusal-reason: stale-generation` in gRPC status metadata, and the
+  node client maps it to `ChvError::StaleGenerationRefused` instead of
+  flattening every `failed_precondition` into a retryable `Internal`. When
+  no newer intent is on record (a control-plane restore below the agent's
+  journal high-water), the orchestrator now leaves the operation
+  `Stale`/`STALE_GENERATION` with the agent's cause, instead of retrying a
+  deterministic refusal until the retry budget runs out. Unmarked
+  `failed_precondition` statuses — several are explicitly retryable — keep
+  the existing flattening and retry path. The refusal is relayed with the
+  same marker on the way out, so a multi-hop refusal stays terminal.
 - **VM power mutations now commit their audit evidence atomically (#706
   PR 6).** `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, and
   `restart` actions, and the gRPC `StartVm`/`StopVm`/`RebootVm` RPCs, now

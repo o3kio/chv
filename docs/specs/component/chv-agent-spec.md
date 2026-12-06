@@ -67,6 +67,15 @@ Generations must remain monotonic per node; if they ever regress (for example
 a control-plane database restore below the journal's high-water), new
 mutations fail closed instead of silently reordering.
 
+The fence refusal carries gRPC response metadata
+`chv-refusal-reason: stale-generation` (`REFUSAL_REASON_METADATA_KEY` /
+`STALE_GENERATION_REFUSAL` in `chv-errors`). The marker is what makes the
+refusal machine-readable: the control plane terminalises the operation
+(`Stale`, error code `STALE_GENERATION`) instead of retrying it, and it never
+has to match the human-readable message. No other `failed_precondition` is
+tagged — several agent preconditions are explicitly retryable — so consumers
+must not treat the bare code as terminal.
+
 ## Required capabilities
 - idempotent reconcile loop
 - local state recovery after restart/reboot
