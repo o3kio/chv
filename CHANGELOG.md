@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.14] - 2026-12-06
+
 ### Fixed
 - **Deleted VMs are hidden from operator surfaces and their volumes are
   retained (#792).** Once a `DeleteVm` operation reaches terminal `Succeeded`,
