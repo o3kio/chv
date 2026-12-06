@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migrated automatically by the installers. See
   [`docs/runbooks/control-plane-dr.md`](docs/runbooks/control-plane-dr.md).
 ### Documentation
+- **Release status now points at the published `v0.4.0-rc.13` candidate.**
+  [`docs/release/current-status.md`](docs/release/current-status.md) records
+  the rc.13 publication time, its artifact filenames, and that no rc.13
+  evidence lane has run. It also states that rc.13's Stage C window is
+  expected to close without qualification when the pending #792/#336 product
+  changes land, requiring `v0.4.0-rc.14`. The README and `docs/DEPLOYMENT.md`
+  install pins move from rc.12 to rc.13.
 - **Governance records now state the real team and environment-reviewer
   status (#665).** [`docs/governance/CODEOWNERS_TEAMS.md`](docs/governance/CODEOWNERS_TEAMS.md)
   records that the `o3kio` `devs` team exists with `@senolcolak` and
