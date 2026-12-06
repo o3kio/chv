@@ -26,18 +26,53 @@ use chv_webui_bff::{AppState, BffError};
 use sqlx::sqlite::SqlitePoolOptions;
 use tower::ServiceExt;
 
-struct NoopMutations;
+/// Mutation stub for the audit-middleware tests.
+///
+/// Every method is unreachable except `mutate_vm`, which stands in for the
+/// in-process control-plane adapter: it runs the request's mutation and
+/// commits the request ticket's outbox row in one transaction, exactly like
+/// the lifecycle service does (#706 PR 6). That keeps the routed test free
+/// of a dev-dependency cycle on `chv-controlplane-service`.
+struct NoopMutations {
+    pool: chv_controlplane_store::StorePool,
+}
 
 #[async_trait]
 impl MutationService for NoopMutations {
     async fn mutate_vm(
         &self,
-        _vm_id: String,
-        _action: String,
+        vm_id: String,
+        action: String,
         _force: bool,
-        _requested_by: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
-        unreachable!()
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE;")
+            .await
+            .map_err(|e| BffError::Internal(format!("begin: {e}")))?;
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, requested_by, requested_at, updated_at) \
+             VALUES (?, 1, 'Running', ?, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now')) \
+             ON CONFLICT (vm_id) DO UPDATE SET \
+                 desired_generation = excluded.desired_generation, \
+                 desired_power_state = excluded.desired_power_state",
+        )
+        .bind(&vm_id)
+        .bind(&requested_by)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("upsert desired state: {e}")))?;
+        chv_webui_bff::audit::commit_adopted_mutation(tx, audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: format!("mutate-{vm_id}-{action}"),
+            vm_id,
+            summary: format!("{action} accepted"),
+        })
     }
     async fn migrate_vm(
         &self,
@@ -166,7 +201,7 @@ async fn build_state() -> AppState {
         netbox_runs: Arc::new(chv_controlplane_store::NetboxProjectionRunRepository::new(
             pool.clone(),
         )),
-        mutations: Arc::new(NoopMutations),
+        mutations: Arc::new(NoopMutations { pool: pool.clone() }),
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-console-secret".to_string(),
         monitoring: None,
@@ -624,6 +659,63 @@ async fn routed_volume_create_is_outbox_backed() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, "volume.create");
     assert_eq!(rows[0].resource_kind.as_deref(), Some("volume"));
+    assert_eq!(rows[0].audit_id, outbox[0].audit_id);
+    assert_eq!(
+        all_rows(&state).await.len(),
+        1,
+        "exactly one row for the request"
+    );
+}
+
+#[tokio::test]
+async fn routed_vm_mutate_start_is_outbox_backed() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-routed', 'node-a', 'vm-routed')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    let admin = token(&state, "u-admin", "admin", "admin");
+
+    let response = send(
+        &state,
+        post_json(
+            "/v1/vms/mutate",
+            Some(&admin),
+            serde_json::json!({ "vm_id": "vm-routed", "action": "start" }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let power: Option<String> = sqlx::query_scalar(
+        "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-routed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("query desired power state");
+    assert_eq!(power.as_deref(), Some("Running"), "the mutation ran");
+
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "the adopted handler's evidence is pending, not direct"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(
+        outbox.len(),
+        1,
+        "the middleware must deliver the ticket to mutate_vm"
+    );
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+
+    dispatch_audit_outbox(&state).await;
+    let rows = rows_for_path(&state, "/v1/vms/mutate").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "vm.mutate");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("vm"));
     assert_eq!(rows[0].audit_id, outbox[0].audit_id);
     assert_eq!(
         all_rows(&state).await.len(),

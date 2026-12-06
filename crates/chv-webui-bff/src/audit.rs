@@ -180,10 +180,29 @@ impl AuditOutboxTicket {
         self.0.committed.store(true, Ordering::SeqCst);
     }
 
+    /// The committed flag, shared with an **in-process** adapter that
+    /// enqueues this ticket's row itself (#706 PR 6).
+    ///
+    /// The BFF commits adopted mutations through
+    /// [`commit_adopted_mutation`]; the in-process control-plane adapter
+    /// (`ControlPlaneMutationService`) instead hands the row to a lifecycle
+    /// service that enqueues it inside its own intent transaction. That
+    /// service mirrors the wire adapter's `AdoptedAudit` handle, which needs
+    /// the same flag so [`Self::was_committed`] reflects the service's
+    /// commit. The flag is an implementation detail of the ticket — read it
+    /// through [`Self::was_committed`] everywhere else.
+    pub fn committed_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.0.committed
+    }
+
     /// Build the store input stamped at enqueue time. `occurred_at_ms`
     /// is overwritten so the row's timestamp is the commit attempt, not
     /// request start.
-    fn outbox_insert(&self) -> AuditOutboxInsert {
+    ///
+    /// Public so the in-process control-plane adapter can enqueue the row
+    /// inside the lifecycle service's intent transaction, exactly like the
+    /// gRPC adapter does with its minted row (#706 PR 6).
+    pub fn outbox_insert(&self) -> AuditOutboxInsert {
         let now_ms = chv_common::now_unix_ms();
         AuditOutboxInsert {
             outbox_id: self.0.outbox_id.clone(),

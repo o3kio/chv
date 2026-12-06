@@ -169,6 +169,7 @@ impl MutationService for ControlPlaneMutationService {
         action: String,
         force: bool,
         requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
         // Look up the VM's node_id from the vms table.
         let node_id =
@@ -182,44 +183,72 @@ impl MutationService for ControlPlaneMutationService {
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
 
+        // #706 PR 6: the start/stop/reboot family commits this request's
+        // pre-minted outbox row inside the power-state intent transaction
+        // in the control-plane store. Built once here so every adopted arm
+        // shares one outbox_id/audit_id, and so the committed flag the
+        // middleware's check-or-insert reads is the one the lifecycle
+        // service flips. `insert` is bound for the whole call so the
+        // coupling can borrow it.
+        let insert = audit.map(|ticket| ticket.outbox_insert());
+        let coupling = match (audit, insert.as_ref()) {
+            (Some(ticket), Some(insert)) => Some(crate::audit_coupling::AdoptedAudit::new(
+                insert,
+                ticket.committed_flag(),
+            )),
+            _ => None,
+        };
+
         let ack = match action.as_str() {
             "start" => {
                 self.lifecycle_service
-                    .start_vm(proto::StartVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                    })
+                    .start_vm(
+                        proto::StartVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "stop" => {
                 self.lifecycle_service
-                    .stop_vm(proto::StopVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                        force,
-                    })
+                    .stop_vm(
+                        proto::StopVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                            force,
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "poweroff" => {
                 self.lifecycle_service
-                    .stop_vm(proto::StopVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                        force: true,
-                    })
+                    .stop_vm(
+                        proto::StopVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                            force: true,
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "restart" => {
                 self.lifecycle_service
-                    .reboot_vm(proto::RebootVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                        force,
-                    })
+                    .reboot_vm(
+                        proto::RebootVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                            force,
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "delete" => {
@@ -958,18 +987,21 @@ mod tests {
         async fn start_vm(
             &self,
             _request: proto::StartVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no start_vm in the A9 tests")
         }
         async fn stop_vm(
             &self,
             _request: proto::StopVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no stop_vm in the A9 tests")
         }
         async fn reboot_vm(
             &self,
             _request: proto::RebootVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no reboot_vm in the A9 tests")
         }
@@ -1683,6 +1715,173 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(attached, None, "no attachment intent may be written");
+    }
+
+    /// #706 PR 6: the real in-process seam (a `ControlPlaneMutationService`
+    /// over a real lifecycle service and pool).
+    fn power_service(pool: &StorePool) -> ControlPlaneMutationService {
+        use crate::lifecycle::LifecycleServiceImplementation;
+        ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(LifecycleServiceImplementation::new(
+                chv_controlplane_store::NodeRepository::new(pool.clone()),
+                chv_controlplane_store::OperationRepository::new(pool.clone()),
+                chv_controlplane_store::EventRepository::new(pool.clone()),
+                chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+            )),
+        )
+    }
+
+    fn power_ticket(vm_id: &str) -> chv_webui_bff::audit::AuditOutboxTicket {
+        use chv_controlplane_store::AuditLogInsert;
+        chv_webui_bff::audit::AuditOutboxTicket::from_payload(AuditLogInsert {
+            occurred_at_ms: 1,
+            actor_id: "user-1".into(),
+            actor_username: "user-1".into(),
+            actor_role: "operator".into(),
+            action: "vm.mutate".into(),
+            method: "POST".into(),
+            path: "/api/v1/vms/mutate".into(),
+            resource_kind: Some("vm".into()),
+            resource_id: Some(vm_id.to_string()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        })
+    }
+
+    async fn seed_power_vm(pool: &StorePool) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-power', 'host', 'host')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES ('vm-power', 'node-power', 'vm-power')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// #706 PR 6: the in-process `mutate_vm` seam enqueues the BFF ticket's
+    /// outbox row inside the power-state intent transaction and flips the
+    /// ticket's committed flag — the same contract the gRPC wire adapter
+    /// has. Actions that are not adopted pass no coupling and leave the
+    /// middleware's direct insert in charge.
+    #[tokio::test]
+    async fn mutate_vm_power_family_commits_the_ticket_with_the_intent() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_power_vm(&pool).await;
+        let service = power_service(&pool);
+        let ticket = power_ticket("vm-power");
+
+        let response = service
+            .mutate_vm(
+                "vm-power".into(),
+                "start".into(),
+                false,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted start succeeds");
+        assert!(response.accepted, "the start was accepted");
+        assert!(
+            ticket.was_committed(),
+            "the intent transaction must commit the evidence"
+        );
+
+        let power: Option<String> = sqlx::query_scalar(
+            "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-power'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(power.as_deref(), Some("Running"));
+
+        let (outbox_id, audit_id, status): (String, String, String) =
+            sqlx::query_as("SELECT outbox_id, audit_id, status FROM audit_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(outbox_id, ticket.outbox_id());
+        assert_eq!(audit_id, ticket.audit_id());
+        assert_eq!(status, chv_controlplane_store::AUDIT_OUTBOX_PENDING);
+
+        // `stop` with no ticket (the unaudited router / a direct call) must
+        // not enqueue a second row; the middleware records that request
+        // directly.
+        service
+            .mutate_vm(
+                "vm-power".into(),
+                "stop".into(),
+                false,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("the unadopted stop succeeds");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "only the adopted request enqueued evidence");
+    }
+
+    /// #706 PR 6: the power-state write and the enqueue share one
+    /// transaction, so an enqueue failure rolls the intent back. Through the
+    /// BFF seam that is a 500-class error, the ticket stays uncommitted (so
+    /// the middleware's direct insert runs), and the journaled operation is
+    /// marked failed.
+    #[tokio::test]
+    async fn mutate_vm_power_family_rolls_back_when_the_outbox_enqueue_fails() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_power_vm(&pool).await;
+        let service = power_service(&pool);
+        let ticket = power_ticket("vm-power");
+        sqlx::query("DROP TABLE audit_outbox")
+            .execute(&pool)
+            .await
+            .expect("drop outbox table");
+
+        let err = service
+            .mutate_vm(
+                "vm-power".into(),
+                "start".into(),
+                false,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect_err("a failed evidence enqueue must fail the mutation");
+        assert!(matches!(err, BffError::Internal(_)), "got {err:?}");
+        assert!(
+            !ticket.was_committed(),
+            "a rolled-back enqueue must not mark the ticket committed"
+        );
+
+        let intent_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state WHERE vm_id = 'vm-power'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            intent_rows, 0,
+            "no power-state intent may survive the failed enqueue"
+        );
+        let op_status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'StartVm'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(op_status, "Failed");
     }
 
     /// #384: the clone race loser surfaces as `Conflict` at the BFF
