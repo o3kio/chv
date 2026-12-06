@@ -162,7 +162,7 @@ Packaged systemd units ([`../packaging/systemd/`](../packaging/systemd/)):
 
 | Unit | Key facts |
 |---|---|
-| `chv-controlplane.service` | `User=chv`; loads `-/etc/chv/encryption.env` via `EnvironmentFile`; `ProtectSystem=strict`. |
+| `chv-controlplane.service` | `User=chv`; loads `-/etc/chv/encryption.env` via `EnvironmentFile` (a pointer shim to the 0600 `/etc/chv/encryption.key`); `ProtectSystem=strict`. |
 | `chv-agent.service` | `User=chv`; `After=`/`Wants=` the other three units; `SupplementaryGroups=kvm`; `TimeoutStopSec=75` so SIGTERM drain (60 s budget) always completes before SIGKILL. |
 | `chv-stord.service` | `User=chv` by design (socket is 0600 with `chv-agent` as sole client; `cloud-hypervisor` spawned as `chv` must read/write volume files). Storage dirs `chv:chv-stord 0770`; the `chv-stord` group is the documented future isolation seam. |
 | `chv-nwd.service` | `User=chv`; `AmbientCapabilities`/`CapabilityBoundingSet` = `CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`; `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` as the compensating control. The `CAP_SYS_ADMIN` grant (needed for `ip netns add`) is a documented, deliberately accepted tradeoff — see the unit file and issue #328. `CAP_NET_BIND_SERVICE` is required because the dnsmasq child binds UDP/67 (`net.ipv4.ip_unprivileged_port_start` is 1024); without it the documented DHCP path fails closed (rc.8 blocker B8). The unit also creates `/var/lib/chv/nwd/topologies`, `/var/lib/chv/nwd/policies`, and `/var/lib/chv/nwd/dhcp` (`0700 chv:chv`) before `ExecStart` for the durable topology journal, policy journal, and DHCP reservations (B9; rc.8), plus `/var/lib/chv/nwd/exposures` for the service-exposure journal (added after rc.8 by #776). |
@@ -171,7 +171,7 @@ Package scripts ([`../packaging/scripts/`](../packaging/scripts/)):
 
 | Script | Behavior |
 |---|---|
-| `postinstall.sh` | Mints `/etc/chv/encryption.env` once from `/dev/urandom` (never regenerated — regeneration would make existing encrypted credentials unrecoverable). Creates `chv` and `chv-stord` users and group memberships (`chv`→`kvm`, `chv-stord`→`disk`, `chv-stord`→`chv`). Creates state dirs; storage dirs `chv:chv-stord 0770`. Explicitly does **not** create bridges, pools, VMs, or firewall rules. Reloads systemd; does **not** enable or start services. |
+| `postinstall.sh` | Mints `/etc/chv/encryption.key` once from `/dev/urandom` (never regenerated — regeneration would make existing encrypted credentials unrecoverable) and writes a pointer-only `encryption.env`; migrates a legacy `CHV_ENCRYPTION_KEY=...` env file verbatim. Creates `chv` and `chv-stord` users and group memberships (`chv`→`kvm`, `chv-stord`→`disk`, `chv-stord`→`chv`). Creates state dirs; storage dirs `chv:chv-stord 0770`. Explicitly does **not** create bridges, pools, VMs, or firewall rules. Reloads systemd; does **not** enable or start services. |
 | `preremove.sh` | On remove/purge: stops the four services (control plane and agent first), terminates CHV-owned cloud-hypervisor processes that outlive the agent, then removes the host network state nwd materializes outside `/var/lib/chv` (per-network bridges, netns, CHV tap slaves, `inet chv-*` nftables tables, baseline bridge). Skips everything on upgrade. |
 | `postremove.sh` | Preserves `/var/lib/chv`, `/etc/chv`, `/var/log/chv`. Destructive cleanup requires explicit operator action. |
 
@@ -276,9 +276,11 @@ Additional provisioning facts:
 
 - `CHV_ALLOW_INSECURE` is refused by production binaries; the qualification
   harness asserts its absence (m4.1).
-- The credential-encryption key (`CHV_ENCRYPTION_KEY`) is minted once by
-  postinstall and never regenerated. The fallback that couples it to
-  `CHV_JWT_SECRET` is open issue **#336**.
+- The credential-encryption key lives in `/etc/chv/encryption.key` (mode
+  `0600`, owned by the service user; `/etc/chv/encryption.env` is a pointer
+  shim). It is minted once by postinstall and never regenerated. The old
+  `CHV_JWT_SECRET` fallback was removed in #336; hosts that used it must set
+  the key file to the old JWT secret value or re-enter credentials.
 - Authority mode: every shipped configuration surface selects
   `authority_mode = "core-managed"` (single durable CellHV Core authority).
   The reference-only `packaging/config/chv.yaml` now matches (`core-managed`,
@@ -645,9 +647,10 @@ found it.
   (`crates/chv-nwd-core/src/dns.rs`) — a single-host assumption.
 - **Cross-restart snapshot-lifecycle edge** — a stord restart does not
   rehydrate handles taken before the restart (#376 side effect).
-- **#336** — the `CHV_JWT_SECRET` fallback still couples S3 credential
-  encryption to the JWT signing secret (the fallback is now deprecated and
-  loudly logged, but it is retained for compatibility).
+- **#336 (resolved in this release)** — the `CHV_JWT_SECRET` fallback that
+  coupled S3 credential encryption to the JWT signing secret has been removed.
+  Credential encryption now requires the dedicated key file (or explicit
+  config key / deprecated env key) and fails closed otherwise.
 - **#700 — `chv-agent` and `chv-stord` share the `chv` user.** A compromised
   stord process can read agent Core state, the legacy cache, and the agent
   API socket; a compromised agent can read/write storage files and the stord

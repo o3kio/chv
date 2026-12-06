@@ -45,7 +45,7 @@ final step.
 |---|---|---|---|
 | Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
 | `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml`, `chv.yaml` (registered conffiles) | Preserved | Removed | Modified files saved as `.rpmsave`; unmodified files removed |
-| `/etc/chv` generated files (certs, `encryption.env`, bootstrap token, admin password) | Preserved | Preserved | Preserved |
+| `/etc/chv` generated files (certs, `encryption.key`, `encryption.env`, bootstrap token, admin password) | Preserved | Preserved | Preserved |
 | `/var/lib/chv` | Preserved (nwd network journal cleared) | Preserved (same) | Preserved (same) |
 | Core authority state (`core.db*`, lease, node-cache) | Preserved | Preserved | Preserved |
 | `/var/log/chv` | Preserved | Preserved | Preserved |
@@ -92,7 +92,7 @@ After standard removal, the following remain on disk:
 |------|----------|------------|
 | `/var/lib/chv` | SQLite database, agent cache, storage volumes, images | ✅ Yes (the `chv-nwd` network journal is cleared) |
 | `/etc/chv` conffiles | `*.toml` and `chv.yaml` | ✅ Yes on `dpkg -r`; RPM leaves modified files as `.rpmsave` |
-| `/etc/chv` generated files | Certs, `encryption.env`, bootstrap token, admin password | ✅ Yes |
+| `/etc/chv` generated files | Certs, `encryption.key`, `encryption.env`, bootstrap token, admin password | ✅ Yes |
 | `/var/log/chv` | Service logs | ✅ Yes |
 | `chv` user and group | System user | ✅ Yes |
 | `chv-stord` user and group | Reserved system user | ✅ Yes |
@@ -130,7 +130,8 @@ remove:
 - `/var/lib/chv` (database, agent state, images, volumes);
 - `/var/log/chv`;
 - non-conffile generated files under `/etc/chv`, including `certs/`,
-  `encryption.env`, `bootstrap.token`, and `initial_admin_password`.
+  `encryption.key`, `encryption.env`, `bootstrap.token`, and
+  `initial_admin_password`.
 
 So `dpkg -P` is not a full wipe: it removes the packaged configuration files
 but leaves the state and secrets you must delete explicitly. RPM has no
@@ -149,7 +150,8 @@ ls -la /var/lib/chv   # should show contents
 ls -la /etc/chv       # should show contents after dpkg -r
 
 # After dpkg -P, /etc/chv may hold only generated files (certs,
-# encryption.env, bootstrap.token) or be absent if none were created.
+# encryption.key, encryption.env, bootstrap.token) or be absent if none were
+# created.
 
 # User should still exist
 getent passwd chv     # should show chv user
@@ -346,7 +348,7 @@ Critical files to back up:
 - `/var/lib/chv/cache/agent-cache.json` — agent enrollment state
 - `/var/lib/chv/storage/` — volume data and images
 - `/etc/chv/certs/` — TLS certificates
-- `/etc/chv/encryption.env` — credential encryption key (required to decrypt stored S3 credentials)
+- `/etc/chv/encryption.key` — credential encryption key (required to decrypt stored S3/NetBox credentials; `/etc/chv/encryption.env` only points at it)
 - `/etc/chv/bootstrap.token` — enrollment token (if still needed)
 
 ## Troubleshooting

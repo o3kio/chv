@@ -353,8 +353,8 @@ artifacts you restored from) and verify it is writing to off-host storage
 again. Do not attempt to create CHV backup schedules — the request will be
 rejected with `501`.
 
-> Pre-fence S3 credential rows remain encrypted at rest with
-> `CHV_ENCRYPTION_KEY`; treat that key as part of the database backup set
+> Pre-fence S3 credential rows remain encrypted at rest with the key in
+> `/etc/chv/encryption.key`; treat that key as part of the database backup set
 > (see [`docs/OPERATIONS.md`](../OPERATIONS.md#backup-and-restore)).
 
 ---

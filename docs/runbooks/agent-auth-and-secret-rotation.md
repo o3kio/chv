@@ -108,14 +108,16 @@ window.
    during the window are retried; no desired state is lost.
 5. **Credential encryption (`credential_encryption`, control plane only).**
    This key has no online rotation: existing ciphertext is only readable with
-   the key that wrote it. Either keep the existing `CHV_ENCRYPTION_KEY`, or
-   migrate deliberately:
+   the key that wrote it. Either keep the existing
+   `/etc/chv/encryption.key`, or migrate deliberately:
    - export or re-enter the affected S3/NetBox credentials after switching
      the key, or
    - follow the decrypt/re-encrypt procedure in
      [`control-plane-dr.md`](control-plane-dr.md).
-   Setting `[secrets] credential_encryption` takes precedence over
-   `CHV_ENCRYPTION_KEY`; do not set both to different values.
+   Precedence is `[secrets] credential_encryption` >
+   `[secrets] credential_encryption_file` > `CHV_ENCRYPTION_KEY_FILE` >
+   `CHV_ENCRYPTION_KEY` (deprecated); do not set more than one to different
+   values. `CHV_JWT_SECRET` is never a fallback.
 6. **Remove the legacy master only after all purposes are explicit.** Keep
    `jwt_secret` in place until then; removing it while any derived key is
    still in use re-keys that purpose on the next restart.

@@ -3,8 +3,9 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Errors returned by [`CredentialEncryption::decrypt`].
 ///
@@ -28,8 +29,9 @@ pub enum DecryptError {
     InvalidUtf8,
     /// No encryption key is configured. Callers that have an `enc:`-prefixed
     /// value in the database hit this when the operator forgot to set
-    /// `CHV_ENCRYPTION_KEY` (or rotated it away) — the value cannot be
-    /// recovered and the credential field MUST be treated as missing.
+    /// `CHV_ENCRYPTION_KEY_FILE`/`CHV_ENCRYPTION_KEY` (or rotated the key
+    /// away) — the value cannot be recovered and the credential field MUST be
+    /// treated as missing.
     #[error("no encryption key configured; cannot decrypt encrypted credential")]
     KeyUnavailable,
 }
@@ -46,8 +48,8 @@ pub enum EncryptError {
     /// plaintext at rest, so the write is rejected.
     #[error(
         "no credential encryption key is configured: refusing to store the \
-         credential in plaintext. Set CHV_ENCRYPTION_KEY (or the legacy \
-         CHV_JWT_SECRET fallback) and retry"
+         credential in plaintext. Set CHV_ENCRYPTION_KEY_FILE (preferred) or \
+         CHV_ENCRYPTION_KEY and retry"
     )]
     KeyUnavailable,
     /// The generated nonce was not a valid AES-GCM nonce length. This should
@@ -67,6 +69,36 @@ pub enum EncryptError {
     EncryptionFailed(String),
 }
 
+/// Errors returned when a credential-encryption key file is unusable.
+///
+/// Every variant names the offending path and the required mode/contents but
+/// never includes the key material itself, so the error is safe to log.
+#[derive(Debug, Error)]
+pub enum CredentialKeyFileError {
+    #[error(
+        "credential encryption key file {path} must be a regular file (symlinks, \
+         directories, and special files are rejected); create a 0600 file \
+         containing the 64-hex-char key"
+    )]
+    NotRegularFile { path: PathBuf },
+    #[error(
+        "credential encryption key file {path} has unsafe permissions ({mode:04o}); \
+         remove all group/world bits (chmod 0600 {path})"
+    )]
+    InsecurePermissions { path: PathBuf, mode: u32 },
+    #[error(
+        "credential encryption key file {path} is empty or malformed; it must \
+         contain exactly 64 hexadecimal characters (32 bytes), optionally \
+         followed by whitespace"
+    )]
+    InvalidContents { path: PathBuf },
+    #[error("failed to read credential encryption key file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
 /// Which secret the credential-encryption cipher was keyed from (#336).
 ///
 /// The source is exposed so the control plane can log it at startup and so
@@ -74,19 +106,77 @@ pub enum EncryptError {
 /// observability only: it does not change the derivation or the ciphertexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialKeySource {
-    /// The dedicated credential-encryption key: `CHV_ENCRYPTION_KEY` /
-    /// `/etc/chv/encryption.env`, or an explicit `[secrets]
-    /// credential_encryption` key. This is the required source for new
-    /// deployments.
+    /// Explicit dedicated key from `[secrets] credential_encryption`, or an
+    /// injected key (`from_key`). This is the highest-precedence source.
     DedicatedKey,
-    /// Deprecated legacy fallback to the JWT signing secret
-    /// (`CHV_JWT_SECRET`). Retained for backward compatibility with
-    /// pre-#335 hosts and env-driven deployments; rotating the JWT secret
-    /// invalidates every credential encrypted under it.
-    JwtSecretFallback,
+    /// Dedicated key file from `[secrets] credential_encryption_file` or
+    /// `CHV_ENCRYPTION_KEY_FILE` (e.g. `/etc/chv/encryption.key`).
+    DedicatedKeyFile,
+    /// Dedicated key from the deprecated `CHV_ENCRYPTION_KEY` environment
+    /// variable. Still accepted for container/env-driven deployments, but the
+    /// key file is preferred.
+    DedicatedKeyEnv,
     /// No key is configured. Credential writes fail closed and previously
     /// encrypted rows cannot be decrypted.
     NotConfigured,
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &std::fs::Metadata) -> u32 {
+    // CHV ships on Linux only; non-Unix hosts cannot satisfy the strict
+    // permission contract, so fail closed there.
+    0o666
+}
+
+/// Open the key file read-only without following a final-component symlink.
+///
+/// Type/mode validation and the read then share one handle, so a path swapped
+/// after the open cannot redirect the read to a different inode.
+#[cfg(unix)]
+fn open_key_file(path: &Path) -> Result<std::fs::File, CredentialKeyFileError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        // O_NONBLOCK makes open() return immediately for a FIFO (which would
+        // otherwise block waiting for a writer before the fstat check below).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| {
+            if source.raw_os_error() == Some(libc::ELOOP) {
+                // O_NOFOLLOW reports a symlink as ELOOP; surface the same
+                // actionable "regular file only" error as the fstat check.
+                CredentialKeyFileError::NotRegularFile {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                CredentialKeyFileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_key_file(path: &Path) -> Result<std::fs::File, CredentialKeyFileError> {
+    std::fs::File::open(path).map_err(|source| CredentialKeyFileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 #[derive(Clone)]
@@ -104,66 +194,137 @@ impl Default for CredentialEncryption {
 }
 
 impl CredentialEncryption {
+    /// Resolve the credential-encryption key from the process environment.
+    ///
+    /// Precedence: `CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY`. An
+    /// explicit `[secrets] credential_encryption` key / `credential_encryption_file`
+    /// is resolved by the control-plane bootstrap and takes precedence over
+    /// both. The JWT signing secret is deliberately never consulted: it has a
+    /// different rotation lifecycle, and silently re-keying credentials from it
+    /// made routine JWT rotation destroy stored S3 credentials (#336).
     pub fn new() -> Self {
-        // NOTE (#336): the CHV_JWT_SECRET fallback below is a legacy path.
-        // Both install surfaces have minted a dedicated CHV_ENCRYPTION_KEY
-        // since #334/#335, so only pre-#335 hosts and env-driven deployments
-        // reach it. It shares the JWT signing secret (chv-config): rotating
-        // CHV_JWT_SECRET invalidates credentials encrypted under it — the
-        // warn! below makes that hazard visible at startup instead of
-        // surfacing later as opaque S3 AuthFailed errors.
-        //
-        // Decision (#336): the fallback is retained for backward
-        // compatibility with existing deployments; removing it is breaking
-        // and is deferred to a future release. The dedicated key is required
-        // for all new deployments, and the fallback is deprecated — do not
-        // add new consumers. See docs/runbooks/control-plane-dr.md for the
-        // 0600 encryption.env migration path.
-        let (key_str, key_source) = match std::env::var("CHV_ENCRYPTION_KEY") {
+        if let Some(path) = env_non_empty("CHV_ENCRYPTION_KEY_FILE") {
+            return Self::from_key_file(path);
+        }
+
+        match std::env::var("CHV_ENCRYPTION_KEY") {
             // Whitespace-only is not a usable secret. Treat it exactly like
             // unset so a truncated/padded encryption.env fails closed instead
             // of minting a cipher from a publicly guessable value. Do NOT trim
             // the value used for derivation: that would silently re-key hosts
             // whose key has legitimate leading/trailing bytes.
-            Ok(key) if !key.trim().is_empty() => (key, CredentialKeySource::DedicatedKey),
-            Ok(_) => (String::new(), CredentialKeySource::NotConfigured),
-            Err(_) => match std::env::var("CHV_JWT_SECRET") {
-                Ok(jwt) if !jwt.trim().is_empty() => (jwt, CredentialKeySource::JwtSecretFallback),
-                Ok(_) => (String::new(), CredentialKeySource::NotConfigured),
-                Err(_) => (String::new(), CredentialKeySource::NotConfigured),
-            },
-        };
+            Ok(key) if !key.trim().is_empty() => {
+                Self::from_key_with_source(&key, CredentialKeySource::DedicatedKeyEnv)
+            }
+            _ => {
+                // Unset AND present-but-empty must both warn: an empty value
+                // (e.g. a truncated /etc/chv/encryption.env) otherwise disables
+                // encryption silently — the install-time guards warn, but the
+                // daemon must not trust them.
+                warn!(
+                    "no credential encryption key is configured \
+                     (CHV_ENCRYPTION_KEY_FILE unset and CHV_ENCRYPTION_KEY \
+                     unset or empty); credential writes (backup S3 credentials, \
+                     NetBox API tokens) will be rejected (fail-closed) until a \
+                     key is configured. Existing plaintext rows remain readable, \
+                     and previously encrypted rows require the original key."
+                );
+                Self {
+                    cipher: None,
+                    key_source: CredentialKeySource::NotConfigured,
+                }
+            }
+        }
+    }
 
-        // Unset AND present-but-empty must both warn: an empty value (e.g. a
-        // truncated /etc/chv/encryption.env) otherwise disables encryption
-        // silently — the install-time guards warn, but the daemon must not
-        // trust them.
-        if key_str.trim().is_empty() {
-            warn!(
-                "CHV_ENCRYPTION_KEY is unset or empty; credential writes \
-                 (backup S3 credentials, NetBox API tokens) will be rejected \
-                 (fail-closed) until a key is configured. Existing plaintext \
-                 rows remain readable, and previously encrypted rows require \
-                 the original key."
-            );
-            return Self {
-                cipher: None,
-                key_source: CredentialKeySource::NotConfigured,
-            };
+    /// Load and validate a dedicated key file, logging an actionable
+    /// fail-closed error if it is unusable.
+    ///
+    /// Used for `CHV_ENCRYPTION_KEY_FILE` and the bootstrap's explicit
+    /// `[secrets] credential_encryption_file`. On failure the returned
+    /// instance has no cipher and reports [`CredentialKeySource::NotConfigured`],
+    /// so credential writes are rejected rather than silently downgraded.
+    pub fn from_key_file(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        match Self::try_from_key_file(path) {
+            Ok(crypto) => crypto,
+            Err(err) => {
+                error!(
+                    error = %err,
+                    "credential encryption key file is unusable: {err}; credential \
+                     writes will be rejected (fail-closed)"
+                );
+                Self {
+                    cipher: None,
+                    key_source: CredentialKeySource::NotConfigured,
+                }
+            }
+        }
+    }
+
+    /// Strict key-file loader used by tests and callers that need the error.
+    ///
+    /// The file must be a regular file (not a symlink, directory, or special
+    /// file), must have no group/world permission bits (0600 or 0400), and
+    /// must contain exactly 64 hex characters after trimming surrounding
+    /// whitespace. The value is never included in the returned error.
+    ///
+    /// The file is opened once, with `O_NOFOLLOW | O_NONBLOCK` on Unix, and
+    /// both the type/mode checks and the read are performed on that same
+    /// handle. That closes the stat-then-read TOCTOU where a regular file could
+    /// be swapped for a symlink after validation, and keeps a FIFO at the key
+    /// path from blocking `open()`.
+    pub fn try_from_key_file(path: impl AsRef<Path>) -> Result<Self, CredentialKeyFileError> {
+        use std::io::Read;
+
+        let path = path.as_ref();
+        let mut file = open_key_file(path)?;
+        let metadata = file
+            .metadata()
+            .map_err(|source| CredentialKeyFileError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        if !metadata.file_type().is_file() {
+            return Err(CredentialKeyFileError::NotRegularFile {
+                path: path.to_path_buf(),
+            });
         }
 
-        // Key-source logging happens in `from_key_with_source`, which is also
-        // the path the control-plane bootstrap uses for an explicit
-        // `[secrets] credential_encryption` key (#336, #662). Keeping it there
-        // means the recommended dedicated-key deployment logs its source too.
+        let mode = file_mode(&metadata);
+        if mode & 0o077 != 0 || mode & 0o400 == 0 {
+            return Err(CredentialKeyFileError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
 
-        // SHA-256 always produces 32 bytes, which is the exact key size for
-        // AES-256-GCM, so this constructor cannot fail in practice. We still
-        // avoid `.expect()` in production code (ADR-008): on the impossible
-        // failure path we fall back to a no-cipher state and log a clear
-        // operator-visible warning instead of crashing the process. The
-        // no-cipher state rejects credential writes (fail-closed).
-        Self::from_key_with_source(&key_str, key_source)
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::InvalidData {
+                CredentialKeyFileError::InvalidContents {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                CredentialKeyFileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })?;
+        let key = text.trim();
+
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(CredentialKeyFileError::InvalidContents {
+                path: path.to_path_buf(),
+            });
+        }
+
+        Ok(Self::from_key_with_source(
+            key,
+            CredentialKeySource::DedicatedKeyFile,
+        ))
     }
 
     /// Which secret this instance was keyed from (#336). Startup diagnostics
@@ -180,7 +341,6 @@ impl CredentialEncryption {
     pub fn from_key(key_str: &str) -> Self {
         Self::from_key_with_source(key_str, CredentialKeySource::DedicatedKey)
     }
-
     fn from_key_with_source(key_str: &str, key_source: CredentialKeySource) -> Self {
         // Fail closed on an empty/whitespace-only explicit key. `from_key` is
         // public, so a caller passing "" must not get a cipher keyed by the
@@ -189,7 +349,8 @@ impl CredentialEncryption {
             warn!(
                 "credential encryption key is empty; credential writes \
                  (backup S3 credentials, NetBox API tokens) will be rejected \
-                 (fail-closed) until a key is configured"
+                 (fail-closed) until CHV_ENCRYPTION_KEY_FILE/CHV_ENCRYPTION_KEY \
+                 is configured"
             );
             return Self {
                 cipher: None,
@@ -202,25 +363,28 @@ impl CredentialEncryption {
         // This runs for both environment selection and the bootstrap's
         // explicit `[secrets] credential_encryption` key.
         match key_source {
-            CredentialKeySource::JwtSecretFallback => {
-                warn!(
-                    "SECURITY WARNING: CHV_ENCRYPTION_KEY is unset; using the \
-                     deprecated legacy CHV_JWT_SECRET fallback: S3 credentials \
-                     are being encrypted under the JWT signing secret. Rotating \
-                     CHV_JWT_SECRET will invalidate all stored S3 credentials — \
-                     decryption fails closed (AuthFailed) and the credentials \
-                     must be re-entered. Migrate to a dedicated 0600 \
-                     /etc/chv/encryption.env now: copy the current \
-                     CHV_JWT_SECRET into CHV_ENCRYPTION_KEY to preserve existing \
-                     ciphertexts, restart chv-controlplane, then rotate \
-                     CHV_JWT_SECRET. See docs/runbooks/control-plane-dr.md."
-                );
-            }
             CredentialKeySource::DedicatedKey => {
                 info!(
                     "credential encryption key source: dedicated key \
-                     (CHV_ENCRYPTION_KEY or [secrets] credential_encryption); \
-                     S3 credentials will be encrypted with it"
+                     ([secrets] credential_encryption); S3 credentials will \
+                     be encrypted with it"
+                );
+            }
+            CredentialKeySource::DedicatedKeyFile => {
+                info!(
+                    "credential encryption key source: dedicated key file \
+                     (CHV_ENCRYPTION_KEY_FILE or [secrets] \
+                     credential_encryption_file); S3 credentials will be \
+                     encrypted with it"
+                );
+            }
+            CredentialKeySource::DedicatedKeyEnv => {
+                warn!(
+                    "CHV_ENCRYPTION_KEY is deprecated; prefer the dedicated \
+                     CHV_ENCRYPTION_KEY_FILE (e.g. /etc/chv/encryption.key, \
+                     mode 0600) so credential encryption does not depend on \
+                     process environment. The key is still in use, and this \
+                     warning does not change encryption behavior."
                 );
             }
             CredentialKeySource::NotConfigured => {
@@ -400,10 +564,11 @@ mod tests {
     use std::sync::Mutex;
 
     /// Minimal `tracing` subscriber that records the message text of
-    /// INFO- and WARN-level events, so tests can assert which key-source
-    /// log line `CredentialEncryption::new` emitted (#336). Installed
-    /// per-thread with `tracing::subscriber::set_default`, mirroring the
-    /// warn-capture convention in `chv-nwd-core`'s fabric tests.
+    /// INFO-, WARN-, and ERROR-level events, so tests can assert which
+    /// key-source log line `CredentialEncryption::new` emitted (#336) and
+    /// that key-file failures never leak the key value. Installed per-thread
+    /// with `tracing::subscriber::set_default`, mirroring the warn-capture
+    /// convention in `chv-nwd-core`'s fabric tests.
     mod log_capture {
         use std::sync::{Arc, Mutex as StdMutex};
         use tracing::field::Visit;
@@ -439,7 +604,7 @@ mod tests {
 
         impl tracing::Subscriber for LogCollector {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                matches!(*metadata.level(), Level::INFO | Level::WARN)
+                matches!(*metadata.level(), Level::INFO | Level::WARN | Level::ERROR)
             }
 
             fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -468,14 +633,17 @@ mod tests {
     }
 
     /// Serializes all tests in this module so they don't race on the
-    /// process-global `CHV_ENCRYPTION_KEY` and `CHV_JWT_SECRET` env vars.
-    /// Tests that mutate these env vars MUST acquire this lock.
+    /// process-global `CHV_ENCRYPTION_KEY`, `CHV_ENCRYPTION_KEY_FILE`, and
+    /// `CHV_JWT_SECRET` env vars. Tests that mutate these env vars MUST
+    /// acquire this lock.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// RAII guard that snapshots and restores both env vars across a test.
+    /// RAII guard that snapshots and restores the key-related env vars across
+    /// a test.
     struct EnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev_enc: Option<String>,
+        prev_enc_file: Option<String>,
         prev_jwt: Option<String>,
     }
 
@@ -484,10 +652,18 @@ mod tests {
             // poisoned mutex is fine — we only use it for serialization
             let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let prev_enc = std::env::var("CHV_ENCRYPTION_KEY").ok();
+            let prev_enc_file = std::env::var("CHV_ENCRYPTION_KEY_FILE").ok();
             let prev_jwt = std::env::var("CHV_JWT_SECRET").ok();
+            // Start every serialized test from a clean key environment; each
+            // test sets exactly the sources it exercises. Without this, a
+            // developer's shell environment could mask a missing-source bug.
+            std::env::remove_var("CHV_ENCRYPTION_KEY");
+            std::env::remove_var("CHV_ENCRYPTION_KEY_FILE");
+            std::env::remove_var("CHV_JWT_SECRET");
             Self {
                 _lock: lock,
                 prev_enc,
+                prev_enc_file,
                 prev_jwt,
             }
         }
@@ -499,11 +675,35 @@ mod tests {
                 Some(v) => std::env::set_var("CHV_ENCRYPTION_KEY", v),
                 None => std::env::remove_var("CHV_ENCRYPTION_KEY"),
             }
+            match &self.prev_enc_file {
+                Some(v) => std::env::set_var("CHV_ENCRYPTION_KEY_FILE", v),
+                None => std::env::remove_var("CHV_ENCRYPTION_KEY_FILE"),
+            }
             match &self.prev_jwt {
                 Some(v) => std::env::set_var("CHV_JWT_SECRET", v),
                 None => std::env::remove_var("CHV_JWT_SECRET"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn write_key_file(path: &std::path::Path, contents: &str, mode: u32) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut file = std::fs::File::create(path).expect("create key file");
+        file.write_all(contents.as_bytes()).expect("write key file");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set key file mode");
+    }
+
+    #[cfg(unix)]
+    fn setup_env_key_file(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        let path = dir.join("encryption.key");
+        write_key_file(&path, contents, 0o600);
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &path);
+        std::env::remove_var("CHV_ENCRYPTION_KEY");
+        path
     }
 
     #[test]
@@ -522,32 +722,28 @@ mod tests {
         assert_eq!(decrypted, plaintext);
     }
 
-    /// #336: the dedicated-key path must log an info line (so the key
-    /// source is visible at startup) and must NOT warn — a warning here
-    /// would train operators to ignore the real fallback warning.
+    /// The dedicated env-key path still works, reports the env source, and
+    /// emits a deprecation warning pointing at the key file. No JWT fallback
+    /// is involved.
     #[test]
-    fn dedicated_key_logs_info_and_does_not_warn() {
+    fn env_key_works_and_logs_deprecation() {
         let _g = EnvGuard::lock();
         std::env::set_var("CHV_ENCRYPTION_KEY", "dedicated-key-observability");
-        std::env::remove_var("CHV_JWT_SECRET");
 
         let logs = log_capture::LogCollector::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
         let crypto = CredentialEncryption::new();
 
-        assert_eq!(crypto.key_source(), CredentialKeySource::DedicatedKey);
+        assert_eq!(crypto.key_source(), CredentialKeySource::DedicatedKeyEnv);
 
         let warnings = logs.messages_at(tracing::Level::WARN);
         assert!(
-            warnings.is_empty(),
-            "dedicated key must not warn, got {:?}",
+            warnings.iter().any(|m| {
+                m.contains("CHV_ENCRYPTION_KEY is deprecated")
+                    && m.contains("CHV_ENCRYPTION_KEY_FILE")
+            }),
+            "env key must log a deprecation warning naming the key file, got {:?}",
             warnings
-        );
-        assert!(
-            logs.messages_at(tracing::Level::INFO)
-                .iter()
-                .any(|m| m.contains("CHV_ENCRYPTION_KEY")),
-            "dedicated key must log an info line naming CHV_ENCRYPTION_KEY"
         );
 
         // The key-source logging is observability only: the cipher still
@@ -562,64 +758,256 @@ mod tests {
         );
     }
 
-    /// #336: the legacy CHV_JWT_SECRET fallback must log a warn-level
-    /// startup warning that states the rotation hazard plainly (S3
-    /// credentials encrypted under the JWT signing secret; rotating
-    /// CHV_JWT_SECRET invalidates them, fail-closed) and points at the
-    /// runbook for migrating to a dedicated key.
+    /// #336: the JWT signing secret is never a credential-encryption source.
+    /// A deployment with only `CHV_JWT_SECRET` must fail closed, not silently
+    /// encrypt under a secret with a different rotation lifecycle.
     #[test]
-    fn jwt_fallback_logs_rotation_hazard_warning() {
+    fn jwt_secret_is_never_used_as_fallback() {
         let _g = EnvGuard::lock();
-        std::env::remove_var("CHV_ENCRYPTION_KEY");
         std::env::set_var("CHV_JWT_SECRET", "jwt-secret-legacy-fallback");
+
+        let crypto = CredentialEncryption::new();
+
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+        assert!(matches!(
+            crypto.encrypt("must-not-encrypt"),
+            Err(EncryptError::KeyUnavailable)
+        ));
+    }
+
+    /// #336: a valid 0600 key file is the preferred dedicated source. The
+    /// file wins over `CHV_ENCRYPTION_KEY`, and it round-trips correctly.
+    #[cfg(unix)]
+    #[test]
+    fn key_file_loads_and_wins_over_env() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = "0123456789abcdef".repeat(4);
+        let path = setup_env_key_file(dir.path(), &format!("{key}\n"));
+        // Lower precedence: a different env key must not win, or ciphertexts
+        // written under the file key would be unreadable.
+        std::env::set_var("CHV_ENCRYPTION_KEY", "env-key-that-must-lose");
 
         let logs = log_capture::LogCollector::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
         let crypto = CredentialEncryption::new();
 
-        assert_eq!(crypto.key_source(), CredentialKeySource::JwtSecretFallback);
-
-        let warnings = logs.messages_at(tracing::Level::WARN);
-        let warning = warnings
-            .iter()
-            .find(|m| m.contains("CHV_JWT_SECRET"))
-            .expect("fallback must warn, got no warning");
+        assert_eq!(crypto.key_source(), CredentialKeySource::DedicatedKeyFile);
         assert!(
-            warning.contains("JWT signing secret"),
-            "warning must say the credentials ride the JWT signing secret: {}",
-            warning
+            logs.messages_at(tracing::Level::INFO)
+                .iter()
+                .any(|m| m.contains("dedicated key file")),
+            "file key must log its source without printing the key"
         );
         assert!(
-            warning.contains("Rotating CHV_JWT_SECRET will invalidate"),
-            "warning must state the rotation hazard: {}",
-            warning
-        );
-        assert!(
-            warning.contains("AuthFailed"),
-            "warning must name the fail-closed outcome: {}",
-            warning
-        );
-        assert!(
-            warning.contains("control-plane-dr.md"),
-            "warning must point at the migration runbook: {}",
-            warning
+            !logs
+                .messages_at(tracing::Level::INFO)
+                .iter()
+                .any(|m| m.contains(&key)),
+            "key file contents must never be logged"
         );
 
-        // Behavior is unchanged: the fallback key still encrypts and
-        // decrypts round-trip exactly as before.
-        let encrypted = crypto
-            .encrypt("jwt-fallback-plaintext")
-            .expect("encryption succeeds");
-        assert!(encrypted.starts_with("enc:"));
+        let encrypted = crypto.encrypt("file-key-plaintext").expect("encrypt");
         assert_eq!(
-            crypto.decrypt(&encrypted).expect("roundtrip succeeds"),
-            "jwt-fallback-plaintext"
+            crypto.decrypt(&encrypted).expect("roundtrip"),
+            "file-key-plaintext"
+        );
+
+        // A repo using the file path directly sees the same key material.
+        let from_file = CredentialEncryption::try_from_key_file(&path).expect("valid key file");
+        assert_eq!(
+            from_file.decrypt(&encrypted).expect("same key"),
+            "file-key-plaintext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_symlink() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real.key");
+        write_key_file(&target, &"ab".repeat(32), 0o600);
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &link);
+
+        let crypto = CredentialEncryption::new();
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+        assert!(matches!(
+            crypto.encrypt("must-not-encrypt"),
+            Err(EncryptError::KeyUnavailable)
+        ));
+
+        // Prove the open-handle path itself rejects the symlink (O_NOFOLLOW),
+        // not just an earlier path stat: the target is a perfectly valid key.
+        let err = match CredentialEncryption::try_from_key_file(&link) {
+            Err(err) => err,
+            Ok(_) => panic!("symlink key file must be rejected by the open handle"),
+        };
+        assert!(
+            matches!(err, CredentialKeyFileError::NotRegularFile { ref path } if path == &link),
+            "symlink must fail as NotRegularFile, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_fifo_without_blocking_open() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("encryption.fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: c_path is a valid NUL-terminated path and mkfifo does not
+        // retain the pointer.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        // O_NONBLOCK makes open() return without waiting for a FIFO writer;
+        // the handle's fstat then rejects it as non-regular. Reaching this
+        // assertion is the no-hang proof (nextest also enforces a timeout).
+        let err = match CredentialEncryption::try_from_key_file(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("FIFO key file must be rejected"),
+        };
+        assert!(
+            matches!(err, CredentialKeyFileError::NotRegularFile { .. }),
+            "FIFO must fail as NotRegularFile, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("encryption.fifo"),
+            "FIFO error must name the path: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_directory() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("encryption.key");
+        std::fs::create_dir(&path).expect("directory");
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &path);
+
+        let crypto = CredentialEncryption::new();
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_group_or_world_permissions() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("encryption.key");
+        write_key_file(&path, &"cd".repeat(32), 0o644);
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &path);
+
+        let crypto = CredentialEncryption::new();
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+
+        let err = match CredentialEncryption::try_from_key_file(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("0644 key file must be rejected"),
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("unsafe permissions") && message.contains("chmod 0600"),
+            "mode error must be actionable: {message}"
+        );
+        assert!(
+            !message.contains(&"cd".repeat(32)),
+            "mode error must not contain key material: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_missing_file() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("does-not-exist.key");
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &path);
+
+        let crypto = CredentialEncryption::new();
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+
+        let err = match CredentialEncryption::try_from_key_file(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("missing key file must be rejected"),
+        };
+        assert!(
+            err.to_string().contains("failed to read"),
+            "missing-file error must be actionable: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_empty_short_and_non_hex_contents() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        for contents in ["", "\n", "abcd", &"zz".repeat(32)] {
+            let path = dir.path().join("encryption.key");
+            write_key_file(&path, contents, 0o600);
+            assert!(
+                CredentialEncryption::try_from_key_file(&path).is_err(),
+                "must reject {:?}",
+                contents
+            );
+        }
+    }
+
+    /// A malformed key file must fail closed with an actionable error that
+    /// names the path and required contents, and must never echo the file's
+    /// value into logs or errors.
+    #[cfg(unix)]
+    #[test]
+    fn key_file_error_and_logs_never_leak_key_material() {
+        let _g = EnvGuard::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("encryption.key");
+        let secret_looking_value = "not-a-valid-key-secret-value";
+        write_key_file(&path, secret_looking_value, 0o600);
+        std::env::set_var("CHV_ENCRYPTION_KEY_FILE", &path);
+
+        let logs = log_capture::LogCollector::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let crypto = CredentialEncryption::new();
+        assert_eq!(crypto.key_source(), CredentialKeySource::NotConfigured);
+
+        let errors = logs.messages_at(tracing::Level::ERROR);
+        assert!(!errors.is_empty(), "key-file failure must be logged");
+        for message in errors {
+            assert!(
+                !message.contains(secret_looking_value),
+                "error log leaked key-file contents: {message}"
+            );
+            assert!(
+                message.contains("encryption.key"),
+                "error log must name the path: {message}"
+            );
+        }
+
+        let err = match CredentialEncryption::try_from_key_file(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("malformed key file must be rejected"),
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("encryption.key") && message.contains("64 hexadecimal characters"),
+            "contents error must be actionable: {message}"
+        );
+        assert!(
+            !message.contains(secret_looking_value),
+            "contents error leaked key-file value: {message}"
         );
     }
 
     /// An explicit key (bootstrap `[secrets] credential_encryption` or the
-    /// test-support constructors) is a dedicated key, never the legacy
-    /// JWT-signing-secret source.
+    /// test-support constructors) is a dedicated key.
     #[test]
     fn explicit_key_reports_dedicated_source() {
         assert_eq!(

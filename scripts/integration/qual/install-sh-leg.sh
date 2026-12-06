@@ -134,24 +134,30 @@ else
 fi
 echo "=== runtime contract ===" >> "\$out"
 stat -c 'CHECK /run/netns %a %U:%G' /run/netns >> "\$out" 2>&1 || echo "CHECK /run/netns MISSING" >> "\$out"
-echo "=== credential encryption key (#335) ===" >> "\$out"
-if [ -f /etc/chv/encryption.env ]; then
-  stat -c 'CHECK /etc/chv/encryption.env %a %U:%G' /etc/chv/encryption.env >> "\$out"
-  grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' /etc/chv/encryption.env \
+echo "=== credential encryption key (#335/#336) ===" >> "\$out"
+if [ -f /etc/chv/encryption.key ]; then
+  stat -c 'CHECK /etc/chv/encryption.key %a %U:%G' /etc/chv/encryption.key >> "\$out"
+  grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' /etc/chv/encryption.key \
     && echo "ENCKEY-FORMAT-OK" >> "\$out" \
     || echo "ENCKEY-FORMAT-BAD" >> "\$out"
+else
+  echo "CHECK /etc/chv/encryption.key MISSING" >> "\$out"
+fi
+if [ -f /etc/chv/encryption.env ]; then
+  stat -c 'CHECK /etc/chv/encryption.env %a %U:%G' /etc/chv/encryption.env >> "\$out"
+  grep -qx 'CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key' /etc/chv/encryption.env \
+    && echo "ENCENV-POINTER-OK" >> "\$out" \
+    || echo "ENCENV-POINTER-BAD" >> "\$out"
 else
   echo "CHECK /etc/chv/encryption.env MISSING" >> "\$out"
 fi
 # Runtime proof the key is actually loaded (not just present): the
-# control plane must NOT log the plaintext-fallback warning from
-# CredentialEncryption::new() (constructed at startup via
-# BackupRepository::new).
+# control plane must NOT log a no-key, key-file, or deprecated-env warning.
 if journalctl -u chv-controlplane --no-pager 2>/dev/null \
-    | grep -qE 'S3 credentials will be stored in plaintext|deprecated legacy CHV_JWT_SECRET fallback|CHV_ENCRYPTION_KEY is unset or empty'; then
-  echo "ENCKEY-NOT-LOADED (plaintext/fallback/no-key warning present in CP journal)" >> "\$out"
+    | grep -qE 'S3 credentials will be stored in plaintext|no credential encryption key is configured|CHV_ENCRYPTION_KEY is deprecated|credential encryption key file is unusable'; then
+  echo "ENCKEY-NOT-LOADED (plaintext/no-key/deprecated warning present in CP journal)" >> "\$out"
 else
-  echo "ENCKEY-LOADED (no plaintext/fallback/no-key warning in CP journal)" >> "\$out"
+  echo "ENCKEY-LOADED (no plaintext/no-key/deprecated warning in CP journal)" >> "\$out"
 fi
 for d in /var/lib/chv/storage /var/lib/chv/storage/localdisk /var/lib/chv/storage/lvm /var/lib/chv/agent /var/lib/chv/agent/vms; do
   stat -c "CHECK \${d} %a %U:%G" "\$d" >> "\$out" 2>&1 || echo "CHECK \${d} MISSING" >> "\$out"
@@ -250,15 +256,20 @@ assert_contains "agent/vms 0775" \
 assert_contains "agent dir 0700 chv:chv (deb/tmpfiles contract)" \
     "$RESULTS_TEXT" "CHECK /var/lib/chv/agent 700 chv:chv"
 
-# Credential encryption key (#335): minted by install.sh, 0600 root, valid hex.
-assert_contains "encryption.env minted 0600 root (#335)" \
+# Credential encryption key (#335/#336): 0600 key file owned by the service
+# user plus a pointer-only env shim loaded by EnvironmentFile.
+assert_contains "encryption.key minted 0600 chv:chv (#336)" \
+    "$RESULTS_TEXT" "CHECK /etc/chv/encryption.key 600 chv:chv"
+assert_contains "encryption.env pointer shim 0600 root:root (#336)" \
     "$RESULTS_TEXT" "CHECK /etc/chv/encryption.env 600 root:root"
-assert_contains "CHV_ENCRYPTION_KEY is 64 hex chars (#335)" \
+assert_contains "CHV_ENCRYPTION_KEY_FILE points at the key file (#336)" \
+    "$RESULTS_TEXT" "ENCENV-POINTER-OK"
+assert_contains "encryption key file is 64 hex chars (#335/#336)" \
     "$RESULTS_TEXT" "ENCKEY-FORMAT-OK"
 assert_not_contains "no malformed encryption key" \
     "$RESULTS_TEXT" "ENCKEY-FORMAT-BAD"
 assert_contains "control plane loaded the key — no plaintext/fallback/no-key warning (#335)" \
-    "$RESULTS_TEXT" "ENCKEY-LOADED (no plaintext/fallback/no-key warning in CP journal)"
+    "$RESULTS_TEXT" "ENCKEY-LOADED (no plaintext/no-key/deprecated warning in CP journal)"
 assert_not_contains "no plaintext credential storage (#335)" \
     "$RESULTS_TEXT" "ENCKEY-NOT-LOADED"
 

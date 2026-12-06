@@ -201,7 +201,7 @@ ss -ltnp | grep 8444
 |---|---|
 | `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml` | Daemon configuration |
 | `/etc/chv/certs/` | Generated CA, server, and agent client certificates |
-| `/etc/chv/encryption.env` | Credential-encryption key |
+| `/etc/chv/encryption.key` | Credential-encryption key (`0600`, owned by `chv`); `/etc/chv/encryption.env` points at it |
 | `/etc/chv/bootstrap.token` | One-time node-enrollment token. The normal API seeding path leaves its expiry unset; the sqlite fallback sets one hour. Delete it after the node enrolls. |
 | `/etc/chv/initial_admin_password` | Bootstrap admin password (`0600`, root) |
 | `/var/lib/chv/controlplane.db` | Control-plane SQLite database |
