@@ -526,8 +526,8 @@ mod tests {
     #[tokio::test]
     async fn supervisor_start_and_shutdown() {
         let dir = fake_daemon_dir();
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         let mut supervisor = DaemonSupervisor::new(
             dir.stord_bin.clone(),
             dir.nwd_bin.clone(),
@@ -555,7 +555,7 @@ mod tests {
     #[tokio::test]
     async fn supervisor_start_retries_spawn_through_executable_file_busy() {
         let dir = fake_daemon_dir();
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
         let logs = warn_capture::WarnCollector::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
         let mut supervisor = DaemonSupervisor::new(
@@ -650,8 +650,8 @@ mod tests {
         supervisor.stord_last_restart = None;
         supervisor.nwd_last_restart = None;
         // Rewrite scripts so restarted processes stay alive
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         supervisor.restart_if_needed().await.unwrap();
         let (s2, n2) = supervisor.health_check().await;
         assert!(s2);
@@ -681,8 +681,8 @@ mod tests {
         supervisor.stord_last_restart = None;
         supervisor.nwd_last_restart = None;
         // Rewrite scripts so restarted processes stay alive for the health check
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         // First restart should succeed
         supervisor.restart_if_needed().await.unwrap();
         assert!(supervisor.stord_last_restart.is_some());
@@ -712,8 +712,8 @@ mod tests {
     #[tokio::test]
     async fn supervisor_generated_stord_config_carries_path_allowlist() {
         let dir = fake_daemon_dir();
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         let allowlist = vec![
             PathBuf::from("/var/lib/chv/storage"),
             PathBuf::from("/var/lib/chv/images"),
@@ -941,10 +941,10 @@ mod tests {
         let argv_marker = root.join("stord-argv.txt");
         fake_daemon_script(
             &dir.stord_bin,
-            &format!("echo \"$1\" > \"{}\"\nsleep 10", argv_marker.display()),
+            &format!("echo \"$1\" > \"{}\"\nexec sleep 10", argv_marker.display()),
         )
         .await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         let operator_config = operator_stord_fixture(&root, &stord_socket);
         let logs = warn_capture::WarnCollector::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
@@ -1032,10 +1032,10 @@ mod tests {
             let argv_marker = root.join("stord-argv.txt");
             fake_daemon_script(
                 &dir.stord_bin,
-                &format!("echo \"$1\" > \"{}\"\nsleep 10", argv_marker.display()),
+                &format!("echo \"$1\" > \"{}\"\nexec sleep 10", argv_marker.display()),
             )
             .await;
-            fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+            fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
             let operator_config = root.join("operator-stord.toml");
             if let Some(contents) = &leg.config {
                 std::fs::write(&operator_config, contents).unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
             &format!("echo \"$1\" >> \"{}\"\nexit 1", argv_marker.display()),
         )
         .await;
-        fake_daemon_script(&dir.nwd_bin, "sleep 10").await;
+        fake_daemon_script(&dir.nwd_bin, "exec sleep 10").await;
         let operator_config = operator_stord_fixture(&root, &stord_socket);
         let logs = warn_capture::WarnCollector::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
@@ -1276,10 +1276,10 @@ mod tests {
         let root = dir._dir.path().to_path_buf();
         let nwd_socket = root.join("nwd-api.sock");
         let argv_marker = root.join("nwd-argv.txt");
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
         fake_daemon_script(
             &dir.nwd_bin,
-            &format!("echo \"$1\" > \"{}\"\nsleep 10", argv_marker.display()),
+            &format!("echo \"$1\" > \"{}\"\nexec sleep 10", argv_marker.display()),
         )
         .await;
         let operator_config = operator_nwd_fixture(&root, &nwd_socket);
@@ -1353,10 +1353,10 @@ mod tests {
         let root = dir._dir.path().to_path_buf();
         let nwd_socket = root.join("nwd-api.sock");
         let argv_marker = root.join("nwd-argv.txt");
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
         fake_daemon_script(
             &dir.nwd_bin,
-            &format!("echo \"$1\" > \"{}\"\nsleep 10", argv_marker.display()),
+            &format!("echo \"$1\" > \"{}\"\nexec sleep 10", argv_marker.display()),
         )
         .await;
         let logs = warn_capture::WarnCollector::default();
@@ -1447,10 +1447,10 @@ mod tests {
             let root = dir._dir.path().to_path_buf();
             let nwd_socket = root.join("nwd-api.sock");
             let argv_marker = root.join("nwd-argv.txt");
-            fake_daemon_script(&dir.stord_bin, "sleep 10").await;
+            fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
             fake_daemon_script(
                 &dir.nwd_bin,
-                &format!("echo \"$1\" > \"{}\"\nsleep 10", argv_marker.display()),
+                &format!("echo \"$1\" > \"{}\"\nexec sleep 10", argv_marker.display()),
             )
             .await;
             let operator_config = root.join("operator-nwd.toml");
@@ -1539,7 +1539,7 @@ mod tests {
         let root = dir._dir.path().to_path_buf();
         let nwd_socket = root.join("nwd-api.sock");
         let argv_marker = root.join("nwd-argv.txt");
-        fake_daemon_script(&dir.stord_bin, "sleep 10").await;
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
         // A fake nwd modeling "validates but unstartable": it appends
         // its argv[1] to the marker (so each retry attempt is
         // countable) and exits immediately — a daemon aborting in its
