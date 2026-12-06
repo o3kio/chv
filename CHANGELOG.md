@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- **Release status now points at the published `v0.4.0-rc.15` candidate.**
+  [`docs/release/current-status.md`](docs/release/current-status.md) records
+  the rc.15 publication time, its artifact filenames, and that no rc.15
+  evidence lane has run. It also records that rc.14 was superseded on
+  2026-12-06 before any field day when #833/#834 landed, and that the rc.15
+  artifact signature and checksums verify. The README and
+  `docs/DEPLOYMENT.md` install pins move to rc.15, and the field
+  qualification plan gains the rc.14 → rc.15 amendment.
+
 ## [0.4.0-rc.15] - 2026-12-06
 
 ### Fixed
