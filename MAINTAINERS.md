@@ -81,9 +81,11 @@ signed commits, resolved conversations, and the required status checks. See
   `v*` tag creation, update, and deletion and currently has no bypass actors,
   so an administrator must grant bypass or pause the ruleset to cut a tag and
   restore it afterwards (record the before/after state).
-- Release jobs run in the `rc`/`production` environments. Required-reviewer
-  protection is not configured yet; configuring it is a pending administrator
-  step in [`docs/release/release-process.md`](docs/release/release-process.md).
+- Release jobs run in the `rc`/`production` environments. As of 2026-12-05,
+  all four release environments (`rc`, `production`, `rc-repo`,
+  `production-repo`) have a required-reviewer protection rule listing both
+  maintainers, with `prevent_self_review=false`. Only those two reviewers are
+  configured today; adding independent reviewers is deferred.
 - A maintainer verifies the release gates and artifacts described in
   [`docs/release/release-process.md`](docs/release/release-process.md) and
   [`docs/release/verify-release-artifacts.md`](docs/release/verify-release-artifacts.md).

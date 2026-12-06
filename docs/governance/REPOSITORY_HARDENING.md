@@ -55,7 +55,7 @@ All controls from 1.2 to 1.10 are enforced by the active `protect-main` ruleset 
 |---|---------|--------|-----|
 | 3.1 | Only tags trigger releases | ✅ | `release.yml` triggers on `push: tags:`; manual `workflow_dispatch` without a version builds without releasing |
 | 3.2 | Version tags (`v*`) are protected | ✅ | Active `protect-tags` ruleset restricts creation, update, and deletion of `refs/tags/v*` with zero bypass actors; cutting a release therefore requires an admin to grant bypass or pause the ruleset (recorded in `GOVERNANCE.md`). Verify with `apply-tag-protection.sh --audit`. |
-| 3.3 | Release publishing requires environment approval | ✅ | The `release`/`sign` jobs declare `environment: production`/`rc`, and every release environment (`rc`, `production`, `rc-repo`, `production-repo`) has a required-reviewer `protection_rule` with both maintainers as reviewers (verified 2026-12-01; see `docs/release/release-process.md`). |
+| 3.3 | Release publishing requires environment approval | ✅ | The `release`/`sign` jobs declare `environment: production`/`rc`, and every release environment (`rc`, `production`, `rc-repo`, `production-repo`) has a required-reviewer `protection_rule` listing both maintainers with `prevent_self_review=false` (verified 2026-12-05; see `docs/release/release-process.md`). |
 | 3.4 | Package repo publishing requires separate environment | ✅ | `publish-repo` job uses `production-repo` or `rc-repo` |
 | 3.5 | Changelog is required for stable releases | ✅ | `release.yml` validates CHANGELOG.md before building |
 | 3.6 | Smoke and lifecycle tests gate publishing | ✅ | `release.yml` package job runs smoke/lifecycle tests before release job starts |
@@ -163,23 +163,26 @@ Escalate a suspected exploitable vulnerability through the private channel in
 |---|---------|--------|-----|
 | 6.1 | CODEOWNERS file exists and is valid | ✅ | `.github/CODEOWNERS` |
 | 6.2 | CODEOWNERS review requirement is enabled | ✅ | `protect-main` ruleset requires code-owner review |
-| 6.3 | CODEOWNERS owners have write access | **(admin)** | Current entries list individual users (`@zoorpha`, `@senolcolak`); the `o3kio` teams API returned no teams (checked 2026-11-03), so team handles are not in use. Migration plan: [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) |
+| 6.3 | CODEOWNERS owners have write access | ✅ | Current entries list individual users (`@zoorpha`, `@senolcolak`), both repository administrators. The `o3kio` `devs` team exists but is not attached to the repository (checked 2026-12-05), so team handles are not in use. Migration plan: [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) |
 | 6.4 | Admin-only paths (`.github/`, `SECURITY.md`, governance records) require review by a code owner | ✅ | `.github/CODEOWNERS` (individual owners; no team references) |
 
 ### Team inventory
 
-CODEOWNERS enforcement is active with individual-user owners. These teams are
-intended for the `o3kio` organization but **do not exist yet**; do not put these
-handles in CODEOWNERS until [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md)
-confirms they are visible and have write access.
+CODEOWNERS enforcement is active with individual-user owners. The `o3kio`
+`devs` team exists with both maintainers as members but has no repository
+access (checked 2026-12-05). The area teams below are intended but **do not
+exist yet**; do not put any team handle in CODEOWNERS until
+[`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) confirms it is visible and has
+write access.
 
 | Team | Purpose | Approximate size |
 |------|---------|-----------------|
-| `@o3kio/chv-admins` | Repository governance, CI, security policy | 2–3 |
-| `@o3kio/chv-maintainers` | Rust backend, control plane, protobuf | 3–5 |
-| `@o3kio/chv-frontend` | SvelteKit UI, backend-for-frontend (BFF) integration | 2–3 |
-| `@o3kio/chv-ops` | Deployment, packaging, install scripts | 2–3 |
-| `@o3kio/chv-architecture` | ADRs, specs, design docs | 2–3 |
+| `@o3kio/devs` (exists, not attached) | General maintainers; no repository access yet | 2 |
+| `@o3kio/chv-admins` (planned) | Repository governance, CI, security policy | 2–3 |
+| `@o3kio/chv-maintainers` (planned) | Rust backend, control plane, protobuf | 3–5 |
+| `@o3kio/chv-frontend` (planned) | SvelteKit UI, backend-for-frontend (BFF) integration | 2–3 |
+| `@o3kio/chv-ops` (planned) | Deployment, packaging, install scripts | 2–3 |
+| `@o3kio/chv-architecture` (planned) | ADRs, specs, design docs | 2–3 |
 
 ---
 

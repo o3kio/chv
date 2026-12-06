@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CHV_ENCRYPTION_KEY=...` in `/etc/chv/encryption.env` keep working and are
   migrated automatically by the installers. See
   [`docs/runbooks/control-plane-dr.md`](docs/runbooks/control-plane-dr.md).
+### Documentation
+- **Governance records now state the real team and environment-reviewer
+  status (#665).** [`docs/governance/CODEOWNERS_TEAMS.md`](docs/governance/CODEOWNERS_TEAMS.md)
+  records that the `o3kio` `devs` team exists with `@senolcolak` and
+  `@zoorpha` as members but is not attached to `o3kio/chv` (no repository
+  access), so `.github/CODEOWNERS` keeps the individual handles. The
+  CODEOWNERS switch is deferred until after the broad announcement. The same
+  change records that all four release environments (`rc`, `production`,
+  `rc-repo`, `production-repo`) have required reviewers `@zoorpha` and
+  `@senolcolak` with `prevent_self_review=false`, and corrects the
+  governance and maintainer documents that still described those environments
+  as unconfigured. The `o3kio` organization still has a single owner,
+  `@senolcolak`.
 
 ## [0.4.0-rc.13] - 2026-12-05
 

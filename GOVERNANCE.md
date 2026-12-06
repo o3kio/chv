@@ -85,12 +85,14 @@ bypass actors: GitHub therefore lets only a user with bypass permission create
 a matching tag. Cutting a release today requires a repository administrator to
 grant bypass or pause the ruleset, then restore it and record the before/after
 state. Adding the two maintainers as bypass actors is a pending administrator
-decision. The release workflow runs in the `rc` or `production` environment;
-those environments exist but do not yet have a required-reviewer protection
-rule, so they gate by name only until an administrator configures reviewers
-(see [`docs/release/release-process.md`](docs/release/release-process.md)).
-Do not describe the environment as an approval gate before that setting
-exists.
+decision. The release workflow runs in the `rc` or `production` environment.
+As of 2026-12-05, all four release environments (`rc`, `production`, `rc-repo`,
+and `production-repo`) have a required-reviewer protection rule listing
+`@zoorpha` and `@senolcolak`, with `prevent_self_review=false` (see
+[`docs/release/release-process.md`](docs/release/release-process.md)). This
+records the current configuration, not a promise about future policy: both
+current reviewers are maintainers, so a maintainer can approve their own
+deployment until additional reviewers are configured.
 
 - The release procedure is documented in
   [`docs/release/release-process.md`](docs/release/release-process.md).
@@ -340,7 +342,7 @@ temporary grant.
 - [`docs/governance/REPOSITORY_HARDENING.md`](docs/governance/REPOSITORY_HARDENING.md)
   — repository hardening checklist
 - [`docs/governance/CODEOWNERS_TEAMS.md`](docs/governance/CODEOWNERS_TEAMS.md)
-  — planned team migration for `.github/CODEOWNERS`
+  — current team state and planned CODEOWNERS migration
 - [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md) — release pipeline and
   gates
 - [`docs/specs/adr/`](docs/specs/adr/) — architecture decision records
@@ -350,3 +352,4 @@ temporary grant.
 | Date | Change |
 | ---- | ------ |
 | 2026-11-03 | Initial governance model, contributor ladder, and bus-factor plan (#665) |
+| 2026-12-05 | Recorded the `devs` team (created, not attached), the four release environments' required reviewers, and the deferred CODEOWNERS switch (#665) |
