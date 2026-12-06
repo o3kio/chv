@@ -92,14 +92,19 @@ pub async fn get_overview(
 
     // #799: live VMs with a real observation (a health value, not the
     // core-managed "Unknown" projection sentinel). A VM with no observed
-    // row at all is also unknown.
+    // row at all is also unknown. A Core-journal `Failed` runtime is real
+    // authority state even when health is `Unknown` (same rule as the VM
+    // list/detail `observed_power_state`).
     let vms_observed_known = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.health_status IS NOT NULL
-          AND TRIM(vos.health_status) != ''
-          AND LOWER(vos.health_status) != 'unknown'
+        WHERE (
+                vos.health_status IS NOT NULL
+                AND TRIM(vos.health_status) != ''
+                AND LOWER(vos.health_status) != 'unknown'
+              )
+           OR vos.runtime_status = 'Failed'
         "#,
     )
     .fetch_one(&state.pool)

@@ -341,6 +341,9 @@ async fn overview_separates_desired_and_observed_running() {
     seed_vm(&state, "vm-d", "Running", "Running", "Healthy").await;
     // vm-e: NULL health is "not observed", never running/healthy.
     seed_vm_null_health(&state, "vm-e", "Running", "Running").await;
+    // vm-f: Core-journal Failed is real authority state even with unknown
+    // health — it is known, but not running.
+    seed_vm(&state, "vm-f", "Running", "Failed", "unknown").await;
     // vm-tomb: deleted (tombstoned) VM with a stale live observed row must
     // not count in any overview total.
     seed_vm(&state, "vm-tomb", "Running", "Running", "healthy").await;
@@ -349,10 +352,10 @@ async fn overview_separates_desired_and_observed_running() {
     let (status, body) = post_with_token(state.clone(), "/v1/overview", &token, "{}").await;
     assert_eq!(status, StatusCode::OK, "overview body: {body}");
 
-    assert_eq!(body["vms_total"].as_i64(), Some(5), "body: {body}");
+    assert_eq!(body["vms_total"].as_i64(), Some(6), "body: {body}");
     assert_eq!(
         body["vms_desired_running"].as_i64(),
-        Some(4),
+        Some(5),
         "desired-running must count the projection: {body}"
     );
     assert_eq!(
@@ -367,8 +370,8 @@ async fn overview_separates_desired_and_observed_running() {
     );
     assert_eq!(
         body["vms_observed_known"].as_i64(),
-        Some(3),
-        "observed-known must exclude Unknown/NULL/empty projections: {body}"
+        Some(4),
+        "observed-known must include Failed authority and exclude Unknown/NULL/empty: {body}"
     );
     assert_eq!(
         body["vms_observed_unknown"].as_i64(),

@@ -131,9 +131,9 @@
 		return 'unknown';
 	}
 
-	// #799: never present the CP projection as an observation — qualify
-	// the header label when `power_state` did not come from an observation.
-	function statusLabel(): string {
+	// #799: the reported power string everywhere it is displayed — the CP
+	// projection is qualified so it is never mistaken for an observation.
+	function reportedPowerLabel(): string {
 		const summary = detail.summary;
 		if (!summary.power_state) return 'Unknown';
 		const source = summary.power_state_source;
@@ -141,6 +141,12 @@
 			return `${summary.power_state} (${source})`;
 		}
 		return summary.power_state;
+	}
+
+	// #799: never present the CP projection as an observation — qualify
+	// the header label when `power_state` did not come from an observation.
+	function statusLabel(): string {
+		return reportedPowerLabel();
 	}
 
 	// #799: only an observed state (or a real `Failed` authority signal) may
@@ -307,7 +313,7 @@
 					<VmMetricsTab
 						cpu={detail.summary.cpu}
 						memory={detail.summary.memory}
-						powerState={detail.summary.power_state}
+						powerState={reportedPowerLabel()}
 						health={detail.summary.health}
 						attachedVolumes={detail.summary.attached_volumes ?? []}
 						attachedNics={detail.summary.attached_nics ?? []}
@@ -338,7 +344,7 @@
 					/>
 				{:else if detail.currentTab === 'summary'}
 					<VmDetailSummaryTab
-						powerState={detail.summary.power_state}
+						powerState={reportedPowerLabel()}
 						observedPowerState={detail.summary.observed_power_state}
 						health={detail.summary.health}
 						cpu={detail.summary.cpu}

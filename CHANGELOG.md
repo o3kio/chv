@@ -35,9 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unobserved VM now renders `unknown` rather than a fabricated
   `stopped`/`running`; its nav status is no longer `stopped`, and console /
   shutdown / poweroff / restart / migrate require a real observation.
-  `vms_running` keeps its observed-known meaning; note that on core-managed
-  deployments it still reads `0` (all agents report health `Unknown`), so use
-  `vms_desired_running` for the projection. Empty and case-variant `Unknown`
+  Note that on core-managed deployments `vms_running` still reads `0` (all
+  agents report health `Unknown`), so use `vms_desired_running` for the
+  projection. Empty and case-variant `Unknown`
   health values are now treated as unobserved rather than healthy or
   running. The operator docs explain how to answer "is this VM actually
   running?" on core-managed deployments, where agents report the Core
