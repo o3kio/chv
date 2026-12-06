@@ -617,18 +617,44 @@ check_units_contract() {
 }
 
 check_encryption() {
-    local mode="${1:-candidate}" stat journal
-    stat="$(stat -c '%a %U:%G' /etc/chv/encryption.env 2>/dev/null || true)"
-    record "ENCRYPTION_ENV=${stat:-missing}"
-    if [ "$stat" = "600 root:root" ]; then
-        ok "encryption.env is 0600 root:root"
+    local mode="${1:-candidate}" stat env_stat journal
+    if [ "$mode" = "previous" ]; then
+        # v0.3.x layout: the key lives in encryption.env as CHV_ENCRYPTION_KEY.
+        stat="$(stat -c '%a %U:%G' /etc/chv/encryption.env 2>/dev/null || true)"
+        record "ENCRYPTION_ENV=${stat:-missing}"
+        if [ "$stat" = "600 root:root" ]; then
+            ok "encryption.env is 0600 root:root"
+        else
+            bad "encryption.env mode/owner is '${stat:-missing}', expected 600 root:root"
+        fi
+        if grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' /etc/chv/encryption.env 2>/dev/null; then
+            ok "CHV_ENCRYPTION_KEY is 64 hex chars"
+        else
+            bad "CHV_ENCRYPTION_KEY is missing or malformed"
+        fi
     else
-        bad "encryption.env mode/owner is '${stat:-missing}', expected 600 root:root"
-    fi
-    if grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' /etc/chv/encryption.env 2>/dev/null; then
-        ok "CHV_ENCRYPTION_KEY is 64 hex chars"
-    else
-        bad "CHV_ENCRYPTION_KEY is missing or malformed"
+        # #336 layout: /etc/chv/encryption.key is the key; encryption.env is
+        # a pointer-only compatibility shim loaded by EnvironmentFile.
+        stat="$(stat -c '%a %U:%G' /etc/chv/encryption.key 2>/dev/null || true)"
+        record "ENCRYPTION_KEY_FILE=${stat:-missing}"
+        if [ "$stat" = "600 chv:chv" ]; then
+            ok "encryption.key is 0600 chv:chv"
+        else
+            bad "encryption.key mode/owner is '${stat:-missing}', expected 600 chv:chv"
+        fi
+        if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' /etc/chv/encryption.key 2>/dev/null; then
+            ok "encryption.key contains a 64-hex key"
+        else
+            bad "encryption.key is missing or malformed"
+        fi
+        env_stat="$(stat -c '%a %U:%G' /etc/chv/encryption.env 2>/dev/null || true)"
+        record "ENCRYPTION_ENV=${env_stat:-missing}"
+        if [ "$env_stat" = "600 root:root" ] \
+            && grep -qx 'CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key' /etc/chv/encryption.env 2>/dev/null; then
+            ok "encryption.env points at /etc/chv/encryption.key"
+        else
+            bad "encryption.env is not the expected pointer shim (${env_stat:-missing})"
+        fi
     fi
     if [ "$mode" = "static" ]; then
         # The packages leg expects the units to be down without generated
@@ -637,15 +663,15 @@ check_encryption() {
         return 0
     fi
     journal="$(journalctl -u chv-controlplane --no-pager 2>/dev/null || true)"
-    # The candidate's warning text differs from v0.3.0's. Match both so the
-    # check cannot pass just because the runtime changed its wording.
-    if printf '%s' "$journal" | grep -qE 'S3 credentials will be stored in plaintext|deprecated legacy CHV_JWT_SECRET fallback'; then
-        bad "control plane is not using a dedicated encryption key (plaintext/fallback warning logged)"
+    # Match the previous release's plaintext/fallback warning text and the
+    # candidate's no-key / key-file / deprecated-env warnings.
+    if printf '%s' "$journal" | grep -qE 'S3 credentials will be stored in plaintext|deprecated legacy CHV_JWT_SECRET fallback|no credential encryption key is configured|CHV_ENCRYPTION_KEY is deprecated|credential encryption key file is unusable'; then
+        bad "control plane is not using a dedicated encryption key (plaintext/fallback/no-key warning logged)"
     elif [ "$mode" = "previous" ]; then
         # v0.3.0 logs nothing on the dedicated-key path; the absence of the
         # warning is the strongest assertion that binary supports.
         ok "previous release logged no plaintext/fallback warning"
-    elif printf '%s' "$journal" | grep -q 'credential encryption key source: dedicated key'; then
+    elif printf '%s' "$journal" | grep -qE 'credential encryption key source: dedicated key( file)?'; then
         ok "control plane loaded the dedicated encryption key"
     else
         bad "candidate did not log the dedicated encryption key source"
@@ -1110,7 +1136,7 @@ for u in chv-controlplane chv-agent chv-stord chv-nwd; do
     fi
 done
 check_chv_ports_free
-for p in /etc/chv/controlplane.toml /var/lib/chv/controlplane.db /etc/chv/encryption.env; do
+for p in /etc/chv/controlplane.toml /var/lib/chv/controlplane.db /etc/chv/encryption.key /etc/chv/encryption.env; do
     if [ -e "$p" ]; then ok "uninstall preserved ${p}"; else bad "uninstall removed ${p}"; fi
 done
 for p in /opt/chv/ui /usr/local/share/chv/migrations /etc/nginx/sites-enabled/chv; do
@@ -1229,7 +1255,7 @@ section "identifiable pre-upgrade state"
 STATE_DIR=/var/fresh-host-upgrade-state
 mkdir -p "$STATE_DIR"
 missing_state=""
-for p in /etc/chv/encryption.env /etc/chv/certs/ca.crt /etc/chv/certs/ca.key /etc/chv/controlplane.toml; do
+for p in /etc/chv/certs/ca.crt /etc/chv/certs/ca.key /etc/chv/controlplane.toml; do
     [ -e "$p" ] || missing_state="${missing_state} ${p}"
 done
 if [ -n "$missing_state" ]; then
@@ -1238,14 +1264,27 @@ if [ -n "$missing_state" ]; then
     bad "pre-upgrade state is missing:${missing_state}"
     : > "$STATE_DIR/before.sha256"
 else
-    sha256sum /etc/chv/encryption.env /etc/chv/certs/ca.crt /etc/chv/certs/ca.key /etc/chv/controlplane.toml \
+    sha256sum /etc/chv/certs/ca.crt /etc/chv/certs/ca.key /etc/chv/controlplane.toml \
         > "$STATE_DIR/before.sha256"
     state_lines="$(wc -l < "$STATE_DIR/before.sha256")"
-    if [ "$state_lines" -eq 4 ]; then
-        ok "hashed all 4 pre-upgrade state files"
+    if [ "$state_lines" -eq 3 ]; then
+        ok "hashed all 3 pre-upgrade state files"
     else
-        bad "pre-upgrade state hash set has ${state_lines} entries, expected 4"
+        bad "pre-upgrade state hash set has ${state_lines} entries, expected 3"
     fi
+fi
+# The key source changes layout on upgrade (legacy env key -> 0600 key file),
+# but its *material* must be preserved or restored credentials become
+# unreadable. Hash the normalized key value without printing it.
+if [ -f /etc/chv/encryption.key ]; then
+    tr -d '[:space:]' < /etc/chv/encryption.key | sha256sum | awk '{print $1}' \
+        > "$STATE_DIR/encryption-key.sha256"
+elif grep -q '^CHV_ENCRYPTION_KEY=' /etc/chv/encryption.env 2>/dev/null; then
+    sed -n 's/^CHV_ENCRYPTION_KEY=//p' /etc/chv/encryption.env | tr -d '\r\n' \
+        | sha256sum | awk '{print $1}' > "$STATE_DIR/encryption-key.sha256"
+else
+    bad "pre-upgrade state has no credential encryption key material"
+    : > "$STATE_DIR/encryption-key.sha256"
 fi
 printf '%s\n' "$PREVIOUS_VERSION" > /var/lib/chv/fresh-host-upgrade-marker
 
@@ -1315,6 +1354,20 @@ check_state_preserved() {
         now="$(sha256sum "$path" | awk '{print $1}')"
         if [ "$now" = "$want" ]; then ok "${phase}: ${path} preserved"; else bad "${phase}: ${path} changed"; fi
     done < "$STATE_DIR/before.sha256"
+    want="$(cat "$STATE_DIR/encryption-key.sha256" 2>/dev/null || true)"
+    if [ -f /etc/chv/encryption.key ]; then
+        now="$(tr -d '[:space:]' < /etc/chv/encryption.key | sha256sum | awk '{print $1}')"
+    elif [ -f /etc/chv/encryption.env ]; then
+        now="$(sed -n 's/^CHV_ENCRYPTION_KEY=//p' /etc/chv/encryption.env | tr -d '\r\n' \
+            | sha256sum | awk '{print $1}')"
+    else
+        now=""
+    fi
+    if [ -n "$want" ] && [ "$now" = "$want" ]; then
+        ok "${phase}: credential encryption key material preserved"
+    else
+        bad "${phase}: credential encryption key material changed or missing"
+    fi
     if [ -f /var/lib/chv/fresh-host-upgrade-marker ] \
         && grep -qx "$PREVIOUS_VERSION" /var/lib/chv/fresh-host-upgrade-marker; then
         ok "${phase}: marker file preserved"

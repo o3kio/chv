@@ -34,7 +34,8 @@ jwt_secret = "<replace-me>"
 # tokens are future ADR-029 work; rotating one agent alone requires re-keying
 # the control plane or a maintenance window.
 # agent_auth_token = "<same as every served agent.toml [secrets] agent_auth_token>"
-# credential_encryption = "<dedicated at-rest key; overrides CHV_ENCRYPTION_KEY>"
+# credential_encryption = "<dedicated at-rest key; overrides credential_encryption_file>"
+# credential_encryption_file = "/etc/chv/encryption.key"  # preferred; 64-hex key, mode 0600
 
 [security]
 # Fail-closed default: the agent-auth development bypass is refused.

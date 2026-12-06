@@ -433,12 +433,18 @@ pub async fn build_service(
     let desired_state_repo = DesiredStateRepository::new(pool.clone());
     let operation_repo = OperationRepository::new(pool.clone());
     // Explicit credential-encryption key from `[secrets] credential_encryption`
-    // (#662). `None` keeps the store's documented CHV_ENCRYPTION_KEY /
-    // legacy CHV_JWT_SECRET lookup unchanged for existing installs.
+    // (#662) or a strict key file from `[secrets] credential_encryption_file`
+    // (#336). When both are absent the store resolves
+    // CHV_ENCRYPTION_KEY_FILE / CHV_ENCRYPTION_KEY itself. The JWT signing
+    // secret is never a fallback.
     let credential_encryption_key = config.effective_credential_encryption_key();
+    let credential_encryption_key_file = config.effective_credential_encryption_key_file();
     let backup_repo = match credential_encryption_key.as_deref() {
         Some(key) => BackupRepository::new_with_key(pool.clone(), key),
-        None => BackupRepository::new(pool.clone()),
+        None => match credential_encryption_key_file.as_deref() {
+            Some(path) => BackupRepository::new_with_key_file(pool.clone(), path),
+            None => BackupRepository::new(pool.clone()),
+        },
     };
     let topology_repo = chv_controlplane_store::TopologyRepository::new(pool.clone());
     let vtep_repo = VtepRepository::new(pool.clone());
@@ -495,7 +501,15 @@ pub async fn build_service(
                 pool.clone(),
                 key,
             ),
-            None => chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
+            None => match credential_encryption_key_file.as_deref() {
+                Some(path) => {
+                    chv_controlplane_store::NetboxProjectionConfigRepository::new_with_key_file(
+                        pool.clone(),
+                        path,
+                    )
+                }
+                None => chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
+            },
         }),
         netbox_runs: Arc::new(chv_controlplane_store::NetboxProjectionRunRepository::new(
             pool.clone(),
@@ -909,7 +923,15 @@ pub async fn build_service(
                 pool.clone(),
                 key,
             ),
-            None => chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
+            None => match credential_encryption_key_file.as_deref() {
+                Some(path) => {
+                    chv_controlplane_store::NetboxProjectionConfigRepository::new_with_key_file(
+                        pool.clone(),
+                        path,
+                    )
+                }
+                None => chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
+            },
         },
         event_repo.clone(),
         chv_controlplane_store::ApplyRunRepository::new(pool.clone()),

@@ -15,44 +15,41 @@ set -e
 #   - Modify firewall rules
 #   - Wipe or format disks
 
-# Credential encryption key (#335, report finding H-7): the control plane
-# derives an AES-256-GCM key from CHV_ENCRYPTION_KEY to encrypt S3
-# credentials at rest (crates/chv-controlplane-store/src/
-# credential_crypto.rs); without it they are stored in plaintext.
-# chv-controlplane.service loads this file via EnvironmentFile. Mint once
-# and NEVER regenerate (dpkg configure on upgrade runs this again): existing
-# encrypted credentials would become unrecoverable. Key material comes from
-# /dev/urandom (no openssl dependency in the postinst environment).
-if [ -x /usr/bin/chv-controlplane ] && [ ! -f /etc/chv/encryption.env ]; then
-    mkdir -p /etc/chv
-    _chv_key="$(head -c 32 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')"
-    # Only write a well-formed key: an empty file would disable encryption
-    # and be preserved forever by the create-if-absent guard above. (If we
-    # skip entirely the variable stays unset, so the control plane still
-    # logs its plaintext warning at startup — loud, not silent.)
-    if printf '%s' "$_chv_key" | grep -qE '^[0-9a-f]{64}$'; then
-        # Subshell: umask 077 must not leak into later directory creation
-        # in this script (state/log dirs are 0755 by contract).
-        (
-            umask 077
-            printf 'CHV_ENCRYPTION_KEY=%s\n' "$_chv_key" > /etc/chv/encryption.env
-        )
-    else
-        # Not fatal (the daemon still warns at startup while the variable
-        # is unset), but say so here too instead of skipping silently.
-        echo "chv-controlplane: WARNING: failed to generate the credential encryption key;" >&2
-        echo "chv-controlplane: S3 credentials will be stored in plaintext until it is provisioned." >&2
+# Install a freshly minted key without clobbering a concurrent install: write a
+# complete temp file (0600) and hard-link it into place. link(2) fails with
+# EEXIST if another process won the race, so this process re-reads the winner's
+# complete key instead of replacing it with a different one.
+chv_install_key_exclusive() {
+    _chv_ik_key_file="$1"
+    _chv_ik_key="$2"
+    _chv_ik_dir="${_chv_ik_key_file%/*}"
+    [ "$_chv_ik_dir" != "$_chv_ik_key_file" ] || _chv_ik_dir="."
+    # Sweep stale temps from a process killed between mktemp and link. Only
+    # old files are removed so a concurrent live install's temp is untouched.
+    find "$_chv_ik_dir" -maxdepth 1 -type f -name 'encryption.key.tmp.*' -mmin +60 \
+        -delete 2>/dev/null || true
+    _chv_ik_tmp="$(mktemp "${_chv_ik_key_file}.tmp.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$_chv_ik_tmp" ]; then
+        echo "chv-controlplane: WARNING: failed to create a temporary credential encryption key file;" >&2
+        return 1
     fi
-elif [ -x /usr/bin/chv-controlplane ] && [ -f /etc/chv/encryption.env ]; then
-    # Preserved, not regenerated — but warn loudly if it is unusable.
-    if ! grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' /etc/chv/encryption.env; then
-        echo "chv-controlplane: WARNING: /etc/chv/encryption.env exists but is empty or malformed;" >&2
-        echo "chv-controlplane: S3 credentials will be stored in plaintext until it is fixed." >&2
+    if ! (umask 077; printf '%s\n' "$_chv_ik_key" > "$_chv_ik_tmp"); then
+        rm -f "$_chv_ik_tmp"
+        echo "chv-controlplane: WARNING: failed to write the credential encryption key;" >&2
+        return 1
     fi
-fi
-if [ -f /etc/chv/encryption.env ]; then
-    chmod 0600 /etc/chv/encryption.env
-fi
+    if ln "$_chv_ik_tmp" "$_chv_ik_key_file" 2>/dev/null; then
+        rm -f "$_chv_ik_tmp"
+        return 0
+    fi
+    rm -f "$_chv_ik_tmp"
+    if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$_chv_ik_key_file" 2>/dev/null; then
+        echo "chv-controlplane: preserving credential encryption key file created by a concurrent process." >&2
+        return 0
+    fi
+    echo "chv-controlplane: WARNING: could not install ${_chv_ik_key_file} without overwriting an existing file; re-run the package configuration." >&2
+    return 1
+}
 
 # Create the 'chv' system user and group if they don't exist
 if ! getent group chv >/dev/null 2>&1; then
@@ -61,6 +58,89 @@ fi
 
 if ! getent passwd chv >/dev/null 2>&1; then
     useradd -r -g chv -d /var/lib/chv -s /usr/sbin/nologin chv
+fi
+
+# Credential encryption key (#335 / #336, report finding H-7): the control
+# plane encrypts S3/NetBox credentials at rest (AES-256-GCM) with a dedicated
+# key. The key lives in /etc/chv/encryption.key, mode 0600 owned by the service
+# user; encryption.env is a compatibility shim that only points at it.
+# chv-controlplane.service loads that env file via EnvironmentFile.
+# Mint once and NEVER regenerate (dpkg configure on upgrade runs this again):
+# existing encrypted credentials would become unrecoverable. Key material comes
+# from /dev/urandom (no openssl dependency in the postinst environment).
+# A pre-#335 host with only CHV_ENCRYPTION_KEY=... in encryption.env is
+# migrated by copying that value verbatim before the env file is rewritten.
+if [ -x /usr/bin/chv-controlplane ]; then
+    mkdir -p /etc/chv
+    if [ -f /etc/chv/encryption.key ]; then
+        # Preserved, not regenerated — but warn loudly if it is unusable.
+        if ! grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' /etc/chv/encryption.key; then
+            echo "chv-controlplane: WARNING: /etc/chv/encryption.key exists but is empty or malformed;" >&2
+            echo "chv-controlplane: S3 credentials will be rejected (fail-closed) until it is fixed." >&2
+        fi
+    elif [ -f /etc/chv/encryption.env ]; then
+        _chv_legacy_key="$(sed -n 's/^CHV_ENCRYPTION_KEY=\([0-9a-fA-F]\{64\}\)$/\1/p' \
+            /etc/chv/encryption.env 2>/dev/null | head -n 1)"
+        if [ -n "$_chv_legacy_key" ]; then
+            # Reuse the legacy value verbatim so existing ciphertexts stay
+            # readable, then switch the env file to a pointer below.
+            if ! chv_install_key_exclusive /etc/chv/encryption.key "$_chv_legacy_key"; then
+                _chv_skip_env_shim=1
+            fi
+        else
+            echo "chv-controlplane: WARNING: /etc/chv/encryption.env exists but is empty or malformed;" >&2
+            echo "chv-controlplane: S3 credentials will be rejected (fail-closed) until it is fixed." >&2
+            chmod 0600 /etc/chv/encryption.env 2>/dev/null || true
+            _chv_skip_env_shim=1
+        fi
+    elif [ -n "${CHV_ENCRYPTION_KEY:-}" ]; then
+        # Do not mint when an environment key is present but malformed: that
+        # would silently re-key credentials encrypted under the original key.
+        # The value is not copied to a key file; the daemon may still derive a
+        # cipher from it (or reject credential writes), so old ciphertext stays
+        # unreadable unless this is the key that wrote it.
+        if ! printf '%s' "$CHV_ENCRYPTION_KEY" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            echo "chv-controlplane: WARNING: CHV_ENCRYPTION_KEY is set but is not a 64-hex-char key;" >&2
+            echo "chv-controlplane: refusing to mint a new key, and the value is not written to" >&2
+            echo "chv-controlplane: /etc/chv/encryption.key. The daemon may keep using the environment" >&2
+            echo "chv-controlplane: value (or reject credential writes), and stored credentials stay" >&2
+            echo "chv-controlplane: unreadable unless this is the key they were encrypted with. Supply" >&2
+            echo "chv-controlplane: the correct 64-hex key, or unset CHV_ENCRYPTION_KEY for a genuinely new install." >&2
+            _chv_skip_env_shim=1
+        elif ! chv_install_key_exclusive /etc/chv/encryption.key "$CHV_ENCRYPTION_KEY"; then
+            _chv_skip_env_shim=1
+        fi
+    else
+        _chv_key="$(head -c 32 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')"
+        # Only write a well-formed key: an empty file would disable encryption
+        # and be preserved forever by the create-if-absent guard above. (If we
+        # skip entirely the variable stays unset, so the control plane still
+        # logs its fail-closed warning at startup — loud, not silent.)
+        if printf '%s' "$_chv_key" | grep -qE '^[0-9a-f]{64}$'; then
+            if ! chv_install_key_exclusive /etc/chv/encryption.key "$_chv_key"; then
+                _chv_skip_env_shim=1
+            fi
+        else
+            # Not fatal (the daemon still warns at startup while the variable
+            # is unset), but say so here too instead of skipping silently.
+            echo "chv-controlplane: WARNING: failed to generate the credential encryption key;" >&2
+            echo "chv-controlplane: S3 credentials will be rejected until it is provisioned." >&2
+            _chv_skip_env_shim=1
+        fi
+    fi
+
+    if [ -f /etc/chv/encryption.key ]; then
+        chmod 0600 /etc/chv/encryption.key
+        chown chv:chv /etc/chv/encryption.key 2>/dev/null || true
+        if [ "${_chv_skip_env_shim:-0}" != "1" ]; then
+            (
+                umask 077
+                printf 'CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n' \
+                    > /etc/chv/encryption.env
+            )
+            chmod 0600 /etc/chv/encryption.env
+        fi
+    fi
 fi
 
 # Create the 'chv-stord' system user and group if they don't exist

@@ -14,7 +14,8 @@ this page is `[CODE-SUPPORTED, UNQUALIFIED]`. See
 > **Read this first — advanced path.** These packages install the layout only:
 > binaries, systemd units, example configs, `/usr/share/chv/ui`, and migrations.
 > The postinst creates the `chv` and `chv-stord` users, the state and storage
-> directories, and `/etc/chv/encryption.env`. It does **not** create TLS
+> directories, and the `/etc/chv/encryption.key` credential key plus its
+> `/etc/chv/encryption.env` pointer shim. It does **not** create TLS
 > certificates, a real `jwt_secret` (the example ships `<replace-me>`),
 > `/etc/chv/bootstrap.token`, or an admin user, and `[webui] enabled = false` by
 > default. A package-only host therefore serves no UI and has no login.
@@ -170,7 +171,7 @@ that the stack is configured.
 | Binaries | `/usr/bin/chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, `chvctl` |
 | Units | Installed under `/lib/systemd/system/`; **not enabled or started** |
 | Configs | `/etc/chv/{controlplane,agent,stord,nwd}.toml` and `chv.yaml` (preserved on upgrade) |
-| Credential encryption | `/etc/chv/encryption.env` (mode `0600`), minted once when `chv-controlplane` is installed |
+| Credential encryption | `/etc/chv/encryption.key` (mode `0600`, owned by `chv`), minted once when `chv-controlplane` is installed; `/etc/chv/encryption.env` is a pointer shim |
 | Users and directories | `chv` and `chv-stord`; `/var/lib/chv`, `/var/log/chv`, `/run/chv`, plus agent, cache, and storage subdirectories |
 | UI and migrations | `/usr/share/chv/ui`, `/usr/share/chv/migrations`, `/usr/share/chv/monitoring-migrations` |
 | Example edge | `/usr/share/chv/examples/chv-example.conf` (not enabled) |
@@ -369,8 +370,9 @@ RPM has no separate purge mode. `rpm -e` removes package-owned binaries, units,
 UI, and migrations. Unmodified config files are removed with the package;
 locally modified ones are left as `*.rpmsave`. It does not remove
 `/var/lib/chv`, `/var/log/chv`, the `chv` and `chv-stord` users, or generated
-non-conffile files such as `/etc/chv/certs/`, `/etc/chv/encryption.env`,
-`/etc/chv/bootstrap.token`, and `/etc/chv/initial_admin_password`.
+non-conffile files such as `/etc/chv/certs/`, `/etc/chv/encryption.key`,
+`/etc/chv/encryption.env`, `/etc/chv/bootstrap.token`, and
+`/etc/chv/initial_admin_password`.
 
 Remove all three packages together. `preremove.sh` tears down CHV VMMs and host
 network state even for a partial removal, so removing only one package leaves

@@ -51,7 +51,8 @@ configurable under `[secrets]`:
 | `user_jwt` | End-user session JWTs (BFF login) | Rejected for console/agent use |
 | `console_jwt` | Short-lived serial-console JWTs | Must match on control plane and agent; tokens carry `aud = "chv:console"` |
 | `agent_auth_token` | Control-plane → agent bearer token | One shared value: every agent served by a control plane must use that control plane's token. Per-node tokens are future ADR-029 work |
-| `credential_encryption` | Backup S3 / NetBox credential encryption at rest | Takes precedence over `CHV_ENCRYPTION_KEY` |
+| `credential_encryption` | Backup S3 / NetBox credential encryption at rest | Explicit key; takes precedence over the key file and environment |
+| `credential_encryption_file` | Path to a 0600 64-hex key file | Takes precedence over `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`; never derived from `jwt_secret` (#336) |
 
 When a key is absent, it is derived from the legacy `jwt_secret` with
 HMAC-SHA256 domain separation and a versioned label. This keeps an existing

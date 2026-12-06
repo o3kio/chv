@@ -12,6 +12,9 @@ test-util = []
 tempfile = { workspace = true }
 
 [dependencies]
+# `O_NOFOLLOW` for the credential key-file open (single-handle stat+read so a
+# regular file cannot be swapped for a symlink between the check and the read).
+libc = "0.2"
 chv-common = { path = "../chv-common" }
 chv-controlplane-types = { path = "../chv-controlplane-types" }
 # #379 DP4 follow-up: the shared accept-time class-capability predicate

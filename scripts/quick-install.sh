@@ -1094,31 +1094,102 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
-# Credential encryption key (#335 / report finding H-7) — same contract as
-# install.sh and the package postinst: mint once, NEVER regenerate.
+# Credential encryption key (#335 / #336 / report finding H-7) — same contract
+# as install.sh and the package postinst: a 0600 key file plus a pointer-only
+# env compatibility shim. Mint once, NEVER regenerate; migrate a legacy
+# CHV_ENCRYPTION_KEY=... env file by copying the value verbatim.
 # -----------------------------------------------------------------------------
+
+# Install a freshly minted key without clobbering a concurrent install: write a
+# complete temp file (0600) and hard-link it into place. link(2) fails with
+# EEXIST if another installer won the race, so the loser reads the winner's
+# complete key instead of replacing it with a different one.
+_chv_install_key_exclusive() {
+    local key_file="$1" key="$2" tmp dir
+    dir="${key_file%/*}"
+    [ "$dir" != "$key_file" ] || dir="."
+    # Sweep stale temps from an install killed between mktemp and link. Only
+    # old files are removed so a concurrent live install's temp is untouched.
+    find "$dir" -maxdepth 1 -type f -name 'encryption.key.tmp.*' -mmin +60 \
+        -delete 2>/dev/null || true
+    if ! tmp="$(mktemp "${key_file}.tmp.XXXXXX" 2>/dev/null)"; then
+        fatal "failed to create a temporary credential encryption key file next to ${key_file}"
+    fi
+    if ! (
+        umask 077
+        printf '%s\n' "$key" > "$tmp"
+    ); then
+        rm -f "$tmp"
+        fatal "failed to write the credential encryption key"
+    fi
+    if ln "$tmp" "$key_file" 2>/dev/null; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$key_file" 2>/dev/null; then
+        info "Preserving credential encryption key file created by a concurrent install."
+        return 0
+    fi
+    fatal "failed to install the credential encryption key at ${key_file} without overwriting an existing file; re-run the installer"
+}
+
 create_encryption_env() {
-    if [ -f "${CHV_CONFIG_DIR}/encryption.env" ]; then
-        if grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' "${CHV_CONFIG_DIR}/encryption.env"; then
-            info "Preserving existing credential encryption key."
+    local key_file="${CHV_CONFIG_DIR}/encryption.key"
+    local env_file="${CHV_CONFIG_DIR}/encryption.env"
+    if [ -f "$key_file" ]; then
+        if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$key_file"; then
+            info "Preserving existing credential encryption key file."
         else
-            warn "Existing ${CHV_CONFIG_DIR}/encryption.env is empty or malformed;"
-            warn "S3 credentials will be stored in PLAINTEXT until it is fixed."
+            warn "Existing ${key_file} is empty or malformed;"
+            warn "S3 credentials will be rejected (fail-closed) until it is fixed."
         fi
+    elif [ -f "$env_file" ]; then
+        local legacy_key
+        legacy_key="$(sed -n 's/^CHV_ENCRYPTION_KEY=\([0-9a-fA-F]\{64\}\)$/\1/p' \
+            "$env_file" 2>/dev/null | head -n 1)"
+        if [ -n "$legacy_key" ]; then
+            info "Migrating existing credential encryption key to ${key_file}..."
+            _chv_install_key_exclusive "$key_file" "$legacy_key"
+        else
+            warn "Existing ${env_file} is empty or malformed;"
+            warn "S3 credentials will be rejected (fail-closed) until it is fixed."
+            chmod 0600 "$env_file" 2>/dev/null || true
+            return 0
+        fi
+    elif [ -n "${CHV_ENCRYPTION_KEY:-}" ]; then
+        # Do not mint when an environment key is present but malformed: that
+        # would silently re-key credentials encrypted under the original key.
+        # The value is not copied to a key file; the daemon may still derive a
+        # cipher from it (or reject credential writes), so old ciphertext stays
+        # unreadable unless this is the key that wrote it.
+        if ! printf '%s' "$CHV_ENCRYPTION_KEY" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            warn "CHV_ENCRYPTION_KEY is set but is not a 64-hex-char key;"
+            warn "refusing to mint a new key, and the value is not written to"
+            warn "${key_file}. The daemon may keep using the environment value"
+            warn "(or reject credential writes), and stored credentials stay unreadable"
+            warn "unless this is the key they were encrypted with. Supply the correct"
+            warn "64-hex key, or unset CHV_ENCRYPTION_KEY for a genuinely new install."
+            return 0
+        fi
+        info "Importing credential encryption key from CHV_ENCRYPTION_KEY..."
+        _chv_install_key_exclusive "$key_file" "$CHV_ENCRYPTION_KEY"
     else
         info "Generating credential encryption key..."
         local key
         key=$(openssl rand -hex 32 2>/dev/null || true)
         if ! printf '%s' "$key" | grep -qE '^[0-9a-f]{64}$'; then
-            fatal "failed to generate the credential encryption key (openssl rand -hex 32); refusing to write an empty key — S3 credentials would be stored in plaintext with no warning"
+            fatal "failed to generate the credential encryption key (openssl rand -hex 32); refusing to write an empty key — S3 credentials would be rejected with no warning"
         fi
-        (
-            umask 077
-            printf 'CHV_ENCRYPTION_KEY=%s\n' "$key" \
-                > "${CHV_CONFIG_DIR}/encryption.env"
-        )
+        _chv_install_key_exclusive "$key_file" "$key"
     fi
-    chmod 0600 "${CHV_CONFIG_DIR}/encryption.env"
+    chmod 0600 "$key_file"
+    chown "$CHV_USER:$CHV_USER" "$key_file" 2>/dev/null || true
+    (
+        umask 077
+        printf 'CHV_ENCRYPTION_KEY_FILE=%s\n' "$key_file" > "$env_file"
+    )
+    chmod 0600 "$env_file"
 }
 
 # Run sqlite3 as the CHV service user — install.sh's proven shape for

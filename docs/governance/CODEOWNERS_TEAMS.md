@@ -1,19 +1,68 @@
 # CODEOWNERS team migration
 
-> **Status (2026-11-03): NOT MIGRATED.** `.github/CODEOWNERS` still uses the
-> individual handles `@zoorpha` and `@senolcolak`. The `o3kio` organization
-> returned no teams when checked on 2026-11-03. Do not replace the individual
-> handles with team handles until the teams exist, are visible, have repository
-> write access, and a test pull request confirms that code-owner review still
-> triggers.
+> **Status (2026-12-05): TEAM CREATED, NOT ATTACHED, NOT MIGRATED.** The
+> `o3kio` organization now has one visible team, `devs`, with members
+> `@senolcolak` and `@zoorpha`. The team has no access to `o3kio/chv`:
+> `repos/o3kio/chv/teams` returns no teams and
+> `repos/o3kio/chv/teams/devs` returns `404`. `.github/CODEOWNERS` still uses
+> the individual handles `@zoorpha` and `@senolcolak`, and those handles remain
+> the effective code owners. Do not replace them with a team handle until the
+> team has repository write access and a test pull request confirms that
+> code-owner review still triggers.
 
-This document records the intended team ownership, the exact migration steps,
-and the verification required before the repository switches from individual
-owners to teams.
+This document records the current team state, the intended team ownership, the
+exact migration steps, and the verification required before the repository
+switches from individual owners to teams.
 
 The commands below require an organization owner account and a token with
 `admin:org` and `repo` scope. A repository administrator who is not an
 organization owner cannot create teams or grant team access.
+
+## Current team state (2026-12-05)
+
+The organization has exactly one team. It was verified with the commands and
+responses below; re-run them before acting on this section.
+
+```bash
+gh api orgs/o3kio/teams --jq '.[] | {slug, name, privacy}'
+# {"slug":"devs","name":"devs","privacy":"closed"}
+
+gh api orgs/o3kio/teams/devs/members --jq '.[].login'
+# senolcolak
+# zoorpha
+
+gh api orgs/o3kio/teams/devs --jq '{slug, privacy, permission}'
+# {"slug":"devs","privacy":"closed","permission":"pull"}
+
+gh api repos/o3kio/chv/teams --jq '.[] | {slug, permission}'
+# (no output: no team is attached to the repository)
+
+gh api repos/o3kio/chv/teams/devs
+# gh: Not Found (HTTP 404)
+```
+
+Read the results as follows:
+
+- `devs` is **visible** (`privacy: closed`) and has both maintainers as
+  members.
+- The `permission: pull` value on the team object is the team's default
+  permission for repositories it is added to. It is **not** repository access.
+  The empty `repos/o3kio/chv/teams` response and the `404` on the
+  team-repository endpoint show that the team is not attached to `o3kio/chv`.
+- Because the team is not attached, a `@o3kio/devs` entry in CODEOWNERS would
+  not be a valid code owner today. The individual handles stay in place.
+
+The staged switch is deferred until after the project is announced broadly:
+
+1. Attach `devs` to the repository with write (`push`) permission.
+2. Re-run the verification in step 5 below and confirm `privacy: closed`,
+   `permissions.push: true`, and that no command returns `404`.
+3. Update `.github/CODEOWNERS` in the two phases in step 6 and verify review
+   routing with step 7.
+
+Do not attach the team, grant it write access, or swap CODEOWNERS ahead of that
+announcement. Additional reviewers beyond the two maintainers are also deferred
+to the same point; this document does not claim they exist.
 
 ## Why the switch is staged
 
@@ -33,9 +82,15 @@ Keep those entries until the migration is verified.
 
 ## Intended team handles
 
-These handles are the planned names for the `o3kio` organization. They do not
-exist yet. The `@kubedoio/...` names in older repository comments are from a
-different organization and must not be used in this repository.
+The five handles below are the planned area split for the `o3kio`
+organization. None of them exists yet; `devs` is the only team, and it is not
+attached to the repository (see the current state above). The `@kubedoio/...`
+names in older repository comments are from a different organization and must
+not be used in this repository.
+
+Whether the switch uses the single `devs` team or splits review routing across
+these area teams is a decision to make at the staged switch after the broad
+announcement. This table is not evidence that any of these teams exists.
 
 | Intended team | Intended scope | Current individual owners |
 | ------------- | -------------- | ------------------------- |
@@ -63,14 +118,18 @@ Run from a checkout of this repository:
 ```bash
 gh api repos/o3kio/chv --jq '.owner.login'
 gh api orgs/o3kio/teams --jq '.[].slug'
+gh api repos/o3kio/chv/teams --jq '.[].slug'
 ```
 
-The first command must print `o3kio`. The second command must list the team
-slugs after creation. If it returns nothing, the teams do not exist yet.
+The first command must print `o3kio`. The second must list the team slugs that
+exist (`devs` as of 2026-12-05). The third must list the teams attached to the
+repository; it is empty today. A team that appears in the organization list but
+not in the repository list is not a valid code owner.
 
 ### 2. Create the teams
 
-Create each team as a visible team (`privacy: closed`), not a secret team.
+Skip this step if the staged switch uses the existing `devs` team. Create each
+additional area team as a visible team (`privacy: closed`), not a secret team.
 Secret teams are not visible to the repository and do not work in CODEOWNERS.
 
 ```bash
@@ -106,11 +165,17 @@ The resulting slugs must match the handles in the table:
 
 ### 3. Grant repository access
 
+This step is deferred until after the broad announcement. Do not attach `devs`
+or any other team to the repository before then.
+
 A team needs at least write (`push`) permission for GitHub to accept it as a
 code owner. The admin team may need a higher permission for repository
 settings.
 
 ```bash
+gh api --method PUT orgs/o3kio/teams/devs/repos/o3kio/chv \
+  -f permission='push'
+
 for team in chv-admins chv-maintainers chv-frontend chv-ops chv-architecture; do
   gh api --method PUT "orgs/o3kio/teams/${team}/repos/o3kio/chv" \
     -f permission='push'
@@ -145,9 +210,10 @@ Run these checks before editing CODEOWNERS:
 
 ```bash
 gh api orgs/o3kio/teams --jq '.[] | {slug, privacy}'
-gh api orgs/o3kio/teams/chv-admins --jq '{name, slug, privacy}'
-gh api orgs/o3kio/teams/chv-admins/repos/o3kio/chv --jq '.permissions'
-gh api orgs/o3kio/teams/chv-maintainers/repos/o3kio/chv --jq '.permissions'
+gh api orgs/o3kio/teams/devs --jq '{name, slug, privacy}'
+gh api orgs/o3kio/teams/devs/members --jq '.[].login'
+gh api orgs/o3kio/teams/devs/repos/o3kio/chv --jq '.permissions'
+gh api repos/o3kio/chv/teams --jq '.[] | {slug, permission}'
 ```
 
 Required result:

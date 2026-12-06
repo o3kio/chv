@@ -423,10 +423,11 @@ create an architecture and configure NetBox manually."
     #    config/upsert is the accept-time HTTPS gate
     #    (NETBOX_HTTPS_REQUIRED) and rejects the simulator's http://
     #    endpoint by design; the store layer persists the endpoint
-    #    verbatim (its documented contract). CHV_ENCRYPTION_KEY is
-    #    deliberately NOT set for the controlplane, so the credential
-    #    store keeps tokens in plaintext (its warned, documented no-key
-    #    behavior) and this seed can store the sim token directly.
+    #    verbatim (its documented contract). The demo deliberately seeds
+    #    this row directly as plaintext (no `enc:` prefix) rather than
+    #    configuring a key: baseline rows without the prefix remain
+    #    readable, while API credential writes stay fail-closed when no
+    #    dedicated key is configured (#655/#336).
     DEMO_ARCH_ID="$arch_id" DEMO_VERSION_NUMBER="$version_number" \
     DEMO_WORKSPACE="$WORKSPACE" DEMO_SIM_URL="$SIM_URL" DEMO_SIM_TOKEN="$SIM_TOKEN" \
     python3 - <<'PYEOF'

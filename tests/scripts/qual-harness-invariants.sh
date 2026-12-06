@@ -456,14 +456,14 @@ grep -q 'check_credential_persistence' "$fresh" \
 grep -q 'controlplane.db-wal (deleted)' "$fresh" \
     && pass "fresh-host checks for an unlinked database WAL" \
     || fail "fresh-host would not diagnose an unlinked database WAL"
-grep -q 'deprecated legacy CHV_JWT_SECRET fallback' "$fresh" \
-    && pass "fresh-host detects the credential-key fallback in both releases" \
-    || fail "fresh-host encryption check can pass on the legacy fallback"
+grep -q 'CHV_ENCRYPTION_KEY is deprecated' "$fresh" \
+    && pass "fresh-host detects the deprecated env-key warning in both releases" \
+    || fail "fresh-host encryption check can pass on the deprecated env key"
 grep -q 'failed to enable the one-shot service' "$fresh" \
     && pass "fresh-host records a row when the one-shot service cannot be enabled" \
     || fail "fresh-host can drop a leg without a results row"
-grep -q 'state_lines" -eq 4' "$fresh" \
-    && pass "fresh-host asserts all four upgrade state files were hashed" \
+grep -q 'state_lines" -eq 3' "$fresh" \
+    && pass "fresh-host asserts all three upgrade state files were hashed" \
     || fail "fresh-host upgrade state hash set can shrink silently"
 grep -q 'cached base extract failed' "$fresh" \
     && pass "fresh-host records a failed cached-base extract instead of exiting" \
@@ -550,12 +550,12 @@ grep -q 'actions/runs/[0-9]\+' "$fresh_report" \
 # The in-container marker and the host-side assertion are one contract; a
 # wording change on either side silently makes the leg unable to pass.
 install_sh_leg="${QUAL}/install-sh-leg.sh"
-encmarker='ENCKEY-LOADED (no plaintext/fallback/no-key warning in CP journal)'
+encmarker='ENCKEY-LOADED (no plaintext/no-key/deprecated warning in CP journal)'
 marker_count="$(grep -cF "$encmarker" "$install_sh_leg" 2>/dev/null || true)"
 [ "${marker_count:-0}" -ge 2 ] \
     && pass "install-sh leg asserts the exact encryption success marker it emits" \
     || fail "install-sh leg's encryption marker and host assertion have drifted"
-grep -q 'CHV_ENCRYPTION_KEY is unset or empty' "$install_sh_leg" \
+grep -q 'no credential encryption key is configured' "$install_sh_leg" \
     && pass "install-sh leg treats a no-key control plane as a failure" \
     || fail "install-sh leg can pass while the control plane loaded no encryption key"
 grep -q 'QUICK_VERSION" = "$CANDIDATE_VERSION' "$fresh" \

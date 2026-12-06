@@ -235,32 +235,35 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" ".backup '/backup/chv-$(date
 #### Credential encryption key (back it up with the database)
 
 S3 backup credentials are encrypted at rest (AES-256-GCM). The key material
-lives in `/etc/chv/encryption.env` (`CHV_ENCRYPTION_KEY`, mode 0600 root),
-minted once at install time by the package postinst or `install.sh` and
-loaded by `chv-controlplane.service` via `EnvironmentFile`. It is never
-regenerated on upgrade.
+lives in `/etc/chv/encryption.key` (64 hex characters, mode 0600, owned by the
+service user), minted once at install time by the package postinst or
+`install.sh`. `/etc/chv/encryption.env` is a compatibility shim containing only
+`CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`, loaded by
+`chv-controlplane.service` via `EnvironmentFile`. The key is never regenerated
+on upgrade; a legacy `CHV_ENCRYPTION_KEY=...` env file is migrated verbatim.
 
 - **Back it up together with the database.** A database restore without the
   matching key leaves stored S3 credentials unreadable (they are treated as
   missing). While backup/restore is hard-fenced there is no supported UI or
   API path to re-enter them: the removed backup pages cannot be used, and the
   fence rejects schedule/job mutation with `501`. Treat any restored
-  ciphertext as unrecoverable and keep the key with the database backup.
-- **Rotation** is manual: write a new key to `/etc/chv/encryption.env`
-  (0600 root) and `systemctl restart chv-controlplane`. Values encrypted
-  under the old key read as missing, not corrupted. Re-entering guest-backup
-  S3 credentials requires a backup implementation; it is not an operator
-  action in this release.
-- If no usable key is configured (no `[secrets] credential_encryption` in
-  `controlplane.toml`, and either the environment file is absent with no
-  legacy `CHV_JWT_SECRET` fallback or `CHV_ENCRYPTION_KEY` is present but
-  empty), the control plane logs a warning and rejects credential writes
+  ciphertext as unrecoverable and keep the key file with the database backup.
+- **Rotation** is manual: write a new key to `/etc/chv/encryption.key`
+  (0600, owned by the service user) and `systemctl restart chv-controlplane`.
+  Values encrypted under the old key read as missing, not corrupted.
+  Re-entering guest-backup S3 credentials requires a backup implementation; it
+  is not an operator action in this release.
+- If no usable key is configured (no `[secrets] credential_encryption` /
+  `credential_encryption_file` in `controlplane.toml`, and neither
+  `CHV_ENCRYPTION_KEY_FILE` nor a non-empty `CHV_ENCRYPTION_KEY` is present),
+  the control plane logs a warning and rejects credential writes
   (fail-closed): backup S3 and NetBox credentials are never stored in
-  **plaintext**. The explicit config value takes precedence over the
-  environment (DEPLOYMENT.md §8). A backup schedule that carries S3
-  credentials cannot be created or updated until a key is configured.
-  Existing plaintext rows remain readable; previously encrypted rows still
-  require the original key.
+  **plaintext**. The `CHV_JWT_SECRET` fallback was removed in #336, so a host
+  that used to rely on it now fails closed. The explicit config value takes
+  precedence over the file/environment (DEPLOYMENT.md §8). A backup schedule
+  that carries S3 credentials cannot be created or updated until a key is
+  configured. Existing plaintext rows remain readable; previously encrypted
+  rows still require the original key.
 - **Upgrading a pre-#335 host:** the postinst mints the key, but a
   *running* control plane does not re-read `EnvironmentFile` until
   restarted — `systemctl restart chv-controlplane` after the upgrade to

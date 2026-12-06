@@ -27,9 +27,12 @@ commands below handle that.
 
 ### 2. Back up `/var/lib/chv` and `/etc/chv`
 
-Back up both trees. `/etc/chv/encryption.env` holds the credential-encryption
-key: without it, stored S3 credentials are unreadable after a restore, and
-there is no supported UI or API path to re-enter them. See
+Back up both trees. `/etc/chv/encryption.key` holds the credential-encryption
+key: without it, stored S3/NetBox credentials are unreadable after a restore,
+and there is no supported UI or API path to re-enter them. On a pre-#336 host
+the key may still be inline as `CHV_ENCRYPTION_KEY=...` in
+`/etc/chv/encryption.env`; the installer migrates it into the key file on
+upgrade. See
 [OPERATIONS § Backup and Restore](../OPERATIONS.md#backup-and-restore).
 
 ```bash
@@ -47,7 +50,7 @@ the operator's responsibility
 ([OPERATIONS § Backup and Restore](../OPERATIONS.md#backup-and-restore)).
 If the full archive is too large, at minimum back up
 `/var/lib/chv/controlplane.db`, `/var/lib/chv/backups/`, and `/etc/chv`
-(including `certs/` and `encryption.env`). The control plane also writes a
+(including `certs/` and `encryption.key`). The control plane also writes a
 pre-migration database backup under `/var/lib/chv/backups/` and keeps the last
 10.
 

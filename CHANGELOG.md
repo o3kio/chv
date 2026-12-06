@@ -38,6 +38,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could read a stale list or count for the cache TTL. Invalidation now runs
   immediately, which is what makes delete completion visible on the next
   read.
+### Changed
+- **Credential encryption now requires a dedicated key file, and the
+  `CHV_JWT_SECRET` fallback is gone (#336).** The control plane encrypts S3
+  credentials and NetBox API tokens with a key resolved in this order:
+  `[secrets] credential_encryption` > `[secrets] credential_encryption_file`
+  > `CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY` (deprecated, retained for
+  container/env deployments). The preferred source is a new
+  `/etc/chv/encryption.key` (exactly 64 hex characters, mode `0600`, owned by
+  the service user). Key files must be regular files — symlinks, directories,
+  special files, group/world permission bits, and empty/short/non-hex contents
+  fail closed with an actionable error that names the path and required mode.
+  `install.sh`, `quick-install.sh`, and the package postinst mint the key file
+  and migrate a legacy `CHV_ENCRYPTION_KEY=...` env file by copying the value
+  verbatim; `encryption.env` now only contains
+  `CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`. `CredentialKeySource`
+  now reports `DedicatedKey`/`DedicatedKeyFile`/`DedicatedKeyEnv` and no longer
+  has a JWT fallback. The JWT signing secret is never consulted.
+
+### Migration
+- A deployment with neither a dedicated key nor key file now **fails closed**
+  instead of silently encrypting under `CHV_JWT_SECRET`: credential writes are
+  rejected and previously encrypted rows cannot be decrypted. Operators whose
+  ciphertext was written under the old JWT fallback must set
+  `/etc/chv/encryption.key` to the old `CHV_JWT_SECRET` value (same
+  derivation, so existing ciphertexts stay readable), or mint a fresh key and
+  re-enter the S3/NetBox credentials. Pre-#335 hosts with only
+  `CHV_ENCRYPTION_KEY=...` in `/etc/chv/encryption.env` keep working and are
+  migrated automatically by the installers. See
+  [`docs/runbooks/control-plane-dr.md`](docs/runbooks/control-plane-dr.md).
+
+### Documentation
+- **Release status now points at the published `v0.4.0-rc.13` candidate.**
+  [`docs/release/current-status.md`](docs/release/current-status.md) records
+  the rc.13 publication time, its artifact filenames, and that no rc.13
+  evidence lane has run. It also states that rc.13's Stage C window is
+  expected to close without qualification when the pending #792/#336 product
+  changes land, requiring `v0.4.0-rc.14`. The README and `docs/DEPLOYMENT.md`
+  install pins move from rc.12 to rc.13.
+- **Governance records now state the real team and environment-reviewer
+  status (#665).** [`docs/governance/CODEOWNERS_TEAMS.md`](docs/governance/CODEOWNERS_TEAMS.md)
+  records that the `o3kio` `devs` team exists with `@senolcolak` and
+  `@zoorpha` as members but is not attached to `o3kio/chv` (no repository
+  access), so `.github/CODEOWNERS` keeps the individual handles. The
+  CODEOWNERS switch is deferred until after the broad announcement. The same
+  change records that all four release environments (`rc`, `production`,
+  `rc-repo`, `production-repo`) have required reviewers `@zoorpha` and
+  `@senolcolak` with `prevent_self_review=false`, and corrects the
+  governance and maintainer documents that still described those environments
+  as unconfigured. The `o3kio` organization still has a single owner,
+  `@senolcolak`.
 
 ## [0.4.0-rc.13] - 2026-12-05
 
