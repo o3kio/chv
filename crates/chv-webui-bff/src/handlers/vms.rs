@@ -1326,6 +1326,7 @@ pub async fn resize_vm(
 pub async fn mutate_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -1352,6 +1353,13 @@ pub async fn mutate_vm(
         .await
         .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
     require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    // The ownership check is a read, and the dispatch below takes the pool
+    // again (the in-process lifecycle service writes the intent, and the
+    // adopted start/stop/reboot family also commits the audit outbox row).
+    // Release this connection before dispatching so the request never holds
+    // two of them — the shipped configs allow four, and a single-connection
+    // pool (tests) would otherwise self-block.
+    drop(conn);
 
     crate::audit::log_mutation(&claims.sub, &action, "vm", &vm_id);
 
@@ -1397,7 +1405,7 @@ pub async fn mutate_vm(
     } else {
         state
             .mutations
-            .mutate_vm(vm_id, action, force, claims.sub)
+            .mutate_vm(vm_id, action, force, claims.sub, ticket.as_ref())
             .await?
     };
 

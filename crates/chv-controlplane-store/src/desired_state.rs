@@ -598,8 +598,35 @@ impl DesiredStateRepository {
         Ok(())
     }
 
+    /// Persist a VM power-state intent fragment.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706 PR 6).
+    /// When present, the intent patch and the outbox enqueue share one
+    /// `BEGIN IMMEDIATE` transaction, so the evidence commits with the
+    /// power-state change or not at all. Every other caller passes `None`
+    /// and keeps the original autocommit statement byte-for-byte.
     pub async fn set_vm_power_state(
         &self,
+        input: &VmPowerStatePatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_vm_power_state_on(&mut conn, input).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_vm_power_state_on(&mut tx, input).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_vm_power_state_on(
+        conn: &mut sqlx::SqliteConnection,
         input: &VmPowerStatePatchInput,
     ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
@@ -612,7 +639,7 @@ impl DesiredStateRepository {
             .bind(input.target_node_id.as_ref().map(NodeId::as_str))
             .bind(&input.desired_power_state)
             .bind(input.requested_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {

@@ -3851,7 +3851,7 @@ async fn test_start_vm_persists_desired_power_state_running() {
         vm_id: "vm-start".into(),
     };
 
-    service.start_vm(req).await.unwrap();
+    service.start_vm(req, None).await.unwrap();
 
     let row = sqlx::query(
         "SELECT desired_power_state, desired_status FROM vm_desired_state WHERE vm_id = ?",
@@ -3908,7 +3908,7 @@ async fn test_start_vm_preserves_existing_vm_shape() {
         vm_id: "vm-preserve".into(),
     };
 
-    service.start_vm(req).await.unwrap();
+    service.start_vm(req, None).await.unwrap();
 
     let row = sqlx::query(
         "SELECT cpu_count, memory_bytes, image_ref, boot_mode, desired_power_state FROM vm_desired_state WHERE vm_id = ?",
@@ -3965,7 +3965,7 @@ async fn test_stop_vm_persists_desired_power_state_stopped() {
         force: false,
     };
 
-    service.stop_vm(req).await.unwrap();
+    service.stop_vm(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT desired_power_state FROM vm_desired_state WHERE vm_id = ?")
         .bind("vm-stop")
@@ -4006,7 +4006,7 @@ async fn test_reboot_vm_persists_desired_power_state_running() {
         force: false,
     };
 
-    service.reboot_vm(req).await.unwrap();
+    service.reboot_vm(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT desired_power_state FROM vm_desired_state WHERE vm_id = ?")
         .bind("vm-reboot")
@@ -4732,7 +4732,7 @@ async fn test_lifecycle_operation_accepted_after_intent_persisted() {
         vm_id: "vm-op".into(),
     };
 
-    let resp = service.start_vm(req).await.unwrap();
+    let resp = service.start_vm(req, None).await.unwrap();
     let op_id = resp.result.unwrap().operation_id;
 
     let row = sqlx::query("SELECT status FROM operations WHERE operation_id = ?")
@@ -4831,7 +4831,7 @@ async fn test_start_vm_rejects_missing_vm() {
         vm_id: "vm-missing".into(),
     };
 
-    match service.start_vm(req).await {
+    match service.start_vm(req, None).await {
         Err(ControlPlaneServiceError::NotFound(msg)) => {
             assert!(msg.contains("vm"), "msg: {}", msg);
         }
@@ -4908,7 +4908,7 @@ async fn test_start_vm_fails_operation_when_vm_missing() {
         vm_id: "vm-missing-op".into(),
     };
 
-    let result = service.start_vm(req).await;
+    let result = service.start_vm(req, None).await;
     match result {
         Err(ControlPlaneServiceError::NotFound(msg)) => {
             assert!(msg.contains("vm"), "msg: {}", msg);
@@ -4976,7 +4976,7 @@ async fn test_failed_operation_can_be_retried_idempotently() {
     };
 
     // First attempt fails because VM does not exist
-    let result1 = service.start_vm(req.clone()).await;
+    let result1 = service.start_vm(req.clone(), None).await;
     assert!(result1.is_err(), "first attempt should fail");
 
     // Retrieve the actual generated operation_id
@@ -4996,7 +4996,7 @@ async fn test_failed_operation_can_be_retried_idempotently() {
     .unwrap();
 
     // Retry with the exact same request
-    let resp2 = service.start_vm(req).await.unwrap();
+    let resp2 = service.start_vm(req, None).await.unwrap();
     let op_id2 = resp2.result.unwrap().operation_id;
 
     // Should get the same operation idempotently
