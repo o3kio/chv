@@ -17,6 +17,9 @@ test.describe('Dashboard View', () => {
 		await navigateClientSide(page, '/vms');
 		await navigateClientSide(page, '/');
 		await expect(page.getByText('Managed Nodes')).toBeVisible();
-		await expect(page.getByText('Running Workloads')).toBeVisible();
+		// #799: the dashboard reports observations and the CP projection
+		// separately — never a single unqualified "Running Workloads".
+		await expect(page.getByText('Observed Running')).toBeVisible();
+		await expect(page.getByText('Desired Running')).toBeVisible();
 	});
 });
