@@ -327,7 +327,7 @@ INSERT INTO volume_desired_state (
     requested_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     $3,
@@ -336,7 +336,14 @@ VALUES (
     $6,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
-)
+-- #792 review: the accept-time `live_vms` check in the service is not
+-- transactional with this write, so re-check the VM's liveness inside the
+-- same statement. A NULL target is a detach and always passes; an attach
+-- only inserts/updates when the VM is not a succeeded-delete tombstone.
+-- A SELECT that yields no row skips both the INSERT and the ON CONFLICT
+-- update arm, so a racing delete cannot be overwritten.
+WHERE $6 IS NULL
+   OR EXISTS (SELECT 1 FROM live_vms WHERE vm_id = $6)
 ON CONFLICT (volume_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
     desired_status = EXCLUDED.desired_status,
@@ -832,6 +839,25 @@ impl DesiredStateRepository {
                 _ => StoreError::from(e),
             })?;
         if result.rows_affected() == 0 {
+            // #792 review: the statement also refuses to write an
+            // attachment when the target VM is not in `live_vms` (a
+            // succeeded-delete tombstone, or no such VM). The write is
+            // already refused by the guard above; this lookup only picks
+            // the right error class. Report it as a missing VM rather than
+            // a stale generation so the service can surface NotFound.
+            if let Some(vm_id) = input.attached_vm_id.as_ref() {
+                let live: Option<i64> =
+                    sqlx::query_scalar("SELECT 1 FROM live_vms WHERE vm_id = $1")
+                        .bind(vm_id.as_str())
+                        .fetch_optional(&self.pool)
+                        .await?;
+                if live.is_none() {
+                    return Err(StoreError::NotFound {
+                        entity: "vm",
+                        id: vm_id.to_string(),
+                    });
+                }
+            }
             // #522 (review S1): a 'Deleting' tombstone blocks the
             // conflict arm (see the SQL) — refuse loudly instead of
             // reporting a stale generation.

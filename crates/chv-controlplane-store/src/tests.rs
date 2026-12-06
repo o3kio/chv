@@ -2988,6 +2988,112 @@ async fn test_set_volume_snapshot_audit_commit_failure_rolls_back_the_intent() {
     assert_eq!(outbox_rows, 0, "the enqueue must not survive the rollback");
 }
 
+/// #792 review: the service's accept-time `live_vms` check is not
+/// transactional with the write. The SQL guard re-checks liveness inside
+/// the same statement, so a write that races a delete (the VM is live at
+/// accept time, a succeeded-delete tombstone by write time) is refused and
+/// leaves the volume detached.
+#[tokio::test]
+async fn volume_attachment_patch_refuses_to_attach_to_a_succeeded_delete_tombstone() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-792-attach", 1, Some("Active")).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, $1)")
+        .bind("vm-792-tomb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_by, desired_generation,
+            requested_at, created_at, updated_at)
+           VALUES ('op-792-del', 'op-792-del', 'vm', 'vm-792-tomb', 'DeleteVm',
+                   'Succeeded', 'test', 1,
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = repo
+        .set_volume_attachment(&VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-792-attach").unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: None,
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: Some(ResourceId::new("vm-792-tomb").unwrap()),
+            requested_unix_ms: 2_000,
+        })
+        .await
+        .expect_err("attaching to a succeeded-delete tombstone must be refused");
+    assert!(
+        matches!(err, StoreError::NotFound { entity: "vm", .. }),
+        "the refusal must be the NotFound class, got: {err:?}"
+    );
+    assert_eq!(
+        vds_shape(&pool, "vol-792-attach").await,
+        (1, Some("Active".into()), None),
+        "the refused write must leave the volume detached"
+    );
+}
+
+/// The same guard must not block a detach: releasing a tombstoned VM's
+/// volume has to stay idempotent.
+#[tokio::test]
+async fn volume_attachment_patch_still_detaches_from_a_succeeded_delete_tombstone() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-792-detach", 1, Some("Active")).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, $1)")
+        .bind("vm-792-tomb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_by, desired_generation,
+            requested_at, created_at, updated_at)
+           VALUES ('op-792-del', 'op-792-del', 'vm', 'vm-792-tomb', 'DeleteVm',
+                   'Succeeded', 'test', 1,
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE volume_desired_state SET attached_vm_id = $1 WHERE volume_id = $2")
+        .bind("vm-792-tomb")
+        .bind("vol-792-detach")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    repo.set_volume_attachment(&VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-792-detach").unwrap(),
+        desired_generation: Generation::new(2),
+        desired_status: None,
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: None,
+        requested_unix_ms: 2_000,
+    })
+    .await
+    .expect("detaching from a tombstone must still succeed");
+    assert_eq!(
+        vds_shape(&pool, "vol-792-detach").await,
+        (2, None, None),
+        "the detach clears the attachment"
+    );
+}
+
 #[tokio::test]
 async fn volume_patches_still_apply_to_a_live_volume() {
     let test_db = TestDb::new().await;

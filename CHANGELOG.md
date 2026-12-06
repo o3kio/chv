@@ -25,11 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Delete tombstones are excluded consistently from quota, attach, and
   monitoring enrollment paths (#792 review).** Quota enforcement now joins
   `live_vms`, so a succeeded delete frees a slot while a failed delete still
-  consumes it; `AttachVolume` rejects a target VM whose delete succeeded, and
-  monitoring-agent claims/enrollment refuse tombstones. The delete completion
-  helper also guards its terminal operation update to
-  `DeleteVm`/`resource_id`/non-terminal status and detaches volumes only when
-  it wins that transition.
+  consumes it; `AttachVolume` rejects a target VM whose delete succeeded at
+  accept time and again inside the attachment write itself (closing the
+  accept-to-write race), and monitoring-agent claims/enrollment refuse
+  tombstones. The delete completion helper also guards its terminal operation
+  update to `DeleteVm`/`resource_id`/non-terminal status and detaches volumes
+  only when it wins that transition, and its success log now distinguishes
+  an actual detachment from a completion that detached nothing.
 - **BFF cache prefix invalidation now actually removes entries.** The
   `moka` cache was built without `support_invalidation_closures`, so every
   `invalidate("vms:" | "overview" | ...)` call silently failed and callers

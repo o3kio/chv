@@ -1553,12 +1553,27 @@ impl Orchestrator {
                                 row.operation_id
                             ),
                         })?;
-                    info!(
-                        operation_id = %row.operation_id,
-                        vm_id = %row.resource_id,
-                        detached_volume_attachments = cleared,
-                        "VM delete succeeded; volumes detached and retained"
-                    );
+                    if cleared > 0 {
+                        info!(
+                            operation_id = %row.operation_id,
+                            vm_id = %row.resource_id,
+                            detached_volume_attachments = cleared,
+                            "VM delete succeeded; volumes detached and retained"
+                        );
+                    } else {
+                        // `Ok(0)` means the guarded status write matched no
+                        // row (already terminal, or another writer owns the
+                        // transition) OR the VM had no attached volumes; the
+                        // store returns only rows affected, so the message
+                        // must be true for both. Either way this completion
+                        // detached nothing.
+                        info!(
+                            operation_id = %row.operation_id,
+                            vm_id = %row.resource_id,
+                            detached_volume_attachments = cleared,
+                            "DeleteVm completion detached no volume attachments by this completion"
+                        );
+                    }
                 } else {
                     self.operation_repo
                         .update_status(&status_update)
