@@ -29,7 +29,10 @@
     desired state as `runtime_status` with `health_status: "Unknown"`
     (observed power state is not yet reported). Consumers must not treat
     `runtime_status` as an observation while health is `Unknown`.
-    Observed power-state reporting is planned follow-up work (#799).
+    Observed power-state reporting is planned follow-up work. The BFF now
+    surfaces desired versus observed VM power state separately and never
+    labels the Core projection as observed (#799); a Core-journal
+    `runtime_status="Failed"` remains a real authority signal.
   - *network observed state (core-managed mode):* the agent reports network
     observed state from `nwd`'s authoritative namespace topology
     (`ListNamespaceState`) on every tick: `ensured` maps to

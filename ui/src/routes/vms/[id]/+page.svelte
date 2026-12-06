@@ -131,6 +131,45 @@
 		return 'unknown';
 	}
 
+	// #799: the reported power string everywhere it is displayed — the CP
+	// projection is qualified so it is never mistaken for an observation.
+	function reportedPowerLabel(): string {
+		const summary = detail.summary;
+		if (!summary.power_state) return 'Unknown';
+		const source = summary.power_state_source;
+		if (source && source !== 'observed') {
+			return `${summary.power_state} (${source})`;
+		}
+		return summary.power_state;
+	}
+
+	// #799: never present the CP projection as an observation — qualify
+	// the header label when `power_state` did not come from an observation.
+	function statusLabel(): string {
+		return reportedPowerLabel();
+	}
+
+	// #799: only an observed state (or a real `Failed` authority signal) may
+	// get a healthy/failed tone. A desired projection must not look green.
+	function statusTone(): ShellTone {
+		const summary = detail.summary;
+		const source = summary.power_state_source;
+		if (source && source !== 'observed' && source !== 'authority') {
+			return 'unknown';
+		}
+		return normalizeTone(summary.power_state);
+	}
+
+	// #799: control actions and the console must not be gated on the CP
+	// projection. Only an actual observation (or a real `Failed` authority
+	// signal) may enable shutdown/poweroff/restart/console.
+	function actionPowerState(): string {
+		const summary = detail.summary;
+		if (summary.observed_power_state) return summary.observed_power_state;
+		if (summary.power_state_source === 'authority') return summary.power_state;
+		return 'Unknown';
+	}
+
 	async function executeAction(action: string) {
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
@@ -225,12 +264,12 @@
 		<VmDetailHeader
 			title={detail.summary.name}
 			eyebrow={`VM ID ${detail.summary.vm_id}`}
-			statusLabel={detail.summary.power_state}
-			tone={normalizeTone(detail.summary.power_state)}
+			statusLabel={statusLabel()}
+			tone={statusTone()}
 			parentLabel="Virtual machines"
 			parentHref="/vms"
 			{pendingAction}
-			powerState={detail.summary.power_state}
+			powerState={actionPowerState()}
 			onExecute={executeAction}
 			onMigrate={() => { migrateModalOpen = true; }}
 		/>
@@ -248,7 +287,7 @@
 						{liveConsoleUrl}
 						{liveConsoleToken}
 						{VmConsoleComponent}
-						running={detail.summary.power_state.toLowerCase() === 'running'}
+						running={(detail.summary.observed_power_state ?? '').toLowerCase() === 'running'}
 						consoleExpiresAt={liveConsoleExpiresAt}
 						getConsoleUrl={async () => {
 							const res = await getVmConsoleUrl(detail.summary.vm_id, getStoredToken() ?? undefined);
@@ -274,7 +313,7 @@
 					<VmMetricsTab
 						cpu={detail.summary.cpu}
 						memory={detail.summary.memory}
-						powerState={detail.summary.power_state}
+						powerState={reportedPowerLabel()}
 						health={detail.summary.health}
 						attachedVolumes={detail.summary.attached_volumes ?? []}
 						attachedNics={detail.summary.attached_nics ?? []}
@@ -305,7 +344,8 @@
 					/>
 				{:else if detail.currentTab === 'summary'}
 					<VmDetailSummaryTab
-						powerState={detail.summary.power_state}
+						powerState={reportedPowerLabel()}
+						observedPowerState={detail.summary.observed_power_state}
 						health={detail.summary.health}
 						cpu={detail.summary.cpu}
 						memory={detail.summary.memory}

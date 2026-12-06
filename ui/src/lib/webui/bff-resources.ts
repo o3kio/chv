@@ -67,6 +67,10 @@ function mapNode(node: NodeListItem): NodeWithResources {
 	};
 }
 
+function normalizeVmState(state: string | null | undefined): string {
+	return (state ?? 'unknown').toLowerCase();
+}
+
 function mapVmListItem(vm: VmListItem): VM {
 	return {
 		id: vm.vm_id,
@@ -75,8 +79,12 @@ function mapVmListItem(vm: VmListItem): VM {
 		image_id: '',
 		storage_pool_id: '',
 		network_id: '',
-		desired_state: vm.power_state,
-		actual_state: vm.power_state,
+		// #799: `power_state` is the CP projection; only
+		// `observed_power_state` is a real observation.
+		desired_state: normalizeVmState(vm.desired_power_state ?? vm.power_state),
+		actual_state: vm.observed_power_state
+			? normalizeVmState(vm.observed_power_state)
+			: 'unknown',
 		vcpu: parsePositiveInt(vm.cpu),
 		memory_mb: parseMemoryMb(vm.memory),
 		disk_path: '',
@@ -85,7 +93,16 @@ function mapVmListItem(vm: VmListItem): VM {
 	};
 }
 
-function mapVmSummary(vm: { vm_id: string; name: string; node_id: string; power_state: string; cpu: string; memory: string }): VM {
+function mapVmSummary(vm: {
+	vm_id: string;
+	name: string;
+	node_id: string;
+	power_state: string;
+	desired_power_state?: string;
+	observed_power_state?: string | null;
+	cpu: string;
+	memory: string;
+}): VM {
 	return {
 		id: vm.vm_id,
 		name: vm.name,
@@ -93,8 +110,11 @@ function mapVmSummary(vm: { vm_id: string; name: string; node_id: string; power_
 		image_id: '',
 		storage_pool_id: '',
 		network_id: '',
-		desired_state: vm.power_state,
-		actual_state: vm.power_state,
+		// #799: same qualified semantics as the list mapping.
+		desired_state: normalizeVmState(vm.desired_power_state ?? vm.power_state),
+		actual_state: vm.observed_power_state
+			? normalizeVmState(vm.observed_power_state)
+			: 'unknown',
 		vcpu: parsePositiveInt(vm.cpu),
 		memory_mb: parseMemoryMb(vm.memory),
 		disk_path: '',

@@ -99,7 +99,14 @@ class LiveState {
 	}
 
 	private mapVm(item: VmListItem): VM {
-		const state = this.normalizeVmState(item.power_state);
+		// #799: `power_state` is the CP projection; only
+		// `observed_power_state` is a real observation.
+		const desired_state = this.normalizeVmState(
+			item.desired_power_state ?? item.power_state
+		);
+		const actual_state = item.observed_power_state
+			? this.normalizeVmState(item.observed_power_state)
+			: 'unknown';
 		return {
 			id: item.vm_id,
 			name: item.name,
@@ -107,8 +114,8 @@ class LiveState {
 			image_id: '',
 			storage_pool_id: '',
 			network_id: '',
-			desired_state: state,
-			actual_state: state,
+			desired_state,
+			actual_state,
 			vcpu: 0,
 			memory_mb: 0,
 			disk_path: '',

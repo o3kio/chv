@@ -407,6 +407,37 @@ For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).
 
+### Is This VM Actually Running? (#799)
+
+`/v1/overview` reports desired and observed VM counts separately:
+
+| Field | Meaning |
+|-------|---------|
+| `vms_observed_running` | VMs an agent actually observed as `Running` (**observed-known**) |
+| `vms_desired_running` | VMs the control plane projects should be `Running` (a **desired** state, not evidence) |
+| `vms_observed_unknown` | Live VMs with no real observation (`vms_total - vms_observed_known`) |
+
+On a core-managed deployment the agent reports the Core/desired projection as
+`runtime_status` with `health_status='Unknown'` (observed power state is
+planned follow-up work). The BFF treats `Unknown` — and a missing/blank
+health — as "no observation": it never counts that projection as running, and
+the VM views qualify a non-observed `power_state` as `(desired)` or
+`(authority)`. A `runtime_status='Failed'` reported by the Core journal is a
+real authority signal even when health is `Unknown`.
+
+The overview therefore cannot answer "is this VM running?" on its own. To
+answer definitively, use the guest console or `ping` the guest, or inspect the
+observed-state row and the agent's Core state:
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT vm_id, runtime_status, health_status, last_error, observed_at \
+   FROM vm_observed_state WHERE vm_id='<vm_id>';"
+```
+
+`health_status='Unknown'` means the row is the projection, not an observation;
+confirm with the guest console or the hypervisor state on the node.
+
 ### Deleted VM Still Listed, Retained Volumes, or a Stale DHCP Reservation (#792)
 
 A VM delete is only "gone" once its `DeleteVm` operation reaches terminal

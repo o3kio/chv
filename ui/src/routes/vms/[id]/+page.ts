@@ -21,6 +21,12 @@ export type VmDetailModel = {
 		name: string;
 		node_id: string;
 		power_state: string;
+		/** #799: the control-plane desired power state (projection). */
+		desired_power_state?: string;
+		/** #799: the observed power state; null when unobserved. */
+		observed_power_state?: string | null;
+		/** #799: where `power_state` came from. */
+		power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
 		health: string;
 		cpu: string;
 		memory: string;
@@ -48,12 +54,25 @@ function buildSections(summary: VmSummary | null): { id: string; label: string; 
 	];
 }
 
+/// #799: qualify the reported power state so the CP projection is never
+/// presented as an observation, matching the header/metrics/summary labels.
+function qualifyPowerState(summary: VmSummary): string {
+	const source = summary.power_state_source;
+	if (source && source !== 'observed') {
+		return `${summary.power_state} (${source})`;
+	}
+	return summary.power_state;
+}
+
 function buildConfiguration(summary: VmSummary): Array<{ label: string; value: string }> {
 	return [
 		{ label: 'VM ID', value: summary.vm_id },
 		{ label: 'Name', value: summary.name },
 		{ label: 'Node ID', value: summary.node_id },
-		{ label: 'Power State', value: summary.power_state },
+		{ label: 'Reported Power State', value: qualifyPowerState(summary) },
+		{ label: 'Desired power state', value: summary.desired_power_state ?? 'Unknown' },
+		{ label: 'Observed power state', value: summary.observed_power_state ?? 'Not observed' },
+		{ label: 'State source', value: summary.power_state_source ?? 'unknown' },
 		{ label: 'Health', value: summary.health },
 		{ label: 'CPU', value: summary.cpu },
 		{ label: 'Memory', value: summary.memory }
@@ -70,6 +89,9 @@ function buildDetailModel(summary: VmSummary | null, currentTab: string, console
 				name: '',
 				node_id: '',
 				power_state: '',
+				desired_power_state: '',
+				observed_power_state: null,
+				power_state_source: 'unknown',
 				health: '',
 				cpu: '',
 				memory: '',
@@ -90,6 +112,9 @@ function buildDetailModel(summary: VmSummary | null, currentTab: string, console
 			name: summary.name,
 			node_id: summary.node_id,
 			power_state: summary.power_state,
+			desired_power_state: summary.desired_power_state,
+			observed_power_state: summary.observed_power_state,
+			power_state_source: summary.power_state_source,
 			health: summary.health,
 			cpu: summary.cpu,
 			memory: summary.memory,
@@ -136,6 +161,9 @@ export const load: PageLoad = async ({ params, url }) => {
 				name: '',
 				node_id: '',
 				power_state: '',
+				desired_power_state: '',
+				observed_power_state: null,
+				power_state_source: 'unknown',
 				health: '',
 				cpu: '',
 				memory: '',

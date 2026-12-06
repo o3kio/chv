@@ -36,13 +36,23 @@ const _displayVms = $derived(
 			const spread = Math.min(320, Math.max(120, total * 82));
 			const offset = total === 1 ? 0 : -spread / 2 + (spread / Math.max(total - 1, 1)) * index;
 			const isRunning = v.actual_state === 'running';
+			// #799: `unknown` means "not observed" — neither running nor
+			// failed. Colour it neutral instead of warning, and label it
+			// honestly. The console action stays disabled (status != healthy).
+			const status = isRunning
+				? 'healthy'
+				: v.actual_state === 'failed' || v.actual_state === 'error'
+					? 'danger'
+					: v.actual_state === 'unknown' || !v.actual_state
+						? 'unknown'
+						: 'warning';
 			return {
 				...v,
 				x: parent ? parent.x + offset : 120 + index * 100,
 				y: parent ? parent.y - 110 : 95,
-				status: isRunning ? 'healthy' : v.actual_state === 'failed' ? 'danger' : 'warning',
+				status,
 				nodeId,
-				stateLabel: isRunning ? 'Running' : v.actual_state || 'Unknown'
+				stateLabel: isRunning ? 'Running' : v.actual_state === 'unknown' || !v.actual_state ? 'Not observed' : v.actual_state
 			};
 		});
 	})()

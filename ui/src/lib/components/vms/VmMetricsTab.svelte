@@ -32,7 +32,7 @@
 			<span class="metric-value">{memory || '—'}</span>
 		</div>
 		<div class="metric-card">
-			<span class="metric-label">Power State</span>
+			<span class="metric-label">Reported Power State</span>
 			<span class="metric-value">{powerState || '—'}</span>
 		</div>
 		<div class="metric-card">

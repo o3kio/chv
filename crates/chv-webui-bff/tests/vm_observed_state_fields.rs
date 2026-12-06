@@ -1,0 +1,467 @@
+//! Integration tests for the #799 qualified VM power-state fields.
+//!
+//! Issue kubedoio/chv#799: the VM list/detail `power_state` is the control
+//! plane's desired-state projection, so the API could not distinguish
+//! "running" from "desired running". The BFF now also returns
+//! `desired_power_state`, `observed_power_state` (only when health is a real
+//! observation, or the Core journal says `Failed`), and
+//! `power_state_source`.
+//!
+//! Contract asserted on BOTH `/v1/vms` and `/v1/vms/get`:
+//! - healthy observed Running → observed field + `observed` source;
+//! - unknown-health Running → no observed field, `desired` source;
+//! - unknown-health Failed → Failed observed field + `authority` source;
+//! - no observed row → no observed field, `desired` source.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chv_common::SystemClock;
+use chv_controlplane_store::{
+    AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
+    DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
+    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
+    OperationRepository, TopologyRepository,
+};
+use chv_webui_bff::mutations::MutationService;
+use chv_webui_bff::{AppState, BffError};
+use sqlx::sqlite::SqlitePoolOptions;
+use tower::ServiceExt;
+
+struct NoopMutations;
+
+#[async_trait]
+impl MutationService for NoopMutations {
+    async fn mutate_vm(
+        &self,
+        _vm_id: String,
+        _action: String,
+        _force: bool,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        unreachable!()
+    }
+    async fn migrate_vm(
+        &self,
+        _vm_id: String,
+        _target_node_id: String,
+        _pause_first: bool,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        unreachable!()
+    }
+    async fn snapshot_vm(
+        &self,
+        _vm_id: String,
+        _destination: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        unreachable!()
+    }
+    async fn restore_snapshot(
+        &self,
+        _vm_id: String,
+        _source: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        unreachable!()
+    }
+    async fn mutate_node(
+        &self,
+        _node_id: String,
+        _action: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse, BffError> {
+        unreachable!()
+    }
+    async fn mutate_volume(
+        &self,
+        _volume_id: String,
+        _action: String,
+        _force: bool,
+        _resize_bytes: Option<u64>,
+        _vm_id: Option<String>,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        unreachable!()
+    }
+    async fn snapshot_volume(
+        &self,
+        _volume_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        unreachable!()
+    }
+    async fn restore_volume_snapshot(
+        &self,
+        _vm_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        unreachable!()
+    }
+    async fn delete_volume_snapshot(
+        &self,
+        _vm_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        unreachable!()
+    }
+    async fn clone_volume(
+        &self,
+        _source_volume_id: String,
+        _target_volume_id: String,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        unreachable!()
+    }
+    async fn mutate_network(
+        &self,
+        _network_id: String,
+        _action: String,
+        _force: bool,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNetworkResponse, BffError> {
+        unreachable!()
+    }
+}
+
+async fn build_state() -> AppState {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    chv_controlplane_store::run_migrations(&pool, None)
+        .await
+        .expect("run migrations");
+
+    AppState {
+        pool: pool.clone(),
+        node_repo: NodeRepository::new(pool.clone()),
+        operation_repo: OperationRepository::new(pool.clone()),
+        event_repo: EventRepository::new(pool.clone()),
+        alert_repo: AlertRepository::new(pool.clone()),
+        alert_rules: std::sync::Arc::new(AlertRuleRepository::new(pool.clone())),
+        notification_outbox: std::sync::Arc::new(NotificationOutboxRepository::new(pool.clone())),
+        alerting_max_rules: 200,
+        notification_channels: chv_webui_bff::NotificationChannels {
+            webhook: false,
+            slack: false,
+        },
+        desired_state_repo: DesiredStateRepository::new(pool.clone()),
+        observed_state_repo: ObservedStateRepository::new(pool.clone()),
+        backup_repo: BackupRepository::new(pool.clone()),
+        topology_repo: TopologyRepository::new(pool.clone()),
+        network_repo: NetworkRepository::new(pool.clone()),
+        image_repo: ImageRepository::new(pool.clone()),
+        apply_runs: Arc::new(ApplyRunRepository::new(pool.clone())),
+        drift_reports: Arc::new(DriftReportRepository::new(pool.clone())),
+        netbox_config: Arc::new(
+            chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
+        ),
+        netbox_runs: Arc::new(chv_controlplane_store::NetboxProjectionRunRepository::new(
+            pool.clone(),
+        )),
+        mutations: Arc::new(NoopMutations),
+        jwt_secret: "test-secret".to_string(),
+        console_jwt_secret: "test-secret".to_string(),
+        monitoring: None,
+        monitoring_health: chv_webui_bff::MonitoringHealth::new(),
+        agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),
+        cache: chv_webui_bff::BffCache::new(5),
+        clock: Arc::new(SystemClock),
+    }
+}
+
+/// Seed a viewer JWT (the read routes only require authentication).
+async fn seed_jwt(state: &AppState) -> String {
+    sqlx::query(
+        "INSERT INTO users (user_id, username, password_hash, role, must_change_password) \
+         VALUES ('u-viewer', 'viewer', 'x', 'viewer', 0)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed user");
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let claims = chv_webui_bff::auth::Claims {
+        sub: "u-viewer".to_string(),
+        username: "viewer".to_string(),
+        role: "viewer".to_string(),
+        exp,
+        must_change_password: false,
+        aud: None,
+        token_version: None,
+    };
+    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(state.jwt_secret.as_bytes())
+            .expect("test secret is non-empty"),
+    )
+    .expect("encode test token")
+}
+
+async fn post_with_token(
+    state: AppState,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state);
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+async fn seed_node(state: &AppState) {
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+}
+
+async fn seed_vm(state: &AppState, vm_id: &str, desired_power_state: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'n-1', ?)")
+        .bind(vm_id)
+        .bind(format!("VM {vm_id}"))
+        .execute(&state.pool)
+        .await
+        .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id, \
+          cpu_count, memory_bytes) \
+         VALUES (?, 1, 'Active', ?, 'n-1', 2, 2147483648)",
+    )
+    .bind(vm_id)
+    .bind(desired_power_state)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_desired_state");
+}
+
+async fn seed_observed_state(
+    state: &AppState,
+    vm_id: &str,
+    runtime_status: &str,
+    health_status: &str,
+    last_error: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .bind(last_error)
+    .bind(health_status)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state");
+}
+
+/// Seed an observed row whose `health_status` is SQL `NULL`.
+async fn seed_observed_state_null_health(state: &AppState, vm_id: &str, runtime_status: &str) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', NULL, NULL)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state (null health)");
+}
+
+/// Seed a `vms` row with neither a desired nor an observed state.
+async fn seed_vm_bare(state: &AppState, vm_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'n-1', ?)")
+        .bind(vm_id)
+        .bind(format!("VM {vm_id}"))
+        .execute(&state.pool)
+        .await
+        .expect("seed vm");
+}
+
+/// Assert the four #799 field combinations on one rendered VM object.
+fn assert_fields(
+    vm: &serde_json::Value,
+    expected_power: &str,
+    expected_desired: &str,
+    expected_observed: Option<&str>,
+    expected_source: &str,
+) {
+    assert_eq!(
+        vm["power_state"], expected_power,
+        "power_state mismatch: {vm:?}"
+    );
+    assert_eq!(
+        vm["desired_power_state"], expected_desired,
+        "desired_power_state mismatch: {vm:?}"
+    );
+    match expected_observed {
+        Some(observed) => assert_eq!(
+            vm["observed_power_state"], observed,
+            "observed_power_state mismatch: {vm:?}"
+        ),
+        None => assert!(
+            vm["observed_power_state"].is_null(),
+            "observed_power_state must serialize as null when unobserved: {vm:?}"
+        ),
+    }
+    assert_eq!(
+        vm["power_state_source"], expected_source,
+        "power_state_source mismatch: {vm:?}"
+    );
+}
+
+async fn seed_fixture(state: &AppState) {
+    seed_node(state).await;
+
+    // healthy observation: the only real observed Running state.
+    seed_vm(state, "vm-healthy", "Running").await;
+    seed_observed_state(state, "vm-healthy", "Running", "healthy", None).await;
+
+    // core-managed projection: desired Running, but no observation.
+    seed_vm(state, "vm-unknown", "Running").await;
+    seed_observed_state(state, "vm-unknown", "Running", "unknown", None).await;
+
+    // Core journal authority: a Failed runtime always wins (even with
+    // unknown health) and keeps its reported cause.
+    seed_vm(state, "vm-failed", "Running").await;
+    seed_observed_state(
+        state,
+        "vm-failed",
+        "Failed",
+        "unknown",
+        Some("STORD_ATTACH_FAILED"),
+    )
+    .await;
+
+    // no observed row at all: desired-only.
+    seed_vm(state, "vm-desired-only", "Stopped").await;
+
+    // legacy agents report `Healthy` (capital H): still a real observation.
+    seed_vm(state, "vm-uppercase", "Running").await;
+    seed_observed_state(state, "vm-uppercase", "Running", "Healthy", None).await;
+
+    // NULL health is "not observed" — must not be presented as observed.
+    seed_vm(state, "vm-null-health", "Running").await;
+    seed_observed_state_null_health(state, "vm-null-health", "Running").await;
+
+    // neither desired nor observed state: source must be `unknown`.
+    seed_vm_bare(state, "vm-bare").await;
+}
+
+fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
+    match vm_id {
+        "vm-healthy" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
+        "vm-unknown" => assert_fields(vm, "Running", "Running", None, "desired"),
+        "vm-failed" => {
+            assert_fields(vm, "Failed", "Running", Some("Failed"), "authority");
+            assert_eq!(
+                vm["last_error"], "STORD_ATTACH_FAILED",
+                "the Core failure cause must be surfaced: {vm:?}"
+            );
+        }
+        "vm-desired-only" => assert_fields(vm, "Stopped", "Stopped", None, "desired"),
+        "vm-uppercase" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
+        "vm-null-health" => assert_fields(vm, "Running", "Running", None, "desired"),
+        "vm-bare" => assert_fields(vm, "Unknown", "Unknown", None, "unknown"),
+        other => panic!("unexpected VM fixture {other}: {vm:?}"),
+    }
+}
+
+#[tokio::test]
+async fn vm_list_qualifies_desired_and_observed_power_state() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_fixture(&state).await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms",
+        &token,
+        r#"{"page":1,"page_size":50}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm list body: {body}");
+
+    let items = body["items"].as_array().expect("items array");
+    for vm_id in [
+        "vm-healthy",
+        "vm-unknown",
+        "vm-failed",
+        "vm-desired-only",
+        "vm-uppercase",
+        "vm-null-health",
+        "vm-bare",
+    ] {
+        let vm = items
+            .iter()
+            .find(|vm| vm["vm_id"] == vm_id)
+            .unwrap_or_else(|| panic!("VM {vm_id} missing: {items:?}"));
+        assert_vm(vm_id, vm);
+    }
+}
+
+#[tokio::test]
+async fn vm_detail_qualifies_desired_and_observed_power_state() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_fixture(&state).await;
+
+    for vm_id in [
+        "vm-healthy",
+        "vm-unknown",
+        "vm-failed",
+        "vm-desired-only",
+        "vm-uppercase",
+        "vm-null-health",
+        "vm-bare",
+    ] {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/vms/get",
+            &token,
+            &format!(r#"{{"vm_id":"{vm_id}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "vm detail body for {vm_id}: {body}");
+        assert_eq!(
+            body["summary"]["vm_id"], vm_id,
+            "detail returned the wrong VM: {body}"
+        );
+        assert_vm(vm_id, &body["summary"]);
+    }
+}

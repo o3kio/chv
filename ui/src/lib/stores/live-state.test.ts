@@ -8,7 +8,21 @@ vi.mock('$app/navigation', () => ({
 	refreshAll: vi.fn()
 }));
 
+vi.mock('#lib/api/client.ts', () => ({
+	isLoggedIn: () => true
+}));
+
+vi.mock('#lib/bff/vms.ts', () => ({
+	listVms: vi.fn()
+}));
+
+vi.mock('#lib/bff/nodes.ts', () => ({
+	listNodes: vi.fn()
+}));
+
 import { refreshAll } from '$app/navigation';
+import { listNodes } from '#lib/bff/nodes.ts';
+import { listVms } from '#lib/bff/vms.ts';
 import { liveState } from './live-state.svelte';
 
 describe('liveState', () => {
@@ -45,6 +59,57 @@ describe('liveState', () => {
 		];
 		expect(liveState.pinnedVms.length).toBe(3);
 		expect(liveState.pinnedVms[0].name).toBe('A');
+	});
+
+	it('maps desired and observed power state separately (#799)', async () => {
+		vi.mocked(listNodes).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValue({
+			items: [
+				{
+					vm_id: 'vm-observed',
+					name: 'observed',
+					node_id: 'n-1',
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Running',
+					power_state_source: 'observed',
+					health: 'healthy',
+					cpu: '2',
+					memory: '4 GiB',
+					volume_count: 0,
+					nic_count: 0,
+					last_task: ''
+				},
+				{
+					vm_id: 'vm-projected',
+					name: 'projected',
+					node_id: 'n-1',
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: null,
+					power_state_source: 'desired',
+					health: 'unknown',
+					cpu: '2',
+					memory: '4 GiB',
+					volume_count: 0,
+					nic_count: 0,
+					last_task: ''
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 2 },
+			filters: { applied: {} }
+		} as any);
+
+		await liveState.fetchInventory();
+
+		expect(liveState.vms[0].desired_state).toBe('running');
+		expect(liveState.vms[0].actual_state).toBe('running');
+		// The CP projection is never promoted to an observation.
+		expect(liveState.vms[1].desired_state).toBe('running');
+		expect(liveState.vms[1].actual_state).toBe('unknown');
 	});
 
 	it('returns stale data on fetch error if cache exists', async () => {

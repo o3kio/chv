@@ -23,6 +23,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Runtime and health are now truthful for core-managed networks, but
   generation convergence for them remains a separate gap (no ack path), so
   they may still be counted as drifted.
+- **Desired and observed VM power state are now distinct (#799).**
+  `/v1/overview` reports `vms_desired_running`, `vms_observed_running`,
+  `vms_observed_known`, and `vms_observed_unknown`; the compatibility
+  `vms_running` field keeps its observed-known meaning. The VM list/detail
+  API returns `desired_power_state`, `observed_power_state` (JSON `null`
+  when there is no real observation), and `power_state_source`, and the UI
+  qualifies a non-observed state as `(desired)` or `(authority)` on the VM
+  list, detail header, inspector, node hosted-VM table, and dashboard instead
+  of presenting the control-plane projection as an observation. An
+  unobserved VM now renders `unknown` rather than a fabricated
+  `stopped`/`running`; its nav status is no longer `stopped`, and console /
+  shutdown / poweroff / restart / migrate require a real observation.
+  Note that on core-managed deployments `vms_running` still reads `0` (all
+  agents report health `Unknown`), so use `vms_desired_running` for the
+  projection. Empty and case-variant `Unknown`
+  health values are now treated as unobserved rather than healthy or
+  running. The operator docs explain how to answer "is this VM actually
+  running?" on core-managed deployments, where agents report the Core
+  projection with health `Unknown`.
 
 ### Documentation
 - **CODEOWNERS now uses the `@o3kio/devs` team (#665).** The `devs` team

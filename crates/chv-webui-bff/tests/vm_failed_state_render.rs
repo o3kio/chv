@@ -301,6 +301,26 @@ async fn seed_observed_state(
     .expect("seed vm_observed_state");
 }
 
+/// #799: seed an observed row with a real (non-Unknown) health status.
+async fn seed_observed_state_with_health(
+    state: &AppState,
+    vm_id: &str,
+    runtime_status: &str,
+    health_status: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', NULL, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .bind(health_status)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state");
+}
+
 /// #368 P3 (round-2 fix): the node-detail hosted-VM list must render an
 /// agent-reported Failed state as `power_state="Failed"` with `last_error`
 /// surfaced — never the desired power state, which for a terminally-failed
@@ -321,6 +341,9 @@ async fn node_detail_hosted_vm_list_renders_failed_over_desired_state() {
     seed_vm_on_node(&state, "vm-healthy", "Running").await;
     seed_observed_state(&state, "vm-healthy", "Running", None).await;
     seed_vm_on_node(&state, "vm-unobserved", "Running").await;
+    // #799: a real observation keeps the observed/desired split truthful.
+    seed_vm_on_node(&state, "vm-observed", "Running").await;
+    seed_observed_state_with_health(&state, "vm-observed", "Running", "healthy").await;
 
     let (status, body) = post_with_token(
         state.clone(),
@@ -351,6 +374,26 @@ async fn node_detail_hosted_vm_list_renders_failed_over_desired_state() {
 
     assert_eq!(find("vm-healthy")["power_state"], "Running");
     assert_eq!(find("vm-unobserved")["power_state"], "Running");
+
+    // #799: the same qualified split as `/v1/vms` — the node hosted-VM
+    // table must not present the CP projection as an observation.
+    let phantom = find("vm-phantom");
+    assert_eq!(phantom["desired_power_state"], "Running");
+    assert_eq!(phantom["observed_power_state"], "Failed");
+    assert_eq!(phantom["power_state_source"], "authority");
+
+    let unobserved = find("vm-unobserved");
+    assert_eq!(unobserved["desired_power_state"], "Running");
+    assert!(
+        unobserved["observed_power_state"].is_null(),
+        "unobserved hosted VM must serialize observed_power_state as null: {unobserved:?}"
+    );
+    assert_eq!(unobserved["power_state_source"], "desired");
+
+    let observed = find("vm-observed");
+    assert_eq!(observed["desired_power_state"], "Running");
+    assert_eq!(observed["observed_power_state"], "Running");
+    assert_eq!(observed["power_state_source"], "observed");
 }
 
 /// The sibling `/v1/vms` list rendering for the same fixture: the same

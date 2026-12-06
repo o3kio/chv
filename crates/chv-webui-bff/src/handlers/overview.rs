@@ -52,24 +52,78 @@ pub async fn get_overview(
             0
         });
 
-    // Observed-known running only: core-managed agents report desired
-    // state as runtime_status with health "Unknown" (observed power state
-    // is not reported yet); desired-Running must not be counted as a
-    // running workload on the overview.
-    let vms_running = sqlx::query_scalar::<_, i64>(
+    // #799: the control-plane projection — VMs the desired state says
+    // should be Running. This is NOT evidence that a guest is running.
+    let vms_desired_running = sqlx::query_scalar::<_, i64>(
         r#"
-        SELECT COUNT(*) FROM vm_observed_state vos
-        JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.runtime_status = 'Running'
-          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        SELECT COUNT(*) FROM live_vms v
+        JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
+        WHERE vds.desired_power_state = 'Running'
         "#,
     )
     .fetch_one(&state.pool)
     .await
     .unwrap_or_else(|e| {
-        warn!(error = %e, "overview: failed to query vms_running");
+        warn!(error = %e, "overview: failed to query vms_desired_running");
         0
     });
+
+    // Observed-known running only: core-managed agents report desired
+    // state as runtime_status with health "Unknown" (observed power state
+    // is not reported yet); desired-Running must not be counted as a
+    // running workload on the overview. NULL/empty/'unknown'
+    // (case-insensitive) all mean "no observation".
+    let vms_observed_running = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE vos.runtime_status = 'Running'
+          AND vos.health_status IS NOT NULL
+          AND TRIM(vos.health_status) != ''
+          AND LOWER(vos.health_status) != 'unknown'
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "overview: failed to query vms_observed_running");
+        0
+    });
+
+    // #799: live VMs with a real observation (a health value, not the
+    // core-managed "Unknown" projection sentinel). A VM with no observed
+    // row at all is also unknown. A Core-journal `Failed` runtime is real
+    // authority state even when health is `Unknown` (same rule as the VM
+    // list/detail `observed_power_state`).
+    let vms_observed_known = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(*) FROM vm_observed_state vos
+        JOIN live_vms v ON v.vm_id = vos.vm_id
+        WHERE (
+                vos.health_status IS NOT NULL
+                AND TRIM(vos.health_status) != ''
+                AND LOWER(vos.health_status) != 'unknown'
+              )
+           OR vos.runtime_status = 'Failed'
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "overview: failed to query vms_observed_known");
+        0
+    });
+
+    // #799: every live VM without an observation (including no observed
+    // row at all). Derived from the two totals so it can never disagree
+    // with them.
+    let vms_observed_unknown = vms_total.saturating_sub(vms_observed_known);
+
+    // #799 compatibility: `vms_running` keeps its existing meaning — the
+    // observed-known Running count, NOT the desired projection — so
+    // existing consumers stay truthful (and still see 0 on a core-managed
+    // deployment until observed power state is reported).
+    let vms_running = vms_observed_running;
 
     let active_tasks = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM operations WHERE status IN ('Pending', 'Accepted', 'Running')",
@@ -208,6 +262,10 @@ pub async fn get_overview(
         "nodes_total": nodes_total,
         "nodes_degraded": nodes_degraded,
         "vms_running": vms_running,
+        "vms_desired_running": vms_desired_running,
+        "vms_observed_running": vms_observed_running,
+        "vms_observed_known": vms_observed_known,
+        "vms_observed_unknown": vms_observed_unknown,
         "vms_total": vms_total,
         "networks_total": networks_total,
         "networks_healthy": networks_healthy,

@@ -137,10 +137,16 @@
 					color="primary"
 				/>
 				<CompactMetricCard
-					label="Running Workloads"
-					value={inventory.vms.filter(v => v.actual_state === 'running').length}
-					unit={`/ ${inventory.vms.length}`}
+					label="Observed Running"
+					value={overview.vms_observed_running}
+					unit={`/ ${overview.vms_total}`}
 					color="accent"
+				/>
+				<CompactMetricCard
+					label="Desired Running"
+					value={overview.vms_desired_running}
+					unit={`/ ${overview.vms_total}`}
+					color="primary"
 				/>
 				{#if cpuUsage !== undefined}
 					<CompactMetricCard

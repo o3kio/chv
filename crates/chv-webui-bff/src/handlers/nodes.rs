@@ -210,6 +210,27 @@ pub async fn get_node(
                         WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
                         ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
                     END AS power_state,
+                    -- #799: same qualified desired/observed/authority fields
+                    -- as the VM list/detail views, so the node's hosted-VM
+                    -- table never presents the projection as an observation.
+                    COALESCE(vds.desired_power_state, 'Unknown') AS desired_power_state,
+                    CASE
+                        WHEN vos.health_status IS NOT NULL
+                             AND TRIM(vos.health_status) != ''
+                             AND LOWER(vos.health_status) != 'unknown'
+                            THEN vos.runtime_status
+                        WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
+                        ELSE NULL
+                    END AS observed_power_state,
+                    CASE
+                        WHEN vos.health_status IS NOT NULL
+                             AND TRIM(vos.health_status) != ''
+                             AND LOWER(vos.health_status) != 'unknown'
+                            THEN 'observed'
+                        WHEN vos.runtime_status = 'Failed' THEN 'authority'
+                        WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
+                        ELSE 'unknown'
+                    END AS power_state_source,
                     COALESCE(vos.last_error, '') AS last_error,
                     COALESCE(vos.health_status, 'unknown') AS health,
                     COALESCE(CAST(vds.cpu_count AS TEXT), '') AS cpu,
@@ -237,6 +258,9 @@ pub async fn get_node(
                         "vm_id": vm.vm_id,
                         "name": vm.name,
                         "power_state": vm.power_state,
+                        "desired_power_state": vm.desired_power_state,
+                        "observed_power_state": vm.observed_power_state,
+                        "power_state_source": vm.power_state_source,
                         "last_error": vm.last_error,
                         "health": vm.health,
                         "cpu": vm.cpu,
@@ -602,6 +626,9 @@ struct HostedVmRow {
     vm_id: String,
     name: String,
     power_state: String,
+    desired_power_state: String,
+    observed_power_state: Option<String>,
+    power_state_source: String,
     last_error: Option<String>,
     health: String,
     cpu: String,

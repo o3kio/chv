@@ -6,6 +6,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import CreateVMModal from '#lib/components/vms/CreateVMModal.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { mapPowerTone } from '#lib/shell/power-tone.ts';
+	import type { VmListItem } from '#lib/bff/types.ts';
 	import { Plus, Activity, AlertCircle } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
@@ -68,7 +69,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	];
 
 	function mapHealthTone(health: string): string {
-		switch (health) {
+		switch (health.trim().toLowerCase()) {
 			case 'healthy': return 'healthy';
 			case 'warning': return 'warning';
 			case 'critical': return 'failed';
@@ -76,18 +77,61 @@ import Button from '#lib/components/primitives/Button.svelte';
 		}
 	}
 
+	// #799: an `Unknown`/empty health is "not observed", not an unhealthy
+	// signal. Compare case-insensitively because legacy agents report
+	// `Healthy` while core-managed agents report `Unknown`.
+	function isUnhealthy(health: string | undefined): boolean {
+		const h = (health ?? '').trim().toLowerCase();
+		return h !== '' && h !== 'healthy' && h !== 'unknown';
+	}
+
+	// `power_state` is the CP projection unless `power_state_source` says the
+	// value was actually observed. Only observed states get a real tone; a
+	// `Failed` authority signal keeps its failure tone.
+	function stateTone(item: VmListItem): string {
+		if (item.power_state_source && item.power_state_source !== 'observed') {
+			return item.power_state_source === 'authority' ? mapPowerTone(item.power_state) : 'neutral';
+		}
+		return mapPowerTone(item.power_state);
+	}
+
+	// #799: `power_state` is the CP projection unless the source says the
+	// value was actually observed. Qualify non-observed states so the UI
+	// never presents the projection as an observation.
+	function stateLabel(item: VmListItem): string {
+		const source = item.power_state_source;
+		if (source && source !== 'observed') {
+			return `${item.power_state} (${source})`;
+		}
+		return item.power_state;
+	}
+
+	function observedState(item: VmListItem): string {
+		return (item.observed_power_state ?? '').toLowerCase();
+	}
+
+	function desiredState(item: VmListItem): string {
+		return (item.desired_power_state ?? item.power_state).toLowerCase();
+	}
+
+	const observedRunning = $derived(items.filter(v => observedState(v) === 'running').length);
+	const desiredRunning = $derived(items.filter(v => desiredState(v) === 'running').length);
+	const observedUnknown = $derived(items.filter(v => !v.observed_power_state).length);
+
 	const tableRows = $derived(items.map(item => ({
 		...item,
-		power_state: { label: item.power_state, tone: mapPowerTone(item.power_state) },
+		power_state: { label: stateLabel(item), tone: stateTone(item) },
 		health: { label: item.health, tone: mapHealthTone(item.health) }
 	})));
 
-	const attentionVms = $derived(items.filter(v => v.health !== 'healthy' || (v.alerts ?? 0) > 0).slice(0, 3));
+	const attentionVms = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).slice(0, 3));
+	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).length);
 
 	const metrics = $derived([
 		{ label: 'Catalog', value: items.length, color: 'neutral' as const },
-		{ label: 'Running', value: items.filter(v => v.power_state.toLowerCase() === 'running').length, color: 'primary' as const },
-		{ label: 'Attention', value: items.filter(v => v.health !== 'healthy').length, color: items.filter(v => v.health !== 'healthy').length > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Observed Running', value: observedRunning, color: 'primary' as const },
+		{ label: 'Desired Running', value: desiredRunning, color: 'accent' as const },
+		{ label: 'Attention', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 
@@ -119,7 +163,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 				<p>Use this page as the operator queue, not a vanity dashboard.</p>
 				<span>
 					{#if items.length > 0}
-						{items.filter((vm) => vm.power_state.toLowerCase() === 'running').length} workloads are currently active across the indexed fleet.
+						{observedRunning} observed running and {desiredRunning} desired running across {items.length} indexed workloads{#if observedUnknown > 0} ({observedUnknown} without an observation){/if}.
 					{:else}
 						No workloads are currently indexed.
 					{/if}
@@ -196,7 +240,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	:global(.inventory-metrics) {
-		grid-template-columns: repeat(3, minmax(0, 1fr));
+		grid-template-columns: repeat(4, minmax(0, 1fr));
 	}
 
 	:global(.inventory-main) {
