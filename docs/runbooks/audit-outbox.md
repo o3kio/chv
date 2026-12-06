@@ -23,7 +23,7 @@ normative classification with code anchors is
 status](../specs/component/audit-log.md#adoption-and-residual-status-706);
 this section is the operator-facing view and states the same set.
 
-**Outbox-backed today: 9 BFF routes and 16 gRPC RPCs.** On these paths a
+**Outbox-backed today: 14 BFF routes and 16 gRPC RPCs.** On these paths a
 pending row means the mutation **committed** and its evidence row is
 waiting for the dispatcher. The response was normally 2xx, but a
 committed mutation whose final response was later patched to a non-2xx
@@ -32,8 +32,10 @@ committed mutation whose final response was later patched to a non-2xx
 
 Adopted BFF routes: `POST /v1/users/create`, `/v1/users/update`,
 `/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke`,
-`/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`, and
-the final transaction of `POST /v1/vms/import`.
+`/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`,
+`/v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize`,
+`/v1/volumes/create`, `/v1/volumes/delete`, and the final transaction of
+`POST /v1/vms/import`.
 
 Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `ReportBootstrapResult`; `ApplyNodeDesiredState`, `ApplyVmDesiredState`,
@@ -98,14 +100,13 @@ row**, with the volume row unchanged.
 
 **Still direct-write (crash window open).** These paths insert the
 `audit_log` row after the handler/RPC returns, with no retry. They never
-appear in `audit_outbox`. The only outbox-backed BFF routes are the nine
+appear in `audit_outbox`. The only outbox-backed BFF routes are the fourteen
 listed above; every other audited BFF mutation is direct-write. Notable
 groups:
 
-- BFF VM lifecycle: `POST /v1/vms/create`, `/v1/vms/delete`,
-  `/v1/vms/resize`, `/v1/vms/mutate`, `/v1/vms/:vm_id/export`.
-- BFF volume lifecycle: `POST /v1/volumes/create`, `/v1/volumes/mutate`,
-  `/v1/volumes/delete`, `/v1/volumes/clone`.
+- BFF VM lifecycle: `POST /v1/vms/mutate` (start/stop/reboot/snapshot
+  actions dispatched through `MutationService`) and `/v1/vms/:vm_id/export`.
+- BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`
   (`volume.snapshot`), `/v1/volumes/restore-snapshot`
   (`volume.restore_snapshot`), `/v1/volumes/delete-snapshot`

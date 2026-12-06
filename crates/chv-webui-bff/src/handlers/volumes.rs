@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json, Extension};
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
@@ -267,6 +268,7 @@ const MAX_VOLUME_BYTES: i64 = chv_hypervisor_api::resources::MAX_VOLUME_BYTES;
 pub async fn create_volume(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -487,9 +489,8 @@ pub async fn create_volume(
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert operation: {}", e)))?;
 
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    // #706: the mutation and its audit evidence share this commit.
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     tracing::info!(%volume_id, "create_volume: transaction committed successfully");
     state.cache.invalidate("volumes:").await;
@@ -780,6 +781,7 @@ pub async fn clone_volume(
 pub async fn delete_volume(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -1058,9 +1060,8 @@ pub async fn delete_volume(
         .await);
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    // #706: the mutation and its audit evidence share this commit.
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     tracing::info!(%volume_id, %operation_id, "delete_volume: transaction committed successfully");
     // The tombstone changes the volume list/detail rows and the
