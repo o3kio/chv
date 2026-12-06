@@ -54,12 +54,22 @@ function buildSections(summary: VmSummary | null): { id: string; label: string; 
 	];
 }
 
+/// #799: qualify the reported power state so the CP projection is never
+/// presented as an observation, matching the header/metrics/summary labels.
+function qualifyPowerState(summary: VmSummary): string {
+	const source = summary.power_state_source;
+	if (source && source !== 'observed') {
+		return `${summary.power_state} (${source})`;
+	}
+	return summary.power_state;
+}
+
 function buildConfiguration(summary: VmSummary): Array<{ label: string; value: string }> {
 	return [
 		{ label: 'VM ID', value: summary.vm_id },
 		{ label: 'Name', value: summary.name },
 		{ label: 'Node ID', value: summary.node_id },
-		{ label: 'Reported Power State', value: summary.power_state },
+		{ label: 'Reported Power State', value: qualifyPowerState(summary) },
 		{ label: 'Desired power state', value: summary.desired_power_state ?? 'Unknown' },
 		{ label: 'Observed power state', value: summary.observed_power_state ?? 'Not observed' },
 		{ label: 'State source', value: summary.power_state_source ?? 'unknown' },
