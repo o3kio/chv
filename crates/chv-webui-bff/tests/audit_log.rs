@@ -585,6 +585,53 @@ async fn volume_create_commits_audit_evidence_with_the_mutation() {
     assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
 }
 
+/// #706 stage: end-to-end through the audited router. The direct-call
+/// tests above prove the handler-side commit seam; this one also proves
+/// the middleware classifies the route, mints the ticket, and delivers
+/// it — a path that silently fell out of classification would commit
+/// with `AuditTicket(None)` and write a direct row instead.
+#[tokio::test]
+async fn routed_volume_create_is_outbox_backed() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+
+    let response = send(
+        &state,
+        post_json(
+            "/v1/volumes/create",
+            Some(&admin),
+            serde_json::json!({
+                "display_name": "routed-volume",
+                "node_id": "node-a",
+                "capacity_bytes": 1_048_576
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert!(
+        all_rows(&state).await.is_empty(),
+        "the adopted handler's evidence is pending, not direct"
+    );
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "the middleware must deliver the ticket");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+
+    dispatch_audit_outbox(&state).await;
+    let rows = rows_for_path(&state, "/v1/volumes/create").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "volume.create");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("volume"));
+    assert_eq!(rows[0].audit_id, outbox[0].audit_id);
+    assert_eq!(
+        all_rows(&state).await.len(),
+        1,
+        "exactly one row for the request"
+    );
+}
+
 #[tokio::test]
 async fn vm_create_commits_audit_evidence_with_the_mutation() {
     let state = build_state().await;

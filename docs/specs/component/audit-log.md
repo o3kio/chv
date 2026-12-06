@@ -572,6 +572,31 @@ exactly one statement pair: the intent upsert (with its
   RPC (including `CloneVolume`) remain post-hoc. This PR makes **no
   claim that the lifecycle surface is globally closed**.
 
+**Adopted in PR 5 (HTTP/BFF — VM and volume lifecycle).** These
+handlers already ran the whole mutation in one `BEGIN IMMEDIATE`
+transaction; the enqueue joins that transaction, so the VM/volume rows,
+their desired state, the operation row, and the evidence commit together
+or not at all:
+
+| Route | Action | Shape |
+|---|---|---|
+| `POST /v1/vms/create` | `vm.create` | the existing transaction now also enqueues. It already carries the VM, boot volume, `vm_desired_state`, and `operations` rows, plus the `networks`/`network_desired_state`/`vm_nic_desired_state` writes when the payload asks for a NIC |
+| `POST /v1/vms/delete` | `vm.delete` | the existing delete/tombstone transaction now also enqueues (nic-row removal and volume detach/retain stay in it) |
+| `POST /v1/vms/resize` | `vm.resize` | the existing desired-state + operation transaction now also enqueues |
+| `POST /v1/volumes/create` | `volume.create` | the existing volume + desired-state + operation transaction now also enqueues |
+| `POST /v1/volumes/delete` | `volume.delete` | the existing delete/tombstone transaction now also enqueues (the DP6 in-transaction gate included) |
+
+The `create_vm` transaction is the largest coupled unit in the outbox
+today: the filesystem image/disk resolution reads happen before it, but
+every row the request creates commits with its evidence. An enqueue
+failure rolls the whole unit back (fail-closed), so no VM or volume is
+created without a durable audit intent.
+
+`POST /v1/vms/mutate` (the start/stop/reboot/snapshot dispatcher) and
+`POST /v1/vms/:vm_id/export` remain post-hoc: they call the lifecycle
+service in-process with no ticket, so those intents are crash-safe only
+on the gRPC wire surface where they exist.
+
 **Not adopted (still post-hoc).** Every request-path not listed as
 adopted in
 [Adoption and residual status](#adoption-and-residual-status-706) keeps
@@ -580,8 +605,9 @@ there is complete. The reasons are per-path: the rest of the gRPC
 `LifecycleService` surface performs agent-ack fan-out or filesystem work
 inside the handler, the BFF volume-snapshot twins and `node.mutate` call
 the same service methods in-process with no ticket (crash-safe only on
-the gRPC wire surface), and HTTP paths such as `vm.delete`,
-`volume.delete`, image/template writes, alerting, and auth self-service
+the gRPC wire surface), and HTTP paths such as `vm.mutate`, `vm.export`,
+`volume.mutate`, `volume.clone`, image/template writes, alerting, and
+auth self-service either dispatch through the service with no ticket or
 mutate outside one pure-database transaction. Denied and failed requests
 also stay post-hoc: there is no state change to lose.
 
