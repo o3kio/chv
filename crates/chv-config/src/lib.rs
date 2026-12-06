@@ -206,9 +206,16 @@ pub struct SecretsConfig {
     #[serde(default)]
     pub agent_auth_token: Option<String>,
     /// Key used for credential encryption at rest (backup S3 secrets,
-    /// NetBox API tokens). Takes precedence over `CHV_ENCRYPTION_KEY`.
+    /// NetBox API tokens). Takes precedence over
+    /// `credential_encryption_file` and the environment key sources.
     #[serde(default)]
     pub credential_encryption: Option<String>,
+    /// Path to a dedicated 0600 file containing the 64-hex-char credential
+    /// encryption key (e.g. `/etc/chv/encryption.key`). Used when
+    /// `credential_encryption` is unset. Takes precedence over
+    /// `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`.
+    #[serde(default)]
+    pub credential_encryption_file: Option<PathBuf>,
 }
 
 // `AgentConfig` and `ControlPlaneConfig` derive `Debug` and embed this
@@ -224,6 +231,14 @@ impl std::fmt::Debug for SecretsConfig {
             }
         }
 
+        fn presence_path(value: Option<&PathBuf>) -> &'static str {
+            if value.is_some() {
+                "<set>"
+            } else {
+                "<unset>"
+            }
+        }
+
         f.debug_struct("SecretsConfig")
             .field("user_jwt", &presence(&self.user_jwt))
             .field("console_jwt", &presence(&self.console_jwt))
@@ -231,6 +246,10 @@ impl std::fmt::Debug for SecretsConfig {
             .field(
                 "credential_encryption",
                 &presence(&self.credential_encryption),
+            )
+            .field(
+                "credential_encryption_file",
+                &presence_path(self.credential_encryption_file.as_ref()),
             )
             .finish()
     }
@@ -293,14 +312,19 @@ impl SecretsConfig {
     }
 
     fn credential_encryption(&self) -> Option<String> {
-        explicit_secret(&self.credential_encryption)
-            .map(str::to_owned)
-            .or_else(|| {
-                std::env::var("CHV_ENCRYPTION_KEY")
-                    .ok()
-                    .map(|key| key.trim().to_owned())
-                    .filter(|key| !key.is_empty())
-            })
+        // Only the explicit `[secrets] credential_encryption` value belongs
+        // here. Environment and file lookup is owned by the store
+        // (`CredentialEncryption::new`), so this crate never folds a shared
+        // env secret into the config precedence chain and never consults the
+        // JWT signing secret (#336).
+        explicit_secret(&self.credential_encryption).map(str::to_owned)
+    }
+
+    fn credential_encryption_file(&self) -> Option<PathBuf> {
+        self.credential_encryption_file
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
     }
 
     fn validate_explicit(&self, include_control_plane_only: bool) -> Result<(), ConfigError> {
@@ -2311,12 +2335,19 @@ impl ControlPlaneConfig {
         self.secrets.agent_auth_token(&self.jwt_secret)
     }
 
-    /// Explicit credential-encryption key, falling back to
-    /// `CHV_ENCRYPTION_KEY`. `None` means the store keeps its legacy
-    /// environment lookup (including the documented `CHV_JWT_SECRET`
-    /// compatibility path) unchanged.
+    /// Explicit credential-encryption key from `[secrets]
+    /// credential_encryption`. `None` means the store resolves
+    /// `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY` itself; the JWT
+    /// signing secret is never used as a fallback (#336).
     pub fn effective_credential_encryption_key(&self) -> Option<String> {
         self.secrets.credential_encryption()
+    }
+
+    /// Explicit credential-encryption key file from `[secrets]
+    /// credential_encryption_file`. Takes precedence over
+    /// `CHV_ENCRYPTION_KEY_FILE` when the explicit key is unset.
+    pub fn effective_credential_encryption_key_file(&self) -> Option<PathBuf> {
+        self.secrets.credential_encryption_file()
     }
 
     /// Fail-closed validation of the #662 secret split. Run by
@@ -3350,6 +3381,7 @@ nonsense = true
         cfg.secrets.agent_auth_token = Some("agent-key-0123456789abcdef0123456789ab".into());
         cfg.secrets.credential_encryption =
             Some("credential-key-0123456789abcdef0123456789".into());
+        cfg.secrets.credential_encryption_file = Some(PathBuf::from("/etc/chv/encryption.key"));
         assert_eq!(
             cfg.effective_user_jwt_secret(),
             "user-key-0123456789abcdef0123456789aaaa"
@@ -3366,6 +3398,27 @@ nonsense = true
             cfg.effective_credential_encryption_key().as_deref(),
             Some("credential-key-0123456789abcdef0123456789")
         );
+        // The explicit key wins; the file remains available as a lower-
+        // precedence source for callers that inspect it.
+        assert_eq!(
+            cfg.effective_credential_encryption_key_file().as_deref(),
+            Some(Path::new("/etc/chv/encryption.key"))
+        );
+        assert!(cfg.validate_secrets().is_ok());
+    }
+
+    #[test]
+    fn credential_encryption_file_is_explicit_config_only() {
+        let mut cfg = control_plane_with_master(TEST_MASTER);
+        cfg.secrets.credential_encryption_file = Some(PathBuf::from("/etc/chv/encryption.key"));
+        assert_eq!(cfg.effective_credential_encryption_key(), None);
+        assert_eq!(
+            cfg.effective_credential_encryption_key_file(),
+            Some(PathBuf::from("/etc/chv/encryption.key"))
+        );
+        // A blank path is treated as unset rather than a file named "".
+        cfg.secrets.credential_encryption_file = Some(PathBuf::new());
+        assert_eq!(cfg.effective_credential_encryption_key_file(), None);
         assert!(cfg.validate_secrets().is_ok());
     }
 
@@ -3404,6 +3457,7 @@ nonsense = true
             console_jwt: Some("console-secret-value-never-in-logs".into()),
             agent_auth_token: Some("agent-secret-value-never-in-logs".into()),
             credential_encryption: Some("credential-secret-value-never-in-logs".into()),
+            credential_encryption_file: Some(PathBuf::from("/etc/chv/encryption.key")),
         };
         let rendered = format!("{cfg:?}");
         for secret in [
@@ -3417,6 +3471,7 @@ nonsense = true
         assert!(rendered.contains("<redacted>"));
         assert!(rendered.contains("user_jwt"));
         assert!(rendered.contains("credential_encryption"));
+        assert!(rendered.contains("credential_encryption_file"));
 
         let rendered = format!("{:?}", SecretsConfig::default());
         assert!(rendered.contains("<unset>"));

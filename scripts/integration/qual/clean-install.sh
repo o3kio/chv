@@ -233,19 +233,26 @@ for key in NoNewPrivileges ProtectSystem ProtectHome; do
 done
 assert_file_exists "tmpfiles config present" "$ROOT/usr/lib/tmpfiles.d/chv-node.conf"
 
-# --- credential encryption key (#335): postinst mints it create-if-absent,
-# 0600 root, valid hex — without it S3 credentials are stored in plaintext
-# (see CredentialEncryption in chv-controlplane-store). ---
-enc_stat="$(stat -c '%a %u:%g' "$ROOT/etc/chv/encryption.env" 2>/dev/null || true)"
-if [ "$enc_stat" = "600 0:0" ]; then
-    qual_pass "encryption.env minted 0600 root:root (#335)"
+# --- credential encryption key (#335/#336): postinst mints a 0600 key file
+# owned by the service user and a pointer-only env shim — without it credential
+# writes fail closed (see CredentialEncryption in chv-controlplane-store). ---
+key_stat="$(stat -c '%a %u:%g' "$ROOT/etc/chv/encryption.key" 2>/dev/null || true)"
+# The numeric owner is the chroot's chv uid; compare mode and file presence.
+key_mode="${key_stat%% *}"
+if [ "$key_mode" = "600" ]; then
+    qual_pass "encryption.key minted 0600 (#336)"
 else
-    qual_error "encryption.env missing or wrong mode/owner (#335): '${enc_stat}'"
+    qual_error "encryption.key missing or wrong mode (#336): '${key_stat:-missing}'"
 fi
-if grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' "$ROOT/etc/chv/encryption.env" 2>/dev/null; then
-    qual_pass "CHV_ENCRYPTION_KEY is 64 hex chars (#335)"
+if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$ROOT/etc/chv/encryption.key" 2>/dev/null; then
+    qual_pass "encryption.key contains a 64-hex key (#335/#336)"
 else
-    qual_error "CHV_ENCRYPTION_KEY malformed or missing (#335)"
+    qual_error "encryption.key malformed or missing (#335/#336)"
+fi
+if grep -qx 'CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key' "$ROOT/etc/chv/encryption.env" 2>/dev/null; then
+    qual_pass "encryption.env points at the key file (#336)"
+else
+    qual_error "encryption.env is not the expected pointer shim (#336)"
 fi
 
 # --- binaries, conffiles, migrations ---

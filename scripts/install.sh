@@ -1978,45 +1978,123 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
-# Credential Encryption Key (#335 / report finding H-7)
+# Credential Encryption Key (#335 / #336 / report finding H-7)
 # -----------------------------------------------------------------------------
-# The control plane derives an AES-256-GCM key from CHV_ENCRYPTION_KEY to
-# encrypt S3 credentials at rest (credential_crypto.rs); without it they are
-# stored in plaintext. chv-controlplane.service loads this file via
-# EnvironmentFile. Mint once and NEVER regenerate on reinstall: existing
-# encrypted credentials would become unrecoverable.
+# The control plane derives an AES-256-GCM key from a dedicated 64-hex-char
+# secret to encrypt S3/NetBox credentials at rest. The preferred source is
+# /etc/chv/encryption.key (mode 0600, owned by the service user); the env file
+# is only a compatibility shim pointing at it. Mint once and NEVER regenerate
+# on reinstall: existing encrypted credentials would become unrecoverable.
+# Legacy hosts with only CHV_ENCRYPTION_KEY=... in encryption.env are migrated
+# by copying that value into the key file before rewriting the env file.
+
+# Install a freshly minted key without clobbering a concurrent install: write a
+# complete temp file (0600) and hard-link it into place. link(2) fails with
+# EEXIST if another installer won the race, so the loser reads the winner's
+# complete key instead of replacing it with a different one.
+_chv_install_key_exclusive() {
+    local key_file="$1" key="$2" tmp dir
+    dir="${key_file%/*}"
+    [ "$dir" != "$key_file" ] || dir="."
+    # Sweep stale temps from an install killed between mktemp and link. Only
+    # old files are removed so a concurrent live install's temp is untouched.
+    find "$dir" -maxdepth 1 -type f -name 'encryption.key.tmp.*' -mmin +60 \
+        -delete 2>/dev/null || true
+    if ! tmp="$(mktemp "${key_file}.tmp.XXXXXX" 2>/dev/null)"; then
+        fatal "failed to create a temporary credential encryption key file next to ${key_file}"
+    fi
+    if ! (
+        umask 077
+        printf '%s\n' "$key" > "$tmp"
+    ); then
+        rm -f "$tmp"
+        fatal "failed to write the credential encryption key"
+    fi
+    if ln "$tmp" "$key_file" 2>/dev/null; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$key_file" 2>/dev/null; then
+        info "Preserving credential encryption key file created by a concurrent install."
+        return 0
+    fi
+    fatal "failed to install the credential encryption key at ${key_file} without overwriting an existing file; re-run the installer"
+}
+
 create_encryption_env() {
-    if [ -f "$CHV_CONFIG_DIR/encryption.env" ]; then
-        # Never regenerate — but validate what we are preserving: an empty
-        # or malformed file disables encryption, and (unlike an unset var)
-        # an empty CHV_ENCRYPTION_KEY historically produced no runtime
-        # warning either. Warn loudly so the operator can fix it.
-        if grep -q '^CHV_ENCRYPTION_KEY=[0-9a-f]\{64\}$' \
-            "$CHV_CONFIG_DIR/encryption.env"; then
-            info "Preserving existing credential encryption key."
+    _chv_key_file="$CHV_CONFIG_DIR/encryption.key"
+    _chv_env_file="$CHV_CONFIG_DIR/encryption.env"
+
+    if [ -f "$_chv_key_file" ]; then
+        # Never regenerate — but validate what we are preserving: an empty or
+        # malformed key file leaves credential writes fail-closed.
+        if grep -qE '^[[:space:]]*[0-9a-fA-F]{64}[[:space:]]*$' "$_chv_key_file"; then
+            info "Preserving existing credential encryption key file."
         else
-            warn "Existing ${CHV_CONFIG_DIR}/encryption.env is empty or malformed;"
-            warn "S3 credentials will be stored in PLAINTEXT until it is fixed"
-            warn "(write a 64-hex-char CHV_ENCRYPTION_KEY, chmod 0600, restart chv-controlplane)."
+            warn "Existing ${_chv_key_file} is empty or malformed;"
+            warn "S3 credentials will be rejected (fail-closed) until it is fixed"
+            warn "(write a 64-hex-char key, chmod 0600, restart chv-controlplane)."
         fi
+    elif [ -f "$_chv_env_file" ]; then
+        # Upgrade path: reuse the legacy env key verbatim so existing
+        # ciphertexts remain readable, then switch the env file to a pointer.
+        _chv_legacy_key="$(sed -n 's/^CHV_ENCRYPTION_KEY=\([0-9a-fA-F]\{64\}\)$/\1/p' \
+            "$_chv_env_file" 2>/dev/null | head -n 1)"
+        if [ -n "$_chv_legacy_key" ]; then
+            info "Migrating existing credential encryption key to ${_chv_key_file}..."
+            _chv_install_key_exclusive "$_chv_key_file" "$_chv_legacy_key"
+        else
+            warn "Existing ${_chv_env_file} is empty or malformed;"
+            warn "S3 credentials will be rejected (fail-closed) until it is fixed"
+            warn "(write a 64-hex-char key to ${_chv_key_file}, chmod 0600, restart chv-controlplane)."
+            chmod 0600 "$_chv_env_file" 2>/dev/null || true
+            return 0
+        fi
+    elif [ -n "${CHV_ENCRYPTION_KEY:-}" ]; then
+        # Do not mint when an environment key is present but malformed: that
+        # would silently re-key credentials encrypted under the original key.
+        # The value is not copied to a key file; the daemon may still derive a
+        # cipher from it (or reject credential writes), so old ciphertext stays
+        # unreadable unless this is the key that wrote it.
+        if ! printf '%s' "$CHV_ENCRYPTION_KEY" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            warn "CHV_ENCRYPTION_KEY is set but is not a 64-hex-char key;"
+            warn "refusing to mint a new key, and the value is not written to"
+            warn "${_chv_key_file}. The daemon may keep using the environment value"
+            warn "(or reject credential writes), and stored credentials stay unreadable"
+            warn "unless this is the key they were encrypted with. Supply the correct"
+            warn "64-hex key, or unset CHV_ENCRYPTION_KEY for a genuinely new install."
+            return 0
+        fi
+        info "Importing credential encryption key from CHV_ENCRYPTION_KEY..."
+        _chv_install_key_exclusive "$_chv_key_file" "$CHV_ENCRYPTION_KEY"
     else
         info "Generating credential encryption key..."
         _chv_key="$(openssl rand -hex 32 2>/dev/null || true)"
         # Fail closed: command substitution swallows openssl's failure and
-        # yields an empty string. Writing that would poison the file — the
+        # yields an empty string. Writing that would poison the key file — the
         # create-if-absent guard above would then preserve the empty key on
         # every future run, silently disabling encryption forever.
         if ! printf '%s' "$_chv_key" | grep -qE '^[0-9a-f]{64}$'; then
-            fatal "failed to generate the credential encryption key (openssl rand -hex 32); refusing to write an empty key — S3 credentials would be stored in plaintext with no warning"
+            fatal "failed to generate the credential encryption key (openssl rand -hex 32); refusing to write an empty key — S3 credentials would be rejected with no warning"
         fi
-        # Subshell: umask 077 must not leak into later file creation.
-        (
-            umask 077
-            printf 'CHV_ENCRYPTION_KEY=%s\n' "$_chv_key" \
-                > "$CHV_CONFIG_DIR/encryption.env"
-        )
+        _chv_install_key_exclusive "$_chv_key_file" "$_chv_key"
     fi
-    chmod 0600 "$CHV_CONFIG_DIR/encryption.env"
+
+    chmod 0600 "$_chv_key_file"
+    # The service user must be able to read the 0600 file. The restrictive
+    # mode (no group/world bits) is required by CredentialEncryption.
+    chown "$CHV_USER:$CHV_USER" "$_chv_key_file" 2>/dev/null || true
+
+    # Compatibility shim: chv-controlplane.service loads this file via
+    # EnvironmentFile. It contains only a path, never key material, and the
+    # store's precedence (file > env) keeps legacy env-key hosts working until
+    # this migration runs.
+    (
+        umask 077
+        printf 'CHV_ENCRYPTION_KEY_FILE=%s\n' "$_chv_key_file" > "$_chv_env_file"
+    )
+    chmod 0600 "$_chv_env_file"
 }
 
 # -----------------------------------------------------------------------------

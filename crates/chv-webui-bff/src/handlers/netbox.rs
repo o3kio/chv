@@ -536,7 +536,8 @@ pub async fn netbox_config_upsert(
             // #655: `InvalidConfiguration` is also the fail-closed
             // credential-encryption error. When the caller DID supply a
             // usable token, reporting `NETBOX_TOKEN_MISSING` would hide
-            // the real cause (e.g. `CHV_ENCRYPTION_KEY` unset) and blame
+            // the real cause (e.g. no dedicated credential key file/env
+            // configured) and blame
             // the caller; surface it as a server-side internal error and
             // let the logged reason name the encryption failure.
             StoreError::InvalidConfiguration { .. } if !token_usable => {

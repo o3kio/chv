@@ -8,7 +8,9 @@ mod bootstrap_tokens;
 mod certificate_revocations;
 mod credential_crypto;
 
-pub use credential_crypto::{CredentialEncryption, CredentialKeySource, EncryptError};
+pub use credential_crypto::{
+    CredentialEncryption, CredentialKeyFileError, CredentialKeySource, EncryptError,
+};
 mod db;
 mod desired_state;
 mod events;
