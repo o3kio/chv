@@ -84,6 +84,10 @@ gh pr view <number> --json reviewRequests,reviewDecision
 If the team does not appear, treat the migration as broken and follow the
 rollback below.
 
+Review routing was verified on 2026-12-06: a pull request touching this file
+reported `o3kio/devs` in `gh pr view --json reviewRequests`, and `protect-main`
+still required code-owner review.
+
 ## Adding or removing a maintainer
 
 The team is the single CODEOWNERS owner, so membership changes are the
