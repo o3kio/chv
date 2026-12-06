@@ -580,8 +580,8 @@ or not at all:
 
 | Route | Action | Shape |
 |---|---|---|
-| `POST /v1/vms/create` | `vm.create` | the existing transaction now also enqueues. It already carries the VM, boot volume, `vm_desired_state`, and `operations` rows, plus the `networks`/`network_desired_state`/`vm_nic_desired_state` writes when the payload asks for a NIC |
-| `POST /v1/vms/delete` | `vm.delete` | the existing delete/tombstone transaction now also enqueues (nic-row removal and volume detach/retain stay in it) |
+| `POST /v1/vms/create` | `vm.create` | the existing transaction now also enqueues. It already carries the VM, boot volume, `vm_desired_state`, `operations`, and `vm_nic_desired_state` rows (the NIC row is written unconditionally; `network_id` defaults to `default`), plus the `networks`/`network_desired_state` writes that path performs |
+| `POST /v1/vms/delete` | `vm.delete` | the existing delete/tombstone transaction now also enqueues (nic-row removal, tombstone, and operation stay in it; volume detach/retain happens later, in the orchestrator's succeeded-delete completion transaction) |
 | `POST /v1/vms/resize` | `vm.resize` | the existing desired-state + operation transaction now also enqueues |
 | `POST /v1/volumes/create` | `volume.create` | the existing volume + desired-state + operation transaction now also enqueues |
 | `POST /v1/volumes/delete` | `volume.delete` | the existing delete/tombstone transaction now also enqueues (the DP6 in-transaction gate included) |
@@ -593,9 +593,11 @@ failure rolls the whole unit back (fail-closed), so no VM or volume is
 created without a durable audit intent.
 
 `POST /v1/vms/mutate` (the start/stop/reboot/snapshot dispatcher) and
-`POST /v1/vms/:vm_id/export` remain post-hoc: they call the lifecycle
-service in-process with no ticket, so those intents are crash-safe only
-on the gRPC wire surface where they exist.
+`POST /v1/vms/:vm_id/export` remain post-hoc: `mutate` dispatches through
+the lifecycle service in-process with no ticket (crash-safe only on the
+gRPC wire surface where those RPCs exist), and `export` performs its
+filesystem copy and `vm_exports` writes in the handler, outside one
+pure-database transaction.
 
 **Not adopted (still post-hoc).** Every request-path not listed as
 adopted in
