@@ -481,7 +481,12 @@ async fn ingest_and_maintenance_serialize_without_busy() {
     // exercised and the old code could pass vacuously. The gate, ingest, and
     // maintenance hold one connection each, so a full pool with no idle
     // connection means both spawned paths reached BEGIN IMMEDIATE.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    //
+    // The bound is generous on purpose: a loaded CI runner can take seconds
+    // to schedule the two spawned tasks, and a short bound reports scheduler
+    // delay as a failure (observed on a PR runner). A real regression still
+    // fails here, because the condition then never becomes true.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             if s.pool().size() >= 3 && s.pool().num_idle() == 0 {
                 break;
