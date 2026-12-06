@@ -183,9 +183,11 @@ impl MonitoringAgentRepository {
         now_ms: i64,
     ) -> Result<IssuedClaim, StoreError> {
         // The VM must exist: claims are scoped to exactly one existing
-        // VM identity (security contract enrollment step 1).
+        // VM identity (security contract enrollment step 1). #792 review:
+        // `live_vms` excludes succeeded-delete tombstones, so an agent can
+        // never be enrolled against a VM that is gone to operators.
         let (tenant_id,): (Option<String>,) =
-            sqlx::query_as("SELECT tenant_id FROM vms WHERE vm_id = $1")
+            sqlx::query_as("SELECT tenant_id FROM live_vms WHERE vm_id = $1")
                 .bind(vm_id)
                 .fetch_optional(&self.pool)
                 .await?
@@ -339,7 +341,7 @@ impl MonitoringAgentRepository {
                   cert_serial, cert_fingerprint, cert_not_after_ms,
                   status, enrolled_at_ms, enrolled_by)
              SELECT $1, $2, v.tenant_id, $3, 1, $4, $5, $6, 'active', $7, $8
-             FROM vms v WHERE v.vm_id = $2",
+             FROM live_vms v WHERE v.vm_id = $2",
         )
         .bind(agent_id)
         .bind(vm_id)
@@ -745,6 +747,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }));
+    }
+
+    /// #792 review: a succeeded-delete tombstone is gone to operators, so it
+    /// must not mint a monitoring-agent claim or accept an enrollment even
+    /// though its physical `vms` row is retained.
+    #[tokio::test]
+    async fn tombstoned_vm_cannot_mint_a_claim_or_enroll() {
+        let pool = create_test_pool().await;
+        let repo = MonitoringAgentRepository::new(pool.clone());
+        seed_vm(&pool, "vm-tomb", Some("tenant-1")).await;
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES ('op-del-tomb', 'op-del-tomb', 'vm', 'vm-tomb',
+                       'DeleteVm', 'Succeeded', 'test', 1,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .execute(&pool)
+        .await
+        .expect("seed tombstone operation");
+
+        let claim_err = repo
+            .issue_claim("vm-tomb", "op-user", 600_000, 1_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(claim_err, StoreError::NotFound { .. }),
+            "a tombstoned VM must not mint a claim, got: {claim_err:?}"
+        );
+
+        let enroll_err = repo
+            .enroll_agent(
+                "agent-tomb",
+                "vm-tomb",
+                "install-tomb",
+                &credential("tomb"),
+                "op",
+                100,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(enroll_err, StoreError::NotFound { .. }),
+            "a tombstoned VM must not accept an enrollment, got: {enroll_err:?}"
+        );
     }
 
     #[tokio::test]

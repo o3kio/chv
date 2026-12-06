@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its guest MAC from `dnsmasq-<network>.hosts` after the tap detach, with an
   empty MAC, a missing hosts file, or an already-removed MAC treated as a
   successful no-op.
+- **Delete tombstones are excluded consistently from quota, attach, and
+  monitoring enrollment paths (#792 review).** Quota enforcement now joins
+  `live_vms`, so a succeeded delete frees a slot while a failed delete still
+  consumes it; `AttachVolume` rejects a target VM whose delete succeeded, and
+  monitoring-agent claims/enrollment refuse tombstones. The delete completion
+  helper also guards its terminal operation update to
+  `DeleteVm`/`resource_id`/non-terminal status and detaches volumes only when
+  it wins that transition.
 - **BFF cache prefix invalidation now actually removes entries.** The
   `moka` cache was built without `support_invalidation_closures`, so every
   `invalidate("vms:" | "overview" | ...)` call silently failed and callers

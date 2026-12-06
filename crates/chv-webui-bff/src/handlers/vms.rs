@@ -1668,15 +1668,26 @@ pub(crate) async fn enforce_user_quota(
         None => return Ok(()),
     };
 
-    let vm_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state WHERE requested_by = ?")
-            .bind(user_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to count vms: {}", e)))?;
+    // #792 review: enforcement must use the same liveness predicate as the
+    // usage meters (`compute_usage_payload`). Counting the physical
+    // `vm_desired_state` rows would count a succeeded-delete tombstone, so a
+    // user at `max_vms` could delete a VM (display drops) but never create a
+    // replacement. A failed delete is not a tombstone and still counts.
+    let vm_count: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM vm_desired_state vds
+           JOIN live_vms v ON v.vm_id = vds.vm_id
+           WHERE vds.requested_by = ?"#,
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to count vms: {}", e)))?;
 
     let usage_row = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
-        "SELECT COALESCE(SUM(cpu_count), 0), COALESCE(SUM(memory_bytes), 0) FROM vm_desired_state WHERE requested_by = ?"
+        r#"SELECT COALESCE(SUM(vds.cpu_count), 0), COALESCE(SUM(vds.memory_bytes), 0)
+           FROM vm_desired_state vds
+           JOIN live_vms v ON v.vm_id = vds.vm_id
+           WHERE vds.requested_by = ?"#,
     )
     .bind(user_id)
     .fetch_one(&mut *conn)
@@ -2058,6 +2069,77 @@ mod quota_race_tests {
         assert_eq!(
             vds_count, max_vms,
             "vm_desired_state row count must equal quota"
+        );
+    }
+
+    /// #792 review: journal a `DeleteVm` operation in the given status so
+    /// `live_vms` can decide liveness the same way the orchestrator will.
+    async fn seed_delete_operation(pool: &SqlitePool, vm_id: &str, status: &str) {
+        let operation_id = format!("op-del-{vm_id}-{status}");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES (?, ?, 'vm', ?, 'DeleteVm', ?, 'tester', 1,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(&operation_id)
+        .bind(&operation_id)
+        .bind(vm_id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("seed delete operation");
+    }
+
+    /// #792 review: quota enforcement must match the usage display. A
+    /// succeeded delete frees a VM slot even though the physical
+    /// `vms`/`vm_desired_state` rows remain as a tombstone; a failed delete
+    /// is still a live VM and must keep consuming the slot.
+    #[tokio::test]
+    async fn tombstoned_vm_frees_quota_but_failed_delete_still_counts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("chv-quota-tombstone.db");
+        let pool = build_test_pool(&db_path).await;
+        chv_controlplane_store::run_migrations(&pool, None)
+            .await
+            .expect("run migrations");
+
+        let user_id = "quota-tombstone-user";
+        sqlx::query("INSERT INTO quotas (user_id, max_vms) VALUES (?, 1)")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed quota");
+
+        try_create_one(&pool, user_id, "vm-first", 1, 1024 * 1024 * 1024)
+            .await
+            .expect("first create fits");
+
+        // At the limit: a second live VM is refused.
+        assert!(matches!(
+            try_create_one(&pool, user_id, "vm-at-limit", 1, 1024 * 1024 * 1024).await,
+            Err(BffError::QuotaExceeded { .. })
+        ));
+
+        // The delete reaches terminal Succeeded: the tombstone must free the
+        // slot, so a replacement create is allowed.
+        seed_delete_operation(&pool, "vm-first", "Succeeded").await;
+        try_create_one(&pool, user_id, "vm-replacement", 1, 1024 * 1024 * 1024)
+            .await
+            .expect("a succeeded-delete tombstone frees the VM slot");
+
+        // A failed delete is NOT a tombstone: the VM still consumes the slot.
+        seed_delete_operation(&pool, "vm-replacement", "Failed").await;
+        assert!(
+            matches!(
+                try_create_one(&pool, user_id, "vm-over-limit", 1, 1024 * 1024 * 1024).await,
+                Err(BffError::QuotaExceeded { .. })
+            ),
+            "a failed delete must keep counting against max_vms"
         );
     }
 
