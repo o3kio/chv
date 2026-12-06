@@ -154,6 +154,16 @@
 		return normalizeTone(summary.power_state);
 	}
 
+	// #799: control actions and the console must not be gated on the CP
+	// projection. Only an actual observation (or a real `Failed` authority
+	// signal) may enable shutdown/poweroff/restart/console.
+	function actionPowerState(): string {
+		const summary = detail.summary;
+		if (summary.observed_power_state) return summary.observed_power_state;
+		if (summary.power_state_source === 'authority') return summary.power_state;
+		return 'Unknown';
+	}
+
 	async function executeAction(action: string) {
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
@@ -253,7 +263,7 @@
 			parentLabel="Virtual machines"
 			parentHref="/vms"
 			{pendingAction}
-			powerState={detail.summary.power_state}
+			powerState={actionPowerState()}
 			onExecute={executeAction}
 			onMigrate={() => { migrateModalOpen = true; }}
 		/>
@@ -271,7 +281,7 @@
 						{liveConsoleUrl}
 						{liveConsoleToken}
 						{VmConsoleComponent}
-						running={detail.summary.power_state.toLowerCase() === 'running'}
+						running={(detail.summary.observed_power_state ?? '').toLowerCase() === 'running'}
 						consoleExpiresAt={liveConsoleExpiresAt}
 						getConsoleUrl={async () => {
 							const res = await getVmConsoleUrl(detail.summary.vm_id, getStoredToken() ?? undefined);
@@ -329,6 +339,7 @@
 				{:else if detail.currentTab === 'summary'}
 					<VmDetailSummaryTab
 						powerState={detail.summary.power_state}
+						observedPowerState={detail.summary.observed_power_state}
 						health={detail.summary.health}
 						cpu={detail.summary.cpu}
 						memory={detail.summary.memory}

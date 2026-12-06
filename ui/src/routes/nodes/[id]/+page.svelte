@@ -68,11 +68,21 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{ key: 'memory', label: 'RAM Reserv', align: 'right' as const }
 	];
 
-	const vmRows = $derived(detail.hosted_vms.map(v => ({
-		...v,
-		power_state: { label: v.power_state, tone: normalizeTone(v.power_state) },
-		health: { label: v.health, tone: normalizeTone(v.health) }
-	})));
+	const vmRows = $derived(detail.hosted_vms.map(v => {
+		// #799: qualify a non-observed state so the projection is never
+		// presented as an observation on the node's hosted-VM table.
+		const source = v.power_state_source;
+		const label = source && source !== 'observed' ? `${v.power_state} (${source})` : v.power_state;
+		const tone =
+			source && source !== 'observed' && source !== 'authority'
+				? 'unknown'
+				: normalizeTone(v.power_state);
+		return {
+			...v,
+			power_state: { label, tone },
+			health: { label: v.health, tone: normalizeTone(v.health) }
+		};
+	}));
 
 	const timelineTasks = $derived(detail.recent_tasks.map(t => ({
 		...t,

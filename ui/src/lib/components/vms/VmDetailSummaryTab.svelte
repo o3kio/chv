@@ -10,6 +10,8 @@
 
 	interface Props {
 		powerState: string;
+		/** #799: real observation only; null/undefined when unobserved. */
+		observedPowerState?: string | null;
 		health: string;
 		cpu: string;
 		memory: string;
@@ -20,6 +22,7 @@
 
 	let {
 		powerState,
+		observedPowerState = null,
 		health,
 		cpu,
 		memory,
@@ -27,6 +30,9 @@
 		nics = [],
 		recentTasks = []
 	}: Props = $props();
+
+	// #799: the posture donut counts real observations only.
+	const observed = $derived((observedPowerState ?? 'unknown').toLowerCase());
 
 	function normalizeTone(status: string): ShellTone {
 		const s = status.toLowerCase();
@@ -93,9 +99,10 @@
 <div class="vital-metrics">
 	<VMMetricsWidget vms={{
 		total: 1,
-		running: powerState.toLowerCase() === 'running' ? 1 : 0,
-		stopped: powerState.toLowerCase() === 'stopped' ? 1 : 0,
-		error: health.toLowerCase() === 'error' ? 1 : 0
+		// #799: the posture donut counts real observations only.
+		running: observed === 'running' ? 1 : 0,
+		stopped: observed === 'stopped' ? 1 : 0,
+		error: observed === 'failed' || observed === 'error' ? 1 : health.toLowerCase() === 'error' ? 1 : 0
 	}} />
 </div>
 

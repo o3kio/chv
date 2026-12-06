@@ -125,7 +125,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	})));
 
 	const attentionVms = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).slice(0, 3));
-	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health)).length);
+	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).length);
 
 	const metrics = $derived([
 		{ label: 'Catalog', value: items.length, color: 'neutral' as const },
