@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same VM (`StaleGeneration`, surfaced as `failed_precondition`) inside the
   accepting transaction, before any desired state or operation is written.
   Exact replays and create re-drives (the `requeue` primitive) are exempt, so
-  retries stay idempotent. Regression coverage holds the older `StartVm` at
+  retries stay idempotent. A dispatch refused for this reason is marked
+  `Stale` by the orchestrator instead of consuming the retry budget.
+  Regression coverage holds the older `StartVm` at
   the agent past a newer `StopVm`'s acceptance and asserts the stale start is
   rejected and the newer stop's desired state survives.
 - **Network observed state is now reported from `nwd` topology (#794).** On

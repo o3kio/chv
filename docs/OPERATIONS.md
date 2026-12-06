@@ -1011,8 +1011,9 @@ desired state or journal an operation (#801). The control plane sees a
 offered N is below journaled M`.
 
 This is expected, fail-closed behaviour, not an outage: the newer accepted
-mutation is the intent that wins, and the superseded operation is either
-discarded on the next orchestrator tick (`Stale`) or exhausts its retries.
+mutation is the intent that wins, and the superseded operation is marked
+`Stale` by the orchestrator — on the refused dispatch itself when a newer
+accepted intent for the same VM is on record, otherwise on the next tick.
 No operator action is required — confirm the VM shows the newer desired state
 and, if an automation retried the old intent, let the newer one stand.
 
