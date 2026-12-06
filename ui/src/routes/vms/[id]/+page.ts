@@ -59,7 +59,7 @@ function buildConfiguration(summary: VmSummary): Array<{ label: string; value: s
 		{ label: 'VM ID', value: summary.vm_id },
 		{ label: 'Name', value: summary.name },
 		{ label: 'Node ID', value: summary.node_id },
-		{ label: 'Power State', value: summary.power_state },
+		{ label: 'Reported Power State', value: summary.power_state },
 		{ label: 'Desired power state', value: summary.desired_power_state ?? 'Unknown' },
 		{ label: 'Observed power state', value: summary.observed_power_state ?? 'Not observed' },
 		{ label: 'State source', value: summary.power_state_source ?? 'unknown' },

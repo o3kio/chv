@@ -74,11 +74,22 @@
 	}
 
 	function vmToTreeItem(vm: (typeof liveState.vms)[number]): InstanceTreeItem {
+		// #799: `actual_state` is `unknown` when the agent has not observed
+		// the VM. Do not downgrade that to `stopped` — an unobserved VM may
+		// well be running.
+		const status: InstanceTreeItem['status'] =
+			vm.actual_state === 'running'
+				? 'running'
+				: vm.actual_state === 'failed' || vm.actual_state === 'error'
+					? 'error'
+					: vm.actual_state === 'unknown'
+						? 'unknown'
+						: 'stopped';
 		return {
 			id: vm.id,
 			name: vm.name,
 			nodeId: getVmNodeId(vm),
-			status: (vm.actual_state === 'running' ? 'running' : vm.actual_state === 'failed' ? 'failed' : 'stopped') as InstanceTreeItem['status']
+			status
 		};
 	}
 </script>

@@ -55,11 +55,17 @@
 			} else if (type === 'vm') {
 				const res = await getVm({ vm_id: id }, token);
 				const summary = res.summary;
+				// #799: never present the CP desired projection as an
+				// observation. `observed_power_state` is null when the agent
+				// has not observed the VM, so surface it as `unknown`.
+				const observed = summary.observed_power_state
+					? normalizeVmState(summary.observed_power_state)
+					: 'unknown';
 				details = {
 					...summary,
 					id: summary.vm_id,
-					actual_state: normalizeVmState(summary.power_state),
-					status: normalizeVmState(summary.power_state)
+					actual_state: observed,
+					status: observed
 				};
 			}
 		} catch (err) {

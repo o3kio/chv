@@ -64,6 +64,23 @@ describe('buildInstanceActions', () => {
 		expect(map.get('restart')?.enabled).toBe(true);
 	});
 
+	it('keeps Start available for an UNKNOWN (unobserved) instance', () => {
+		// #799: core-managed VMs report `actual_state='unknown'` because the
+		// CP desired state is a projection, not an observation. The operator
+		// must still be able to set the desired state.
+		const actions = buildInstanceActions('unknown');
+		const map = new Map(actions.map((a) => [a.id, a]));
+
+		expect(map.get('open')?.enabled).toBe(true);
+		expect(map.get('console')?.enabled).toBe(false);
+		expect(map.get('console')?.disabledReason).toBe('Power state not observed');
+		expect(map.get('start')?.enabled).toBe(true);
+		expect(map.get('shutdown')?.enabled).toBe(false);
+		expect(map.get('poweroff')?.enabled).toBe(false);
+		expect(map.get('restart')?.enabled).toBe(false);
+		expect(map.get('delete')?.enabled).toBe(true);
+	});
+
 	it('orders actions consistently', () => {
 		const actions = buildInstanceActions('running');
 		const ids = actions.map((a) => a.id);

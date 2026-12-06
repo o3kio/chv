@@ -135,11 +135,23 @@
 	// the header label when `power_state` did not come from an observation.
 	function statusLabel(): string {
 		const summary = detail.summary;
+		if (!summary.power_state) return 'Unknown';
 		const source = summary.power_state_source;
 		if (source && source !== 'observed') {
 			return `${summary.power_state} (${source})`;
 		}
 		return summary.power_state;
+	}
+
+	// #799: only an observed state (or a real `Failed` authority signal) may
+	// get a healthy/failed tone. A desired projection must not look green.
+	function statusTone(): ShellTone {
+		const summary = detail.summary;
+		const source = summary.power_state_source;
+		if (source && source !== 'observed' && source !== 'authority') {
+			return 'unknown';
+		}
+		return normalizeTone(summary.power_state);
 	}
 
 	async function executeAction(action: string) {
@@ -237,7 +249,7 @@
 			title={detail.summary.name}
 			eyebrow={`VM ID ${detail.summary.vm_id}`}
 			statusLabel={statusLabel()}
-			tone={normalizeTone(detail.summary.power_state)}
+			tone={statusTone()}
 			parentLabel="Virtual machines"
 			parentHref="/vms"
 			{pendingAction}

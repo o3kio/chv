@@ -69,12 +69,30 @@ import Button from '#lib/components/primitives/Button.svelte';
 	];
 
 	function mapHealthTone(health: string): string {
-		switch (health) {
+		switch (health.trim().toLowerCase()) {
 			case 'healthy': return 'healthy';
 			case 'warning': return 'warning';
 			case 'critical': return 'failed';
 			default: return 'neutral';
 		}
+	}
+
+	// #799: an `Unknown`/empty health is "not observed", not an unhealthy
+	// signal. Compare case-insensitively because legacy agents report
+	// `Healthy` while core-managed agents report `Unknown`.
+	function isUnhealthy(health: string | undefined): boolean {
+		const h = (health ?? '').trim().toLowerCase();
+		return h !== '' && h !== 'healthy' && h !== 'unknown';
+	}
+
+	// `power_state` is the CP projection unless `power_state_source` says the
+	// value was actually observed. Only observed states get a real tone; a
+	// `Failed` authority signal keeps its failure tone.
+	function stateTone(item: VmListItem): string {
+		if (item.power_state_source && item.power_state_source !== 'observed') {
+			return item.power_state_source === 'authority' ? mapPowerTone(item.power_state) : 'neutral';
+		}
+		return mapPowerTone(item.power_state);
 	}
 
 	// #799: `power_state` is the CP projection unless the source says the
@@ -102,17 +120,18 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 	const tableRows = $derived(items.map(item => ({
 		...item,
-		power_state: { label: stateLabel(item), tone: mapPowerTone(item.power_state) },
+		power_state: { label: stateLabel(item), tone: stateTone(item) },
 		health: { label: item.health, tone: mapHealthTone(item.health) }
 	})));
 
-	const attentionVms = $derived(items.filter(v => v.health !== 'healthy' || (v.alerts ?? 0) > 0).slice(0, 3));
+	const attentionVms = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).slice(0, 3));
+	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health)).length);
 
 	const metrics = $derived([
 		{ label: 'Catalog', value: items.length, color: 'neutral' as const },
 		{ label: 'Observed Running', value: observedRunning, color: 'primary' as const },
 		{ label: 'Desired Running', value: desiredRunning, color: 'accent' as const },
-		{ label: 'Attention', value: items.filter(v => v.health !== 'healthy').length, color: items.filter(v => v.health !== 'healthy').length > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Attention', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 

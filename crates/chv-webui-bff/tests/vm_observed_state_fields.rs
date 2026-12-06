@@ -289,6 +289,30 @@ async fn seed_observed_state(
     .expect("seed vm_observed_state");
 }
 
+/// Seed an observed row whose `health_status` is SQL `NULL`.
+async fn seed_observed_state_null_health(state: &AppState, vm_id: &str, runtime_status: &str) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', NULL, NULL)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state (null health)");
+}
+
+/// Seed a `vms` row with neither a desired nor an observed state.
+async fn seed_vm_bare(state: &AppState, vm_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'n-1', ?)")
+        .bind(vm_id)
+        .bind(format!("VM {vm_id}"))
+        .execute(&state.pool)
+        .await
+        .expect("seed vm");
+}
+
 /// Assert the four #799 field combinations on one rendered VM object.
 fn assert_fields(
     vm: &serde_json::Value,
@@ -346,6 +370,17 @@ async fn seed_fixture(state: &AppState) {
 
     // no observed row at all: desired-only.
     seed_vm(state, "vm-desired-only", "Stopped").await;
+
+    // legacy agents report `Healthy` (capital H): still a real observation.
+    seed_vm(state, "vm-uppercase", "Running").await;
+    seed_observed_state(state, "vm-uppercase", "Running", "Healthy", None).await;
+
+    // NULL health is "not observed" — must not be presented as observed.
+    seed_vm(state, "vm-null-health", "Running").await;
+    seed_observed_state_null_health(state, "vm-null-health", "Running").await;
+
+    // neither desired nor observed state: source must be `unknown`.
+    seed_vm_bare(state, "vm-bare").await;
 }
 
 fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
@@ -360,6 +395,9 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
             );
         }
         "vm-desired-only" => assert_fields(vm, "Stopped", "Stopped", None, "desired"),
+        "vm-uppercase" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
+        "vm-null-health" => assert_fields(vm, "Running", "Running", None, "desired"),
+        "vm-bare" => assert_fields(vm, "Unknown", "Unknown", None, "unknown"),
         other => panic!("unexpected VM fixture {other}: {vm:?}"),
     }
 }
@@ -380,7 +418,15 @@ async fn vm_list_qualifies_desired_and_observed_power_state() {
     assert_eq!(status, StatusCode::OK, "vm list body: {body}");
 
     let items = body["items"].as_array().expect("items array");
-    for vm_id in ["vm-healthy", "vm-unknown", "vm-failed", "vm-desired-only"] {
+    for vm_id in [
+        "vm-healthy",
+        "vm-unknown",
+        "vm-failed",
+        "vm-desired-only",
+        "vm-uppercase",
+        "vm-null-health",
+        "vm-bare",
+    ] {
         let vm = items
             .iter()
             .find(|vm| vm["vm_id"] == vm_id)
@@ -395,7 +441,15 @@ async fn vm_detail_qualifies_desired_and_observed_power_state() {
     let token = seed_jwt(&state).await;
     seed_fixture(&state).await;
 
-    for vm_id in ["vm-healthy", "vm-unknown", "vm-failed", "vm-desired-only"] {
+    for vm_id in [
+        "vm-healthy",
+        "vm-unknown",
+        "vm-failed",
+        "vm-desired-only",
+        "vm-uppercase",
+        "vm-null-health",
+        "vm-bare",
+    ] {
         let (status, body) = post_with_token(
             state.clone(),
             "/v1/vms/get",

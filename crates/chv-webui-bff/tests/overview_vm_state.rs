@@ -256,6 +256,41 @@ async fn seed_vm(
     observed_runtime_status: &str,
     observed_health: &str,
 ) {
+    seed_vm_rows(state, vm_id, desired_power_state).await;
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', NULL, ?)",
+    )
+    .bind(vm_id)
+    .bind(observed_runtime_status)
+    .bind(observed_health)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state");
+}
+
+/// Seed a live VM whose observed `health_status` is SQL `NULL`.
+async fn seed_vm_null_health(
+    state: &AppState,
+    vm_id: &str,
+    desired_power_state: &str,
+    observed_runtime_status: &str,
+) {
+    seed_vm_rows(state, vm_id, desired_power_state).await;
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES (?, 0, ?, 'n-1', NULL, NULL)",
+    )
+    .bind(vm_id)
+    .bind(observed_runtime_status)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state (null health)");
+}
+
+async fn seed_vm_rows(state: &AppState, vm_id: &str, desired_power_state: &str) {
     sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'n-1', ?)")
         .bind(vm_id)
         .bind(format!("VM {vm_id}"))
@@ -273,17 +308,21 @@ async fn seed_vm(
     .execute(&state.pool)
     .await
     .expect("seed vm_desired_state");
+}
+
+/// Mark a VM's delete operation terminal-succeeded so `live_vms` excludes it.
+async fn seed_delete_tombstone(state: &AppState, vm_id: &str) {
     sqlx::query(
-        "INSERT INTO vm_observed_state \
-         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
-         VALUES (?, 0, ?, 'n-1', NULL, ?)",
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES (?, ?, 'vm', ?, 'DeleteVm', 'Succeeded')",
     )
+    .bind(format!("op-delete-{vm_id}"))
+    .bind(format!("idem-delete-{vm_id}"))
     .bind(vm_id)
-    .bind(observed_runtime_status)
-    .bind(observed_health)
     .execute(&state.pool)
     .await
-    .expect("seed vm_observed_state");
+    .expect("seed delete operation");
 }
 
 #[tokio::test]
@@ -298,34 +337,42 @@ async fn overview_separates_desired_and_observed_running() {
     seed_vm(&state, "vm-b", "Running", "Running", "unknown").await;
     // vm-c: observed-known but Stopped — not running.
     seed_vm(&state, "vm-c", "Stopped", "Stopped", "healthy").await;
+    // vm-d: legacy agents report `Healthy` (capital H) — case-insensitive.
+    seed_vm(&state, "vm-d", "Running", "Running", "Healthy").await;
+    // vm-e: NULL health is "not observed", never running/healthy.
+    seed_vm_null_health(&state, "vm-e", "Running", "Running").await;
+    // vm-tomb: deleted (tombstoned) VM with a stale live observed row must
+    // not count in any overview total.
+    seed_vm(&state, "vm-tomb", "Running", "Running", "healthy").await;
+    seed_delete_tombstone(&state, "vm-tomb").await;
 
     let (status, body) = post_with_token(state.clone(), "/v1/overview", &token, "{}").await;
     assert_eq!(status, StatusCode::OK, "overview body: {body}");
 
-    assert_eq!(body["vms_total"].as_i64(), Some(3), "body: {body}");
+    assert_eq!(body["vms_total"].as_i64(), Some(5), "body: {body}");
     assert_eq!(
         body["vms_desired_running"].as_i64(),
-        Some(2),
+        Some(4),
         "desired-running must count the projection: {body}"
     );
     assert_eq!(
         body["vms_observed_running"].as_i64(),
-        Some(1),
-        "observed-running must require a real observation: {body}"
+        Some(2),
+        "observed-running must require a real observation (a + capital-H d): {body}"
     );
     assert_eq!(
         body["vms_running"].as_i64(),
-        Some(1),
+        Some(2),
         "compatibility field must stay observed-known: {body}"
     );
     assert_eq!(
         body["vms_observed_known"].as_i64(),
-        Some(2),
-        "observed-known must exclude the Unknown projection: {body}"
+        Some(3),
+        "observed-known must exclude Unknown/NULL/empty projections: {body}"
     );
     assert_eq!(
         body["vms_observed_unknown"].as_i64(),
-        Some(1),
+        Some(2),
         "observed-unknown is total minus known: {body}"
     );
 }

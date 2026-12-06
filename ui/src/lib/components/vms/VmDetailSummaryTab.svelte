@@ -80,7 +80,7 @@
 	<SectionCard title="Workload Posture" icon={Activity}>
 		<PropertyGrid
 			properties={[
-				{ label: 'Power Matrix', value: powerState },
+				{ label: 'Reported Power', value: powerState },
 				{ label: 'Safety Integrity', value: health },
 				{ label: 'Core Alloc', value: cpu },
 				{ label: 'RAM Reserv', value: memory }
