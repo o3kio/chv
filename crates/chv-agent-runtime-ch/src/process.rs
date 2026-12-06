@@ -8081,13 +8081,7 @@ mod tests {
         // Adopted with a matching command line. `sh -c "sleep 5; true"`
         // never execs (compound command), so the process keeps its argv —
         // including the api-socket flag and path — for its lifetime.
-        let mut adopted_proc = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 5; true")
-            .arg("--api-socket")
-            .arg(&api_socket)
-            .spawn()
-            .unwrap();
+        let mut adopted_proc = spawn_shell_standin("sleep 5; true", &api_socket);
         let adopted_pid = adopted_proc.id().expect("freshly spawned child has a pid");
         wait_for_cmdline_containing(adopted_pid, &api_socket.to_string_lossy()).await;
         // The stand-in's real executable — what the exe cross-check
@@ -8121,7 +8115,7 @@ mod tests {
             adopted.prove_exited(&api_socket),
             super::Liveness::Exited
         ));
-        let _ = adopted_proc.wait().await;
+        reap_shell_standin(&mut adopted_proc, adopted_pid).await;
 
         // Adopted with a NON-matching command line: the kill must be
         // refused — an unrelated process must never be signalled.
@@ -8186,13 +8180,7 @@ mod tests {
         std::fs::create_dir_all(&live_dir).unwrap();
         let live_api_socket = live_dir.join("vm.sock");
         let serial_sock = live_dir.join("serial.sock");
-        let mut orphan = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 5; true")
-            .arg("--api-socket")
-            .arg(&live_api_socket)
-            .spawn()
-            .unwrap();
+        let mut orphan = spawn_shell_standin("sleep 5; true", &live_api_socket);
         let orphan_pid = orphan.id().expect("freshly spawned child has a pid");
         wait_for_cmdline_containing(orphan_pid, &live_api_socket.to_string_lossy()).await;
         std::fs::write(live_dir.join("ch.pid"), format!("{orphan_pid}")).unwrap();
@@ -8310,8 +8298,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let _ = orphan.start_kill();
-        let _ = orphan.wait().await;
+        reap_shell_standin(&mut orphan, orphan_pid).await;
         acceptor.join().expect("acceptor thread");
     }
 
@@ -8531,6 +8518,7 @@ mod tests {
             }
             other => panic!("expected Internal, got {other:?}"),
         }
+        teardown_watchdog_vm(&adapter, "vm-b2-rejected").await;
     }
 
     /// A non-2xx vm.boot is still success when vm.info proves the VM is
@@ -8552,6 +8540,7 @@ mod tests {
 
         adapter.start_vm("vm-b2-autoboot", None).await.unwrap();
         assert_eq!(api.vm_info_requests(), 2, "boot outcome was verified");
+        teardown_watchdog_vm(&adapter, "vm-b2-autoboot").await;
     }
 
     /// rc.6 B6: a retried vm.boot can return 204 with no config.net after a
@@ -8580,6 +8569,7 @@ mod tests {
             }
             other => panic!("expected Internal, got {other:?}"),
         }
+        teardown_watchdog_vm(&adapter, "vm-b6-nonic").await;
     }
 
     /// The same divergence on the idempotent path: the VMM is already
@@ -8605,6 +8595,7 @@ mod tests {
             matches!(err, ChvError::Internal { ref reason } if reason.contains("without all requested NICs")),
             "{err:?}"
         );
+        teardown_watchdog_vm(&adapter, "vm-b6-running-nonic").await;
     }
 
     /// A VM created without NICs must not require any: the assertion is
@@ -8622,6 +8613,7 @@ mod tests {
         insert_start_outcome_vm(&adapter, "vm-nicless", &vm_dir).await;
 
         adapter.start_vm("vm-nicless", None).await.unwrap();
+        teardown_watchdog_vm(&adapter, "vm-nicless").await;
     }
 
     /// Writes the stand-in "cloud-hypervisor" binary for the untracked-VMM
@@ -8726,6 +8718,41 @@ mod tests {
             );
             let _ = self.0.wait();
         }
+    }
+
+    /// Spawns the argv-preserving shell stand-in (`sh -c <script>
+    /// --api-socket <path>`) in its own process group. A compound script
+    /// never execs, so the `--api-socket` argv stays visible in `/proc`
+    /// for the identity checks, but killing only the shell would orphan
+    /// its `sleep` child — hence the group, reaped by
+    /// [`reap_shell_standin`].
+    fn spawn_shell_standin(script: &str, api_socket: &std::path::Path) -> tokio::process::Child {
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("--api-socket")
+            .arg(api_socket)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Kills a stand-in's whole process group and reaps the shell. `pid`
+    /// must come from [`spawn_shell_standin`]; the group kill is what
+    /// stops the `sleep` child from outliving the test (nextest reports
+    /// a surviving descendant as a leak).
+    ///
+    /// Called explicitly after the final assertion. A mid-test panic can
+    /// still leave the group until the `sleep` expires — the test has
+    /// already failed loudly at that point, and nextest reports the leak
+    /// next to the failure.
+    async fn reap_shell_standin(child: &mut tokio::process::Child, pid: u32) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
 
     /// The force-stop residual (M2.5 finding): the force paths remove the
@@ -10422,13 +10449,7 @@ mod tests {
         let live_dir = dir.path().join("vms").join("vm-live");
         std::fs::create_dir_all(&live_dir).unwrap();
         let live_api_socket = live_dir.join("vm.sock");
-        let mut orphan = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 5; true")
-            .arg("--api-socket")
-            .arg(&live_api_socket)
-            .spawn()
-            .unwrap();
+        let mut orphan = spawn_shell_standin("sleep 5; true", &live_api_socket);
         let orphan_pid = orphan.id().expect("freshly spawned child has a pid");
         wait_for_cmdline_containing(orphan_pid, &live_api_socket.to_string_lossy()).await;
         std::fs::write(live_dir.join("ch.pid"), format!("{orphan_pid}")).unwrap();
@@ -10459,8 +10480,7 @@ mod tests {
             other => panic!("expected Internal, got {other:?}"),
         }
 
-        let _ = orphan.start_kill();
-        let _ = orphan.wait().await;
+        reap_shell_standin(&mut orphan, orphan_pid).await;
 
         // --- Case 2: dead pid + stale non-listening socket: no refusal. ---
         std::fs::write(&live_api_socket, b"").unwrap(); // stale file
@@ -10868,6 +10888,7 @@ mod tests {
             fx.relay_socket.exists(),
             "the idempotent start path must re-establish a vsock VM's relay"
         );
+        teardown_watchdog_vm(&fx.adapter, "vm-start").await;
     }
 
     #[tokio::test]
@@ -11294,13 +11315,7 @@ mod tests {
         // and path — for its lifetime: a perfect argv match for an
         // adopted VMM. Its executable is `sh`, not the adapter's `chv`,
         // so the exe cross-check refuses the SIGKILL authorization.
-        let mut stand_in = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 30; true")
-            .arg("--api-socket")
-            .arg(vm_dir.join("vm.sock"))
-            .spawn()
-            .unwrap();
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &vm_dir.join("vm.sock"));
         let stand_in_pid = stand_in.id().expect("stand-in pid");
         wait_for_cmdline_containing(stand_in_pid, &vm_dir.join("vm.sock").to_string_lossy()).await;
         assert!(
@@ -11363,8 +11378,7 @@ mod tests {
             );
         }
 
-        let _ = stand_in.start_kill();
-        let _ = stand_in.wait().await;
+        reap_shell_standin(&mut stand_in, stand_in_pid).await;
     }
 
     /// #351: delete_vm must not report success over a live VMM when the
@@ -11393,13 +11407,7 @@ mod tests {
         // api-socket flag and path) for its lifetime — a perfect argv
         // match for an adopted VMM — while its executable (`sh`) fails
         // the exe cross-check, so the SIGKILL authorization is refused.
-        let mut stand_in = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 30; true")
-            .arg("--api-socket")
-            .arg(&api_socket)
-            .spawn()
-            .unwrap();
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &api_socket);
         let stand_in_pid = stand_in.id().expect("stand-in pid");
         wait_for_cmdline_containing(stand_in_pid, &api_socket.to_string_lossy()).await;
         assert!(
@@ -11479,8 +11487,7 @@ mod tests {
             );
         }
 
-        let _ = stand_in.start_kill();
-        let _ = stand_in.wait().await;
+        reap_shell_standin(&mut stand_in, stand_in_pid).await;
     }
 
     /// #351's idempotency invariant: a REFUSED kill on a DEAD adopted
@@ -11607,13 +11614,7 @@ mod tests {
         let (fanout, _) = ConsoleFanout::new(Vec::new());
         let console_io = std::fs::File::open("/dev/null").unwrap().into();
 
-        let mut stand_in = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 30; true")
-            .arg("--api-socket")
-            .arg(&api_socket)
-            .spawn()
-            .unwrap();
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &api_socket);
         let stand_in_pid = stand_in.id().expect("stand-in pid");
         wait_for_cmdline_containing(stand_in_pid, &api_socket.to_string_lossy()).await;
         assert!(
@@ -11689,8 +11690,7 @@ mod tests {
             "console.log must not be rotated by a failed force stop"
         );
 
-        let _ = stand_in.start_kill();
-        let _ = stand_in.wait().await;
+        reap_shell_standin(&mut stand_in, stand_in_pid).await;
     }
 
     #[test]
