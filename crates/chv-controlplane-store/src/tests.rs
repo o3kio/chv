@@ -538,6 +538,243 @@ async fn test_telemetry_missing_attached_vm() {
 }
 
 #[tokio::test]
+async fn test_upsert_network_generation_zero_preserves_acked_generation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let network_id = ResourceId::new("net-gen-preserve").unwrap();
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ($1, 'net')")
+        .bind(network_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(5),
+        runtime_status: "Ready".into(),
+        health_status: Some("healthy".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 1_000,
+    })
+    .await
+    .unwrap();
+
+    // Generation 0 is the "no fragment/ack" marker from core-managed topology
+    // reports: it must not erase the acked 5, but runtime/health still update.
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(0),
+        runtime_status: "Pending".into(),
+        health_status: Some("degraded".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM network_observed_state WHERE network_id = $1",
+    )
+    .bind(network_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let generation: i64 = sqlx::Row::get(&row, "observed_generation");
+    let runtime: String = sqlx::Row::get(&row, "runtime_status");
+    let health: Option<String> = sqlx::Row::get(&row, "health_status");
+    assert_eq!(generation, 5);
+    assert_eq!(runtime, "Pending");
+    assert_eq!(health.as_deref(), Some("degraded"));
+}
+
+#[tokio::test]
+async fn test_upsert_network_rejects_stale_lower_generation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let network_id = ResourceId::new("net-gen-stale").unwrap();
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ($1, 'net')")
+        .bind(network_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(5),
+        runtime_status: "Ready".into(),
+        health_status: Some("healthy".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 1_000,
+    })
+    .await
+    .unwrap();
+
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(3),
+        runtime_status: "Pending".into(),
+        health_status: Some("degraded".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status FROM network_observed_state \
+         WHERE network_id = $1",
+    )
+    .bind(network_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let generation: i64 = sqlx::Row::get(&row, "observed_generation");
+    let runtime: String = sqlx::Row::get(&row, "runtime_status");
+    assert_eq!(generation, 5);
+    assert_eq!(runtime, "Ready");
+}
+
+#[tokio::test]
+async fn test_upsert_network_fresh_generation_zero_is_recorded() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let network_id = ResourceId::new("net-gen-fresh-zero").unwrap();
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ($1, 'net')")
+        .bind(network_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // No prior ack: a fresh core-managed topology report records generation 0.
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(0),
+        runtime_status: "Ready".into(),
+        health_status: Some("healthy".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 1_000,
+    })
+    .await
+    .unwrap();
+
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT observed_generation FROM network_observed_state WHERE network_id = $1",
+    )
+    .bind(network_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 0);
+}
+
+#[tokio::test]
+async fn test_upsert_network_generation_zero_refreshes_null_health() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let network_id = ResourceId::new("net-gen-zero-null-health").unwrap();
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ($1, 'net')")
+        .bind(network_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO network_observed_state \
+         (network_id, observed_generation, runtime_status, health_status) \
+         VALUES ($1, 5, 'Pending', NULL)",
+    )
+    .bind(network_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    repo.upsert_network(&NetworkObservedStateInput {
+        network_id: network_id.clone(),
+        observed_generation: Generation::new(0),
+        runtime_status: "Ready".into(),
+        health_status: Some("healthy".into()),
+        exposure_status: None,
+        applied_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM network_observed_state WHERE network_id = $1",
+    )
+    .bind(network_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlx::Row::get::<i64, _>(&row, "observed_generation"), 5);
+    assert_eq!(sqlx::Row::get::<String, _>(&row, "runtime_status"), "Ready");
+    assert_eq!(
+        sqlx::Row::get::<Option<String>, _>(&row, "health_status").as_deref(),
+        Some("healthy")
+    );
+}
+
+#[tokio::test]
+async fn test_upsert_network_equal_generation_refreshes_runtime_and_health() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let network_id = ResourceId::new("net-gen-equal").unwrap();
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ($1, 'net')")
+        .bind(network_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (runtime, health, observed_unix_ms) in
+        [("Pending", "degraded", 1_000), ("Ready", "healthy", 2_000)]
+    {
+        repo.upsert_network(&NetworkObservedStateInput {
+            network_id: network_id.clone(),
+            observed_generation: Generation::new(5),
+            runtime_status: runtime.into(),
+            health_status: Some(health.into()),
+            exposure_status: None,
+            applied_unix_ms: None,
+            observed_unix_ms,
+        })
+        .await
+        .unwrap();
+    }
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM network_observed_state WHERE network_id = $1",
+    )
+    .bind(network_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlx::Row::get::<i64, _>(&row, "observed_generation"), 5);
+    assert_eq!(sqlx::Row::get::<String, _>(&row, "runtime_status"), "Ready");
+    assert_eq!(
+        sqlx::Row::get::<Option<String>, _>(&row, "health_status").as_deref(),
+        Some("healthy")
+    );
+}
+
+#[tokio::test]
 async fn test_ack_node_generation_preserves_observed_state() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

@@ -26,7 +26,7 @@ pub async fn get_overview(
         });
 
     let nodes_degraded = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM node_observed_state WHERE health_status IN ('degraded', 'warning', 'critical')"
+        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) IN ('degraded', 'warning', 'critical')"
     )
     .fetch_one(&state.pool)
     .await
@@ -113,7 +113,7 @@ pub async fn get_overview(
     let networks_healthy = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*) FROM network_observed_state nos
-        WHERE nos.health_status = 'healthy'
+        WHERE LOWER(nos.health_status) = 'healthy'
           AND NOT EXISTS (
               SELECT 1 FROM network_desired_state nds
               WHERE nds.network_id = nos.network_id

@@ -87,7 +87,7 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
         )
         SELECT
             COUNT(*) AS node_count,
-            SUM(CASE WHEN nos.health_status IN ('degraded', 'warning', 'critical') THEN 1 ELSE 0 END) AS degraded_count,
+            SUM(CASE WHEN LOWER(nos.health_status) IN ('degraded', 'warning', 'critical') THEN 1 ELSE 0 END) AS degraded_count,
             SUM(CASE WHEN nds.desired_state = 'Maintenance' THEN 1 ELSE 0 END) AS maintenance_count,
             (SELECT agent_version FROM nodes GROUP BY agent_version ORDER BY COUNT(*) DESC LIMIT 1) AS version,
             CASE WHEN COUNT(DISTINCT n.agent_version) > 1 THEN 1 ELSE 0 END AS version_skew,

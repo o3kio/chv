@@ -1033,6 +1033,122 @@ async fn test_report_node_state_auto_creates_missing_node_row() {
 }
 
 #[tokio::test]
+async fn test_report_network_state_for_unknown_network_is_ok_and_writes_nothing() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+
+    // No matching `networks` row: the observed-state FK maps to
+    // `StoreError::NotFound`, which the handler must swallow as a benign
+    // best-effort drop instead of returning a retryable NOT_FOUND.
+    let request = proto::NetworkStateReport {
+        node_id: "node-1".into(),
+        network_id: "net-missing".into(),
+        runtime_status: "Ready".into(),
+        observed_generation: "0".into(),
+        health_status: "healthy".into(),
+        last_error: "".into(),
+        reported_unix_ms: 1_710_000_000_000,
+    };
+
+    let result = service
+        .report_network_state(request)
+        .await
+        .expect("stale network telemetry should be acknowledged");
+    assert_eq!(result.result.unwrap().status, "ok");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM network_observed_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn test_report_network_state_persists_existing_network_observation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+
+    sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ('net-existing', 'net')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let request = proto::NetworkStateReport {
+        node_id: "node-1".into(),
+        network_id: "net-existing".into(),
+        runtime_status: "Ready".into(),
+        observed_generation: "7".into(),
+        health_status: "healthy".into(),
+        last_error: "".into(),
+        reported_unix_ms: 1_710_000_000_000,
+    };
+    let result = service
+        .report_network_state(request)
+        .await
+        .expect("existing network telemetry should persist");
+    assert_eq!(result.result.unwrap().status, "ok");
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM network_observed_state WHERE network_id = 'net-existing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlx::Row::get::<i64, _>(&row, "observed_generation"), 7);
+    assert_eq!(sqlx::Row::get::<String, _>(&row, "runtime_status"), "Ready");
+    assert_eq!(
+        sqlx::Row::get::<Option<String>, _>(&row, "health_status").as_deref(),
+        Some("healthy")
+    );
+
+    // A follow-up core-managed topology report carries generation 0 and
+    // refreshes runtime/health without erasing the acked generation.
+    let request = proto::NetworkStateReport {
+        node_id: "node-1".into(),
+        network_id: "net-existing".into(),
+        runtime_status: "Pending".into(),
+        observed_generation: "0".into(),
+        health_status: "degraded".into(),
+        last_error: "".into(),
+        reported_unix_ms: 1_710_000_005_000,
+    };
+    service
+        .report_network_state(request)
+        .await
+        .expect("generation-zero topology report should be acknowledged");
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM network_observed_state WHERE network_id = 'net-existing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlx::Row::get::<i64, _>(&row, "observed_generation"), 7);
+    assert_eq!(
+        sqlx::Row::get::<String, _>(&row, "runtime_status"),
+        "Pending"
+    );
+    assert_eq!(
+        sqlx::Row::get::<Option<String>, _>(&row, "health_status").as_deref(),
+        Some("degraded")
+    );
+}
+
+#[tokio::test]
 async fn test_enrollment_extended_inventory_persistence() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

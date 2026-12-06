@@ -29,7 +29,18 @@
     desired state as `runtime_status` with `health_status: "Unknown"`
     (observed power state is not yet reported). Consumers must not treat
     `runtime_status` as an observation while health is `Unknown`.
-    Observed power-state reporting is planned follow-up work.
+    Observed power-state reporting is planned follow-up work (#799).
+  - *network observed state (core-managed mode):* the agent reports network
+    observed state from `nwd`'s authoritative namespace topology
+    (`ListNamespaceState`) on every tick: `ensured` maps to
+    `runtime_status: "Ready"` / `health_status: "healthy"`, anything else to
+    `"Pending"` / `"degraded"`. When `nwd` is unreachable or owns no
+    topology, the agent falls back to legacy desired-state fragments (reported
+    as `Ready`/`healthy`). Networks with no delivered fragment report observed
+    generation `"0"` while their runtime/health still update (#794). Runtime
+    and health are now truthful for these networks, but generation convergence
+    for core-managed networks remains a separate gap: there is no ack path, so
+    they may still be counted as drifted.
 - structured events with operation IDs
 
 ## Hard rules

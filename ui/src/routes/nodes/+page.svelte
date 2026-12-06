@@ -70,12 +70,13 @@ import type { PageData } from './$types';
 		hypervisor_capabilities: item.hypervisor_capabilities?.includes('kvm') ? 'KVM' : '—'
 	})));
 
-	const attentionNodes = $derived(items.filter(n => n.health !== 'healthy' || n.alerts > 0).slice(0, 3));
+	const unhealthyNodes = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy'));
+	const attentionNodes = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy' || n.alerts > 0).slice(0, 3));
 
 	const metrics = $derived([
 		{ label: 'Compute Capacity', value: items.length, color: 'neutral' as const },
 		{ label: 'Operational', value: items.filter(n => isNodeReady(n.state)).length, color: 'primary' as const },
-		{ label: 'Posture Warning', value: items.filter(n => n.health !== 'healthy').length, color: items.filter(n => n.health !== 'healthy').length > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Posture Warning', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 

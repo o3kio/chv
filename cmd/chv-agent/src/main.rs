@@ -1448,9 +1448,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => false,
         };
 
-        let nwd_ok = match NwdClient::connect(&config.nwd_socket).await {
-            Ok(mut c) => c.health_probe().await.unwrap_or(false),
-            Err(_) => false,
+        // One nwd RPC per tick: `ListNamespaceState` is exactly what the old
+        // `health_probe()` called and discarded. Retain its payload for the
+        // telemetry section below — in core-managed mode the legacy network
+        // fragment never arrives, so nwd is the only source of observed
+        // network state.
+        let (nwd_ok, nwd_topology) = match NwdClient::connect(&config.nwd_socket).await {
+            Ok(mut c) => match c.list_namespace_state().await {
+                Ok(response) => (true, Some(response.items)),
+                Err(_) => (false, None),
+            },
+            Err(_) => (false, None),
         };
 
         // #562 (Option 1, maintainer ruling 2026-10-08): the host-resource
@@ -1728,7 +1736,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
 
-        let network_fragments: Vec<(String, String)> = {
+        let fragment_generations: std::collections::HashMap<String, String> = {
             let cache = cache.lock().await;
             cache
                 .network_fragments
@@ -1736,9 +1744,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(k, v)| (k.clone(), v.generation.clone()))
                 .collect()
         };
-        for (network_id, generation) in network_fragments {
-            let net_report =
-                reporter.network_state_report(&network_id, "Ready", &generation, "Healthy");
+
+        // #794: nwd is the data-plane authority. In core-managed mode the
+        // control plane never sends the legacy network fragment, so the old
+        // fragment-only loop reported nothing and networks stayed Pending.
+        // Report topology plus any fragment-only ids (a partial nwd view must
+        // not make a legacy network stop refreshing); fall back to fragments
+        // alone only when nwd is unreachable or reports no topology.
+        let network_reports = match nwd_topology {
+            Some(items) if !items.is_empty() => {
+                chv_agent_core::telemetry::network_state_reports_for_tick(
+                    &reporter,
+                    &items,
+                    &fragment_generations,
+                )
+            }
+            _ => chv_agent_core::telemetry::network_state_reports_from_fragments(
+                &reporter,
+                &fragment_generations,
+            ),
+        };
+        for net_report in network_reports {
             send_or_defer_control_plane_message(
                 &cache,
                 &config.cache_path,

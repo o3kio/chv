@@ -163,13 +163,22 @@ VALUES (
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (network_id) DO UPDATE SET
-    observed_generation = EXCLUDED.observed_generation,
+    -- Generation 0 means "the agent has no fragment/ack" (core-managed
+    -- topology reports). It must never erase a generation previously acked
+    -- by the legacy fragment path; runtime/health still refresh.
+    observed_generation = CASE
+        WHEN EXCLUDED.observed_generation = 0
+            THEN network_observed_state.observed_generation
+        ELSE EXCLUDED.observed_generation
+    END,
     runtime_status = EXCLUDED.runtime_status,
     health_status = EXCLUDED.health_status,
     exposure_status = EXCLUDED.exposure_status,
     applied_at = EXCLUDED.applied_at,
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at
+WHERE EXCLUDED.observed_generation = 0
+   OR network_observed_state.observed_generation <= EXCLUDED.observed_generation
 "#;
 
 const ACK_NODE_OBSERVED_GENERATION_SQL: &str = r#"
