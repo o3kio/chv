@@ -137,7 +137,7 @@ The crash window (a mutation commits before its audit row is written)
 remains open for the denial writer and for every mutation site not
 coupled to the audit outbox. The outbox closes it **only for the paths
 listed in [Adoption and residual status](#adoption-and-residual-status-706)**
-— 14 BFF routes and 16 gRPC RPCs. Every other audited path keeps the
+— 15 BFF routes and 19 gRPC RPCs. Every other audited path keeps the
 post-hoc insert and its crash window under #706. Nothing here claims the
 audit surface as a whole is crash-safe, and no claim is made for HA or
 multi-host operation.
@@ -222,8 +222,8 @@ A request is classified once, executed once, and then the middleware
 attempts one insert. Under a healthy database this is exactly one row
 per mutating request, including failed and denied attempts. Adopted BFF
 routes and the adopted gRPC RPCs (enrollment, reconcile, the
-node-lifecycle transitions, and the volume snapshot-family transitions)
-keep the same exactly-one-row guarantee
+node-lifecycle transitions, the volume snapshot-family transitions, and
+the three VM power RPCs) keep the same exactly-one-row guarantee
 through a different emitter: the handler
 commits the row into `audit_outbox` with the mutation and the emitter's
 check-or-insert skips the direct insert (see the transactional-outbox
@@ -309,6 +309,8 @@ not at all.
 | gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
 | gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
 | gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
+| HTTP/BFF | `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, and `restart` actions | `ControlPlaneMutationService::mutate_vm` threads the request's `AuditOutboxTicket` into the lifecycle service's `start_vm`/`stop_vm`/`reboot_vm`; the power-state intent write and the enqueue share one transaction (`set_vm_power_state`). The `pause`, `resume`, `delete`, and `migrate` actions on the same route stay direct-write |
+| gRPC `LifecycleService` | `StartVm`, `StopVm`, `RebootVm` | `set_vm_power_state` in `crates/chv-controlplane-store/src/desired_state.rs` |
 
 The adapter-side check-or-insert for the gRPC paths lives in
 `finish_audited` (`crates/chv-controlplane-service/src/server.rs`); the
@@ -318,11 +320,13 @@ BFF side lives in `record_privileged_mutation`
 **Still direct-write (crash window open).** These paths write the
 `audit_log` row after the handler/RPC returns, through the middleware or
 adapter emitter, with no retry. They are not outbox-coupled today. The
-only outbox-backed BFF routes are the fourteen listed above; every other
+only outbox-backed BFF routes are the fifteen listed above; every other
 audited BFF mutation is direct-write. Notable groups:
 
-- BFF VM lifecycle: `POST /v1/vms/mutate` (start/stop/reboot/snapshot
-  actions dispatched through `MutationService`) and `/v1/vms/:vm_id/export`.
+- BFF VM lifecycle: the `pause`, `resume`, `delete`, and `migrate`
+  actions of `POST /v1/vms/mutate` (dispatched through `MutationService`
+  without a ticket; the power actions `start`, `stop`, `poweroff`, and
+  `restart` are adopted) and `/v1/vms/:vm_id/export`.
 - BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`,
   `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` — they
@@ -349,8 +353,8 @@ audited BFF mutation is direct-write. Notable groups:
   appends an `events` row).
 - Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
   `/internal/*`, and the unknown-path fail-closed arm.
-- gRPC `LifecycleService` RPCs not listed as adopted: `StartVm`,
-  `CreateVm`, `StopVm`, `RebootVm`, `DeleteVm`, `ResizeVm`, `PauseVm`,
+- gRPC `LifecycleService` RPCs not listed as adopted: `CreateVm`,
+  `DeleteVm`, `ResizeVm`, `PauseVm`,
   `ResumeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
   `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
   `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
@@ -510,7 +514,7 @@ INSERT. Everything else in these five handlers is outside it, by design:
   error and patches the already-committed row to `failed`/500; the state
   change and its evidence stay (evidence is not retracted); the operation
   row itself is left `Pending`, the same stale state as the crash case.
-- Adoption is **per-RPC**. The other lifecycle RPCs (including `StartVm`)
+- Adoption is **per-RPC**. The other lifecycle RPCs (including `DeleteVm`)
   remain post-hoc with their original crash window. This PR makes **no
   claim that the lifecycle surface is globally closed**; the remaining
   groups are follow-up slices under #706.
@@ -592,12 +596,42 @@ every row the request creates commits with its evidence. An enqueue
 failure rolls the whole unit back (fail-closed), so no VM or volume is
 created without a durable audit intent.
 
-`POST /v1/vms/mutate` (the start/stop/reboot/snapshot dispatcher) and
-`POST /v1/vms/:vm_id/export` remain post-hoc: `mutate` dispatches through
-the lifecycle service in-process with no ticket (crash-safe only on the
-gRPC wire surface where those RPCs exist), and `export` performs its
-filesystem copy and `vm_exports` writes in the handler, outside one
-pure-database transaction.
+At the time of PR 5, `POST /v1/vms/mutate` (the
+start/stop/reboot/snapshot dispatcher) and `POST /v1/vms/:vm_id/export`
+remained post-hoc. PR 6 adopts the route's power actions (`start`,
+`stop`, `poweroff`, `restart`); `export` still performs its filesystem
+copy and `vm_exports` writes in the handler, outside one pure-database
+transaction.
+
+**Adopted in PR 6 (gRPC + BFF — VM power lifecycle).** The start, stop,
+and reboot family now commits its evidence with the power-state intent on
+both surfaces. The lifecycle service writes the intent through
+`set_vm_power_state(input, audit)`: the `vm_desired_state` upsert and the
+outbox enqueue share one `BEGIN IMMEDIATE` transaction. The operation row
+and its `OperationStarted` event are earlier, separate commits (the same
+residual shape as PR 3c and PR 4).
+
+| Surface | Action(s) | Coupled intent write |
+|---|---|---|
+| gRPC `StartVm` | `StartVm` | `set_vm_power_state` (`desired_power_state = Running`) and the outbox row are one transaction |
+| gRPC `StopVm` (operation type `ForceStopVm` when `force`) | `StopVm` | `set_vm_power_state` (`desired_power_state = Stopped`) and the outbox row are one transaction |
+| gRPC `RebootVm` | `RebootVm` | `set_vm_power_state` (`desired_power_state = Running`) and the outbox row are one transaction |
+| BFF `POST /v1/vms/mutate` (`start`, `stop`, `poweroff`, `restart`) | `vm.mutate` | the same three service methods, called in-process with the request's ticket; the adapter builds the coupling from the BFF ticket (`outbox_insert` plus the committed flag), so the middleware's check-or-insert reads the flag the service flips |
+
+- An **intent failure** leaves the existing `Failed` operation journal and
+  `OperationFailed` event, **no outbox row**, and `vm_desired_state`
+  byte-for-byte unchanged.
+- A crash after the intent + outbox commit but before the operation's
+  `Accepted` status update leaves the **applied power state plus a
+  `success` audit row** and a possibly **stale operation status** — the
+  same audit-correct/journal-incomplete shape as PR 3c/PR 4.
+- A **non-crash failure of the later `Accepted` status update** returns an
+  error and patches the already-committed row to `failed`/500; the applied
+  intent and its evidence stay; the operation row is left `Pending`.
+- Adoption is **per-action and per-RPC**. The `pause`, `resume`, `delete`,
+  and `migrate` actions of the BFF `mutate` route, and the corresponding
+  lifecycle RPCs, remain post-hoc, so this PR makes **no claim that the VM
+  lifecycle surface is globally closed**.
 
 **Not adopted (still post-hoc).** Every request-path not listed as
 adopted in
@@ -639,8 +673,8 @@ checks the outbox by primary key:
   to the direct insert.
 
 **Check-or-insert (gRPC).** The adopted gRPC RPCs (the three enrollment
-RPCs, the five reconcile RPCs, the five node-lifecycle transitions, and
-the three volume snapshot-family RPCs)
+RPCs, the five reconcile RPCs, the five node-lifecycle transitions, the
+three volume snapshot-family RPCs, and `StartVm`/`StopVm`/`RebootVm`)
 use the same composition in
 `finish_audited`: the adapter mints an `outbox_id`/`audit_id` pair
 (UUIDv4, never from the wire), hands the `AuditOutboxInsert` to the
@@ -763,6 +797,11 @@ The contract adoption relies on:
     only. Their operation row and `OperationStarted` event are earlier
     commits with the same residual shape as the node transitions, and
     journal-anchoring was rejected for the same false-evidence reason.
+  - `StartVm`, `StopVm`, and `RebootVm` (and the BFF `mutate` power
+    actions through the same service methods) couple the **intent** write
+    only. Their operation row and `OperationStarted` event are earlier
+    commits with the same residual shape, and journal-anchoring was
+    rejected for the same false-evidence reason.
   - `RotateNodeCertificate`, `ReportBootstrapResult`, and the reconcile
     RPCs have no earlier mutation commit on their adopted path.
 

@@ -25,7 +25,7 @@ use control_plane_node_api::control_plane_node_api::enrollment_service_server::E
 use control_plane_node_api::control_plane_node_api::lifecycle_service_server::LifecycleService as LifecycleServiceApi;
 use control_plane_node_api::control_plane_node_api::reconcile_service_server::ReconcileService as ReconcileServiceApi;
 use std::sync::Arc;
-use tonic::{Code, Request};
+use tonic::{Code, Request, Response, Status};
 
 #[derive(Default)]
 struct MockLifecycle {
@@ -53,6 +53,7 @@ macro_rules! mock_lifecycle_impl {
             async fn start_vm(
                 &self,
                 _request: proto::StartVmRequest,
+                _audit: Option<&AdoptedAudit<'_>>,
             ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
                 if self.fail_start {
                     Err(ControlPlaneServiceError::Internal(
@@ -149,8 +150,6 @@ macro_rules! mock_lifecycle_impl {
 
 mock_lifecycle_impl! {
     create_vm(proto::CreateVmRequest),
-    stop_vm(proto::StopVmRequest),
-    reboot_vm(proto::RebootVmRequest),
     delete_vm(proto::DeleteVmRequest),
     resize_vm(proto::ResizeVmRequest),
     attach_volume(proto::AttachVolumeRequest),
@@ -175,6 +174,8 @@ mock_lifecycle_impl! {
     send_gratuitous_arp(proto::SendGratuitousArpRequest),
     resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
     ; adopted:
+    stop_vm(proto::StopVmRequest),
+    reboot_vm(proto::RebootVmRequest),
     restore_volume(proto::RestoreVolumeRequest),
     delete_volume_snapshot(proto::DeleteVolumeSnapshotRequest),
     resume_node_scheduling(proto::ResumeNodeSchedulingRequest),
@@ -2067,6 +2068,272 @@ fn snapshot_audit_insert(
         },
         created_at_ms,
     }
+}
+
+/// The three VM power RPCs adopted in #706 PR 6.
+#[derive(Clone, Copy, Debug)]
+enum PowerRpc {
+    Start,
+    Stop,
+    Reboot,
+}
+
+impl PowerRpc {
+    fn action(self) -> &'static str {
+        match self {
+            PowerRpc::Start => "StartVm",
+            PowerRpc::Stop => "StopVm",
+            PowerRpc::Reboot => "RebootVm",
+        }
+    }
+
+    /// The desired power state each RPC writes at acceptance.
+    fn desired_power(self) -> &'static str {
+        match self {
+            PowerRpc::Start | PowerRpc::Reboot => "Running",
+            PowerRpc::Stop => "Stopped",
+        }
+    }
+}
+
+fn power_request_meta(operation_id: &str) -> proto::RequestMeta {
+    proto::RequestMeta {
+        operation_id: operation_id.to_string(),
+        requested_by: "test".into(),
+        desired_state_version: "1".into(),
+        request_unix_ms: 1000,
+        ..Default::default()
+    }
+}
+
+async fn call_power_rpc(
+    server: &LifecycleServer,
+    rpc: PowerRpc,
+    vm_id: &str,
+    operation_id: &str,
+) -> Result<Response<proto::AckResponse>, Status> {
+    let meta = Some(power_request_meta(operation_id));
+    let node_id = "node-a".to_string();
+    let vm_id = vm_id.to_string();
+    // The adapter stamps the audit row's operation id from request metadata
+    // (the same header the control plane sends on every dispatch).
+    fn with_op<T>(mut request: Request<T>, operation_id: &str) -> Request<T> {
+        request.metadata_mut().insert(
+            chv_common::OPERATION_ID_METADATA_KEY,
+            operation_id.parse().expect("metadata value"),
+        );
+        request
+    }
+    match rpc {
+        PowerRpc::Start => {
+            server
+                .start_vm(with_op(
+                    peer_request(
+                        proto::StartVmRequest {
+                            meta,
+                            node_id,
+                            vm_id,
+                        },
+                        "node-a",
+                    ),
+                    operation_id,
+                ))
+                .await
+        }
+        PowerRpc::Stop => {
+            server
+                .stop_vm(with_op(
+                    peer_request(
+                        proto::StopVmRequest {
+                            meta,
+                            node_id,
+                            vm_id,
+                            force: false,
+                        },
+                        "node-a",
+                    ),
+                    operation_id,
+                ))
+                .await
+        }
+        PowerRpc::Reboot => {
+            server
+                .reboot_vm(with_op(
+                    peer_request(
+                        proto::RebootVmRequest {
+                            meta,
+                            node_id,
+                            vm_id,
+                            force: false,
+                        },
+                        "node-a",
+                    ),
+                    operation_id,
+                ))
+                .await
+        }
+    }
+}
+
+async fn seed_vm(pool: &StorePool, vm_id: &str, node_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(node_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("seed vm");
+}
+
+async fn vm_desired_power_state(pool: &StorePool, vm_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT desired_power_state FROM vm_desired_state WHERE vm_id = ?")
+        .bind(vm_id)
+        .fetch_one(pool)
+        .await
+        .expect("query vm desired power state")
+}
+
+/// #706 PR 6: the VM power RPCs commit the request's pre-minted outbox row
+/// inside the same transaction as the power-state intent. The evidence is
+/// therefore durable exactly when the state change is, and the adapter must
+/// not write a second (direct) row.
+#[tokio::test]
+async fn server_audit_vm_power_rpcs_adopt_outbox_per_rpc() {
+    for rpc in [PowerRpc::Start, PowerRpc::Stop, PowerRpc::Reboot] {
+        let db = TestDb::new().await;
+        seed_node(&db, "node-a", None).await;
+        seed_vm(&db.pool, "vm-a", "node-a").await;
+        let server = adopted_lifecycle_server(&db);
+        let op = format!("op-{rpc:?}");
+
+        call_power_rpc(&server, rpc, "vm-a", &op)
+            .await
+            .expect("the adopted power RPC succeeds");
+
+        assert_eq!(
+            vm_desired_power_state(&db.pool, "vm-a").await.as_deref(),
+            Some(rpc.desired_power()),
+            "{rpc:?}: the intent must apply the RPC's desired power state"
+        );
+
+        assert!(
+            audit_rows(&db.pool).await.is_empty(),
+            "{rpc:?}: adopted success skips the post-hoc direct insert"
+        );
+        let rows = outbox_rows(&db.pool).await;
+        assert_eq!(rows.len(), 1, "{rpc:?}: exactly one outbox row");
+        let row = &rows[0];
+        assert_eq!(row.status, AUDIT_OUTBOX_PENDING);
+        assert!(
+            !row.audit_id.is_empty() && row.audit_id != row.outbox_id,
+            "{rpc:?}: a separate audit_id was pre-minted"
+        );
+        let payload = row.parse_payload().expect("payload parses");
+        let action = rpc.action();
+        assert_eq!(payload.action, action);
+        assert_eq!(
+            payload.path,
+            format!("chv.controlplane.node.v1.LifecycleService/{action}")
+        );
+        assert_eq!(payload.actor_id, "node-a");
+        assert_eq!(payload.actor_role, "node");
+        assert_eq!(payload.resource_kind.as_deref(), Some("vm"));
+        assert_eq!(payload.resource_id.as_deref(), Some("vm-a"));
+        assert_eq!(payload.operation_id.as_deref(), Some(op.as_str()));
+        assert_eq!(payload.outcome, "success");
+        assert_eq!(payload.status_code, 200);
+        assert_metadata_is_allowlisted(&payload.metadata, "mtls");
+
+        let dispatched = dispatch_one(&db, row.created_at_ms).await;
+        assert_eq!(
+            dispatched[0].audit_id, row.audit_id,
+            "{rpc:?}: dispatch reuses the pre-minted audit_id"
+        );
+        assert_eq!(dispatched[0].action, action);
+        let again = dispatcher(&db.pool)
+            .dispatch_pass(row.created_at_ms + 60_000)
+            .await
+            .expect("second pass");
+        assert_eq!(again, 0, "{rpc:?}: a dispatched row is never replayed");
+        assert_eq!(
+            audit_rows(&db.pool).await.len(),
+            1,
+            "{rpc:?}: no double write"
+        );
+    }
+}
+
+/// #706 PR 6: the intent patch and the outbox enqueue are one transaction.
+/// When the enqueue fails, the power-state write must roll back — no state
+/// change without its evidence — and the failed request is recorded by the
+/// adapter's direct fallback exactly once.
+#[tokio::test]
+async fn server_audit_vm_power_rpc_rolls_back_intent_when_outbox_enqueue_fails() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    // Make only the outbox unavailable: the power-state patch itself would
+    // still succeed, so only the shared transaction can prevent the write.
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&db.pool)
+        .await
+        .expect("drop outbox table");
+    let server = adopted_lifecycle_server(&db);
+
+    let status = call_power_rpc(&server, PowerRpc::Start, "vm-a", "op-rollback")
+        .await
+        .expect_err("a failed evidence enqueue must fail the RPC");
+    assert_eq!(status.code(), Code::Internal);
+
+    let intent_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state WHERE vm_id = 'vm-a'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count desired-state rows");
+    assert_eq!(
+        intent_rows, 0,
+        "the power-state intent must roll back with the failed enqueue"
+    );
+
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the failed request is still recorded exactly once"
+    );
+    assert_eq!(rows[0].action, "StartVm");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
+}
+
+/// #706 PR 6: a refusal before the intent (here the VM row is missing, so
+/// the desired-state FK refuses) leaves no outbox row; the adapter's direct
+/// path records the failure once.
+#[tokio::test]
+async fn server_audit_vm_power_rpc_failure_writes_one_direct_row_and_no_outbox() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    let server = adopted_lifecycle_server(&db);
+
+    let status = call_power_rpc(&server, PowerRpc::Start, "vm-missing", "op-missing")
+        .await
+        .expect_err("a start for an unknown VM must fail");
+    assert_eq!(status.code(), Code::NotFound, "got {status:?}");
+
+    assert!(
+        outbox_rows(&db.pool).await.is_empty(),
+        "a rolled-back intent must not leave outbox evidence"
+    );
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the failed request is still recorded exactly once"
+    );
+    assert_eq!(rows[0].action, "StartVm");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 404);
+    assert_eq!(rows[0].operation_id.as_deref(), Some("op-missing"));
 }
 
 #[tokio::test]

@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **VM power mutations now commit their audit evidence atomically (#706
+  PR 6).** `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, and
+  `restart` actions, and the gRPC `StartVm`/`StopVm`/`RebootVm` RPCs, now
+  enqueue the request's pre-minted audit-outbox row inside the power-state
+  intent transaction (`set_vm_power_state`), so the `vm_desired_state`
+  write and its evidence commit together or not at all. The in-process BFF
+  adapter threads the request ticket through `MutationService::mutate_vm`
+  into the lifecycle service, and the gRPC handlers use the adopted wire
+  macro; an enqueue failure rolls the intent back (no state change without
+  its evidence). The operation row and `OperationStarted` event remain
+  earlier, separate commits, as documented for the other adopted
+  intent-anchored paths. Outbox-backed coverage is now 15 BFF routes and
+  19 gRPC RPCs.
 - **BFF VM and volume lifecycle mutations now commit their audit evidence
   atomically (#706).** `POST /v1/vms/create`, `/v1/vms/delete`,
   `/v1/vms/resize`, `/v1/volumes/create`, and `/v1/volumes/delete` write
