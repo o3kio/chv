@@ -160,8 +160,9 @@ repository access.
 On acceptance:
 
 1. Add the person to [`MAINTAINERS.md`](MAINTAINERS.md).
-2. Update [`.github/CODEOWNERS`](.github/CODEOWNERS) in the same pull request
-   when the person's ownership scope changes.
+2. Add the person to the `@o3kio/devs` team, and update
+   [`.github/CODEOWNERS`](.github/CODEOWNERS) in the same pull request only if
+   the ownership scope changes.
 3. Complete the onboarding checks: two-factor authentication, signed commits,
    review of the release process, security triage shadowing, and key-custody
    briefing when the person will hold signing keys.
@@ -232,7 +233,7 @@ employer.
 | ----- | -------- | --------- | ----------- |
 | Contributor | At least one accepted contribution, or sustained issue triage, documentation, testing, or community support | Open issues and pull requests, review changes, and participate in design discussion | Start contributing; no nomination is required |
 | Reviewer | Sustained, constructive participation in one or more areas; at least three substantive merged contributions or equivalent triage/documentation work; at least two substantive reviews of other contributors' changes; no unresolved Code of Conduct or security concern | Review changes in the recognized area and provide blocking or non-blocking feedback. No merge, release, or access authority | A maintainer nominates the contributor in an issue. The current maintainers approve. Reviewer status is recorded in the nomination issue and in [`MAINTAINERS.md`](MAINTAINERS.md#reviewers) |
-| Maintainer | Demonstrated reviewer service across multiple changes and at least one release or security-triage cycle; ability to run CI, interpret failures, and follow the release and rollback process; sound judgement on security-sensitive changes; willingness to accept the review and response obligations | Merge changes, sponsor contributors, triage security reports, approve releases, and hold key custody when designated | A current maintainer nominates the candidate. The current maintainers approve unanimously. The organization owner grants access and the person is added to `MAINTAINERS.md` and `.github/CODEOWNERS` |
+| Maintainer | Demonstrated reviewer service across multiple changes and at least one release or security-triage cycle; ability to run CI, interpret failures, and follow the release and rollback process; sound judgement on security-sensitive changes; willingness to accept the review and response obligations | Merge changes, sponsor contributors, triage security reports, approve releases, and hold key custody when designated | A current maintainer nominates the candidate. The current maintainers approve unanimously. The organization owner grants access and the person is added to `MAINTAINERS.md` and the `@o3kio/devs` team |
 
 ### Nomination and approval process
 
@@ -257,8 +258,8 @@ without personal criticism.
 ### Coverage of critical areas
 
 At least two maintainers cover every critical area. The current ownership map
-lists both maintainers on every path in `.github/CODEOWNERS`, so no critical
-area has a single owner.
+names the `@o3kio/devs` team on every path in `.github/CODEOWNERS`, and both
+maintainers are members, so no critical area has a single owner.
 
 | Critical area | Maintainers covering it | Evidence |
 | ------------- | ----------------------- | -------- |
@@ -276,8 +277,9 @@ the security rota are the mechanisms for adding coverage.
 
 - Every pull request needs the approval and code-owner review required by the
   `protect-main` ruleset.
-- Because both maintainers are code owners on every path, a maintainer cannot
-  rely on their own approval. The other maintainer must review the change.
+- Because both maintainers are members of the code-owning team on every path,
+  a maintainer cannot rely on their own approval. The other maintainer must
+  review the change.
 - A high-risk change, as defined in
   [`CONTRIBUTING.md`](CONTRIBUTING.md#high-risk-changes), should receive a
   review from a maintainer who did not author it. If both maintainers authored
@@ -342,7 +344,7 @@ temporary grant.
 - [`docs/governance/REPOSITORY_HARDENING.md`](docs/governance/REPOSITORY_HARDENING.md)
   — repository hardening checklist
 - [`docs/governance/CODEOWNERS_TEAMS.md`](docs/governance/CODEOWNERS_TEAMS.md)
-  — current team state and planned CODEOWNERS migration
+  — CODEOWNERS team ownership, verification, and rollback
 - [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md) — release pipeline and
   gates
 - [`docs/specs/adr/`](docs/specs/adr/) — architecture decision records
@@ -353,3 +355,4 @@ temporary grant.
 | ---- | ------ |
 | 2026-11-03 | Initial governance model, contributor ladder, and bus-factor plan (#665) |
 | 2026-12-05 | Recorded the `devs` team (created, not attached), the four release environments' required reviewers, and the deferred CODEOWNERS switch (#665) |
+| 2026-12-06 | Attached the `devs` team with write access and migrated `.github/CODEOWNERS` from individual handles to `@o3kio/devs` (#665) |

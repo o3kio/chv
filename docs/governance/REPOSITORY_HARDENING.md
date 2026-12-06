@@ -163,21 +163,21 @@ Escalate a suspected exploitable vulnerability through the private channel in
 |---|---------|--------|-----|
 | 6.1 | CODEOWNERS file exists and is valid | ✅ | `.github/CODEOWNERS` |
 | 6.2 | CODEOWNERS review requirement is enabled | ✅ | `protect-main` ruleset requires code-owner review |
-| 6.3 | CODEOWNERS owners have write access | ✅ | Current entries list individual users (`@zoorpha`, `@senolcolak`), both repository administrators. The `o3kio` `devs` team exists but is not attached to the repository (checked 2026-12-05), so team handles are not in use. Migration plan: [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) |
-| 6.4 | Admin-only paths (`.github/`, `SECURITY.md`, governance records) require review by a code owner | ✅ | `.github/CODEOWNERS` (individual owners; no team references) |
+| 6.3 | CODEOWNERS owners have write access | ✅ | `.github/CODEOWNERS` names `@o3kio/devs` on every path. The team is visible, attached with `push` permission, and contains both active maintainers (checked 2026-12-06). Verification: [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) |
+| 6.4 | Admin-only paths (`.github/`, `SECURITY.md`, governance records) require review by a code owner | ✅ | `.github/CODEOWNERS` `@o3kio/devs` entries |
 
 ### Team inventory
 
-CODEOWNERS enforcement is active with individual-user owners. The `o3kio`
-`devs` team exists with both maintainers as members but has no repository
-access (checked 2026-12-05). The area teams below are intended but **do not
-exist yet**; do not put any team handle in CODEOWNERS until
+CODEOWNERS enforcement is active with team ownership. The `o3kio` `devs` team
+is visible, attached with write (`push`) access, and contains both maintainers
+(checked 2026-12-06). The area teams below are intended but **do not exist
+now**; do not put one in CODEOWNERS until
 [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) confirms it is visible and has
 write access.
 
 | Team | Purpose | Approximate size |
 |------|---------|-----------------|
-| `@o3kio/devs` (exists, not attached) | General maintainers; no repository access yet | 2 |
+| `@o3kio/devs` (active code owner) | General maintainers; repository write access | 2 |
 | `@o3kio/chv-admins` (planned) | Repository governance, CI, security policy | 2–3 |
 | `@o3kio/chv-maintainers` (planned) | Rust backend, control plane, protobuf | 3–5 |
 | `@o3kio/chv-frontend` (planned) | SvelteKit UI, backend-for-frontend (BFF) integration | 2–3 |

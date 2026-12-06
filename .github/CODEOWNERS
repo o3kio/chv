@@ -4,73 +4,71 @@
 # GitHub enforces these rules when the `protect-main` ruleset requires
 # code-owner review (see docs/governance/BRANCH_PROTECTION.md).
 #
-# PREREQUISITE: The users listed below must have write access to this
-# repository. If they do not, GitHub silently ignores these entries.
+# OWNER: @o3kio/devs
 #
-# GitHub teams are NOT active for this repository. The o3kio organization
-# returned no teams when checked on 2026-11-03. A team must be created, made
-# visible to the repository (not secret), and granted write access before it
-# can enforce review. Until then, the individual handles below remain the
-# effective owners: replacing them with non-existent @o3kio/... handles would
-# silently remove review enforcement. The intended handles, ownership map, and
-# verification steps are in docs/governance/CODEOWNERS_TEAMS.md. Do not claim
-# the team migration is complete until that verification passes.
-#
+# The `o3kio` `devs` team is visible (`privacy: closed`) and attached to this
+# repository with write (`push`) permission. Its members are the active
+# maintainers @senolcolak and @zoorpha (see MAINTAINERS.md). The team was
+# verified on 2026-12-06; a team must stay visible and keep at least write
+# access or GitHub silently ignores its entries. Verification steps, the
+# migration record, and the rollback procedure are in
+# docs/governance/CODEOWNERS_TEAMS.md.
+
 # ---------------------------------------------------------------------------
 # Default ownership — every file not matched below
 # ---------------------------------------------------------------------------
-* @zoorpha @senolcolak
+* @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Admin / governance — CI, repository settings, security policies
 # ---------------------------------------------------------------------------
-/.github/                     @zoorpha @senolcolak
-/.github/workflows/           @zoorpha @senolcolak
-/.github/CODEOWNERS           @zoorpha @senolcolak
-/.github/dependabot.yml       @zoorpha @senolcolak
-/.github/ISSUE_TEMPLATE/      @zoorpha @senolcolak
-/.github/PULL_REQUEST_TEMPLATE.md  @zoorpha @senolcolak
-/SECURITY.md                  @zoorpha @senolcolak
-/GOVERNANCE.md                @zoorpha @senolcolak
-/MAINTAINERS.md               @zoorpha @senolcolak
-/docs/governance/             @zoorpha @senolcolak
+/.github/                     @o3kio/devs
+/.github/workflows/           @o3kio/devs
+/.github/CODEOWNERS           @o3kio/devs
+/.github/dependabot.yml       @o3kio/devs
+/.github/ISSUE_TEMPLATE/      @o3kio/devs
+/.github/PULL_REQUEST_TEMPLATE.md  @o3kio/devs
+/SECURITY.md                  @o3kio/devs
+/GOVERNANCE.md                @o3kio/devs
+/MAINTAINERS.md               @o3kio/devs
+/docs/governance/             @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Rust backend / control plane
 # ---------------------------------------------------------------------------
-/Cargo.toml                   @zoorpha @senolcolak
-/Cargo.lock                   @zoorpha @senolcolak
-/cmd/                         @zoorpha @senolcolak
-/crates/                      @zoorpha @senolcolak
-/gen/rust/                    @zoorpha @senolcolak
-/proto/                       @zoorpha @senolcolak
-/ebpf/                        @zoorpha @senolcolak
+/Cargo.toml                   @o3kio/devs
+/Cargo.lock                   @o3kio/devs
+/cmd/                         @o3kio/devs
+/crates/                      @o3kio/devs
+/gen/rust/                    @o3kio/devs
+/proto/                       @o3kio/devs
+/ebpf/                        @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Web UI (SvelteKit)
 # ---------------------------------------------------------------------------
-/ui/                          @zoorpha @senolcolak
+/ui/                          @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Deployment / ops / install / release
 # ---------------------------------------------------------------------------
-/deploy/                      @zoorpha @senolcolak
-/scripts/                     @zoorpha @senolcolak
-/packaging/                   @zoorpha @senolcolak
-/docs/install/                @zoorpha @senolcolak
-/docs/release/                @zoorpha @senolcolak
-/Makefile                     @zoorpha @senolcolak
-/VERSION                      @zoorpha @senolcolak
+/deploy/                      @o3kio/devs
+/scripts/                     @o3kio/devs
+/packaging/                   @o3kio/devs
+/docs/install/                @o3kio/devs
+/docs/release/                @o3kio/devs
+/Makefile                     @o3kio/devs
+/VERSION                      @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Architecture specs and ADRs
 # ---------------------------------------------------------------------------
-/docs/specs/adr/              @zoorpha @senolcolak
-/docs/specs/component/        @zoorpha @senolcolak
-/docs/ARCHITECTURE.md         @zoorpha @senolcolak
-/DESIGN.md                    @zoorpha @senolcolak
+/docs/specs/adr/              @o3kio/devs
+/docs/specs/component/        @o3kio/devs
+/docs/ARCHITECTURE.md         @o3kio/devs
+/DESIGN.md                    @o3kio/devs
 
 # ---------------------------------------------------------------------------
 # Database migrations (shared — both backend and ops have stakes)
 # ---------------------------------------------------------------------------
-/cmd/chv-controlplane/migrations/  @zoorpha @senolcolak
+/cmd/chv-controlplane/migrations/  @o3kio/devs
