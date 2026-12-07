@@ -43,6 +43,18 @@ updates:
         applies-to: "security-updates"
         patterns:
           - "*"
+      # The metrics crates are version-coupled: the workspace's `metrics`
+      # macros only reach the recorder the exporter installs when both use
+      # the same major/minor (0.25 / 0.19). Dependabot opens 0.x minor bumps
+      # individually, so a partial bump leaves two `metrics` versions in the
+      # lockfile and fails the build. Keep the family in one PR, like the UI
+      # toolchain matrix above.
+      cargo-metrics-family:
+        applies-to: "version-updates"
+        patterns:
+          - "metrics"
+          - "metrics-util"
+          - "metrics-exporter-prometheus"
       cargo-minor-and-patch:
         applies-to: "version-updates"
         update-types:
