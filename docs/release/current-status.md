@@ -10,8 +10,8 @@
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.16**, published 2026-12-07. It is the candidate to install today. |
-| Candidate qualified? | **No.** rc.16's Stage C window has just opened; no field days, evidence lanes, or completion are claimed. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: opened 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: opened 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: opened 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any field day**. rc.16: opened 2026-12-07T12:47:33Z. |
+| Candidate qualified? | **No.** rc.16's Stage C field window has not started; the 21–30 day clock begins after a clean install of the published candidate. No field days, evidence lanes, or completion are claimed. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: opened 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: opened 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: opened 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
 | Stable `v0.4.0` | **Not tagged.** It requires a completed rc.16 (or later) window and the stable promotion gate. |
 
 rc.16 was cut from `628e412b`, which includes the rc.15 product work
@@ -111,16 +111,17 @@ to the stable `v0.3.0`.
 |---|---|---|
 | Exact-tag real-KVM lane | **Not run** | rc.16 has no exact-tag qualification evidence yet. |
 | Post-publication fresh-host lane | **Not run** | rc.16 has no fresh-host lane yet. |
-| Nightly KVM chaos (non-exact-tag) | **Not run for rc.16** | The last nightly ran on `73de02ac`, which predates rc.16; it is not exact-tag qualification evidence. |
+| Nightly KVM qualification (scheduled `main`, non-exact-tag) | **Passed (weekly full m4.3–m4.8)** | Run [47819272262](https://github.com/o3kio/chv/actions/runs/47819272262) on `628e412b`; it was a scheduled `main` run, not a dispatch on the rc.16 tag, so it is not exact-tag qualification evidence. The nightly chaos job was skipped. |
 
-rc.16 was published on 2026-12-07 and its Stage C window has just opened. No
+rc.16 was published on 2026-12-07; no clean install of the published candidate
+has been recorded, so its Stage C field window has not started. No
 qualification evidence is claimed, transferred from rc.15, rc.14, rc.13, or
 rc.12, or implied by the artifact checksum verification.
 
 ## What is missing
 
-- **A completed Stage C window.** rc.16's window has no field days yet; no
-  completed window or stable promotion is claimed.
+- **A completed Stage C window.** rc.16 has no field window yet; no completed
+  window or stable promotion is claimed.
 - **rc.16 evidence lanes.** No exact-tag real-KVM lane and no post-publication
   fresh-host lane have run for rc.16.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
@@ -149,8 +150,8 @@ rc.12, or implied by the artifact checksum verification.
 | rc.12 | Superseded 2026-12-04; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C window closed on day 1 without qualification (post-rc.12 fixes #815/#816). |
 | rc.13 | Published 2026-12-05; window opened at publication and was superseded 2026-12-06 by rc.14 when #792/#336 landed, before any field day; no qualification evidence claimed. |
 | rc.14 | Published 2026-12-06; window opened at publication and was superseded the same day by rc.15 when #833/#834 landed, before any field day; no qualification evidence claimed. |
-| rc.15 | Published 2026-12-06; window opened at publication and was superseded 2026-12-07 by rc.16 when the RUSTSEC fixes (#846/#841) landed, before any field day; no qualification evidence claimed. |
-| rc.16 | Published 2026-12-07; window opened at publication; no qualification evidence claimed. |
+| rc.15 | Published 2026-12-06; window opened at publication and was superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any field day; no qualification evidence claimed. |
+| rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no qualification evidence claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
