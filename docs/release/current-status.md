@@ -11,7 +11,7 @@
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.16**, published 2026-12-07. It is the candidate to install today. |
 | Candidate qualified? | **No.** rc.16's Stage C field window has not started; the 21–30 day clock begins after a clean install of the published candidate. No Stage C field days or exact-tag qualification are claimed. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
 | Stable `v0.4.0` | **Not tagged.** It requires a completed rc.16 (or later) window and the stable promotion gate. |
 
 rc.16 was cut from `628e412b`, which includes the rc.15 product work
@@ -35,9 +35,10 @@ plus the post-rc.15 work:
 - [#848](https://github.com/o3kio/chv/pull/848) and
   [#840](https://github.com/o3kio/chv/pull/840) — internal dependency pins.
 
-rc.15 was published on 2026-12-06 at 17:14:12Z but its Stage C window could not
-complete: the security dependency changes above merged the next day, before a
-field day, so `main` was no longer the rc.15 tree. rc.16 becomes the stable-base
+rc.15 was published on 2026-12-06 at 17:14:12Z but was superseded the next
+day before any clean install or field day: the security dependency changes
+above merged before a field day, so `main` was no longer the rc.15 tree. rc.16
+becomes the stable-base
 candidate; its Stage C clock starts at the first clean install of the published
 candidate. rc.12 through rc.15 stay published and are not rewritten;
 evidence is never transferred between candidates. See the
