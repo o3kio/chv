@@ -135,7 +135,11 @@ if [ "${GH_AVAILABLE}" -eq 1 ]; then
     TAG_RULESET=$(gh api "repos/${REPO_SLUG}/rulesets" --paginate 2>/dev/null \
         | jq -r '.[] | select(.name == "protect-tags") | .id' 2>/dev/null | head -1)
     if [ -n "${TAG_RULESET}" ]; then
-        TAGRS=$(gh api "repos/${REPO_SLUG}/rulesets/${TAG_RULESET}" 2>/dev/null || true)
+        if ! TAGRS=$(gh api "repos/${REPO_SLUG}/rulesets/${TAG_RULESET}" 2>/dev/null); then
+            # gh writes the JSON error body to stdout on failure; do not let a
+            # 404 response masquerade as a readable ruleset.
+            TAGRS=""
+        fi
         TAG_ENF=$(echo "${TAGRS}" | jq -r '.enforcement' 2>/dev/null)
         if [ "${TAG_ENF}" = "active" ]; then
             ok "Tag ruleset 'protect-tags' (id ${TAG_RULESET}) is enforced"
