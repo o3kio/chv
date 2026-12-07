@@ -294,9 +294,9 @@ async fn finish_audited<T>(
         (Some(repo), Some(ticket), Some(coupling)) => {
             finish_adopted_grpc_audit(repo, context, ticket, coupling, code, result.is_ok()).await
         }
-        // Unadopted RPCs (every lifecycle/reconcile handler and any
-        // enrollment call made without a ticket) keep the original
-        // post-hoc insert byte-for-byte.
+        // Unadopted RPCs (any lifecycle/reconcile handler without a
+        // coupling, and any enrollment call made without a ticket) keep the
+        // original post-hoc insert byte-for-byte.
         _ => record_grpc_audit(audit, context, code).await.is_err(),
     };
     if audit_failed && result.is_ok() {

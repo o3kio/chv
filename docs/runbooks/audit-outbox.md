@@ -100,7 +100,8 @@ the patch inside the write transaction, so a non-crash conflict after the
 journal produces exactly one direct failed row (409) and **no pending
 row**, with the volume row unchanged.
 
-**VM power specifics.** `StartVm`, `StopVm`, and `RebootVm` commit the
+**VM power specifics.** `StartVm`, `StopVm`, `RebootVm`, `PauseVm`,
+`ResumeVm`, and `DeleteVm` commit the
 row with the **intent write** (`set_vm_power_state`). A pending row here
 means the VM's desired power state **committed** and its evidence is
 queued. Their `operations` row and `OperationStarted` event commit
@@ -518,8 +519,9 @@ are never pruned, regardless of age.
   the held connection needs no extra connection and observes exactly
   the row state the patch saw.
 - **Remaining surfaces stay post-hoc:** the rest of the gRPC lifecycle
-  service (VM power, volume attach/resize/clone, networks, migrate,
-  overlay, ARP, resolve inspect) and every unadopted BFF route still
+  service (for example `PowerButtonVm`, volume attach/resize/clone,
+  networks, migrate, overlay, ARP, resolve inspect) and every unadopted
+  BFF route still
   insert after the handler returns, with the original narrow crash
   window. Denied and failed requests stay post-hoc by design.
 - **Lock scope (PR 2):** `users`/`tokens` mutations that were autocommit

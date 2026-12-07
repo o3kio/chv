@@ -635,10 +635,9 @@ residual shape as PR 3c and PR 4).
 - A **non-crash failure of the later `Accepted` status update** returns an
   error and patches the already-committed row to `failed`/500; the applied
   intent and its evidence stay; the operation row is left `Pending`.
-- Adoption is **per-action and per-RPC**. The `pause`, `resume`, `delete`,
-  and `migrate` actions of the BFF `mutate` route, and the corresponding
-  lifecycle RPCs, remain post-hoc, so this PR makes **no claim that the VM
-  lifecycle surface is globally closed**.
+- Adoption is **per-action and per-RPC**. The `migrate` action of the BFF
+  `mutate` route and the `MigrateVm` RPC remain post-hoc, so this PR makes
+  **no claim that the VM lifecycle surface is globally closed**.
 
 **Not adopted (still post-hoc).** Every request-path not listed as
 adopted in
@@ -805,8 +804,9 @@ The contract adoption relies on:
     only. Their operation row and `OperationStarted` event are earlier
     commits with the same residual shape as the node transitions, and
     journal-anchoring was rejected for the same false-evidence reason.
-  - `StartVm`, `StopVm`, and `RebootVm` (and the BFF `mutate` power
-    actions through the same service methods) couple the **intent** write
+  - `StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`, and `DeleteVm`
+    (and the BFF `mutate` power actions through the same service methods)
+    couple the **intent** write
     only. Their operation row and `OperationStarted` event are earlier
     commits with the same residual shape, and journal-anchoring was
     rejected for the same false-evidence reason.
