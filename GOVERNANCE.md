@@ -82,9 +82,9 @@ maintainers and must keep the linked governance records consistent.
 Only maintainers own the release decision. The `protect-tags` ruleset
 restricts creation, update, and deletion of `v*` tags. Its one bypass actor is
 the repository-admin role (`RepositoryRole`, `bypass_mode: always`), and both
-maintainers hold repository admin, so a maintainer cuts a tag directly: no
-separate bypass grant or ruleset pause is needed, and the release procedure
-below does not depend on one. This is a deliberate policy: release authority
+maintainers hold repository admin, so a maintainer cuts a tag directly
+through the standing admin-role bypass: no per-release bypass grant or
+ruleset pause is needed. This is a deliberate policy: release authority
 and repository administration are the same two people today. Tightening it
 means removing the bypass actor from the live ruleset and from
 `scripts/github-setup/apply-tag-protection.sh`, which declares it, and then

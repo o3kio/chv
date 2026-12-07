@@ -59,8 +59,8 @@ Applied to version tags via **Settings → Rules → Rulesets** (managed by
 |---------|-------|-----------|
 | **Tag name pattern** | `refs/tags/v*` | Protects all version tags |
 | **Restrict creations** | ✅ Enabled | Only the repository-admin bypass role can create version tags |
-| **Restrict updates** | ✅ Enabled | Tags cannot be force-moved |
-| **Restrict deletions** | ✅ Enabled | Tags cannot be deleted |
+| **Restrict updates** | ✅ Enabled | Tags cannot be force-moved except by the repository-admin bypass role |
+| **Restrict deletions** | ✅ Enabled | Tags cannot be deleted except by the repository-admin bypass role |
 | **Bypass actors** | Repository-admin role (`RepositoryRole`, `bypass_mode: always`) | Release authority and repository administration are the same two maintainers; `apply-tag-protection.sh` declares this explicitly so re-applying the ruleset does not silently strip the bypass |
 | **Enforcement** | ✅ Active | No signing prerequisite — no workflow creates tags; `release.yml` only reacts to tag pushes |
 

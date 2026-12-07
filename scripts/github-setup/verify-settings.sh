@@ -149,8 +149,14 @@ if [ "${GH_AVAILABLE}" -eq 1 ]; then
                 error "tag rule missing: ${r}"
             fi
         done
-        TAG_BYPASS=$(echo "${TAGRS}" | jq -r '[.bypass_actors[]? | "\(.actor_type):\(.actor_id)(\(.bypass_mode))"] | join(", ")' 2>/dev/null)
-        echo "  [INFO]  tag ruleset bypass actors: ${TAG_BYPASS:-none}"
+        if echo "${TAGRS}" | jq -e 'has("bypass_actors")' >/dev/null 2>&1; then
+            TAG_BYPASS=$(echo "${TAGRS}" | jq -r '[.bypass_actors[]? | "\(.actor_type):\(.actor_id)(\(.bypass_mode))"] | join(", ")' 2>/dev/null)
+            echo "  [INFO]  tag ruleset bypass actors: ${TAG_BYPASS:-none}"
+        else
+            # GitHub omits the field entirely for callers without ruleset
+            # write access; an absent field is not the same as an empty list.
+            echo "  [INFO]  tag ruleset bypass actors: not visible (requires ruleset write access)"
+        fi
     else
         error "Tag ruleset 'protect-tags' not found (run apply-tag-protection.sh)"
     fi
