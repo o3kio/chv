@@ -79,13 +79,25 @@ impl MonitoringStore {
     /// caller turns into a degraded signal — never a startup abort of
     /// the control plane itself.
     pub async fn connect(config: MonitoringStoreConfig) -> Result<Self, MonitoringStoreError> {
+        Self::connect_with_busy_timeout(config, Duration::from_secs(5)).await
+    }
+
+    /// [`Self::connect`] with an explicit SQLite busy timeout. The contention
+    /// test raises it above its readiness bound: with the default 5 s, a
+    /// writer that starts more than 5 s after the other returns `SQLITE_BUSY`
+    /// rather than parking, so the overlap the test means to create never
+    /// happens and the test burns its whole bound instead.
+    pub(crate) async fn connect_with_busy_timeout(
+        config: MonitoringStoreConfig,
+        busy_timeout: Duration,
+    ) -> Result<Self, MonitoringStoreError> {
         let connect_options = SqliteConnectOptions::from_str(&config.database_url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .pragma("foreign_keys", "ON")
             .pragma("mmap_size", "0")
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(busy_timeout);
         let pool = SqlitePoolOptions::new()
             .max_connections(config.max_connections)
             .acquire_timeout(Duration::from_secs(5))

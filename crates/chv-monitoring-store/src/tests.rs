@@ -23,6 +23,21 @@ fn test_config(dir: &std::path::Path) -> MonitoringStoreConfig {
     }
 }
 
+/// A store whose SQLite busy timeout is comfortably above this file's
+/// contention readiness bound (20 s). With the production 5 s timeout a
+/// writer scheduled late enough returns `SQLITE_BUSY` instead of parking, and
+/// the contention test can never see both writers inside the lock.
+async fn store_with_long_busy_timeout() -> (tempfile::TempDir, MonitoringStore) {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let s = MonitoringStore::connect_with_busy_timeout(
+        test_config(dir.path()),
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    (dir, s)
+}
+
 async fn store() -> (tempfile::TempDir, MonitoringStore) {
     let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     let s = MonitoringStore::connect(test_config(dir.path()))
@@ -452,7 +467,7 @@ async fn size_budget_evicts_oldest_raw_first() {
 /// late and pass vacuously.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ingest_and_maintenance_serialize_without_busy() {
-    let (_dir, s) = store().await;
+    let (_dir, s) = store_with_long_busy_timeout().await;
     s.ingest_node_batch("node-1", &batch("seed", 0, vec![node_gauge(T0, 0.5)]), T0)
         .await
         .unwrap();
@@ -484,9 +499,12 @@ async fn ingest_and_maintenance_serialize_without_busy() {
     //
     // The bound is generous on purpose: a loaded CI runner can take seconds
     // to schedule the two spawned tasks, and a short bound reports scheduler
-    // delay as a failure (observed on a PR runner). A real regression still
-    // fails: this poll expires when the writers never park, or the post-gate
-    // outcome assertions catch the busy error.
+    // delay as a failure (observed on a PR runner). The store's busy timeout
+    // is raised above this bound for the same reason: a writer that starts
+    // after the default 5 s timeout would return `SQLITE_BUSY` instead of
+    // parking, leaving the condition unsatisfiable for the rest of the wait.
+    // A real regression still fails: this poll expires when the writers never
+    // park, or the post-gate outcome assertions catch the busy error.
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             if s.pool().size() >= 3 && s.pool().num_idle() == 0 {
