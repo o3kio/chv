@@ -27,6 +27,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // ring is the workspace-wide provider (root Cargo.toml; sqlx
+    // `tls-rustls-ring`). Rustls 0.23.48 deprecates it only to prefer a
+    // post-quantum-capable provider; that migration is separate.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls ring crypto provider");

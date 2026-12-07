@@ -36,6 +36,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const FINALIZE_ACK_TIMEOUT: Duration = Duration::from_millis(400);
 
 fn install_crypto_provider() {
+    // ring provider: same deliberate choice as cmd/chv-stord startup.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
