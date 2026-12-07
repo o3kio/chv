@@ -473,7 +473,7 @@ async fn ingest_and_maintenance_serialize_without_busy() {
         .unwrap();
 
     // Hold the single writer slot so both paths must contend for it.
-    let gate = s.pool().begin_with("BEGIN IMMEDIATE;").await.unwrap();
+    let mut gate = s.pool().begin_with("BEGIN IMMEDIATE;").await.unwrap();
 
     let ingest = {
         let s = s.clone();
@@ -491,24 +491,37 @@ async fn ingest_and_maintenance_serialize_without_busy() {
         tokio::spawn(async move { s.run_maintenance(T0 + 2_000).await })
     };
 
-    // Both writers must have acquired a connection and be parked on the
-    // write lock before the gate opens; otherwise the race window is not
-    // exercised and the old code could pass vacuously. The gate, ingest, and
-    // maintenance hold one connection each, so a full pool with no idle
-    // connection means both spawned paths reached BEGIN IMMEDIATE.
+    // Both writers must hold a pool connection before the gate opens;
+    // otherwise the race window is not exercised and the old code could pass
+    // vacuously. The gate, ingest, and maintenance hold one connection each,
+    // so at least three connections in use means both spawned paths have
+    // acquired their connection and issued BEGIN IMMEDIATE.
+    //
+    // Do not require `num_idle() == 0`: sqlx can overshoot while two tasks
+    // acquire concurrently and leave a fourth connection idle (`max_connections`
+    // is 4). That healthy state (`size=4, idle=1`) failed this gate on a
+    // release run even though both writers were parked.
     //
     // The bound is generous on purpose: a loaded CI runner can take seconds
     // to schedule the two spawned tasks, and a short bound reports scheduler
-    // delay as a failure (observed on a PR runner). The store's busy timeout
-    // is raised above this bound for the same reason: a writer that starts
-    // after the default 5 s timeout would return `SQLITE_BUSY` instead of
-    // parking, leaving the condition unsatisfiable for the rest of the wait.
-    // A real regression still fails: this poll expires when the writers never
-    // park, or the post-gate outcome assertions catch the busy error.
+    // delay as a failure. The store's busy timeout is raised above this bound
+    // for the same reason: a writer that starts after the default 5 s timeout
+    // would return `SQLITE_BUSY` instead of parking, leaving the condition
+    // unsatisfiable for the rest of the wait.
+    fn in_use(s: &MonitoringStore) -> u32 {
+        s.pool().size() - s.pool().num_idle() as u32
+    }
+
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
-            if s.pool().size() >= 3 && s.pool().num_idle() == 0 {
+            if in_use(&s) >= 3 {
                 break;
+            }
+            if ingest.is_finished() || maintenance.is_finished() {
+                panic!(
+                    "a writer returned before the gate opened; a deferred transaction \
+                     cannot wait on the write lock"
+                );
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -524,6 +537,17 @@ async fn ingest_and_maintenance_serialize_without_busy() {
         "maintenance must wait for the writer, not finish early"
     );
 
+    // Commit a real change, not an empty transaction: a deferred writer
+    // that snapshotted while the gate was held must then fail its upgrade
+    // with SQLITE_BUSY_SNAPSHOT. An empty commit leaves the snapshot current
+    // in WAL and could let the deferred form pass.
+    sqlx::query(
+        "INSERT INTO monitoring_meta (key, value) VALUES ('contention-gate', '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .execute(&mut *gate)
+    .await
+    .unwrap();
     gate.commit().await.unwrap();
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), ingest)
