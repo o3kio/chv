@@ -151,8 +151,8 @@ rc.14, rc.13, or rc.12, or implied by the artifact checksum verification.
 | rc.12 | Superseded 2026-12-04; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C window closed on day 1 without qualification (post-rc.12 fixes #815/#816). |
 | rc.13 | Published 2026-12-05; window opened at publication and was superseded 2026-12-06 by rc.14 when #792/#336 landed, before any field day; no qualification evidence claimed. |
 | rc.14 | Published 2026-12-06; window opened at publication and was superseded the same day by rc.15 when #833/#834 landed, before any field day; no qualification evidence claimed. |
-| rc.15 | Published 2026-12-06; window opened at publication and was superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any field day; no qualification evidence claimed. |
-| rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no qualification evidence claimed. |
+| rc.15 | Published 2026-12-06; window opened at publication and was superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no Stage C field-window or exact-tag qualification evidence claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
