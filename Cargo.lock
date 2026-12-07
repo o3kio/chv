@@ -1142,7 +1142,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "lru 0.19.2",
- "metrics",
+ "metrics 0.25.1",
  "nix",
  "prost",
  "serde",
@@ -1173,7 +1173,7 @@ dependencies = [
  "chv-hypervisor-api",
  "chv-monitoring-core",
  "chv-observability",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "nix",
  "serde",
@@ -1325,7 +1325,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "jsonwebtoken",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "prost",
  "rand 0.10.4",
@@ -1366,7 +1366,7 @@ dependencies = [
  "chv-hypervisor-api",
  "hex",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -1549,7 +1549,7 @@ dependencies = [
  "fabric-plan",
  "hyper-util",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "prost",
  "serde",
  "serde_json",
@@ -1572,7 +1572,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "pin-project-lite",
  "tokio",
@@ -1634,7 +1634,7 @@ dependencies = [
  "crc32fast",
  "dashmap",
  "hyper-util",
- "metrics",
+ "metrics 0.25.1",
  "nix",
  "rcgen",
  "rusqlite",
@@ -1674,7 +1674,7 @@ dependencies = [
  "chv-webui-bff-api",
  "hex",
  "jsonwebtoken",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "moka",
  "rand 0.10.4",
@@ -3366,6 +3366,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3379,7 +3389,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "rustls",
@@ -3399,7 +3409,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.16.1",
  "indexmap",
- "metrics",
+ "metrics 0.24.6",
  "ordered-float",
  "quanta",
  "radix_trie",

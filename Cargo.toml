@@ -93,7 +93,7 @@ time = { version = "0.3", features = ["serde", "serde-well-known", "formatting",
 rand = "0.10"
 hex = "0.4"
 sha2 = "0.11"
-metrics = "0.24"
+metrics = "0.25"
 # Snappy block compression for the Prometheus remote-write v1 export
 # body (the protocol's required Content-Encoding).
 snap = "1"
