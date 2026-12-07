@@ -183,13 +183,13 @@ impl MutationService for ControlPlaneMutationService {
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
 
-        // #706 PR 6: the start/stop/reboot family commits this request's
-        // pre-minted outbox row inside the power-state intent transaction
-        // in the control-plane store. Built once here so every adopted arm
-        // shares one outbox_id/audit_id, and so the committed flag the
-        // middleware's check-or-insert reads is the one the lifecycle
-        // service flips. `insert` is bound for the whole call so the
-        // coupling can borrow it.
+        // #706: the intent-writing actions below (start/stop/poweroff/
+        // restart/pause/resume/delete) commit this request's pre-minted
+        // outbox row inside the power-state intent transaction in the
+        // control-plane store. Built once here so every adopted arm shares
+        // one outbox_id/audit_id, and so the committed flag the middleware's
+        // check-or-insert reads is the one the lifecycle service flips.
+        // `insert` is bound for the whole call so the coupling can borrow it.
         let insert = audit.map(|ticket| ticket.outbox_insert());
         let coupling = match (audit, insert.as_ref()) {
             (Some(ticket), Some(insert)) => Some(crate::audit_coupling::AdoptedAudit::new(
@@ -253,30 +253,39 @@ impl MutationService for ControlPlaneMutationService {
             }
             "delete" => {
                 self.lifecycle_service
-                    .delete_vm(proto::DeleteVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                        force,
-                    })
+                    .delete_vm(
+                        proto::DeleteVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                            force,
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "pause" => {
                 self.lifecycle_service
-                    .pause_vm(proto::PauseVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                    })
+                    .pause_vm(
+                        proto::PauseVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "resume" => {
                 self.lifecycle_service
-                    .resume_vm(proto::ResumeVmRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        vm_id: vm_id.clone(),
-                    })
+                    .resume_vm(
+                        proto::ResumeVmRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            vm_id: vm_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
@@ -1008,6 +1017,7 @@ mod tests {
         async fn delete_vm(
             &self,
             _request: proto::DeleteVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no delete_vm in the A9 tests")
         }
@@ -1112,12 +1122,14 @@ mod tests {
         async fn pause_vm(
             &self,
             _request: proto::PauseVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no pause_vm in the A9 tests")
         }
         async fn resume_vm(
             &self,
             _request: proto::ResumeVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no resume_vm in the A9 tests")
         }
@@ -1780,44 +1792,61 @@ mod tests {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
         seed_power_vm(&pool).await;
         let service = power_service(&pool);
-        let ticket = power_ticket("vm-power");
 
-        let response = service
-            .mutate_vm(
-                "vm-power".into(),
-                "start".into(),
-                false,
-                "user-1".into(),
-                Some(&ticket),
+        // Every action that dispatches an intent-writing lifecycle method
+        // must carry the ticket through to the service. A regression that
+        // drops the coupling for one arm would leave that action with no
+        // outbox row and an uncommitted ticket, which the assertions below
+        // catch per action.
+        for (index, (action, expected)) in [
+            ("start", "Running"),
+            ("stop", "Stopped"),
+            ("restart", "Running"),
+            ("pause", "Paused"),
+            ("resume", "Running"),
+            ("delete", "Deleted"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ticket = power_ticket("vm-power");
+            let response = service
+                .mutate_vm(
+                    "vm-power".into(),
+                    action.into(),
+                    false,
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{action}: adopted mutation failed: {e:?}"));
+            assert!(response.accepted, "{action}: accepted");
+            assert!(
+                ticket.was_committed(),
+                "{action}: the intent transaction must commit the evidence"
+            );
+
+            let power: Option<String> = sqlx::query_scalar(
+                "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-power'",
             )
+            .fetch_one(&pool)
             .await
-            .expect("the adopted start succeeds");
-        assert!(response.accepted, "the start was accepted");
-        assert!(
-            ticket.was_committed(),
-            "the intent transaction must commit the evidence"
-        );
+            .unwrap();
+            assert_eq!(power.as_deref(), Some(expected), "{action}: intent applied");
 
-        let power: Option<String> = sqlx::query_scalar(
-            "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-power'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(power.as_deref(), Some("Running"));
-
-        let (outbox_id, audit_id, status): (String, String, String) =
-            sqlx::query_as("SELECT outbox_id, audit_id, status FROM audit_outbox")
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(outbox_id, ticket.outbox_id());
-        assert_eq!(audit_id, ticket.audit_id());
-        assert_eq!(status, chv_controlplane_store::AUDIT_OUTBOX_PENDING);
+            assert_eq!(
+                rows,
+                index as i64 + 1,
+                "{action}: exactly one outbox row per adopted request"
+            );
+        }
 
-        // `stop` with no ticket (the unaudited router / a direct call) must
-        // not enqueue a second row; the middleware records that request
-        // directly.
+        // A direct call with no ticket (the unaudited router / a test) must
+        // not enqueue evidence; the middleware records that request directly.
         service
             .mutate_vm(
                 "vm-power".into(),
@@ -1832,7 +1861,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(rows, 1, "only the adopted request enqueued evidence");
+        assert_eq!(rows, 6, "the None call enqueues nothing");
     }
 
     /// #706 PR 6: the power-state write and the enqueue share one

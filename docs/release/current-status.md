@@ -27,7 +27,8 @@ rc.15 was cut from `ed53d1e6`, which includes the post-rc.14 product work:
   `StartVm`/`StopVm`/`RebootVm` and the `start`/`stop`/`poweroff`/`restart`
   actions of `POST /v1/vms/mutate` enqueue the request's outbox row inside the
   `vm_desired_state` intent transaction; an enqueue failure rolls the intent
-  back. Outbox-backed coverage is 15 BFF routes and 19 gRPC RPCs.
+  back. That brought outbox-backed coverage to 15 BFF routes and 19 gRPC
+  RPCs.
 - [#835](https://github.com/o3kio/chv/pull/835) and
   [#836](https://github.com/o3kio/chv/pull/836) — test-only: a CI-safe
   busy-contention gate and reaped agent test daemons. No product behaviour

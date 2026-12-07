@@ -1355,7 +1355,8 @@ pub async fn mutate_vm(
     require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
     // The ownership check is a read, and the dispatch below takes the pool
     // again (the in-process lifecycle service writes the intent, and the
-    // adopted start/stop/reboot family also commits the audit outbox row).
+    // adopted power family — start/stop/reboot/pause/resume/delete — also
+    // commits the audit outbox row).
     // Release this connection before dispatching so the request never holds
     // two of them — the shipped configs allow four, and a single-connection
     // pool (tests) would otherwise self-block.

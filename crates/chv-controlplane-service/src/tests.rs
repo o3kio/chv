@@ -4057,7 +4057,7 @@ async fn test_delete_vm_persists_desired_power_state_deleted() {
         force: false,
     };
 
-    service.delete_vm(req).await.unwrap();
+    service.delete_vm(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT desired_power_state FROM vm_desired_state WHERE vm_id = ?")
         .bind("vm-del")

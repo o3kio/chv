@@ -23,7 +23,7 @@ normative classification with code anchors is
 status](../specs/component/audit-log.md#adoption-and-residual-status-706);
 this section is the operator-facing view and states the same set.
 
-**Outbox-backed today: 15 BFF routes and 19 gRPC RPCs.** On these paths a
+**Outbox-backed today: 15 BFF routes and 22 gRPC RPCs.** On these paths a
 pending row means the mutation **committed** and its evidence row is
 waiting for the dispatcher. The response was normally 2xx, but a
 committed mutation whose final response was later patched to a non-2xx
@@ -34,8 +34,8 @@ Adopted BFF routes: `POST /v1/users/create`, `/v1/users/update`,
 `/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke`,
 `/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`,
 `/v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize`,
-`/v1/vms/mutate` (only the `start`, `stop`, `poweroff`, and `restart`
-actions), `/v1/volumes/create`, `/v1/volumes/delete`, and the final
+`/v1/vms/mutate` (only the `start`, `stop`, `poweroff`, `restart`, `pause`,
+`resume`, and `delete` actions), `/v1/volumes/create`, `/v1/volumes/delete`, and the final
 transaction of `POST /v1/vms/import`.
 
 Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
@@ -44,7 +44,8 @@ Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `AcknowledgeDesiredStateVersion`; `PauseNodeScheduling`,
 `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
 `ExitMaintenance`; `SnapshotVolume`, `RestoreVolume`, and
-`DeleteVolumeSnapshot`; and `StartVm`, `StopVm`, and `RebootVm`.
+`DeleteVolumeSnapshot`; and `StartVm`, `StopVm`, `RebootVm`, `PauseVm`,
+`ResumeVm`, and `DeleteVm`.
 
 **Enrollment specifics.** For `RotateNodeCertificate` and
 `ReportBootstrapResult` the outbox row commits with the single mutation
@@ -99,7 +100,8 @@ the patch inside the write transaction, so a non-crash conflict after the
 journal produces exactly one direct failed row (409) and **no pending
 row**, with the volume row unchanged.
 
-**VM power specifics.** `StartVm`, `StopVm`, and `RebootVm` commit the
+**VM power specifics.** `StartVm`, `StopVm`, `RebootVm`, `PauseVm`,
+`ResumeVm`, and `DeleteVm` commit the
 row with the **intent write** (`set_vm_power_state`). A pending row here
 means the VM's desired power state **committed** and its evidence is
 queued. Their `operations` row and `OperationStarted` event commit
@@ -110,9 +112,9 @@ applied power state and a `success` row with a possibly stale operation
 status. An intent failure (e.g. a start for a VM that does not exist)
 rolls the enqueue back and writes exactly one direct failed row; no
 pending row appears. The BFF's `POST /v1/vms/mutate` gets the same
-guarantee for its `start`, `stop`, `poweroff`, and `restart` actions
-(the in-process adapter passes the request ticket into the same service
-methods); its other actions are direct-write.
+guarantee for its `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`,
+and `delete` actions (the in-process adapter passes the request ticket into
+the same service methods); its `migrate` action is direct-write.
 
 **Still direct-write (crash window open).** These paths insert the
 `audit_log` row after the handler/RPC returns, with no retry. They never
@@ -120,9 +122,9 @@ appear in `audit_outbox`. The only outbox-backed BFF routes are the
 fifteen listed above; every other audited BFF mutation is direct-write.
 Notable groups:
 
-- BFF VM lifecycle: the `pause`, `resume`, `delete`, and `migrate`
-  actions of `POST /v1/vms/mutate` (dispatched through `MutationService`
-  without adopting the ticket) and `/v1/vms/:vm_id/export`. See the VM
+- BFF VM lifecycle: the `migrate` action of `POST /v1/vms/mutate`
+  (dispatched through `MutationService` without adopting the ticket) and
+  `/v1/vms/:vm_id/export`. See the VM
   power specifics above for the adopted actions on the same route.
 - BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
 - BFF volume-snapshot twins: `POST /v1/volumes/snapshot`
@@ -153,8 +155,7 @@ Notable groups:
 - Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
   `/internal/*`, and the unknown-path fail-closed arm.
 - gRPC `LifecycleService` RPCs not listed as adopted: `CreateVm`,
-  `DeleteVm`, `ResizeVm`, `PauseVm`,
-  `ResumeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
+  `ResizeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
   `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
   `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
   `ResolveInspectRequiredOperation`, and the `CreateVolume`,
@@ -518,8 +519,9 @@ are never pruned, regardless of age.
   the held connection needs no extra connection and observes exactly
   the row state the patch saw.
 - **Remaining surfaces stay post-hoc:** the rest of the gRPC lifecycle
-  service (VM power, volume attach/resize/clone, networks, migrate,
-  overlay, ARP, resolve inspect) and every unadopted BFF route still
+  service (for example `PowerButtonVm`, volume attach/resize/clone,
+  networks, migrate, overlay, ARP, resolve inspect) and every unadopted
+  BFF route still
   insert after the handler returns, with the original narrow crash
   window. Denied and failed requests stay post-hoc by design.
 - **Lock scope (PR 2):** `users`/`tokens` mutations that were autocommit
