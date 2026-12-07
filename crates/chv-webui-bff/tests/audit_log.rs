@@ -47,6 +47,15 @@ impl MutationService for NoopMutations {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        // Mirror the control-plane adapter's action -> intent mapping so the
+        // routed test observes the same state a real call would write.
+        let desired_power_state = match action.as_str() {
+            "start" | "restart" | "resume" => "Running",
+            "stop" | "poweroff" => "Stopped",
+            "pause" => "Paused",
+            "delete" => "Deleted",
+            other => return Err(BffError::BadRequest(format!("invalid action: {other}"))),
+        };
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE;")
@@ -55,13 +64,14 @@ impl MutationService for NoopMutations {
         sqlx::query(
             "INSERT INTO vm_desired_state \
              (vm_id, desired_generation, desired_power_state, requested_by, requested_at, updated_at) \
-             VALUES (?, 1, 'Running', ?, \
+             VALUES (?, 1, ?, ?, \
                      strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now')) \
              ON CONFLICT (vm_id) DO UPDATE SET \
                  desired_generation = excluded.desired_generation, \
                  desired_power_state = excluded.desired_power_state",
         )
         .bind(&vm_id)
+        .bind(desired_power_state)
         .bind(&requested_by)
         .execute(&mut *tx)
         .await
@@ -722,6 +732,64 @@ async fn routed_vm_mutate_start_is_outbox_backed() {
         1,
         "exactly one row for the request"
     );
+}
+
+#[tokio::test]
+async fn routed_vm_mutate_pause_resume_delete_are_outbox_backed() {
+    let state = build_state().await;
+    seed_node(&state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-routed', 'node-a', 'vm-routed')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    let admin = token(&state, "u-admin", "admin", "admin");
+
+    for (index, (action, expected)) in [
+        ("pause", "Paused"),
+        ("resume", "Running"),
+        ("delete", "Deleted"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = send(
+            &state,
+            post_json(
+                "/v1/vms/mutate",
+                Some(&admin),
+                serde_json::json!({ "vm_id": "vm-routed", "action": action }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{action}");
+
+        let power: Option<String> = sqlx::query_scalar(
+            "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-routed'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("query desired power state");
+        assert_eq!(power.as_deref(), Some(expected), "{action}: intent applied");
+
+        assert!(
+            all_rows(&state).await.is_empty(),
+            "{action}: adopted handler evidence stays pending"
+        );
+        assert_eq!(
+            outbox_rows(&state).await.len(),
+            index + 1,
+            "{action}: the middleware must deliver the ticket to mutate_vm"
+        );
+    }
+
+    dispatch_audit_outbox(&state).await;
+    let rows = rows_for_path(&state, "/v1/vms/mutate").await;
+    assert_eq!(rows.len(), 3, "one evidence row per accepted action");
+    assert!(rows.iter().all(|row| row.action == "vm.mutate"));
+    assert_eq!(all_rows(&state).await.len(), 3);
 }
 
 #[tokio::test]

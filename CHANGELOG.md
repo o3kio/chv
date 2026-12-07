@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Audit-outbox adoption now covers the rest of the VM power family
+  (#706).** `PauseVm`, `ResumeVm`, and `DeleteVm` on gRPC and the `pause`,
+  `resume`, and `delete` actions of `POST /v1/vms/mutate` enqueue the
+  request's audit row inside the `vm_desired_state` intent transaction. The
+  operation row and `OperationStarted` remain earlier commits, and `migrate`
+  stays direct-write. Outbox-backed coverage is 15 BFF routes and 22 gRPC
+  RPCs.
+
 ### Documentation
 - **Release status now points at the published `v0.4.0-rc.15` candidate.**
   [`docs/release/current-status.md`](docs/release/current-status.md) records

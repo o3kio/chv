@@ -51,9 +51,13 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::start_vm`]. The coupled write is the
+    /// `Deleted` power-state intent; the operation row and its
+    /// `OperationStarted` event are earlier commits.
     async fn delete_vm(
         &self,
         request: proto::DeleteVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn resize_vm(
@@ -147,14 +151,18 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::start_vm`].
     async fn pause_vm(
         &self,
         request: proto::PauseVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::start_vm`].
     async fn resume_vm(
         &self,
         request: proto::ResumeVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn power_button_vm(
@@ -986,6 +994,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn delete_vm(
         &self,
         request: proto::DeleteVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1002,7 +1011,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -1015,7 +1024,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_power_state: Some("Deleted".into()),
                         requested_unix_ms: Self::now_ms(),
                     },
-                    None,
+                    audit.map(AdoptedAudit::insert),
                 )
                 .await
         })
@@ -1727,6 +1736,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn pause_vm(
         &self,
         request: proto::PauseVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1743,7 +1753,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -1756,7 +1766,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_power_state: Some("Paused".into()),
                         requested_unix_ms: Self::now_ms(),
                     },
-                    None,
+                    audit.map(AdoptedAudit::insert),
                 )
                 .await
         })
@@ -1768,6 +1778,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn resume_vm(
         &self,
         request: proto::ResumeVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1784,7 +1795,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -1797,7 +1808,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_power_state: Some("Running".into()),
                         requested_unix_ms: Self::now_ms(),
                     },
-                    None,
+                    audit.map(AdoptedAudit::insert),
                 )
                 .await
         })

@@ -1294,7 +1294,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::DeleteVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "DeleteVm",
@@ -1508,7 +1508,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::PauseVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "PauseVm",
@@ -1523,7 +1523,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::ResumeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "ResumeVm",

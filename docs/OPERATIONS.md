@@ -56,7 +56,7 @@ chv_operations_latency_seconds_bucket
 #### Audit Outbox
 
 The transactional audit outbox (`#706`) delays evidence rather than losing it
-on the paths that adopt it (15 BFF routes and 19 gRPC RPCs — see the
+on the paths that adopt it (15 BFF routes and 22 gRPC RPCs — see the
 [audit outbox runbook](runbooks/audit-outbox.md#adoption-and-residual-status-706)).
 Every other audited mutation still writes its row directly after the fact and
 can lose it in a crash. Pending rows are not yet visible in the admin audit
