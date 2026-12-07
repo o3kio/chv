@@ -17,6 +17,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/DEPLOYMENT.md` install pins move to rc.15, and the field
   qualification plan gains the rc.14 → rc.15 amendment.
 
+## [0.4.0-rc.16] - 2026-12-07
+
+### Security
+- **`serde_json` 1.0.157 fixes two advisories in the shipped lockfile
+  (#846).** RUSTSEC-2026-0650 lets a crafted
+  `$serde_json::private::RawValue` payload bypass the 128-level nesting limit
+  and overflow the stack while parsing `Value` from untrusted input (the BFF
+  parses untrusted JSON request bodies). RUSTSEC-2026-0649 lets deserializing
+  `RawValue` from a `Map` skip JSON validation; no in-tree code uses
+  `serde_json::value::RawValue`, but both are fixed in the same patch bump.
+- **`rustls` 0.23.48 carries the additional TLS 1.3 early-data fix for
+  GHSA-2mjx-qc3c-rqvc (#841).** The workspace keeps the ring provider, which
+  0.23.48 deprecates only in favour of a post-quantum-capable provider; the
+  construction sites record that choice with a scoped `#[allow(deprecated)]`
+  instead of pinning rustls below the security fix. The control-plane TLS
+  setup now shares one `CryptoProvider` between the server config and the
+  client verifier. Also bumps `http` to 1.6.0 and `sysinfo` to 0.40.5.
+
+### Changed
+- **The metrics crates move as one family (#847).** `metrics` 0.25.1 and
+  `metrics-exporter-prometheus` 0.19.0 must match, because the exporter's
+  recorder implements the `metrics` version the workspace records through;
+  the previous split left two `metrics` versions and failed to compile. The
+  unused direct `metrics-util` dependency is removed (`metrics-util` 0.21
+  arrives transitively), and Dependabot now groups the three crates.
+- **WebUI toolchain refresh (#839).** `svelte` 5.60.2, `vite` 8.4.1,
+  `@playwright/test` 1.65.2, `@sveltejs/vite-plugin-svelte` 7.3.3, and
+  `svelte-check` 4.7.9.
+
+### Internal
+- The monitoring-store write-contention test now uses a busy timeout above its
+  readiness bound, so a late-scheduled writer parks on the lock instead of
+  returning `SQLITE_BUSY` and making the gate unsatisfiable (#845). This is
+  the recurring `chv-monitoring-store` CI failure; production timeouts are
+  unchanged.
+- GitHub Actions pins refreshed within their major tags (#848), and the
+  unused `glob` devDependency moves to 15 (#840).
+
 ## [0.4.0-rc.15] - 2026-12-06
 
 ### Fixed
