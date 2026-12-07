@@ -80,7 +80,7 @@ jobs:
           nfpm --version
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 (pinned 2026-09-30)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7 (pinned 2026-09-30)
         with:
           node-version: '22'
           cache: 'npm'
@@ -423,7 +423,7 @@ jobs:
           fi
 
       - name: Update nightly GitHub release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3 (pinned 2026-09-30)
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3 (pinned 2026-09-30)
         with:
           tag_name: nightly
           name: CHV Nightly
