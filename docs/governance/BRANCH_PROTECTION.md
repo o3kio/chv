@@ -58,12 +58,13 @@ Applied to version tags via **Settings → Rules → Rulesets** (managed by
 | Rule | Value | Rationale |
 |---------|-------|-----------|
 | **Tag name pattern** | `refs/tags/v*` | Protects all version tags |
-| **Restrict creations** | ✅ Enabled | Only admins/maintainers can create version tags |
-| **Restrict updates** | ✅ Enabled | Tags cannot be force-moved |
-| **Restrict deletions** | ✅ Enabled | Tags cannot be deleted |
+| **Restrict creations** | ✅ Enabled | Only the repository-admin bypass role can create version tags |
+| **Restrict updates** | ✅ Enabled | Tags cannot be force-moved except by the repository-admin bypass role |
+| **Restrict deletions** | ✅ Enabled | Tags cannot be deleted except by the repository-admin bypass role |
+| **Bypass actors** | Repository-admin role (`RepositoryRole`, `bypass_mode: always`) | Release authority and repository administration are the same two maintainers; `apply-tag-protection.sh` declares this explicitly so re-applying the ruleset does not silently strip the bypass |
 | **Enforcement** | ✅ Active | No signing prerequisite — no workflow creates tags; `release.yml` only reacts to tag pushes |
 
-This prevents accidental or malicious tag creation that could trigger the release workflow (`release.yml`).
+This prevents accidental or malicious tag creation that could trigger the release workflow (`release.yml`). The bypass is recorded in [`GOVERNANCE.md`](../../GOVERNANCE.md) and [`MAINTAINERS.md`](../../MAINTAINERS.md); removing it would require pausing the ruleset for each release cut.
 
 ---
 

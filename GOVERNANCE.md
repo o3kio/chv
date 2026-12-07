@@ -80,12 +80,17 @@ maintainers and must keep the linked governance records consistent.
 ## Release authority
 
 Only maintainers own the release decision. The `protect-tags` ruleset
-restricts creation, update, and deletion of `v*` tags, and it currently has no
-bypass actors: GitHub therefore lets only a user with bypass permission create
-a matching tag. Cutting a release today requires a repository administrator to
-grant bypass or pause the ruleset, then restore it and record the before/after
-state. Adding the two maintainers as bypass actors is a pending administrator
-decision. The release workflow runs in the `rc` or `production` environment.
+restricts creation, update, and deletion of `v*` tags. Its one bypass actor is
+the repository-admin role (`RepositoryRole`, `bypass_mode: always`), and both
+maintainers hold repository admin, so a maintainer cuts a tag directly
+through the standing admin-role bypass: no per-release bypass grant or
+ruleset pause is needed. This is a deliberate policy: release authority
+and repository administration are the same two people today. Tightening it
+means removing the bypass actor from the live ruleset and from
+`scripts/github-setup/apply-tag-protection.sh`, which declares it, and then
+pausing the ruleset for each cut; that is an administrator decision, not
+repository code. The release workflow runs in the `rc` or `production`
+environment.
 As of 2026-12-05, all four release environments (`rc`, `production`, `rc-repo`,
 and `production-repo`) have a required-reviewer protection rule listing
 `@zoorpha` and `@senolcolak`, with `prevent_self_review=false` (see
@@ -286,7 +291,7 @@ the security rota are the mechanisms for adding coverage.
   the change, ask a reviewer from the contributor ladder for an independent
   review before merge.
 - Maintainers do not use administrator bypass to merge without the required
-  review. The ruleset has no bypass actors.
+  review. The `protect-main` ruleset has no bypass actors.
 - Security reports take priority over feature review when the rota primary is
   handling an active report.
 

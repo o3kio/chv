@@ -135,7 +135,11 @@ if [ "${GH_AVAILABLE}" -eq 1 ]; then
     TAG_RULESET=$(gh api "repos/${REPO_SLUG}/rulesets" --paginate 2>/dev/null \
         | jq -r '.[] | select(.name == "protect-tags") | .id' 2>/dev/null | head -1)
     if [ -n "${TAG_RULESET}" ]; then
-        TAGRS=$(gh api "repos/${REPO_SLUG}/rulesets/${TAG_RULESET}" 2>/dev/null || true)
+        if ! TAGRS=$(gh api "repos/${REPO_SLUG}/rulesets/${TAG_RULESET}" 2>/dev/null); then
+            # gh writes the JSON error body to stdout on failure; do not let a
+            # 404 response masquerade as a readable ruleset.
+            TAGRS=""
+        fi
         TAG_ENF=$(echo "${TAGRS}" | jq -r '.enforcement' 2>/dev/null)
         if [ "${TAG_ENF}" = "active" ]; then
             ok "Tag ruleset 'protect-tags' (id ${TAG_RULESET}) is enforced"
@@ -149,6 +153,18 @@ if [ "${GH_AVAILABLE}" -eq 1 ]; then
                 error "tag rule missing: ${r}"
             fi
         done
+        if echo "${TAGRS}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            if echo "${TAGRS}" | jq -e 'has("bypass_actors")' >/dev/null 2>&1; then
+                TAG_BYPASS=$(echo "${TAGRS}" | jq -r '[.bypass_actors[]? | "\(.actor_type):\(.actor_id)(\(.bypass_mode))"] | join(", ")' 2>/dev/null)
+                echo "  [INFO]  tag ruleset bypass actors: ${TAG_BYPASS:-none}"
+            else
+                # GitHub omits the field entirely for callers without ruleset
+                # write access; an absent field is not the same as an empty list.
+                echo "  [INFO]  tag ruleset bypass actors: not visible (requires ruleset write access)"
+            fi
+        else
+            warn "tag ruleset bypass actors: unavailable (ruleset read failed)"
+        fi
     else
         error "Tag ruleset 'protect-tags' not found (run apply-tag-protection.sh)"
     fi
