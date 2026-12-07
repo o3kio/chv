@@ -11,7 +11,7 @@
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.16**, published 2026-12-07. It is the candidate to install today. |
 | Candidate qualified? | **No.** rc.16's Stage C field window has not started; the 21–30 day clock begins after a clean install of the published candidate. No Stage C field days or exact-tag qualification are claimed. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: opened 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: opened 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: opened 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
 | Stable `v0.4.0` | **Not tagged.** It requires a completed rc.16 (or later) window and the stable promotion gate. |
 
 rc.16 was cut from `628e412b`, which includes the rc.15 product work
@@ -149,9 +149,9 @@ rc.14, rc.13, or rc.12, or implied by the artifact checksum verification.
 | rc.10 | Superseded; Stage C window terminated on day 2 by [#798](https://github.com/o3kio/chv/issues/798). |
 | rc.11 | Superseded before window completion by the yanked `pin-project-lite 0.2.18` ([#803](https://github.com/o3kio/chv/issues/803)). |
 | rc.12 | Superseded 2026-12-04; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C window closed on day 1 without qualification (post-rc.12 fixes #815/#816). |
-| rc.13 | Published 2026-12-05; window opened at publication and was superseded 2026-12-06 by rc.14 when #792/#336 landed, before any field day; no qualification evidence claimed. |
-| rc.14 | Published 2026-12-06; window opened at publication and was superseded the same day by rc.15 when #833/#834 landed, before any field day; no qualification evidence claimed. |
-| rc.15 | Published 2026-12-06; window opened at publication and was superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.13 | Published 2026-12-05; superseded 2026-12-06 by rc.14 when #792/#336 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.14 | Published 2026-12-06; superseded the same day by rc.15 when #833/#834 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.15 | Published 2026-12-06; superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
 | rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no Stage C field-window or exact-tag qualification evidence claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
