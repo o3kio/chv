@@ -84,6 +84,8 @@ use tonic::Request;
 /// Install the rustls ring crypto provider (same as `cmd/chv-stord`
 /// startup). Idempotent.
 fn install_crypto_provider() {
+    // ring provider: same deliberate choice as cmd/chv-stord startup.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

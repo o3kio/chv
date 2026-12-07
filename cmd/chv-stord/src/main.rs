@@ -43,6 +43,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the rustls ring crypto provider. Required before any tonic/rustls
     // TLS connection can be established — in particular the mTLS storage
     // migration sender (issue #232).
+    // Rustls 0.23.48 deprecates the ring provider only to prefer a
+    // post-quantum-capable one; ring remains the workspace-wide choice.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls ring crypto provider");

@@ -62,8 +62,12 @@ pub fn build_https_config(
         e => format!("failed to parse server key PEM: {e}"),
     })?;
 
+    // ring is the workspace-wide provider (root Cargo.toml; sqlx
+    // `tls-rustls-ring`). The 0.23.48 deprecation only prefers a
+    // post-quantum-capable provider; that migration is separate.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to negotiate TLS protocol versions: {e}"))?;
 
@@ -87,13 +91,10 @@ pub fn build_https_config(
             // agent CA when presented. The verifier is pinned to the
             // same explicit provider as the config builder — rustls
             // would otherwise demand a process-default provider.
-            let verifier = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
-            )
-            .allow_unauthenticated()
-            .build()
-            .map_err(|e| format!("failed to build client certificate verifier: {e}"))?;
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| format!("failed to build client certificate verifier: {e}"))?;
             builder.with_client_cert_verifier(verifier)
         }
         None => builder.with_no_client_auth(),

@@ -51,6 +51,8 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 /// startup). Idempotent: a second call fails harmlessly once a provider is
 /// installed.
 fn install_crypto_provider() {
+    // ring provider: same deliberate choice as cmd/chv-stord startup.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
