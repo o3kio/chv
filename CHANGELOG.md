@@ -25,14 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MAINTAINERS.md`, `docs/governance/BRANCH_PROTECTION.md`, and
   `docs/governance/REPOSITORY_HARDENING.md` record it. `verify-settings.sh`
   prints the live bypass actors.
-- **Release status now points at the published `v0.4.0-rc.15` candidate.**
+- **Release status now points at the published `v0.4.0-rc.16` candidate.**
   [`docs/release/current-status.md`](docs/release/current-status.md) records
-  the rc.15 publication time, its artifact filenames, and that no rc.15
-  evidence lane has run. It also records that rc.14 was superseded on
-  2026-12-06 before any field day when #833/#834 landed, and that the rc.15
-  artifact signature and checksums verify. The README and
-  `docs/DEPLOYMENT.md` install pins move to rc.15, and the field
-  qualification plan gains the rc.14 → rc.15 amendment.
+  the rc.16 publication time, its artifact filenames, and that no exact-tag or
+  Stage C field-window evidence has run. It also records that rc.15 was
+  superseded on 2026-12-07 before any field day when the security fixes
+  (#846/#841) landed, that the rc.16 tag was re-cut from `b8f6b860` to
+  `628e412b` before publication, and that the rc.16 signature and all eight
+  checksums verify. The README and `docs/DEPLOYMENT.md` install pins move to
+  rc.16, and the field qualification plan gains the rc.15 → rc.16 amendment.
 
 ## [0.4.0-rc.16] - 2026-12-07
 
