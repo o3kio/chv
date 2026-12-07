@@ -49,9 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Internal
 - The monitoring-store write-contention test now uses a busy timeout above its
   readiness bound, so a late-scheduled writer parks on the lock instead of
-  returning `SQLITE_BUSY` and making the gate unsatisfiable (#845). This is
-  the recurring `chv-monitoring-store` CI failure; production timeouts are
-  unchanged.
+  returning `SQLITE_BUSY` (#845), and its readiness gate counts in-use
+  connections instead of requiring zero idle connections: sqlx can leave a
+  fourth connection idle while both writers are parked (follow-up to #845).
+  The gate also commits a real change, so a regression to a deferred
+  transaction fails immediately with a precise message. This is the recurring
+  `chv-monitoring-store` CI failure; production timeouts are unchanged.
 - GitHub Actions pins refreshed within their major tags (#848), and the
   unused `glob` devDependency moves to 15 (#840).
 
