@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-06. This page is the single source of release
+> **Last updated:** 2026-12-07. This page is the single source of release
 > truth. Update this page, not the quickstarts, when the candidate, evidence,
 > or qualification window changes.
 
@@ -9,41 +9,49 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.15**, published 2026-12-06. It is the candidate to install today. |
-| Candidate qualified? | **No.** rc.15's Stage C window has just opened; no field days, evidence lanes, or completion are claimed. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: opened 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any field day**. rc.14: opened 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any field day**. rc.15: opened 2026-12-06T17:14:12Z. |
-| Stable `v0.4.0` | **Not tagged.** It requires a completed rc.15 (or later) window and the stable promotion gate. |
+| Latest published candidate | **v0.4.0-rc.16**, published 2026-12-07. It is the candidate to install today. |
+| Candidate qualified? | **No.** rc.16's Stage C field window has not started; the 21–30 day clock begins after a clean install of the published candidate. No Stage C field days or exact-tag qualification are claimed. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
+| Stable `v0.4.0` | **Not tagged.** It requires a completed rc.16 (or later) window and the stable promotion gate. |
 
-rc.15 was cut from `ed53d1e6`, which includes the post-rc.14 product work:
+rc.16 was cut from `628e412b`, which includes the rc.15 product work
+(#833's typed generation-fence refusal and #834's VM-power audit coupling)
+plus the post-rc.15 work:
 
-- [#833](https://github.com/o3kio/chv/pull/833) / #801 follow-up — a
-  journaled-generation refusal from the agent is tagged with
-  `chv-refusal-reason: stale-generation` and mapped to a typed
-  `ChvError::StaleGenerationRefused`; the orchestrator terminalises the
-  operation `Stale`/`STALE_GENERATION` when no newer intent is on record,
-  instead of retrying a deterministic refusal.
-- [#834](https://github.com/o3kio/chv/pull/834) / #706 stage 6 — VM power
-  mutations commit their audit evidence with the state change:
-  `StartVm`/`StopVm`/`RebootVm` and the `start`/`stop`/`poweroff`/`restart`
-  actions of `POST /v1/vms/mutate` enqueue the request's outbox row inside the
-  `vm_desired_state` intent transaction; an enqueue failure rolls the intent
-  back. That brought outbox-backed coverage to 15 BFF routes and 19 gRPC
-  RPCs.
-- [#835](https://github.com/o3kio/chv/pull/835) and
-  [#836](https://github.com/o3kio/chv/pull/836) — test-only: a CI-safe
-  busy-contention gate and reaped agent test daemons. No product behaviour
-  change.
+- [#846](https://github.com/o3kio/chv/pull/846) — `serde_json` 1.0.157 fixes
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650 in the shipped lockfile. The second
+  advisory is reachable from the BFF's untrusted JSON request bodies.
+- [#841](https://github.com/o3kio/chv/pull/841) — `rustls` 0.23.48 carries the
+  TLS 1.3 early-data fix for GHSA-2mjx-qc3c-rqvc; `http` and `sysinfo` also
+  move.
+- [#847](https://github.com/o3kio/chv/pull/847) — the `metrics` crates move as
+  one family; [#839](https://github.com/o3kio/chv/pull/839) refreshes the
+  WebUI toolchain.
+- [#845](https://github.com/o3kio/chv/pull/845) and
+  [#850](https://github.com/o3kio/chv/pull/850) — test-only: the recurring
+  `chv-monitoring-store` write-contention gate parks late writers on the lock
+  instead of returning `SQLITE_BUSY`, and counts in-use connections rather
+  than requiring an idle connection. Production timeouts are unchanged.
+- [#848](https://github.com/o3kio/chv/pull/848) and
+  [#840](https://github.com/o3kio/chv/pull/840) — internal dependency pins.
 
-rc.14 was published on 2026-12-06 at 10:10:04Z but its Stage C window could not
-complete: those product changes moved `main` past the rc.14 tree the same day,
-before a field day. rc.15 opens a fresh window at its publication time. rc.12,
-rc.13, and rc.14 stay published and are not rewritten; evidence is never
-transferred between candidates. See the
+rc.15 was published on 2026-12-06 at 17:14:12Z but was superseded the next
+day before any clean install or field day: the security dependency changes
+above merged before a field day, so `main` was no longer the rc.15 tree. rc.16
+becomes the stable-base
+candidate; its Stage C clock starts at the first clean install of the published
+candidate. rc.12 through rc.15 stay published and are not rewritten;
+evidence is never transferred between candidates. See the
 [field qualification plan](../plans/2026-11-05-v0.4.0-field-qualification.md).
+
+The rc.16 tag was first created on `b8f6b860`. Its release run failed on the
+monitoring test before any artifact was published, so the tag was re-cut to
+`628e412b` (the same tree plus the test-only #850 fix) and the release was
+published once from that commit. No rc.16 artifacts exist for `b8f6b860`.
 
 ## What should I install?
 
-Pin `0.4.0-rc.15` explicitly. It is the latest published candidate, but it
+Pin `0.4.0-rc.16` explicitly. It is the latest published candidate, but it
 does not qualify `v0.4.0`. The current stable `v0.3.0` predates the WebUI
 serving shape the current installer writes, and the quick installer refuses
 anything below `0.4.0`.
@@ -51,13 +59,13 @@ anything below `0.4.0`.
 ```bash
 # Qualified installer path, pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.15 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.16 bash -s
 ```
 
 ```bash
 # Lab path ([CONTAINER-VERIFIED]), pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.15
+  | sudo bash -s -- --version 0.4.0-rc.16
 ```
 
 Do **not** use an unpinned `install.sh`: it resolves `0.3.0`, which has no
@@ -66,57 +74,64 @@ current WebUI. Do **not** use an unpinned `quick-install.sh`: it resolves
 [installer reference](../install/installer-reference.md) before changing its
 environment variables.
 
-## rc.15 artifacts
+## rc.16 artifacts
 
 GitHub rewrites the RC filename version from `X.Y.Z-rc.N` to `X.Y.Z.rc.N`;
-the internal package version remains `0.4.0~rc.15`.
+the internal package version remains `0.4.0~rc.16`.
 
 | Artifact | Filename |
 |---|---|
-| Tarball | `chv-0.4.0-rc.15-linux-amd64.tar.gz` |
-| Control-plane deb | `chv-controlplane_0.4.0.rc.15_amd64.deb` |
-| Node deb | `chv-node_0.4.0.rc.15_amd64.deb` |
-| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.15_amd64.deb` |
-| CLI deb | `chvctl_0.4.0.rc.15_amd64.deb` |
-| Control-plane rpm | `chv-controlplane-0.4.0.rc.15-1.x86_64.rpm` |
-| Node rpm | `chv-node-0.4.0.rc.15-1.x86_64.rpm` |
-| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.15-1.x86_64.rpm` |
-| CLI rpm | `chvctl-0.4.0.rc.15-1.x86_64.rpm` |
+| Tarball | `chv-0.4.0-rc.16-linux-amd64.tar.gz` |
+| Control-plane deb | `chv-controlplane_0.4.0.rc.16_amd64.deb` |
+| Node deb | `chv-node_0.4.0.rc.16_amd64.deb` |
+| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.16_amd64.deb` |
+| CLI deb | `chvctl_0.4.0.rc.16_amd64.deb` |
+| Control-plane rpm | `chv-controlplane-0.4.0.rc.16-1.x86_64.rpm` |
+| Node rpm | `chv-node-0.4.0.rc.16-1.x86_64.rpm` |
+| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.16-1.x86_64.rpm` |
+| CLI rpm | `chvctl-0.4.0.rc.16-1.x86_64.rpm` |
 | Package checksums | `SHA256SUMS` and `SHA256SUMS.sig` |
-| Tarball checksum | `chv-0.4.0-rc.15-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
+| Tarball checksum | `chv-0.4.0-rc.16-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
 | SBOMs | `sbom.spdx.json` and `sbom.cyclonedx.json` |
 
-The `.sig` assets are published from `v0.4.0-rc.10` onward. rc.15 is signed;
-releases before `v0.4.0-rc.10` were unsigned. The published rc.15
+The `.sig` assets are published from `v0.4.0-rc.10` onward. rc.16 is signed;
+releases before `v0.4.0-rc.10` were unsigned. The published rc.16
 `SHA256SUMS` signature verifies against
-[`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc), and all eight packaged artifacts
-match the published checksums. See
+[`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc) (fingerprint
+`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`), and all eight packaged
+artifacts match the published checksums. See
 [Verify Release Artifacts](verify-release-artifacts.md).
 
-## Evidence for rc.15
+rc.15 was initially published without the GitHub prerelease flag, which made
+`releases/latest` resolve to it. That flag was corrected on 2026-12-07; the
+published rc.15 artifacts are unchanged, and `releases/latest` again resolves
+to the stable `v0.3.0`.
+
+## Evidence for rc.16
 
 | Lane | Result | Environment |
 |---|---|---|
-| Exact-tag real-KVM lane | **Not run** | rc.15 has no exact-tag qualification evidence yet. |
-| Post-publication fresh-host lane | **Not run** | rc.15 has no fresh-host lane yet. |
-| Nightly KVM chaos (non-exact-tag) | **Passed** | Ran on `73de02ac`, which has the same product code as rc.15; it is not exact-tag qualification evidence. |
+| Exact-tag real-KVM lane | **Not run** | rc.16 has no exact-tag qualification evidence yet. |
+| Post-publication fresh-host lane | **Not run** | rc.16 has no fresh-host lane yet. |
+| Nightly KVM qualification (scheduled `main`, non-exact-tag) | **Passed (weekly full m4.3–m4.8)** | Run [47819272262](https://github.com/o3kio/chv/actions/runs/47819272262) on `628e412b`; it was a scheduled `main` run, not a dispatch on the rc.16 tag, so it is not exact-tag qualification evidence. The nightly chaos job was skipped. |
 
-rc.15 was published on 2026-12-06 and its Stage C window has just opened. No
-qualification evidence is claimed, transferred from rc.14, rc.13, or rc.12, or
-implied by the artifact checksum verification.
+rc.16 was published on 2026-12-07; no clean install of the published candidate
+has been recorded, so its Stage C field window has not started. No exact-tag or
+Stage C field-window qualification evidence is claimed, transferred from rc.15,
+rc.14, rc.13, or rc.12, or implied by the artifact checksum verification.
 
 ## What is missing
 
-- **A completed Stage C window.** rc.15's window has no field days yet; no
-  completed window or stable promotion is claimed.
-- **rc.15 evidence lanes.** No exact-tag real-KVM lane and no post-publication
-  fresh-host lane have run for rc.15.
+- **A completed Stage C window.** rc.16 has no field window yet; no completed
+  window or stable promotion is claimed.
+- **rc.16 evidence lanes.** No exact-tag real-KVM lane and no post-publication
+  fresh-host lane have run for rc.16.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
-- **rc.9–rc.15 release notes and support matrices.** The last published
+- **rc.9–rc.16 release notes and support matrices.** The last published
   support matrix is [rc.8](v0.4.0-rc.8-support-matrix.md); it describes the
-  rc.8 artifact only and does **not** cover rc.9 through rc.15.
-- **Bare-metal evidence.** No rc.15 lane has run; earlier container lanes are
+  rc.8 artifact only and does **not** cover rc.9 through rc.16.
+- **Bare-metal evidence.** No rc.16 lane has run; earlier container lanes are
   not bare-metal claims.
 
 ## Qualification history
@@ -135,9 +150,10 @@ implied by the artifact checksum verification.
 | rc.10 | Superseded; Stage C window terminated on day 2 by [#798](https://github.com/o3kio/chv/issues/798). |
 | rc.11 | Superseded before window completion by the yanked `pin-project-lite 0.2.18` ([#803](https://github.com/o3kio/chv/issues/803)). |
 | rc.12 | Superseded 2026-12-04; exact-tag real-KVM 6/6 and fresh-host 4/4; Stage C window closed on day 1 without qualification (post-rc.12 fixes #815/#816). |
-| rc.13 | Published 2026-12-05; window opened at publication and was superseded 2026-12-06 by rc.14 when #792/#336 landed, before any field day; no qualification evidence claimed. |
-| rc.14 | Published 2026-12-06; window opened at publication and was superseded the same day by rc.15 when #833/#834 landed, before any field day; no qualification evidence claimed. |
-| rc.15 | Published 2026-12-06; window opened at publication; no qualification evidence claimed. |
+| rc.13 | Published 2026-12-05; superseded 2026-12-06 by rc.14 when #792/#336 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.14 | Published 2026-12-06; superseded the same day by rc.15 when #833/#834 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.15 | Published 2026-12-06; superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no Stage C field-window or exact-tag qualification evidence claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
