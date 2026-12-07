@@ -17,7 +17,7 @@ This checklist covers repository-level protections for the CHV project. Items ma
 | 1.5 | Stale approvals are dismissed on new commits | ✅ | `protect-main` ruleset |
 | 1.6 | All conversations must be resolved before merge | ✅ | `protect-main` ruleset |
 | 1.7 | Signed commits are required | ✅ | `protect-main` ruleset (`required_signatures`) |
-| 1.8 | Administrators are subject to the same rules | ✅ | Rulesets apply to administrators; no bypass actors are configured |
+| 1.8 | Administrators are subject to the same rules | ✅ | `protect-main` has no bypass actors, so administrators merge under the same review and status-check rules. `protect-tags` deliberately grants the repository-admin role a bypass for release tag creation (see 3.2 below) |
 | 1.9 | Force pushes are blocked on `main` | ✅ | `protect-main` ruleset (`non_fast_forward`) |
 | 1.10 | Branch deletion is blocked on `main` | ✅ | `protect-main` ruleset (`deletion`) |
 
@@ -54,7 +54,7 @@ All controls from 1.2 to 1.10 are enforced by the active `protect-main` ruleset 
 | # | Control | Status | How |
 |---|---------|--------|-----|
 | 3.1 | Only tags trigger releases | ✅ | `release.yml` triggers on `push: tags:`; manual `workflow_dispatch` without a version builds without releasing |
-| 3.2 | Version tags (`v*`) are protected | ✅ | Active `protect-tags` ruleset restricts creation, update, and deletion of `refs/tags/v*` with zero bypass actors; cutting a release therefore requires an admin to grant bypass or pause the ruleset (recorded in `GOVERNANCE.md`). Verify with `apply-tag-protection.sh --audit`. |
+| 3.2 | Version tags (`v*`) are protected | ✅ | Active `protect-tags` ruleset restricts creation, update, and deletion of `refs/tags/v*`; its one bypass actor is the repository-admin role (`bypass_mode: always`), which matches release authority. `apply-tag-protection.sh` declares that bypass, so re-applying the ruleset preserves it. Verify with `apply-tag-protection.sh --audit`. |
 | 3.3 | Release publishing requires environment approval | ✅ | The `release`/`sign` jobs declare `environment: production`/`rc`, and every release environment (`rc`, `production`, `rc-repo`, `production-repo`) has a required-reviewer `protection_rule` listing both maintainers with `prevent_self_review=false` (verified 2026-12-05; see `docs/release/release-process.md`). |
 | 3.4 | Package repo publishing requires separate environment | ✅ | `publish-repo` job uses `production-repo` or `rc-repo` |
 | 3.5 | Changelog is required for stable releases | ✅ | `release.yml` validates CHANGELOG.md before building |
@@ -202,7 +202,7 @@ write access.
    [`CODEOWNERS_TEAMS.md`](./CODEOWNERS_TEAMS.md) for the required visibility
    and access checks).
 2. Branch protection is already enforced (`protect-main`, active since 2026-10-03). Re-apply the ruleset definition with `./scripts/github-setup/apply-branch-protection.sh`.
-3. Verify tag protection: run `./scripts/github-setup/apply-tag-protection.sh --audit`. The ruleset is already active; re-apply without `--audit` only to repair drift, and remember it has no bypass actors.
+3. Verify tag protection: run `./scripts/github-setup/apply-tag-protection.sh --audit`. The ruleset is already active; re-apply without `--audit` only to repair drift. The script declares the repository-admin bypass, so re-applying keeps tag cutting working instead of silently stripping it.
 4. Enable secret scanning and push protection in repository settings.
 5. Restrict default `GITHUB_TOKEN` permissions to read-only.
 6. Verify: run `./scripts/github-setup/verify-settings.sh`.

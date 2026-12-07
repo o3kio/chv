@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Documentation
+- **Governance records now match live tag protection.** The `protect-tags`
+  ruleset has one bypass actor, the repository-admin role; the governance
+  docs claimed zero, and `apply-tag-protection.sh` omitted `bypass_actors`, so
+  a routine re-apply would have silently removed the live bypass and broken
+  the next tag cut. The script now declares the bypass, and `GOVERNANCE.md`,
+  `MAINTAINERS.md`, `docs/governance/BRANCH_PROTECTION.md`, and
+  `docs/governance/REPOSITORY_HARDENING.md` record it. `verify-settings.sh`
+  prints the live bypass actors.
 - **Release status now points at the published `v0.4.0-rc.15` candidate.**
   [`docs/release/current-status.md`](docs/release/current-status.md) records
   the rc.15 publication time, its artifact filenames, and that no rc.15

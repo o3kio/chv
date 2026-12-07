@@ -149,6 +149,8 @@ if [ "${GH_AVAILABLE}" -eq 1 ]; then
                 error "tag rule missing: ${r}"
             fi
         done
+        TAG_BYPASS=$(echo "${TAGRS}" | jq -r '[.bypass_actors[]? | "\(.actor_type):\(.actor_id)(\(.bypass_mode))"] | join(", ")' 2>/dev/null)
+        echo "  [INFO]  tag ruleset bypass actors: ${TAG_BYPASS:-none}"
     else
         error "Tag ruleset 'protect-tags' not found (run apply-tag-protection.sh)"
     fi

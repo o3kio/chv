@@ -20,10 +20,19 @@
 #                                                                # exit
 #
 # Unlike protect-main there is no commit-signing prerequisite: the rules
-# restrict ref creation/update/deletion on refs/tags/v* to admins and
-# maintainers, which is exactly the release process (no workflow or CI job
-# creates tags — release.yml only reacts to tag pushes). The ruleset is
-# therefore created with enforcement active on first run.
+# restrict ref creation/update/deletion on refs/tags/v*, which is exactly the
+# release process (no workflow or CI job creates tags — release.yml only
+# reacts to tag pushes). The ruleset is therefore created with enforcement
+# active on first run.
+#
+# Bypass policy: the payload declares one bypass actor, the repository-admin
+# role (`RepositoryRole`, actor_id 5, `bypass_mode: always`). Release authority
+# and repository administration are the same two maintainers today, so a
+# maintainer cuts a tag directly instead of pausing the ruleset per release.
+# Declaring it here matters: the rulesets PUT replaces the whole object, so
+# omitting bypass_actors silently removes the live bypass and the next tag cut
+# fails. To tighten the policy, remove this block and pause the ruleset per
+# cut; that is an administrator decision, not repository code.
 #
 # This prevents accidental or malicious version-tag creation that could
 # trigger the release workflow (release.yml).
@@ -104,8 +113,8 @@ fi
 # The ruleset definition (idempotent create-or-replace).
 #
 # - target: tag; conditions: refs/tags/v*
-# - creation/update/deletion restricted to admins/maintainers (the human
-#   release process); no workflow creates tags.
+# - creation/update/deletion restricted to the repository-admin bypass actor
+#   (the human release process); no workflow creates tags.
 # ---------------------------------------------------------------------------
 ENFORCEMENT="active"
 if [ -n "${RULESET_ID}" ] && [ "${MODE}" != "enforce" ]; then
@@ -126,6 +135,9 @@ PAYLOAD=$(cat <<EOF
     { "type": "creation" },
     { "type": "update" },
     { "type": "deletion" }
+  ],
+  "bypass_actors": [
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" }
   ]
 }
 EOF

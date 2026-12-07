@@ -79,9 +79,12 @@ signed commits, resolved conversations, and the required status checks. See
 ### Releases
 
 - Maintainers own the release decision. The `protect-tags` ruleset restricts
-  `v*` tag creation, update, and deletion and currently has no bypass actors,
-  so an administrator must grant bypass or pause the ruleset to cut a tag and
-  restore it afterwards (record the before/after state).
+  `v*` tag creation, update, and deletion to its one bypass actor, the
+  repository-admin role (`bypass_mode: always`). Both maintainers are
+  repository administrators, so a maintainer cuts a tag directly without
+  granting bypass or pausing the ruleset. Removing that bypass to require a
+  pause per release is an administrator policy choice; if it is removed,
+  record the before/after ruleset state for every cut.
 - Release jobs run in the `rc`/`production` environments. As of 2026-12-05,
   all four release environments (`rc`, `production`, `rc-repo`,
   `production-repo`) have a required-reviewer protection rule listing both
