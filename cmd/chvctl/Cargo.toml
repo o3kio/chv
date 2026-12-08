@@ -21,6 +21,9 @@ dirs = "7"
 # --storage-class` validates client-side against the exact list the BFF's
 # create handler checks (#372 DP9), so the two surfaces cannot diverge.
 chv-hypervisor-api = { path = "../../crates/chv-hypervisor-api" }
+# Build identity shared with the control plane's `/api/v1/version` probe
+# (#856): the handshake compares both builds on every command.
+chv-common = { path = "../../crates/chv-common" }
 
 tabled = "0.22"
 toml = "1.1"
@@ -44,7 +47,6 @@ jsonwebtoken = { workspace = true }
 bcrypt = { workspace = true }
 sqlx = { workspace = true }
 axum = { workspace = true }
-chv-common = { path = "../../crates/chv-common" }
 chv-config = { path = "../../crates/chv-config" }
 chv-controlplane-store = { path = "../../crates/chv-controlplane-store" }
 chv-controlplane-service = { path = "../../crates/chv-controlplane-service" }

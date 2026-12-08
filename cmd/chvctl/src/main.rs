@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 
 use chvctl::client;
 use chvctl::commands::{auth, health, image, migrate, network, node, task, user, vm, volume};
+use chvctl::compat;
 use chvctl::config;
 use chvctl::output::OutputFormat;
 
@@ -23,6 +24,11 @@ struct Cli {
     /// Output format: table (default), json, yaml
     #[arg(long, global = true, default_value = "table")]
     output: OutputFormat,
+
+    /// Allow talking to a control plane with a different major API schema
+    /// (normally refused by the build handshake, #856)
+    #[arg(long, global = true)]
+    allow_version_mismatch: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -96,6 +102,23 @@ async fn main() {
 
     let client = client::BffClient::new(server_url, token);
 
+    let client_info = chv_common::build_info::BuildInfo::new(
+        env!("CHV_VERSION"),
+        env!("CHV_GIT_SHA"),
+        env!("CHV_BUILD_DATE"),
+        env!("CHV_RELEASE_CHANNEL"),
+    );
+
+    // Verify the control plane build before any command that talks to it
+    // (#856). `version` performs its own probe below and reports the server
+    // identity rather than hard-failing on skew.
+    if !matches!(&cli.command, Commands::Version) {
+        if let Err(e) = compat::enforce(&client_info, &client, cli.allow_version_mismatch).await {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+
     let result = match cli.command {
         Commands::Login(args) => auth::execute(&client, args).await,
         Commands::Vm { command } => vm::execute(&client, command, &cli.output).await,
@@ -115,6 +138,22 @@ async fn main() {
                 env!("CHV_BUILD_DATE"),
                 env!("CHV_RELEASE_CHANNEL"),
             );
+            match compat::fetch_server_build(&client, &client_info.api_schema).await {
+                Ok(Some(server)) => println!(
+                    "server: {} (commit {}, build {}, channel {}, api schema {})",
+                    server.version,
+                    server.commit,
+                    server.build_date,
+                    server.channel,
+                    server.api_schema,
+                ),
+                Ok(None) => println!(
+                    "server: unavailable (does not expose /api/{}/version (404); compatibility \
+                     cannot be verified — check the server URL and version)",
+                    client_info.api_schema,
+                ),
+                Err(e) => println!("server: unavailable ({e})"),
+            }
             Ok(())
         }
     };

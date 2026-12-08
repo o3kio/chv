@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays direct-write. Outbox-backed coverage is 15 BFF routes and 22 gRPC
   RPCs.
 
+### Added
+- **`chvctl` now verifies the control plane build before driving it
+  (#856).** The control plane exposes an unauthenticated
+  `GET /api/v1/version` build-identity probe, and every `chvctl` command
+  except `version` compares both builds before dispatch: same-schema skew
+  warns on stderr, an incomplete build identity (empty or `"unknown"`
+  version/commit) warns that compatibility cannot be verified instead of
+  claiming a match, a different `api_schema` is refused unless
+  `--allow-version-mismatch` is passed, and a server that does not expose
+  the endpoint is reported as unverifiable. `chvctl version` now prints the
+  server identity on a second line.
+
 ### Fixed
 - **Succeeded `DeleteVm` no longer leaves permanent VM drift (#855).** The
   delete completion transaction now stamps the retained tombstone's

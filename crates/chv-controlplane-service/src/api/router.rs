@@ -1,4 +1,4 @@
-use crate::api::{auth, bootstrap, health, migrations, nodes, operations, stub};
+use crate::api::{auth, bootstrap, health, migrations, nodes, operations, stub, version};
 use crate::convergence_metrics::SharedConvergenceMetrics;
 use axum::{
     extract::Request,
@@ -172,7 +172,14 @@ pub fn admin_router(
     convergence_metrics: SharedConvergenceMetrics,
     webui: chv_config::WebUiConfig,
 ) -> Router {
-    admin_router_with_guest_agents(bff_state, convergence_metrics, webui, None, None)
+    admin_router_with_guest_agents(
+        bff_state,
+        convergence_metrics,
+        webui,
+        None,
+        None,
+        chv_common::build_info::BuildInfo::unknown(),
+    )
 }
 
 /// The full admin router, optionally including the guest monitoring
@@ -191,6 +198,7 @@ pub fn admin_router_with_guest_agents(
     webui: chv_config::WebUiConfig,
     agent_browser: Option<(Router<AppState>, Router<AppState>)>,
     agent_ingest: Option<Router<AppState>>,
+    build_info: chv_common::build_info::BuildInfo,
 ) -> Router {
     // The BFF's /v1 surface WITHOUT its own audit/metrics/correlation
     // wrappers: this router applies them at the very end so they wrap
@@ -285,6 +293,14 @@ pub fn admin_router_with_guest_agents(
             chv_webui_bff::auth::admin_middleware,
         ));
 
+    // Unauthenticated build identity probe (#856). The route lives on the
+    // legacy `/api/v1` mount used by chvctl's bearer-token auth, NOT under
+    // the authenticated `/v1` BFF surface: a client must be able to learn
+    // the server build before it holds a credential.
+    let version_routes = Router::new()
+        .route("/api/v1/version", get(version::get_version))
+        .layer(Extension(build_info));
+
     let router = Router::new()
         .merge(bff_router)
         // Health (unauthenticated — needed for load balancer probes)
@@ -303,6 +319,8 @@ pub fn admin_router_with_guest_agents(
         .route("/api/v1/auth/login", post(auth::login_handler))
         .route("/api/v1/auth/me", get(auth::me_handler))
         .route("/api/v1/auth/logout", post(auth::logout_handler))
+        // Build identity discovery, unauthenticated by design (#856).
+        .merge(version_routes)
         // Resource list stubs (return empty arrays so the UI renders empty states)
         .route("/api/v1/nodes", get(stub::list_nodes_stub))
         .route("/api/v1/vms", get(stub::list_vms_stub))
