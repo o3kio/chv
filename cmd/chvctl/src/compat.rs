@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chv_common::build_info::{BuildInfo, API_SCHEMA_VERSION};
+use chv_common::build_info::BuildInfo;
 
 use crate::client::{BffClient, CliError};
 
@@ -85,9 +85,12 @@ fn is_known(value: &str) -> bool {
 /// `Ok(None)` means the server answered 404: the endpoint is not exposed
 /// (an older build, a retired path, or a foreign/proxied server), which is
 /// itself a skew signal. Every other failure is returned to the caller.
-pub async fn fetch_server_build(client: &BffClient) -> Result<Option<BuildInfo>, CliError> {
+pub async fn fetch_server_build(
+    client: &BffClient,
+    schema: &str,
+) -> Result<Option<BuildInfo>, CliError> {
     match client
-        .get_with_timeout(&version_path(API_SCHEMA_VERSION), PROBE_TIMEOUT)
+        .get_with_timeout(&version_path(schema), PROBE_TIMEOUT)
         .await
     {
         Ok(value) => serde_json::from_value(value)
@@ -110,7 +113,7 @@ pub async fn enforce(
     allow_mismatch: bool,
 ) -> Result<(), CliError> {
     let probe = version_path(&client_info.api_schema);
-    let server = match fetch_server_build(client).await {
+    let server = match fetch_server_build(client, &client_info.api_schema).await {
         Ok(Some(server)) => server,
         Ok(None) => {
             eprintln!(
@@ -199,6 +202,7 @@ pub async fn enforce(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chv_common::build_info::API_SCHEMA_VERSION;
 
     fn client() -> BuildInfo {
         BuildInfo::new("1.0.0", "aaaa1111", "2026-12-08", "stable")
@@ -314,7 +318,7 @@ mod tests {
         let info = client();
         let bff = BffClient::new(spawn_server(version_route(info.clone())).await, None);
 
-        let fetched = fetch_server_build(&bff)
+        let fetched = fetch_server_build(&bff, API_SCHEMA_VERSION)
             .await
             .expect("healthy probe succeeds");
         assert_eq!(fetched, Some(info.clone()));
@@ -325,7 +329,10 @@ mod tests {
     async fn fetch_treats_404_as_absent_and_enforce_warns_then_continues() {
         let bff = BffClient::new(spawn_server(axum::Router::new()).await, None);
 
-        assert!(matches!(fetch_server_build(&bff).await, Ok(None)));
+        assert!(matches!(
+            fetch_server_build(&bff, API_SCHEMA_VERSION).await,
+            Ok(None)
+        ));
         assert!(enforce(&client(), &bff, false).await.is_ok());
     }
 
@@ -337,7 +344,7 @@ mod tests {
         );
         let bff = BffClient::new(spawn_server(app).await, None);
 
-        let error = fetch_server_build(&bff)
+        let error = fetch_server_build(&bff, API_SCHEMA_VERSION)
             .await
             .expect_err("malformed body is a parse error");
         assert!(matches!(error, CliError::Parse(_)));

@@ -138,7 +138,7 @@ async fn main() {
                 env!("CHV_BUILD_DATE"),
                 env!("CHV_RELEASE_CHANNEL"),
             );
-            match compat::fetch_server_build(&client).await {
+            match compat::fetch_server_build(&client, &client_info.api_schema).await {
                 Ok(Some(server)) => println!(
                     "server: {} (commit {}, build {}, channel {}, api schema {})",
                     server.version,
