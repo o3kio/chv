@@ -76,7 +76,7 @@ path takes about 10–15 minutes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.16 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.17 bash -s
 ```
 
 Open `http://<host-ip>/` and read the bootstrap admin password on the host:
@@ -89,9 +89,9 @@ sudo cat /etc/chv/initial_admin_password
 `releases/latest` currently resolves to. `v0.3.0` is the last stable release
 documented in the [current release status](docs/release/current-status.md), but
 it predates the binary-served Web UI and the proxy-only nginx shape.
-`v0.4.0-rc.16` is the latest published candidate as of 2026-12-07, but it is
-**not** a qualified release and no field window has completed. Check the status
-page before changing the pin.
+`v0.4.0-rc.17` is the latest published candidate as of 2026-12-08, but it is
+**not** a qualified release and its Stage C field window has not completed.
+Check the status page before changing the pin.
 
 The full prerequisites, verification steps, and teardown are in the
 [installation quickstart](docs/install/quickstart.md). Every installer flag and
@@ -101,7 +101,7 @@ environment variable is in the [installer reference](docs/install/installer-refe
 
 | Dimension | Current state |
 |---|---|
-| Status | **Technical Preview.** Latest published candidate: `v0.4.0-rc.16` (published 2026-12-07; **not qualified**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged. |
+| Status | **Technical Preview.** Latest published candidate: `v0.4.0-rc.17` (published 2026-12-08; **not qualified**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged. |
 | Deployment | One Linux host. Ubuntu 24.04 x86_64/amd64 is qualified; Ubuntu 22.04 amd64 is build-supported. arm64 is not supported. |
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default. Network observed state is not reported yet (#794). |
