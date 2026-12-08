@@ -2,17 +2,24 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The HTTP API major path the binaries speak ("v1").
-/// Bump only when a new major HTTP path ships (see
-/// docs/specs/ops/bff-http-api-versioning.md); within a major, changes are
-/// additive by policy, so equal schema == compatible.
+/// The HTTP API major path this binary speaks ("v1").
+///
+/// The build probe is major-path-scoped: `/api/v1/version` reports
+/// `api_schema = "v1"` for as long as `/v1` is served. A future `/v2`
+/// binary ships ALONGSIDE `/v1` during its deprecation window: it serves
+/// `/api/v2/version` for v2 clients and keeps `/api/v1/version` reporting
+/// `"v1"` for v1 clients. This constant names the schema this binary's own
+/// probe path speaks; change it only when this binary's probe path moves to
+/// a new major, never when a server merely adds another major alongside.
 pub const API_SCHEMA_VERSION: &str = "v1";
 
 /// The build identity a binary reports to its peers.
 ///
-/// Discovery only: this is not runtime negotiation. `api_schema` names the
-/// major HTTP path the binary speaks; two builds with the same schema are
-/// compatible by the additive-only policy for a major path.
+/// Discovery only: this is not runtime negotiation. `api_schema` is the
+/// major HTTP path token of the probe that returned it (`"v1"` from
+/// `/api/v1/version`), not a list of supported versions and not a
+/// negotiation offer. Two builds reporting the same schema on the same
+/// probe path are compatible by the additive-only policy for that major.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildInfo {
     pub version: String,

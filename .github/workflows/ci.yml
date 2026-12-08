@@ -261,11 +261,13 @@ jobs:
         # The build.rs embeds `git rev-parse --short HEAD`; with a warm
         # cargo cache (Swatinem/rust-cache) a stale sha used to survive
         # rebuilds that reused the target dir. Assert the binary reports
-        # the commit that is actually checked out.
+        # the commit that is actually checked out. `chvctl version` may also
+        # print a second "server: ..." identity line when a CHV server is
+        # reachable, so parse only the first (client) line.
         run: |
           set -e
           OUTPUT=$(./target/debug/chvctl version)
-          EMBEDDED_SHA=$(echo "$OUTPUT" | grep -oE 'commit [0-9a-f]+' | awk '{print $2}')
+          EMBEDDED_SHA=$(echo "$OUTPUT" | grep -m 1 -oE 'commit [0-9a-f]+' | awk '{print $2}')
           HEAD_SHA=$(git rev-parse --short HEAD)
           echo "embedded sha: $EMBEDDED_SHA"
           echo "HEAD sha:     $HEAD_SHA"

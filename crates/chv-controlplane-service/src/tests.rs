@@ -209,6 +209,14 @@ async fn version_endpoint_reports_build_identity_without_auth() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "a stale identity must not be cacheable"
+    );
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap();

@@ -148,7 +148,8 @@ async fn main() {
                     server.api_schema,
                 ),
                 Ok(None) => println!(
-                    "server: unavailable (does not expose /api/v1/version; build predates #856)"
+                    "server: unavailable (does not expose /api/v1/version (404); compatibility \
+                     cannot be verified — check the server URL and version)"
                 ),
                 Err(e) => println!("server: unavailable ({e})"),
             }

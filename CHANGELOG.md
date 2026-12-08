@@ -21,9 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#856).** The control plane exposes an unauthenticated
   `GET /api/v1/version` build-identity probe, and every `chvctl` command
   except `version` compares both builds before dispatch: same-schema skew
-  warns on stderr, a different `api_schema` is refused unless
-  `--allow-version-mismatch` is passed, and a server that predates the
-  endpoint is reported as unverifiable. `chvctl version` now prints the
+  warns on stderr, an incomplete build identity (empty or `"unknown"`
+  version/commit) warns that compatibility cannot be verified instead of
+  claiming a match, a different `api_schema` is refused unless
+  `--allow-version-mismatch` is passed, and a server that does not expose
+  the endpoint is reported as unverifiable. `chvctl version` now prints the
   server identity on a second line.
 
 ### Fixed

@@ -160,19 +160,29 @@ client can detect skew before it acts:
 
 ```json
 {
-  "version": "0.4.0-rc.16",
+  "version": "0.4.0",
   "commit": "628e412b",
   "build_date": "2026-12-07",
-  "channel": "rc",
+  "channel": "stable",
   "api_schema": "v1"
 }
 ```
 
+`CHV_VERSION` comes from the `VERSION` file (today `0.4.0`), and official RC
+builds do not export `CHV_RELEASE_CHANNEL`, so they report
+`channel: "stable"`. The commit hash, not the version string, distinguishes
+candidates today.
+
 This is build identity discovery, **not** runtime negotiation. The server
 still cannot select behavior for an older client, and `/v1` remains
-additive-only. `api_schema` is the major HTTP path token (`v1`); a client
-must hard-fail when it does not match the schema it speaks, because there
-is nothing to negotiate.
+additive-only. The probe is major-path-scoped: `/api/v1/version` reports
+`api_schema: "v1"` for as long as `/v1` is served. A future `/v2` ships
+alongside `/v1` during its deprecation window: a v2 binary serves
+`/api/v2/version` for v2 clients while `/api/v1/version` keeps reporting
+`"v1"` for v1 clients. A client compares the schema on its own probe path
+with the schema it speaks; a mismatch on the same path indicates a
+misconfigured alias/proxy (or an incompatible build) and is refused,
+because there is nothing to negotiate.
 
 The route is unauthenticated by design: it is a local build-identity probe,
 exposes no tenant data, and has no mutation surface. Disclosing the version
@@ -183,9 +193,12 @@ client must be able to learn the server build before it holds a credential.
 
 `chvctl` runs the probe before every command except `chvctl version`
 (which prints both identities). Same-schema build skew warns on stderr and
-the command continues; a different `api_schema` is refused unless
-`--allow-version-mismatch` is passed. A server that answers 404 predates
-the endpoint, which is reported as unverifiable skew.
+the command continues; an incomplete identity (empty or `"unknown"`
+version/commit on either side) warns that compatibility cannot be verified;
+a different `api_schema` is refused unless `--allow-version-mismatch` is
+passed. A 404 means the endpoint is not exposed (a pre-#856 build, a
+retired path, or a foreign/proxied server), reported as unverifiable skew
+with advice to check the server URL and version.
 
 ## Compatibility and review checklist
 

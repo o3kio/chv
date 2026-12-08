@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chv_common::build_info::{BuildInfo, API_SCHEMA_VERSION};
+use chv_common::build_info::BuildInfo;
 
 use crate::client::{BffClient, CliError};
 
@@ -23,25 +23,37 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The outcome of comparing the client build with the server build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Same schema, same version and commit.
+    /// Same schema, complete identity, same version and commit.
     Match,
     /// Same schema, different version and/or commit: warn, keep going.
     DifferentBuild { server: BuildInfo },
-    /// The server speaks a different major HTTP schema: refuse by default.
+    /// The server speaks a different major HTTP schema on the same probe
+    /// path: refuse by default.
     IncompatibleSchema { server: BuildInfo },
-    /// The server predates the endpoint, so compatibility cannot be verified.
-    ServerTooOld,
-    /// The probe failed (transport, parse, or server error).
-    Unreachable(String),
+    /// Version or commit is empty or `"unknown"` on either side, so build
+    /// completeness cannot be verified: warn, keep going.
+    UnverifiedIdentity { server: BuildInfo },
 }
 
 /// Compare two builds.
 ///
-/// Incompatibility is a major-schema difference only: within one major the
-/// HTTP surface is additive by policy, so equal schema means compatible.
+/// Incompatibility is a major-schema difference on the same probe path:
+/// each major has its own probe, so a v2 binary serves `/api/v2/version`
+/// while `/api/v1/version` keeps reporting `"v1"` for v1 clients. Within
+/// one major the HTTP surface is additive by policy, so equal schema means
+/// compatible.
+///
+/// A build that did not embed Git metadata (a source tarball or Docker
+/// build can report `commit = "unknown"`) is never reported as a match:
+/// an incomplete identity cannot prove compatibility.
 pub fn evaluate(client: &BuildInfo, server: &BuildInfo) -> Verdict {
-    if server.api_schema != API_SCHEMA_VERSION {
+    if server.api_schema != client.api_schema {
         return Verdict::IncompatibleSchema {
+            server: server.clone(),
+        };
+    }
+    if !has_complete_identity(client) || !has_complete_identity(server) {
+        return Verdict::UnverifiedIdentity {
             server: server.clone(),
         };
     }
@@ -53,11 +65,21 @@ pub fn evaluate(client: &BuildInfo, server: &BuildInfo) -> Verdict {
     Verdict::Match
 }
 
+/// Version and commit both carry real build metadata.
+fn has_complete_identity(info: &BuildInfo) -> bool {
+    is_known(&info.version) && is_known(&info.commit)
+}
+
+fn is_known(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed != "unknown"
+}
+
 /// Fetch the server build identity.
 ///
-/// `Ok(None)` means the server answered 404: its build predates the
-/// endpoint (#856), which is itself a skew signal. Every other failure is
-/// returned to the caller.
+/// `Ok(None)` means the server answered 404: the endpoint is not exposed
+/// (an older build, a retired path, or a foreign/proxied server), which is
+/// itself a skew signal. Every other failure is returned to the caller.
 pub async fn fetch_server_build(client: &BffClient) -> Result<Option<BuildInfo>, CliError> {
     match client.get_with_timeout(VERSION_PATH, PROBE_TIMEOUT).await {
         Ok(value) => serde_json::from_value(value)
@@ -83,10 +105,10 @@ pub async fn enforce(
         Ok(Some(server)) => server,
         Ok(None) => {
             eprintln!(
-                "warning: the control plane does not expose {VERSION_PATH}; its build predates \
-                 #856, so compatibility cannot be verified. This chvctl is {} (commit {}, \
-                 build {}, channel {}). Upgrade the control plane to a build with the version \
-                 probe.",
+                "warning: the server does not expose {VERSION_PATH} (404); compatibility cannot \
+                 be verified. This chvctl is {} (commit {}, build {}, channel {}). Check the \
+                 server URL and version, or upgrade the control plane to a build with the \
+                 version probe.",
                 client_info.version,
                 client_info.commit,
                 client_info.build_date,
@@ -105,6 +127,24 @@ pub async fn enforce(
 
     match evaluate(client_info, &server) {
         Verdict::Match => Ok(()),
+        Verdict::UnverifiedIdentity { server } => {
+            eprintln!(
+                "warning: build identity is incomplete, so compatibility cannot be verified.\n  \
+                 chvctl:        {} (commit {}, build {}, channel {})\n  \
+                 control plane: {} (commit {}, build {}, channel {})\n  \
+                 An empty or \"unknown\" version/commit usually means the build did not embed \
+                 Git metadata (for example a source tarball or Docker build).",
+                client_info.version,
+                client_info.commit,
+                client_info.build_date,
+                client_info.channel,
+                server.version,
+                server.commit,
+                server.build_date,
+                server.channel,
+            );
+            Ok(())
+        }
         Verdict::DifferentBuild { server } => {
             eprintln!(
                 "warning: this chvctl build differs from the control plane build.\n  \
@@ -127,7 +167,7 @@ pub async fn enforce(
                     "warning: API schema mismatch allowed by --allow-version-mismatch.\n  \
                      chvctl:        schema {} (version {}, commit {})\n  \
                      control plane: schema {} (version {}, commit {})",
-                    API_SCHEMA_VERSION,
+                    client_info.api_schema,
                     client_info.version,
                     client_info.commit,
                     server.api_schema,
@@ -137,24 +177,12 @@ pub async fn enforce(
                 return Ok(());
             }
             Err(CliError::VersionMismatch(format!(
-                "chvctl speaks API schema {API_SCHEMA_VERSION} but the control plane speaks \
-                 schema {} (version {}, commit {}). The server build may be incompatible; \
-                 refusing to continue. Pass --allow-version-mismatch to override.",
-                server.api_schema, server.version, server.commit,
+                "chvctl speaks API schema {} but {VERSION_PATH} reported schema {} (version {}, \
+                 commit {}). A mismatch on the same probe path indicates a misconfigured alias \
+                 or proxy, or an incompatible build; refusing to continue. Pass \
+                 --allow-version-mismatch to override.",
+                client_info.api_schema, server.api_schema, server.version, server.commit,
             )))
-        }
-        // `evaluate` never produces these; `fetch_server_build` handles them
-        // above. Warn honestly rather than panic if that ever changes.
-        Verdict::ServerTooOld => {
-            eprintln!(
-                "warning: the control plane predates {VERSION_PATH}; compatibility cannot be \
-                 verified."
-            );
-            Ok(())
-        }
-        Verdict::Unreachable(message) => {
-            eprintln!("warning: could not verify the control plane build ({message}).");
-            Ok(())
         }
     }
 }
@@ -168,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_builds_match() {
+    fn identical_complete_builds_match() {
         assert_eq!(evaluate(&client(), &client()), Verdict::Match);
     }
 
@@ -200,5 +228,125 @@ mod tests {
             evaluate(&client(), &server),
             Verdict::IncompatibleSchema { server }
         );
+    }
+
+    /// Per-path probes: a v2 client talking to the v2 probe path matches a
+    /// v2 server even though the binary's default constant is `v1`.
+    #[test]
+    fn same_non_default_schema_matches_per_probe_path() {
+        let v2_client = BuildInfo {
+            api_schema: "v2".to_string(),
+            ..client()
+        };
+        assert_eq!(evaluate(&v2_client, &v2_client), Verdict::Match);
+    }
+
+    #[test]
+    fn unknown_client_and_server_are_unverified() {
+        let server = BuildInfo::unknown();
+        assert_eq!(
+            evaluate(&BuildInfo::unknown(), &server),
+            Verdict::UnverifiedIdentity { server }
+        );
+    }
+
+    #[test]
+    fn unknown_server_is_unverified_with_a_known_client() {
+        let server = BuildInfo::unknown();
+        assert_eq!(
+            evaluate(&client(), &server),
+            Verdict::UnverifiedIdentity { server }
+        );
+    }
+
+    #[test]
+    fn unknown_client_is_unverified_with_a_known_server() {
+        let server = client();
+        assert_eq!(
+            evaluate(&BuildInfo::unknown(), &server),
+            Verdict::UnverifiedIdentity { server }
+        );
+    }
+
+    #[test]
+    fn empty_commit_is_unverified() {
+        let server = BuildInfo::new("1.0.0", "", "2026-12-08", "stable");
+        assert_eq!(
+            evaluate(&client(), &server),
+            Verdict::UnverifiedIdentity { server }
+        );
+    }
+
+    // --- End-to-end probe tests against a real local TCP server. ---
+
+    async fn spawn_server(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("test server");
+        });
+        format!("http://{addr}")
+    }
+
+    fn version_route(info: BuildInfo) -> axum::Router {
+        axum::Router::new().route(
+            VERSION_PATH,
+            axum::routing::get(move || {
+                let info = info.clone();
+                async move { axum::Json(info) }
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_and_enforce_accept_a_matching_build() {
+        let info = client();
+        let bff = BffClient::new(spawn_server(version_route(info.clone())).await, None);
+
+        let fetched = fetch_server_build(&bff)
+            .await
+            .expect("healthy probe succeeds");
+        assert_eq!(fetched, Some(info.clone()));
+        assert!(enforce(&info, &bff, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_treats_404_as_absent_and_enforce_warns_then_continues() {
+        let bff = BffClient::new(spawn_server(axum::Router::new()).await, None);
+
+        assert!(matches!(fetch_server_build(&bff).await, Ok(None)));
+        assert!(enforce(&client(), &bff, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_parses_malformed_json_as_an_error_and_enforce_continues() {
+        let app = axum::Router::new().route(
+            VERSION_PATH,
+            axum::routing::get(|| async { (axum::http::StatusCode::OK, "not json") }),
+        );
+        let bff = BffClient::new(spawn_server(app).await, None);
+
+        let error = fetch_server_build(&bff)
+            .await
+            .expect_err("malformed body is a parse error");
+        assert!(matches!(error, CliError::Parse(_)));
+        assert!(enforce(&client(), &bff, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_a_schema_mismatch_unless_allowed() {
+        let server = BuildInfo {
+            api_schema: "v2".to_string(),
+            ..BuildInfo::new("9.9.9", "deadbeef", "2026-12-08", "stable")
+        };
+        let bff = BffClient::new(spawn_server(version_route(server)).await, None);
+
+        let error = enforce(&client(), &bff, false)
+            .await
+            .expect_err("schema mismatch is refused");
+        assert!(matches!(error, CliError::VersionMismatch(_)));
+        assert!(enforce(&client(), &bff, true).await.is_ok());
     }
 }
