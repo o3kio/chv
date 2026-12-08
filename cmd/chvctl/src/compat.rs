@@ -8,12 +8,17 @@
 
 use std::time::Duration;
 
-use chv_common::build_info::BuildInfo;
+use chv_common::build_info::{BuildInfo, API_SCHEMA_VERSION};
 
 use crate::client::{BffClient, CliError};
 
-/// The unauthenticated build identity probe (legacy `/api/v1` mount).
-const VERSION_PATH: &str = "/api/v1/version";
+/// The unauthenticated build identity probe for a major schema (legacy
+/// `/api/v1` mount). Deriving the path from the schema keeps the per-major
+/// model honest: a future v2 client probes `/api/v2/version` instead of
+/// asking the v1 probe about its own compatibility.
+fn version_path(schema: &str) -> String {
+    format!("/api/{schema}/version")
+}
 
 /// A build probe must never stall a command: the server is local or on a
 /// low-latency link, and the command that follows will surface a real
@@ -81,7 +86,10 @@ fn is_known(value: &str) -> bool {
 /// (an older build, a retired path, or a foreign/proxied server), which is
 /// itself a skew signal. Every other failure is returned to the caller.
 pub async fn fetch_server_build(client: &BffClient) -> Result<Option<BuildInfo>, CliError> {
-    match client.get_with_timeout(VERSION_PATH, PROBE_TIMEOUT).await {
+    match client
+        .get_with_timeout(&version_path(API_SCHEMA_VERSION), PROBE_TIMEOUT)
+        .await
+    {
         Ok(value) => serde_json::from_value(value)
             .map(Some)
             .map_err(|error| CliError::Parse(error.to_string())),
@@ -101,11 +109,12 @@ pub async fn enforce(
     client: &BffClient,
     allow_mismatch: bool,
 ) -> Result<(), CliError> {
+    let probe = version_path(&client_info.api_schema);
     let server = match fetch_server_build(client).await {
         Ok(Some(server)) => server,
         Ok(None) => {
             eprintln!(
-                "warning: the server does not expose {VERSION_PATH} (404); compatibility cannot \
+                "warning: the server does not expose {probe} (404); compatibility cannot \
                  be verified. This chvctl is {} (commit {}, build {}, channel {}). Check the \
                  server URL and version, or upgrade the control plane to a build with the \
                  version probe.",
@@ -177,7 +186,7 @@ pub async fn enforce(
                 return Ok(());
             }
             Err(CliError::VersionMismatch(format!(
-                "chvctl speaks API schema {} but {VERSION_PATH} reported schema {} (version {}, \
+                "chvctl speaks API schema {} but {probe} reported schema {} (version {}, \
                  commit {}). A mismatch on the same probe path indicates a misconfigured alias \
                  or proxy, or an incompatible build; refusing to continue. Pass \
                  --allow-version-mismatch to override.",
@@ -292,7 +301,7 @@ mod tests {
 
     fn version_route(info: BuildInfo) -> axum::Router {
         axum::Router::new().route(
-            VERSION_PATH,
+            &version_path(API_SCHEMA_VERSION),
             axum::routing::get(move || {
                 let info = info.clone();
                 async move { axum::Json(info) }
@@ -323,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_parses_malformed_json_as_an_error_and_enforce_continues() {
         let app = axum::Router::new().route(
-            VERSION_PATH,
+            &version_path(API_SCHEMA_VERSION),
             axum::routing::get(|| async { (axum::http::StatusCode::OK, "not json") }),
         );
         let bff = BffClient::new(spawn_server(app).await, None);
