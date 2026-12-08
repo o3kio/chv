@@ -74,12 +74,12 @@ run exercises the match and old-server branches.
 | VM id | `4f076e8cde8a973450cefa360e04554a` |
 | Network | `db6fdd8c43a5f233e575c72983ee71e8` |
 | Volume | `0a54fe9439f7364cf36764ab0006526a` |
-| `DeleteVm` operation | `Succeeded`, no error code/message |
+| `DeleteVm` operation | `Succeeded`, no error code |
 | Tombstone | `desired_generation = observed_generation = 1796765735742`, `runtime_status = Deleted`, `last_error = NULL` |
 
 ### Evidence capture and provenance
 
-The operator ran a scripted drill and captured its raw output. Three probes in
+The operator ran a scripted drill and captured its raw output. Four probes in
 that script were mis-targeted and produced inconclusive blank/error output:
 the tap check searched for the full VM id (taps are hashed, e.g.
 `tap-3c1babdc`), the backing-file check searched `/var/lib/chv/storage`
