@@ -336,9 +336,17 @@ impl Orchestrator {
         metrics::gauge!(CHV_NODES_READY).set(node_count as f64);
 
         // Compute drift: count resources where desired_generation != observed_generation
+        //
+        // #855: select through `live_vms`, the single source of truth for
+        // the succeeded-delete predicate (migration 0072), instead of
+        // counting every `vm_desired_state` row. The join is also what
+        // protects rows tombstoned before this fix: their observed row may
+        // still be stale and nothing will re-stamp them, so only live VMs
+        // may contribute to the ADR-009 VM drift gauge.
         let vm_drift: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM vm_desired_state vds
+            JOIN live_vms lv ON lv.vm_id = vds.vm_id
             LEFT JOIN vm_observed_state vos ON vds.vm_id = vos.vm_id
             WHERE vds.desired_generation != COALESCE(vos.observed_generation, -1)
             "#,
@@ -367,9 +375,11 @@ impl Orchestrator {
               -- delete is BFF-direct with no agent dispatch, so no
               -- fragment ever reports the tombstone's generation) —
               -- without this exclusion every deleted network would
-              -- count as permanent drift. Unlike the VM/volume
-              -- tombstones, whose dispatches do converge the observed
-              -- generation, there is nothing to wait for.
+              -- count as permanent drift. The VM and volume cases are
+              -- different after #855: VM tombstones are excluded by
+              -- `live_vms` and stamped at delete completion, and volume
+              -- tombstones are converged by their dispatch, so they
+              -- need no equivalent clause here.
               AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
             "#,
         )
@@ -7771,6 +7781,89 @@ mod tests {
             agent.overlay_calls.lock().unwrap().len(),
             8,
             "initial attempt plus 3 retries per node — the retry curve is unchanged"
+        );
+    }
+
+    /// #855: a VM whose `DeleteVm` reached terminal Succeeded is an
+    /// internal tombstone. Even when its retained observed row still
+    /// reports an older generation, the ADR-009 VM drift gauge must not
+    /// count it. The old query (no `live_vms` join) counted this row.
+    #[tokio::test]
+    async fn succeeded_delete_tombstone_is_excluded_from_vm_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-tomb-drift", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-tomb-drift'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-tomb-drift', 7, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert stale observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-tomb-drift",
+            "DeleteVm",
+            "vm-tomb-drift",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-855-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            0,
+            "a succeeded-delete tombstone must not contribute VM drift"
+        );
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
+            .fetch_one(&pool)
+            .await
+            .expect("count live vms");
+        assert_eq!(live, 0, "the delete tombstone is not a live VM");
+    }
+
+    /// #855: the `live_vms` join must only drop tombstones — a live VM
+    /// whose observed generation still lags its desired generation is
+    /// still real drift.
+    #[tokio::test]
+    async fn live_vm_with_diverged_generation_still_counts_as_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-live-drift", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-live-drift'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-live-drift', 7, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert lagging observed state");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-855-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            1,
+            "a live VM with a generation gap is still drift"
         );
     }
 }

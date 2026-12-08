@@ -103,6 +103,28 @@ SET
 WHERE attached_vm_id = $1
 "#;
 
+/// #855: a succeeded `DeleteVm` leaves the `vms` row as an internal
+/// tombstone, so its `vm_observed_state` row must not stay `Running` at the
+/// pre-delete generation. Stamp it `Deleted` and converge the observed
+/// generation to the delete's desired generation in the same transaction
+/// that terminalizes the operation; otherwise the ADR-009 drift query counts
+/// every deleted VM forever. The generation falls back to the existing
+/// observed value when no `vm_desired_state` row remains (e.g. the row was
+/// cascaded away), so the stamp never invents a generation.
+const CONVERGE_DELETED_VM_OBSERVED_STATE_SQL: &str = r#"
+UPDATE vm_observed_state
+SET runtime_status = 'Deleted',
+    observed_generation = COALESCE(
+        (SELECT desired_generation FROM vm_desired_state WHERE vm_id = $1),
+        observed_generation
+    ),
+    health_status = NULL,
+    last_error = NULL,
+    observed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+WHERE vm_id = $1
+"#;
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
@@ -201,6 +223,13 @@ impl OperationRepository {
     /// `Succeeded` and clear every `volume_desired_state` attachment to the
     /// deleted VM in ONE transaction.
     ///
+    /// #855: the same transaction also stamps the tombstone's
+    /// `vm_observed_state` row (`runtime_status = 'Deleted'`, observed
+    /// generation converged to the delete's desired generation). The `vms`
+    /// row is retained as an internal tombstone, so without this stamp the
+    /// observed row would leak `Running` state and the ADR-009 drift query
+    /// would count that generation gap forever.
+    ///
     /// The volume data is deliberately retained: only the attachment
     /// pointer is cleared (plus the generation/updated_at bump every
     /// desired-state mutation carries). The backing files and volume rows
@@ -216,8 +245,9 @@ impl OperationRepository {
     /// The status write is guarded to `DeleteVm` + this `resource_id` +
     /// a non-terminal source status. If it affects no row (already terminal,
     /// a different operation, or a concurrent writer won), the call rolls
-    /// back and returns `Ok(0)` **without** clearing attachments: only the
-    /// caller that actually performed the terminal transition may detach.
+    /// back and returns `Ok(0)` **without** clearing attachments or touching
+    /// the observed row: only the caller that actually performed the
+    /// terminal transition may detach and stamp.
     pub async fn complete_delete_vm_succeeded(
         &self,
         input: &OperationStatusUpdateInput,
@@ -262,6 +292,14 @@ impl OperationRepository {
             .bind(vm_id)
             .bind(&input.updated_by)
             .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        // #855: converge the retained tombstone's observed row so it cannot
+        // leak `Running` and so the ADR-009 drift query sees the delete as
+        // observed.
+        sqlx::query(CONVERGE_DELETED_VM_OBSERVED_STATE_SQL)
+            .bind(vm_id)
             .execute(&mut *tx)
             .await?;
 
@@ -373,6 +411,20 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed attachment");
+        sqlx::query("INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES ($1, 42)")
+            .bind(VM_ID)
+            .execute(pool)
+            .await
+            .expect("seed vm desired state");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, last_error) \
+             VALUES ($1, 2, 'Running', 'Healthy', 'stale')",
+        )
+        .bind(VM_ID)
+        .execute(pool)
+        .await
+        .expect("seed vm observed state");
         sqlx::query(
             r#"INSERT INTO operations
                (operation_id, idempotency_key, resource_kind, resource_id,
@@ -419,6 +471,17 @@ mod tests {
             .expect("read status")
     }
 
+    async fn observed_state(pool: &StorePool) -> (String, i64, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT runtime_status, observed_generation, health_status, last_error \
+             FROM vm_observed_state WHERE vm_id = ?",
+        )
+        .bind(VM_ID)
+        .fetch_one(pool)
+        .await
+        .expect("read observed state")
+    }
+
     /// #792 review: a completion attempt against an operation that is no
     /// longer in a non-terminal source state must not detach volumes — that
     /// call did not win the terminal transition.
@@ -443,6 +506,16 @@ mod tests {
                 operation_status(&pool).await,
                 terminal,
                 "{terminal}: the terminal status must not be rewritten"
+            );
+            assert_eq!(
+                observed_state(&pool).await,
+                (
+                    "Running".to_string(),
+                    2,
+                    Some("Healthy".to_string()),
+                    Some("stale".to_string())
+                ),
+                "{terminal}: the no-op must not stamp the observed row"
             );
         }
     }
@@ -471,6 +544,11 @@ mod tests {
         assert!(
             completed_at.is_some(),
             "the terminal write sets completed_at"
+        );
+        assert_eq!(
+            observed_state(&pool).await,
+            ("Deleted".to_string(), 42, None, None),
+            "the tombstone's observed row is stamped and converged"
         );
     }
 }
