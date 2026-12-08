@@ -182,6 +182,49 @@ async fn test_ready_endpoint() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// `GET /api/v1/version` (#856): unauthenticated build identity probe.
+/// Discovery only — no tenant data, no mutation surface, no negotiation.
+#[tokio::test]
+async fn version_endpoint_reports_build_identity_without_auth() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router_with_guest_agents(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+        None,
+        None,
+        chv_common::build_info::BuildInfo::new("9.9.9", "deadbeef", "2026-12-08", "test"),
+    );
+
+    let response = app
+        .oneshot(
+            axum::http::Request::get("/api/v1/version")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        parsed.as_object().map(|object| object.len()),
+        Some(5),
+        "the endpoint exposes exactly the five build-identity fields"
+    );
+    assert_eq!(parsed["version"], "9.9.9");
+    assert_eq!(parsed["commit"], "deadbeef");
+    assert_eq!(parsed["build_date"], "2026-12-08");
+    assert_eq!(parsed["channel"], "test");
+    assert_eq!(parsed["api_schema"], "v1");
+}
+
 /// `POST /v1/nodes/revoke-certificate` (#661): admin-only, idempotent, and
 /// durable. A viewer must be rejected before the handler; the first admin
 /// call inserts the denylist row, the second reports `already_revoked`.
@@ -405,6 +448,7 @@ async fn admin_router_builds_with_guest_agent_pair_in_both_arms() {
         chv_config::WebUiConfig::default(),
         Some((viewer, operator)),
         None,
+        chv_common::build_info::BuildInfo::unknown(),
     );
     // Building the router already proves no overlap; assert the honest
     // typed 503 through the real viewer middleware + CSRF layer too.
@@ -467,6 +511,7 @@ async fn admin_router_builds_with_guest_agent_pair_in_both_arms() {
             crate::api::agent_admin::agent_operator_router(admin_state),
         )),
         None,
+        chv_common::build_info::BuildInfo::unknown(),
     );
 }
 
@@ -510,6 +555,7 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         chv_config::WebUiConfig::default(),
         Some((viewer, operator)),
         None,
+        chv_common::build_info::BuildInfo::unknown(),
     );
     let token = test_admin_token();
 

@@ -35,4 +35,8 @@ Related contracts:
 ## Versioning guidance
 - use explicit compatibility ranges where possible
 - do not allow silent semantic drift across RPC contracts
+- clients run the build handshake against `GET /api/v1/version`; same-major
+  build skew warns and a schema mismatch is refused unless
+  `--allow-version-mismatch` is set (see
+  [BFF HTTP API versioning](bff-http-api-versioning.md))
 - bump API version namespaces when backward compatibility breaks

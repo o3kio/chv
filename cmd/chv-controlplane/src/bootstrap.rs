@@ -671,6 +671,12 @@ pub async fn build_service(
         config.webui.clone(),
         agent_browser,
         agent_ingest_router,
+        chv_common::build_info::BuildInfo::new(
+            env!("CHV_VERSION"),
+            env!("CHV_GIT_SHA"),
+            env!("CHV_BUILD_DATE"),
+            env!("CHV_RELEASE_CHANNEL"),
+        ),
     );
 
     // HTTPS on the HTTP listener when [http_tls] is configured. The

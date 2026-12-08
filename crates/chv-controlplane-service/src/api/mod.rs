@@ -9,3 +9,4 @@ pub mod operations;
 pub mod router;
 pub mod stub;
 pub mod tls;
+pub mod version;

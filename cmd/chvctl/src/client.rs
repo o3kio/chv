@@ -22,6 +22,10 @@ pub enum CliError {
     /// A client-side usage/contract rejection that never reaches the
     /// server (e.g. the fail-closed live-migration gate, #656).
     Usage(String),
+    /// The control plane speaks a different major HTTP API schema than
+    /// this chvctl build (#856). Overridable with
+    /// `--allow-version-mismatch`.
+    VersionMismatch(String),
 }
 
 impl fmt::Display for CliError {
@@ -35,6 +39,7 @@ impl fmt::Display for CliError {
             CliError::Io(msg) => write!(f, "I/O error: {msg}"),
             CliError::Task(msg) => write!(f, "Task error: {msg}"),
             CliError::Usage(msg) => write!(f, "Usage error: {msg}"),
+            CliError::VersionMismatch(msg) => write!(f, "Version mismatch: {msg}"),
         }
     }
 }
@@ -96,6 +101,22 @@ impl BffClient {
 
     pub async fn get(&self, path: &str) -> Result<Value, CliError> {
         let req = self.http.get(self.url(path));
+        let req = self.apply_auth(req);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| CliError::Http(e.to_string()))?;
+        self.handle_response(resp).await
+    }
+
+    /// GET with a per-request timeout, used by the build handshake (#856)
+    /// so an unreachable server cannot stall every command.
+    pub async fn get_with_timeout(
+        &self,
+        path: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, CliError> {
+        let req = self.http.get(self.url(path)).timeout(timeout);
         let req = self.apply_auth(req);
         let resp = req
             .send()

@@ -1,7 +1,8 @@
 # BFF HTTP API Versioning
 
 Status: current contract and policy. The BFF does not implement runtime
-version negotiation.
+version negotiation (the unauthenticated `/api/v1/version` probe reports
+build identity only; see §"Build metadata discovery").
 
 ## Scope
 
@@ -151,6 +152,40 @@ document.
 
 Use `/v1/*` for the supported browser/operator API. Use
 `POST /api/v1/auth/login` when a non-browser client needs a bearer token.
+
+## Build metadata discovery (`GET /api/v1/version`)
+
+`GET /api/v1/version` (#856) reports the control plane build identity so a
+client can detect skew before it acts:
+
+```json
+{
+  "version": "0.4.0-rc.16",
+  "commit": "628e412b",
+  "build_date": "2026-12-07",
+  "channel": "rc",
+  "api_schema": "v1"
+}
+```
+
+This is build identity discovery, **not** runtime negotiation. The server
+still cannot select behavior for an older client, and `/v1` remains
+additive-only. `api_schema` is the major HTTP path token (`v1`); a client
+must hard-fail when it does not match the schema it speaks, because there
+is nothing to negotiate.
+
+The route is unauthenticated by design: it is a local build-identity probe,
+exposes no tenant data, and has no mutation surface. Disclosing the version
+and commit is intentional — a client that cannot name both builds cannot
+diagnose skew. Like `POST /api/v1/auth/login` it lives on the legacy
+`/api/v1` mount, not on the authenticated `/v1` BFF surface, because a
+client must be able to learn the server build before it holds a credential.
+
+`chvctl` runs the probe before every command except `chvctl version`
+(which prints both identities). Same-schema build skew warns on stderr and
+the command continues; a different `api_schema` is refused unless
+`--allow-version-mismatch` is passed. A server that answers 404 predates
+the endpoint, which is reported as unverifiable skew.
 
 ## Compatibility and review checklist
 
