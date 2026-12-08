@@ -77,7 +77,7 @@ fn has_complete_identity(info: &BuildInfo) -> bool {
 
 fn is_known(value: &str) -> bool {
     let trimmed = value.trim();
-    !trimmed.is_empty() && trimmed != "unknown"
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown")
 }
 
 /// Fetch the server build identity.
@@ -120,7 +120,8 @@ pub async fn enforce(
                 "warning: the server does not expose {probe} (404); compatibility cannot \
                  be verified. This chvctl is {} (commit {}, build {}, channel {}). Check the \
                  server URL and version, or upgrade the control plane to a build with the \
-                 version probe.",
+                 version probe. If this chvctl speaks a newer API major, the server may not \
+                 support it yet; use a matching client/control-plane pair.",
                 client_info.version,
                 client_info.commit,
                 client_info.build_date,
@@ -288,6 +289,18 @@ mod tests {
             evaluate(&client(), &server),
             Verdict::UnverifiedIdentity { server }
         );
+    }
+
+    #[test]
+    fn case_and_whitespace_unknown_sentinels_are_unverified() {
+        for sentinel in ["Unknown", "UNKNOWN", " unknown ", "\tunknown\n"] {
+            let server = BuildInfo::new("1.0.0", sentinel, "2026-12-08", "stable");
+            assert_eq!(
+                evaluate(&client(), &server),
+                Verdict::UnverifiedIdentity { server },
+                "sentinel {sentinel:?} must not count as a complete identity"
+            );
+        }
     }
 
     // --- End-to-end probe tests against a real local TCP server. ---
