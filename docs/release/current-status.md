@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-07. This page is the single source of release
+> **Last updated:** 2026-12-08. This page is the single source of release
 > truth. Update this page, not the quickstarts, when the candidate, evidence,
 > or qualification window changes.
 
@@ -9,10 +9,22 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.16**, published 2026-12-07. It is the candidate to install today. |
-| Candidate qualified? | **No.** rc.16's Stage C field window has not started; the 21–30 day clock begins after a clean install of the published candidate. No Stage C field days or exact-tag qualification are claimed. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **no field window yet**. |
-| Stable `v0.4.0` | **Not tagged.** It requires a completed rc.16 (or later) window and the stable promotion gate. |
+| Latest published candidate | **v0.4.0-rc.17**, published 2026-12-08. It is the candidate to install today. |
+| Candidate qualified? | **No.** rc.17's Stage C window opened on 2026-12-08 with the clean install; day 1 includes the #857 delete/drift re-verification. The window has not completed and no qualification is claimed. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **superseded 2026-12-08 before any clean install or field day**. rc.17: opened 2026-12-08 with the clean install; **day 1 (delete/drift verification); not completed**. |
+| Stable `v0.4.0` | **Not tagged.** It requires a completed rc.17 (or later) window and the stable promotion gate. |
+
+rc.17 was cut from `f0a505bd`, which includes:
+
+- [#855](https://github.com/o3kio/chv/pull/858) — succeeded-delete
+  `vm_observed_state` convergence and VM-drift tombstone exclusion, plus
+  telemetry/generation-ack guards that keep at-least-once reports from
+  resurrecting a tombstone.
+- [#856](https://github.com/o3kio/chv/pull/859) — the `chvctl` control-plane
+  build handshake and unauthenticated `GET /api/v1/version` probe.
+- [#706](https://github.com/o3kio/chv/pull/853) — pause/resume/delete
+  audit-outbox adoption.
+- The rc.16 governance/docs work, including the `protect-tags` truth record.
 
 rc.16 was cut from `628e412b`, which includes the rc.15 product work
 (#833's typed generation-fence refusal and #834's VM-power audit coupling)
@@ -38,9 +50,10 @@ plus the post-rc.15 work:
 rc.15 was published on 2026-12-06 at 17:14:12Z but was superseded the next
 day before any clean install or field day: the security dependency changes
 above merged before a field day, so `main` was no longer the rc.15 tree. rc.16
-becomes the stable-base
-candidate; its Stage C clock starts at the first clean install of the published
-candidate. rc.12 through rc.15 stay published and are not rewritten;
+was then superseded on 2026-12-08 before a field day when #855/#856 merged, so
+`main` was no longer the rc.16 tree. rc.17 becomes the stable-base candidate;
+its fresh 21–30 day Stage C window started with its first clean install on
+2026-12-08. rc.12 through rc.16 stay published and are not rewritten;
 evidence is never transferred between candidates. See the
 [field qualification plan](../plans/2026-11-05-v0.4.0-field-qualification.md).
 
@@ -49,9 +62,15 @@ monitoring test before any artifact was published, so the tag was re-cut to
 `628e412b` (the same tree plus the test-only #850 fix) and the release was
 published once from that commit. No rc.16 artifacts exist for `b8f6b860`.
 
+rc.17 was published once from `f0a505bd`. Its first clean install on
+2026-12-08 started its Stage C window; the same-day #857 delete/drift
+re-verification is day-1 evidence
+([record](../evidence/production-readiness/v0.4.0-rc17/delete-drift-reverification.md)).
+No window completion is claimed.
+
 ## What should I install?
 
-Pin `0.4.0-rc.16` explicitly. It is the latest published candidate, but it
+Pin `0.4.0-rc.17` explicitly. It is the latest published candidate, but it
 does not qualify `v0.4.0`. The current stable `v0.3.0` predates the WebUI
 serving shape the current installer writes, and the quick installer refuses
 anything below `0.4.0`.
@@ -59,13 +78,13 @@ anything below `0.4.0`.
 ```bash
 # Qualified installer path, pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.16 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.17 bash -s
 ```
 
 ```bash
 # Lab path ([CONTAINER-VERIFIED]), pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.16
+  | sudo bash -s -- --version 0.4.0-rc.17
 ```
 
 Do **not** use an unpinned `install.sh`: it resolves `0.3.0`, which has no
@@ -74,32 +93,32 @@ current WebUI. Do **not** use an unpinned `quick-install.sh`: it resolves
 [installer reference](../install/installer-reference.md) before changing its
 environment variables.
 
-## rc.16 artifacts
+## rc.17 artifacts
 
 GitHub rewrites the RC filename version from `X.Y.Z-rc.N` to `X.Y.Z.rc.N`;
-the internal package version remains `0.4.0~rc.16`.
+the internal package version remains `0.4.0~rc.17`.
 
 | Artifact | Filename |
 |---|---|
-| Tarball | `chv-0.4.0-rc.16-linux-amd64.tar.gz` |
-| Control-plane deb | `chv-controlplane_0.4.0.rc.16_amd64.deb` |
-| Node deb | `chv-node_0.4.0.rc.16_amd64.deb` |
-| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.16_amd64.deb` |
-| CLI deb | `chvctl_0.4.0.rc.16_amd64.deb` |
-| Control-plane rpm | `chv-controlplane-0.4.0.rc.16-1.x86_64.rpm` |
-| Node rpm | `chv-node-0.4.0.rc.16-1.x86_64.rpm` |
-| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.16-1.x86_64.rpm` |
-| CLI rpm | `chvctl-0.4.0.rc.16-1.x86_64.rpm` |
+| Tarball | `chv-0.4.0-rc.17-linux-amd64.tar.gz` |
+| Control-plane deb | `chv-controlplane_0.4.0.rc.17_amd64.deb` |
+| Node deb | `chv-node_0.4.0.rc.17_amd64.deb` |
+| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.17_amd64.deb` |
+| CLI deb | `chvctl_0.4.0.rc.17_amd64.deb` |
+| Control-plane rpm | `chv-controlplane-0.4.0.rc.17-1.x86_64.rpm` |
+| Node rpm | `chv-node-0.4.0.rc.17-1.x86_64.rpm` |
+| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.17-1.x86_64.rpm` |
+| CLI rpm | `chvctl-0.4.0.rc.17-1.x86_64.rpm` |
 | Package checksums | `SHA256SUMS` and `SHA256SUMS.sig` |
-| Tarball checksum | `chv-0.4.0-rc.16-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
+| Tarball checksum | `chv-0.4.0-rc.17-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
 | SBOMs | `sbom.spdx.json` and `sbom.cyclonedx.json` |
 
-The `.sig` assets are published from `v0.4.0-rc.10` onward. rc.16 is signed;
-releases before `v0.4.0-rc.10` were unsigned. The published rc.16
-`SHA256SUMS` signature verifies against
+The `.sig` assets are published from `v0.4.0-rc.10` onward. rc.17 is signed;
+releases before `v0.4.0-rc.10` were unsigned. The published rc.17
+`SHA256SUMS` and tarball-checksum signatures verify against
 [`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc) (fingerprint
-`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`), and all eight packaged
-artifacts match the published checksums. See
+`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`), and the tarball
+checksum matches. See
 [Verify Release Artifacts](verify-release-artifacts.md).
 
 rc.15 was initially published without the GitHub prerelease flag, which made
@@ -107,31 +126,34 @@ rc.15 was initially published without the GitHub prerelease flag, which made
 published rc.15 artifacts are unchanged, and `releases/latest` again resolves
 to the stable `v0.3.0`.
 
-## Evidence for rc.16
+## Evidence for rc.17
 
 | Lane | Result | Environment |
 |---|---|---|
-| Exact-tag real-KVM lane | **Not run** | rc.16 has no exact-tag qualification evidence yet. |
-| Post-publication fresh-host lane | **Not run** | rc.16 has no fresh-host lane yet. |
-| Nightly KVM qualification (scheduled `main`, non-exact-tag) | **Passed (weekly full m4.3–m4.8)** | Run [47819272262](https://github.com/o3kio/chv/actions/runs/47819272262) on `628e412b`; it was a scheduled `main` run, not a dispatch on the rc.16 tag, so it is not exact-tag qualification evidence. The nightly chaos job was skipped. |
+| Exact-tag real-KVM lane | **Not run** | rc.17 has no exact-tag qualification evidence yet. |
+| Post-publication fresh-host lane | **Delete/drift re-verification passed** | Clean rc.17 install on 2026-12-08 (which started the Stage C window); the [#857 create → delete drill](../evidence/production-readiness/v0.4.0-rc17/delete-drift-reverification.md) passed all six criteria, including VM drift `0` and a converged `Deleted` tombstone. This is day-1 Stage C evidence, not a completed window. |
+| Nightly KVM qualification (scheduled `main`, non-exact-tag) | **Passed (weekly full m4.3–m4.8)** | Run [47819272262](https://github.com/o3kio/chv/actions/runs/47819272262) on `628e412b`; it was a scheduled `main` run, not a dispatch on the rc.17 tag, so it is not exact-tag qualification evidence. It exercised the rc.16 tree, not rc.17. The nightly chaos job was skipped. |
 
-rc.16 was published on 2026-12-07; no clean install of the published candidate
-has been recorded, so its Stage C field window has not started. No exact-tag or
-Stage C field-window qualification evidence is claimed, transferred from rc.15,
-rc.14, rc.13, or rc.12, or implied by the artifact checksum verification.
+rc.17 was published on 2026-12-08 and clean-installed the same day, which
+started its Stage C window. The #857 re-verification is day-1 evidence. It is
+not exact-tag qualification evidence, and no window completion is claimed. No
+exact-tag or Stage C field-window qualification evidence is claimed,
+transferred from rc.16, rc.15, rc.14, rc.13, or rc.12, or implied by the
+artifact checksum verification.
 
 ## What is missing
 
-- **A completed Stage C window.** rc.16 has no field window yet; no completed
-  window or stable promotion is claimed.
-- **rc.16 evidence lanes.** No exact-tag real-KVM lane and no post-publication
-  fresh-host lane have run for rc.16.
+- **A completed Stage C window.** rc.17's window opened on 2026-12-08 and has
+  not completed; no stable promotion is claimed.
+- **rc.17 evidence lanes.** No exact-tag real-KVM lane has run for rc.17. The
+  only rc.17 fresh-host evidence is the day-1 #857 delete/drift
+  re-verification; it is not a completed Stage C window.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
-- **rc.9–rc.16 release notes and support matrices.** The last published
+- **rc.9–rc.17 release notes and support matrices.** The last published
   support matrix is [rc.8](v0.4.0-rc.8-support-matrix.md); it describes the
-  rc.8 artifact only and does **not** cover rc.9 through rc.16.
-- **Bare-metal evidence.** No rc.16 lane has run; earlier container lanes are
+  rc.8 artifact only and does **not** cover rc.9 through rc.17.
+- **Bare-metal evidence.** No rc.17 lane has run; earlier container lanes are
   not bare-metal claims.
 
 ## Qualification history
@@ -153,7 +175,8 @@ rc.14, rc.13, or rc.12, or implied by the artifact checksum verification.
 | rc.13 | Published 2026-12-05; superseded 2026-12-06 by rc.14 when #792/#336 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
 | rc.14 | Published 2026-12-06; superseded the same day by rc.15 when #833/#834 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
 | rc.15 | Published 2026-12-06; superseded 2026-12-07 by rc.16 when the security fixes (#846/#841) landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
-| rc.16 | Published 2026-12-07; no Stage C field window yet (the clock starts after a clean install of the published candidate); no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.16 | Published 2026-12-07; superseded 2026-12-08 by rc.17 when #855/#856 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
+| rc.17 | Published 2026-12-08; its Stage C window opened with the clean install the same day. Day 1 is the [#857 delete/drift re-verification](../evidence/production-readiness/v0.4.0-rc17/delete-drift-reverification.md); the window has not completed and no exact-tag qualification is claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
