@@ -336,9 +336,17 @@ impl Orchestrator {
         metrics::gauge!(CHV_NODES_READY).set(node_count as f64);
 
         // Compute drift: count resources where desired_generation != observed_generation
+        //
+        // #855: select through `live_vms`, the single source of truth for
+        // the succeeded-delete predicate (migration 0072), instead of
+        // counting every `vm_desired_state` row. The join is also what
+        // protects rows tombstoned before this fix: their observed row may
+        // still be stale and nothing will re-stamp them, so only live VMs
+        // may contribute to the ADR-009 VM drift gauge.
         let vm_drift: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM vm_desired_state vds
+            JOIN live_vms lv ON lv.vm_id = vds.vm_id
             LEFT JOIN vm_observed_state vos ON vds.vm_id = vos.vm_id
             WHERE vds.desired_generation != COALESCE(vos.observed_generation, -1)
             "#,
@@ -367,9 +375,11 @@ impl Orchestrator {
               -- delete is BFF-direct with no agent dispatch, so no
               -- fragment ever reports the tombstone's generation) —
               -- without this exclusion every deleted network would
-              -- count as permanent drift. Unlike the VM/volume
-              -- tombstones, whose dispatches do converge the observed
-              -- generation, there is nothing to wait for.
+              -- count as permanent drift. The VM and volume cases are
+              -- different after #855: VM tombstones are excluded by
+              -- `live_vms` and stamped at delete completion, and volume
+              -- tombstones are converged by their dispatch, so they
+              -- need no equivalent clause here.
               AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
             "#,
         )
@@ -7772,5 +7782,340 @@ mod tests {
             8,
             "initial attempt plus 3 retries per node — the retry curve is unchanged"
         );
+    }
+
+    /// #855: a VM whose `DeleteVm` reached terminal Succeeded is an
+    /// internal tombstone. Even when its retained observed row still
+    /// reports an older generation, the ADR-009 VM drift gauge must not
+    /// count it. The old query (no `live_vms` join) counted this row.
+    #[tokio::test]
+    async fn succeeded_delete_tombstone_is_excluded_from_vm_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-tomb-drift", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-tomb-drift'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-tomb-drift', 7, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert stale observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-tomb-drift",
+            "DeleteVm",
+            "vm-tomb-drift",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-855-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            0,
+            "a succeeded-delete tombstone must not contribute VM drift"
+        );
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
+            .fetch_one(&pool)
+            .await
+            .expect("count live vms");
+        assert_eq!(live, 0, "the delete tombstone is not a live VM");
+    }
+
+    /// #855: the `live_vms` join must only drop tombstones — a live VM
+    /// whose observed generation still lags its desired generation is
+    /// still real drift.
+    #[tokio::test]
+    async fn live_vm_with_diverged_generation_still_counts_as_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-live-drift", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-live-drift'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-live-drift', 7, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert lagging observed state");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-855-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            1,
+            "a live VM with a generation gap is still drift"
+        );
+    }
+
+    fn delete_completion_input(operation_id: &str) -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),
+            status: OperationStatus::Succeeded,
+            error_code: None,
+            error_message: None,
+            observed_generation: None,
+            updated_by: Some("tester".to_string()),
+            updated_unix_ms: 1_000,
+        }
+    }
+
+    /// #855 review: agent telemetry is at-least-once and a report captured
+    /// before a delete can be delivered after the completion transaction
+    /// already stamped the tombstone `Deleted`. The observed-state upsert
+    /// must not let that report resurrect the tombstone.
+    #[tokio::test]
+    async fn stale_telemetry_cannot_resurrect_a_succeeded_delete_tombstone() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-telemetry-tomb", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-telemetry-tomb'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, last_error) \
+             VALUES ('vm-telemetry-tomb', 7, 'Running', 'Healthy', 'stale')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed pre-delete observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-telemetry-tomb",
+            "DeleteVm",
+            "vm-telemetry-tomb",
+            42,
+            "Running",
+        )
+        .await;
+
+        OperationRepository::new(pool.clone())
+            .complete_delete_vm_succeeded(
+                &delete_completion_input("op-telemetry-tomb"),
+                "vm-telemetry-tomb",
+            )
+            .await
+            .expect("delete completion");
+
+        // A report describing the state captured before the delete arrives
+        // after completion. It must be accepted (at-least-once delivery) and
+        // be a no-op for observed state.
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        telemetry
+            .report_vm_state(proto::VmStateReport {
+                node_id: "node-a".to_string(),
+                vm_id: "vm-telemetry-tomb".to_string(),
+                runtime_status: "Running".to_string(),
+                observed_generation: "7".to_string(),
+                health_status: "Healthy".to_string(),
+                last_error: "stale".to_string(),
+                reported_unix_ms: 1_759_000_000_000,
+                ..Default::default()
+            })
+            .await
+            .expect("stale telemetry report is an accepted no-op");
+
+        let (status, generation, health, error): (String, i64, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT runtime_status, observed_generation, health_status, last_error \
+             FROM vm_observed_state WHERE vm_id = 'vm-telemetry-tomb'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("observed state row");
+        assert_eq!(status, "Deleted");
+        assert_eq!(generation, 42, "the completion stamp must survive");
+        assert_eq!(health, None);
+        assert_eq!(error, None);
+    }
+
+    /// #855 review: a delete can complete before any observed row was ever
+    /// written. A late pre-delete report must not create a `Running` row for
+    /// the tombstone.
+    #[tokio::test]
+    async fn stale_telemetry_cannot_create_observed_state_for_a_succeeded_delete_tombstone() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-telemetry-new", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-telemetry-new'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        seed_lifecycle_op(
+            &pool,
+            "op-telemetry-new",
+            "DeleteVm",
+            "vm-telemetry-new",
+            42,
+            "Running",
+        )
+        .await;
+
+        OperationRepository::new(pool.clone())
+            .complete_delete_vm_succeeded(
+                &delete_completion_input("op-telemetry-new"),
+                "vm-telemetry-new",
+            )
+            .await
+            .expect("delete completion with no observed row to stamp");
+
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        telemetry
+            .report_vm_state(proto::VmStateReport {
+                node_id: "node-a".to_string(),
+                vm_id: "vm-telemetry-new".to_string(),
+                runtime_status: "Running".to_string(),
+                observed_generation: "7".to_string(),
+                health_status: "Healthy".to_string(),
+                reported_unix_ms: 1_759_000_000_000,
+                ..Default::default()
+            })
+            .await
+            .expect("stale telemetry report is an accepted no-op");
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-telemetry-new'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count observed rows");
+        assert_eq!(
+            count, 0,
+            "a stale report must not create observed state for a tombstone"
+        );
+    }
+
+    /// #855 review: the generation-ack writer is the other production VM
+    /// observed-state path. It must not advance or create observed state for
+    /// a succeeded-delete tombstone either.
+    #[tokio::test]
+    async fn generation_ack_does_not_rewrite_a_succeeded_delete_tombstone() {
+        use chv_controlplane_store::ObservedStateRepository;
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+
+        // Case 1: an existing tombstone row is frozen.
+        seed_vm(&pool, "vm-ack-tomb", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-ack-tomb'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-ack-tomb', 42, 'Deleted')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed deleted observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-ack-tomb",
+            "DeleteVm",
+            "vm-ack-tomb",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        // Case 2: a tombstone with no observed row must not gain one.
+        seed_vm(&pool, "vm-ack-new", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-ack-new'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        seed_lifecycle_op(
+            &pool,
+            "op-ack-new",
+            "DeleteVm",
+            "vm-ack-new",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        let observed = ObservedStateRepository::new(pool.clone());
+        for vm_id in ["vm-ack-tomb", "vm-ack-new"] {
+            observed
+                .acknowledge_vm_generation(
+                    &ResourceId::new(vm_id.to_string()).expect("vm id"),
+                    Generation::new(99),
+                    1_000,
+                    None,
+                )
+                .await
+                .expect("ack on a tombstone is an accepted no-op");
+        }
+
+        let (status, generation): (String, i64) = sqlx::query_as(
+            "SELECT runtime_status, observed_generation \
+             FROM vm_observed_state WHERE vm_id = 'vm-ack-tomb'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("existing tombstone row");
+        assert_eq!(status, "Deleted");
+        assert_eq!(generation, 42, "the ack must not advance the tombstone");
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-ack-new'")
+                .fetch_one(&pool)
+                .await
+                .expect("count observed rows");
+        assert_eq!(count, 0, "the ack must not create a tombstone row");
     }
 }
