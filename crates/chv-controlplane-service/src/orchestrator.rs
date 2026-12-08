@@ -7866,4 +7866,169 @@ mod tests {
             "a live VM with a generation gap is still drift"
         );
     }
+
+    fn delete_completion_input(operation_id: &str) -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),
+            status: OperationStatus::Succeeded,
+            error_code: None,
+            error_message: None,
+            observed_generation: None,
+            updated_by: Some("tester".to_string()),
+            updated_unix_ms: 1_000,
+        }
+    }
+
+    /// #855 review: agent telemetry is at-least-once and a report captured
+    /// before a delete can be delivered after the completion transaction
+    /// already stamped the tombstone `Deleted`. The observed-state upsert
+    /// must not let that report resurrect the tombstone.
+    #[tokio::test]
+    async fn stale_telemetry_cannot_resurrect_a_succeeded_delete_tombstone() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-telemetry-tomb", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-telemetry-tomb'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, last_error) \
+             VALUES ('vm-telemetry-tomb', 7, 'Running', 'Healthy', 'stale')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed pre-delete observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-telemetry-tomb",
+            "DeleteVm",
+            "vm-telemetry-tomb",
+            42,
+            "Running",
+        )
+        .await;
+
+        OperationRepository::new(pool.clone())
+            .complete_delete_vm_succeeded(
+                &delete_completion_input("op-telemetry-tomb"),
+                "vm-telemetry-tomb",
+            )
+            .await
+            .expect("delete completion");
+
+        // A report describing the state captured before the delete arrives
+        // after completion. It must be accepted (at-least-once delivery) and
+        // be a no-op for observed state.
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        telemetry
+            .report_vm_state(proto::VmStateReport {
+                node_id: "node-a".to_string(),
+                vm_id: "vm-telemetry-tomb".to_string(),
+                runtime_status: "Running".to_string(),
+                observed_generation: "7".to_string(),
+                health_status: "Healthy".to_string(),
+                last_error: "stale".to_string(),
+                reported_unix_ms: 1_759_000_000_000,
+                ..Default::default()
+            })
+            .await
+            .expect("stale telemetry report is an accepted no-op");
+
+        let (status, generation, health, error): (String, i64, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT runtime_status, observed_generation, health_status, last_error \
+             FROM vm_observed_state WHERE vm_id = 'vm-telemetry-tomb'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("observed state row");
+        assert_eq!(status, "Deleted");
+        assert_eq!(generation, 42, "the completion stamp must survive");
+        assert_eq!(health, None);
+        assert_eq!(error, None);
+    }
+
+    /// #855 review: a delete can complete before any observed row was ever
+    /// written. A late pre-delete report must not create a `Running` row for
+    /// the tombstone.
+    #[tokio::test]
+    async fn stale_telemetry_cannot_create_observed_state_for_a_succeeded_delete_tombstone() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-telemetry-new", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-telemetry-new'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        seed_lifecycle_op(
+            &pool,
+            "op-telemetry-new",
+            "DeleteVm",
+            "vm-telemetry-new",
+            42,
+            "Running",
+        )
+        .await;
+
+        OperationRepository::new(pool.clone())
+            .complete_delete_vm_succeeded(
+                &delete_completion_input("op-telemetry-new"),
+                "vm-telemetry-new",
+            )
+            .await
+            .expect("delete completion with no observed row to stamp");
+
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        telemetry
+            .report_vm_state(proto::VmStateReport {
+                node_id: "node-a".to_string(),
+                vm_id: "vm-telemetry-new".to_string(),
+                runtime_status: "Running".to_string(),
+                observed_generation: "7".to_string(),
+                health_status: "Healthy".to_string(),
+                reported_unix_ms: 1_759_000_000_000,
+                ..Default::default()
+            })
+            .await
+            .expect("stale telemetry report is an accepted no-op");
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-telemetry-new'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count observed rows");
+        assert_eq!(
+            count, 0,
+            "a stale report must not create observed state for a tombstone"
+        );
+    }
 }

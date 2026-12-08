@@ -53,7 +53,7 @@ INSERT INTO vm_observed_state (
     observed_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     $3,
@@ -65,6 +65,20 @@ VALUES (
     $9,
     strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch')
+WHERE NOT EXISTS (
+    -- #855: a succeeded `DeleteVm` is an internal tombstone whose observed
+    -- row was stamped `Deleted` when the delete completed. Agent telemetry
+    -- is at-least-once and may report state captured before the delete, so
+    -- a report arriving after completion must not resurrect the tombstone
+    -- (or create a fresh `Running` row when none existed). The condition is
+    -- the `live_vms` (migration 0072) succeeded-delete predicate, but with
+    -- the `vms` row required so an unknown vm_id still reaches the INSERT
+    -- and surfaces the FK/`NotFound` error asserted by
+    -- `test_telemetry_no_fabrication`.
+    SELECT 1
+    FROM vms v
+    WHERE v.vm_id = $1
+      AND NOT EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = v.vm_id)
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     observed_generation = EXCLUDED.observed_generation,
@@ -77,6 +91,11 @@ ON CONFLICT (vm_id) DO UPDATE SET
     last_error = EXCLUDED.last_error,
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at
+WHERE EXISTS (
+    -- #855: never overwrite the `Deleted` stamp on a succeeded-delete
+    -- tombstone, even for a report whose generation is newer.
+    SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1
+)
 "#;
 
 const UPSERT_VOLUME_OBSERVED_STATE_SQL: &str = r#"
@@ -197,18 +216,26 @@ INSERT INTO vm_observed_state (
     observed_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     COALESCE((SELECT runtime_status FROM vm_observed_state WHERE vm_id = $1), ''),
     strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE NOT EXISTS (
+    -- #855: do not create or advance observed state for a succeeded-delete
+    -- tombstone. The delete completion already converged/froze it.
+    SELECT 1
+    FROM vms v
+    WHERE v.vm_id = $1
+      AND NOT EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = v.vm_id)
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     observed_generation = EXCLUDED.observed_generation,
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at
 WHERE vm_observed_state.observed_generation <= EXCLUDED.observed_generation
+  AND EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1)
 "#;
 
 const ACK_VOLUME_OBSERVED_GENERATION_SQL: &str = r#"

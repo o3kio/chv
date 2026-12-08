@@ -22,10 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `vm_observed_state` row (`runtime_status = 'Deleted'`, observed generation
   converged to the delete's desired generation, health/error cleared), and
   the ADR-009 VM drift gauge selects through `live_vms` so succeeded-delete
-  tombstones are excluded. This fixes rc.12 hosts where every deleted VM
-  counted as drift forever. Regression tests cover the store completion hook
-  (normal and guarded no-op paths) and both the excluded-tombstone and
-  still-live-VM orchestrator drift cases.
+  tombstones are excluded. The observed-state upserts and generation acks
+  also refuse to write to a succeeded-delete tombstone, so at-least-once
+  agent telemetry captured before the delete cannot resurrect it or create a
+  new `Running` row. This fixes rc.12 hosts where every deleted VM counted as
+  drift forever. Regression tests cover the store completion hook (normal and
+  guarded no-op paths), the excluded-tombstone and still-live-VM orchestrator
+  drift cases, and stale telemetry arriving after completion with and without
+  a pre-existing observed row.
 
 ### Documentation
 - **Governance records now match live tag protection.** The `protect-tags`
