@@ -8031,4 +8031,91 @@ mod tests {
             "a stale report must not create observed state for a tombstone"
         );
     }
+
+    /// #855 review: the generation-ack writer is the other production VM
+    /// observed-state path. It must not advance or create observed state for
+    /// a succeeded-delete tombstone either.
+    #[tokio::test]
+    async fn generation_ack_does_not_rewrite_a_succeeded_delete_tombstone() {
+        use chv_controlplane_store::ObservedStateRepository;
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+
+        // Case 1: an existing tombstone row is frozen.
+        seed_vm(&pool, "vm-ack-tomb", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-ack-tomb'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-ack-tomb', 42, 'Deleted')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed deleted observed state");
+        seed_lifecycle_op(
+            &pool,
+            "op-ack-tomb",
+            "DeleteVm",
+            "vm-ack-tomb",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        // Case 2: a tombstone with no observed row must not gain one.
+        seed_vm(&pool, "vm-ack-new", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-ack-new'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump desired generation");
+        seed_lifecycle_op(
+            &pool,
+            "op-ack-new",
+            "DeleteVm",
+            "vm-ack-new",
+            42,
+            "Succeeded",
+        )
+        .await;
+
+        let observed = ObservedStateRepository::new(pool.clone());
+        for vm_id in ["vm-ack-tomb", "vm-ack-new"] {
+            observed
+                .acknowledge_vm_generation(
+                    &ResourceId::new(vm_id.to_string()).expect("vm id"),
+                    Generation::new(99),
+                    1_000,
+                    None,
+                )
+                .await
+                .expect("ack on a tombstone is an accepted no-op");
+        }
+
+        let (status, generation): (String, i64) = sqlx::query_as(
+            "SELECT runtime_status, observed_generation \
+             FROM vm_observed_state WHERE vm_id = 'vm-ack-tomb'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("existing tombstone row");
+        assert_eq!(status, "Deleted");
+        assert_eq!(generation, 42, "the ack must not advance the tombstone");
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-ack-new'")
+                .fetch_one(&pool)
+                .await
+                .expect("count observed rows");
+        assert_eq!(count, 0, "the ack must not create a tombstone row");
+    }
 }
