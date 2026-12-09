@@ -1538,6 +1538,31 @@ pub async fn resize_vm(
         })));
     }
 
+    // cluster-1.0 E02: a VM retained on a tombstoned node can only be
+    // stopped or deleted. Resize would journal an Accepted operation that the
+    // claim query excludes forever. The BEGIN IMMEDIATE transaction makes this
+    // check atomic with the operation insert.
+    let placed_on_removed_node = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+        SELECT n.removed_at
+        FROM vms v
+        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        LEFT JOIN nodes n ON n.node_id = COALESCE(v.node_id, vds.target_node_id)
+        WHERE v.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check vm placement: {}", e)))?;
+    if placed_on_removed_node.is_some() {
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node for vm {vm_id} was removed; only stop/delete are allowed"),
+        });
+    }
+
     // Fetch current resource usage for delta-based quota check (inside the tx so
     // the values are stable across the quota check and the UPDATE below).
     let current: (Option<i64>, Option<i64>) =

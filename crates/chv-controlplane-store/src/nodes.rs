@@ -421,6 +421,14 @@ WHERE operation_id != $1
               OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
           )
       )
+      OR (
+          LOWER(resource_kind) = 'volume'
+          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+      )
+      OR (
+          LOWER(resource_kind) = 'network'
+          AND resource_id IN (SELECT network_id FROM networks WHERE node_id = $2)
+      )
   )
 "#;
 
@@ -440,6 +448,14 @@ WHERE operation_id != $1
               resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
               OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
           )
+      )
+      OR (
+          LOWER(resource_kind) = 'volume'
+          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+      )
+      OR (
+          LOWER(resource_kind) = 'network'
+          AND resource_id IN (SELECT network_id FROM networks WHERE node_id = $2)
       )
   )
 ORDER BY operation_id

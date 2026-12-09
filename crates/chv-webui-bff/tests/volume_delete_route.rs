@@ -411,6 +411,57 @@ async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode,
 // ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn delete_on_a_removed_node_journals_a_succeeded_control_plane_operation() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    let token = token_for(&state, "u-operator", "operator");
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/create",
+        r#"{"name":"gone-vol","node_id":"n-1","capacity_bytes":1073741824}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "volume create body: {body}");
+    let volume_id = body["volume_id"].as_str().expect("volume_id").to_string();
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE resource_id = ?")
+        .bind(&volume_id)
+        .execute(&state.pool)
+        .await
+        .expect("resolve create");
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("tombstone node");
+
+    let (status, body) = delete_as(&state, "u-operator", &volume_id).await;
+    assert_eq!(status, StatusCode::OK, "volume delete body: {body}");
+
+    // No agent can reclaim the volume, so the operation must be born
+    // terminal rather than left Accepted for a claim query that excludes
+    // the tombstoned node.
+    let operation: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, completed_at FROM operations \
+         WHERE operation_type = 'DeleteVolume' AND resource_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("DeleteVolume operation");
+    assert_eq!(operation.0, "Succeeded");
+    assert!(operation.1.is_some(), "a terminal op carries completed_at");
+    let desired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("volume desired state");
+    assert_eq!(desired.0, 2);
+    assert_eq!(desired.1.as_deref(), Some("Deleting"));
+}
+
+#[tokio::test]
 async fn happy_path_journals_the_design_row_shapes() {
     let state = build_state().await;
     seed_node(&state, "n-1").await;

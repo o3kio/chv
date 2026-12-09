@@ -85,12 +85,16 @@ returns the operation that actually removed the node (never a synthetic id).
 Admission cannot race the tombstone: a non-cleanup operation's journal INSERT
 carries an `EXISTS (nodes.removed_at IS NULL)` guard in the same SQL statement,
 acceptance/retry transitions are status-guarded against `Failed/NODE_REMOVED`,
-the orchestrator claim excludes operations resolved to a tombstone, and
-dispatch re-checks it. VMs retained on the removed node remain cleanable:
+the orchestrator claim excludes operations resolved to a tombstone, dispatch and
+network-policy fanout re-check it, and the BFF direct-insert paths (resize,
+volume create/delete, import) run under `BEGIN IMMEDIATE` with the same
+tombstone guard. VMs retained on the removed node remain cleanable:
 `start`/`reboot` are `NODE_NOT_FOUND`, while `stop`/`delete` complete in the
 control plane (desired state, volume detach, observed tombstone) without an
 agent dispatch; the BFF `/v1/vms/delete` route delegates the same case to that
-cleanup path.
+cleanup path. Cleanup reads the tombstone after journaling and, if removal
+commits between acceptance and the read, supersedes only the exact
+`Failed/NODE_REMOVED` outcome with a truthful control-plane completion.
 
 Rationale: E02 has no live migration and no lease table; a reaper adds durable
 state and a new background component for a workflow whose stop set is small.
@@ -187,12 +191,13 @@ paths.
   - conditional `UPDATE nodes ... WHERE node_id = ? AND removed_at IS NULL`;
   - `UPDATE node_desired_state SET scheduling_paused = 1, updated_at = ...`
     (do not invent a `Removed` `NodeState`);
-  - fail non-terminal operations owned by the node or its VMs
-    (`resource_kind='node' AND resource_id=?`; `resource_kind='vm' AND
-    resource_id IN (SELECT vm_id FROM vm_desired_state WHERE
-    target_node_id=?) OR resource_id IN (SELECT vm_id FROM vms WHERE
-    node_id=?)`), excluding the current removal operation, with
-    `error_code='NODE_REMOVED'`;
+  - fail non-terminal operations owned by the node, its VMs, its volumes, or
+    its node-scoped networks (`resource_kind='node' AND resource_id=?`;
+    VMs via `vm_desired_state.target_node_id` or `vms.node_id`; volumes via
+    `volumes.node_id`; networks via `networks.node_id`), excluding the current
+    removal operation, with `error_code='NODE_REMOVED'`; the in-flight check
+    uses the same ownership predicate so a running volume/network operation
+    blocks removal instead of racing certificate revocation;
   - set the removal operation `Succeeded` in the same transaction;
   - lease-release hook: documented no-op until E07 (do not invent the E07
     schema).

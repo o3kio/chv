@@ -2103,8 +2103,10 @@ impl Orchestrator {
             "SELECT DISTINCT vds.target_node_id \
              FROM vm_nic_desired_state n \
              JOIN vm_desired_state vds ON vds.vm_id = n.vm_id \
+             JOIN nodes tn ON tn.node_id = vds.target_node_id \
              WHERE n.network_id = ? AND vds.target_node_id IS NOT NULL \
-               AND COALESCE(vds.desired_status, '') != 'Deleting'",
+               AND COALESCE(vds.desired_status, '') != 'Deleting' \
+               AND tn.removed_at IS NULL",
         )
         .bind(network_id)
         .fetch_all(&self.pool)

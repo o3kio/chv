@@ -615,6 +615,14 @@ impl LifecycleServiceImplementation {
         }
     }
 
+    fn node_removed_during_admission() -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: "node was removed while the operation was being admitted".into(),
+        }
+    }
+
     fn cluster_refusal(
         status: u16,
         code: &str,
@@ -892,7 +900,7 @@ impl LifecycleServiceImplementation {
     async fn accept_operation(
         &self,
         operation_id: &OperationId,
-    ) -> Result<(), ControlPlaneServiceError> {
+    ) -> Result<bool, ControlPlaneServiceError> {
         // A tombstone may have failed this operation between INSERT and
         // acceptance. The guarded transition keeps `Failed/NODE_REMOVED`
         // terminal; an already-accepted replay stays accepted.
@@ -904,8 +912,42 @@ impl LifecycleServiceImplementation {
                     "failed to update operation status: {}",
                     e
                 ))
-            })?;
-        Ok(())
+            })
+    }
+
+    async fn operation_failed_with_code(
+        &self,
+        operation_id: &OperationId,
+        code: &str,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, Some(ref error_code)))
+                if status == "Failed" && error_code == code
+        ))
+    }
+
+    async fn operation_succeeded(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, _)) if status == "Succeeded"
+        ))
+    }
+
+    /// True when an admission path failed because a node removal committed
+    /// while the cleanup operation was being journaled/accepted. Only the
+    /// cleanup races synthesize `NODE_NOT_FOUND` after journaling; callers
+    /// use this to fall back to control-plane-only completion.
+    fn is_removal_race(err: &ControlPlaneServiceError) -> bool {
+        matches!(
+            err,
+            ControlPlaneServiceError::ClusterApi { code, .. } if code == "NODE_NOT_FOUND"
+        )
     }
 
     async fn fail_operation(
@@ -982,12 +1024,33 @@ impl LifecycleServiceImplementation {
         Fut: std::future::Future<Output = Result<(), E>>,
         E: Into<ControlPlaneServiceError>,
     {
+        // A retry of an operation that node removal already terminalized must
+        // not rewrite the intent before failing. The tombstone is durable and
+        // the operation can never dispatch.
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
         match persist().await {
             Ok(()) => {
                 if let Some(audit) = audit {
                     audit.mark_committed();
                 }
-                self.accept_operation(operation_id).await
+                let accepted = self.accept_operation(operation_id).await?;
+                if !accepted
+                    && self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                {
+                    // A tombstone can terminalize the row between the guarded
+                    // INSERT and this transition. Never report success for an
+                    // operation the node removal already failed; a replay of
+                    // any other recorded terminal state keeps its outcome.
+                    return Err(Self::node_removed_during_admission());
+                }
+                Ok(())
             }
             Err(e) => {
                 let err = e.into();
@@ -1016,17 +1079,15 @@ impl LifecycleServiceImplementation {
                 if let Some(audit) = audit {
                     audit.mark_committed();
                 }
-                self.operation_repo
-                    .complete_if_active(&OperationStatusUpdateInput {
-                        operation_id: operation_id.clone(),
-                        status: OperationStatus::Succeeded,
-                        error_code: None,
-                        error_message: None,
-                        observed_generation: None,
-                        updated_by: None,
-                        updated_unix_ms: Self::now_ms(),
-                    })
+                let completed = self
+                    .operation_repo
+                    .complete_cleanup_succeeded(operation_id, None, Self::now_ms())
                     .await?;
+                if !completed && !self.operation_succeeded(operation_id).await? {
+                    return Err(ControlPlaneServiceError::Internal(format!(
+                        "cleanup could not terminalize operation {operation_id}"
+                    )));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1263,7 +1324,6 @@ impl LifecycleService for LifecycleServiceImplementation {
         } else {
             "StopVm"
         };
-        let removed = self.node_is_removed(&node_id).await?;
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
                 operation_type,
@@ -1274,6 +1334,12 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("force={}", request.force)),
             )
             .await?;
+
+        // Read the tombstone *after* journaling: the operation now exists, so
+        // a removal that commits from here cannot slip between a stale read
+        // and the INSERT. If it already committed, the cleanup completes in
+        // the control plane.
+        let removed = self.node_is_removed(&node_id).await?;
 
         let persist = || async {
             self.desired_state_repo
@@ -1304,10 +1370,30 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, persist)
-            .await?;
-
-        Ok(Self::ok_ack(&operation_id, "stop vm accepted"))
+        match self
+            .persist_intent_and_accept_adopted(&operation_id, audit, persist)
+            .await
+        {
+            Ok(()) => Ok(Self::ok_ack(&operation_id, "stop vm accepted")),
+            Err(err) if Self::is_removal_race(&err) => {
+                // Removal committed after the tombstone read but before
+                // acceptance. The intent is already `Stopped` and removal
+                // confirmed the VM stopped, so finalize in the control plane
+                // instead of reporting a false failure.
+                let completed = self
+                    .operation_repo
+                    .complete_cleanup_succeeded(&operation_id, None, Self::now_ms())
+                    .await?;
+                if !completed && !self.operation_succeeded(&operation_id).await? {
+                    return Err(err);
+                }
+                Ok(Self::ok_ack(
+                    &operation_id,
+                    "stop vm accepted (node removed)",
+                ))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn reboot_vm(
@@ -1374,7 +1460,6 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let removed = self.node_is_removed(&node_id).await?;
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
                 "DeleteVm",
@@ -1385,6 +1470,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("force={}", request.force)),
             )
             .await?;
+
+        // Read the tombstone after journaling (same reason as `stop_vm`).
+        let removed = self.node_is_removed(&node_id).await?;
 
         let persist = || async {
             self.desired_state_repo
@@ -1415,10 +1503,27 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, persist)
-            .await?;
-
-        Ok(Self::ok_ack(&operation_id, "delete vm accepted"))
+        match self
+            .persist_intent_and_accept_adopted(&operation_id, audit, persist)
+            .await
+        {
+            Ok(()) => Ok(Self::ok_ack(&operation_id, "delete vm accepted")),
+            Err(err) if Self::is_removal_race(&err) => {
+                // Removal committed after the tombstone read. Finish the
+                // delete in the control plane so volume detach and the
+                // observed tombstone still happen; the intent is already
+                // `Deleted`.
+                self.persist_delete_and_complete_adopted(&operation_id, &vm_id, audit, || async {
+                    Ok::<(), ControlPlaneServiceError>(())
+                })
+                .await?;
+                Ok(Self::ok_ack(
+                    &operation_id,
+                    "delete vm accepted (node removed)",
+                ))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn resize_vm(

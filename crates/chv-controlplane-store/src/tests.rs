@@ -4074,6 +4074,130 @@ async fn tombstone_node_refuses_while_a_non_stop_operation_is_in_flight() {
 }
 
 #[tokio::test]
+async fn tombstone_node_reconciles_volume_and_network_operations() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-ops', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES ('vol-ops', 'node-ops', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO networks (network_id, node_id, display_name) \
+         VALUES ('net-ops', 'node-ops', 'net')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    let make = |operation_id: &str,
+                operation_type: &str,
+                resource_kind: ResourceKind,
+                resource_id: &str,
+                status: OperationStatus| {
+        OperationCreateInput {
+            operation_id: OperationId::new(operation_id).unwrap(),
+            idempotency_key: format!("{operation_type}:{resource_id}:{operation_id}"),
+            resource_kind,
+            resource_id: Some(ResourceId::new(resource_id).unwrap()),
+            operation_type: operation_type.into(),
+            status,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: None,
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        }
+    };
+    for input in [
+        make(
+            "op-remove-ops",
+            "RemoveNode",
+            ResourceKind::Node,
+            "node-ops",
+            OperationStatus::Pending,
+        ),
+        make(
+            "op-vol-pending",
+            "CreateVolume",
+            ResourceKind::Volume,
+            "vol-ops",
+            OperationStatus::Pending,
+        ),
+        make(
+            "op-net-pending",
+            "UpdateNetworkPolicy",
+            ResourceKind::Network,
+            "net-ops",
+            OperationStatus::Pending,
+        ),
+        make(
+            "op-vol-running",
+            "CreateVolume",
+            ResourceKind::Volume,
+            "vol-ops",
+            OperationStatus::Running,
+        ),
+    ] {
+        op_repo.create_or_get(&input).await.unwrap();
+    }
+
+    let repo = NodeRepository::new(pool.clone());
+    let remove = |operation_id: &str, removed_unix_ms: i64| NodeRemovalInput {
+        node_id: NodeId::new("node-ops").unwrap(),
+        operation_id: operation_id.into(),
+        reason: "retire".into(),
+        removed_by: None,
+        removed_unix_ms,
+    };
+
+    // A Running volume operation is in flight even though it is not a VM op.
+    let refused = repo
+        .tombstone_node(&remove("op-remove-ops", 2000), None)
+        .await
+        .unwrap();
+    assert!(!refused.already_removed);
+    assert_eq!(
+        refused.in_flight_operations,
+        vec!["op-vol-running".to_string()]
+    );
+
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = 'op-vol-running'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let outcome = repo
+        .tombstone_node(&remove("op-remove-ops", 3000), None)
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(!outcome.removed_at.is_empty());
+
+    for operation_id in ["op-vol-pending", "op-net-pending"] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Failed");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    }
+}
+
+#[tokio::test]
 async fn operation_admission_and_acceptance_are_tombstone_safe() {
     use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
 
@@ -4154,6 +4278,28 @@ async fn operation_admission_and_acceptance_are_tombstone_safe() {
             .unwrap();
     assert_eq!(status, "Failed");
     assert!(!op_repo.complete_if_active(&failed).await.unwrap());
+
+    // A control-plane cleanup supersedes exactly the NODE_REMOVED outcome:
+    // removal already confirmed the guest stopped, so a retained stop/delete
+    // must still be able to reach a truthful terminal state.
+    assert!(op_repo
+        .complete_cleanup_succeeded(&failed.operation_id, None, 4000)
+        .await
+        .unwrap());
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-cleanup'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Succeeded");
+    assert_eq!(code, None);
+    // Every other terminal state stays immutable: the same supersede must not
+    // resurrect a failed operation after it already succeeded.
+    assert!(!op_repo
+        .complete_cleanup_succeeded(&failed.operation_id, None, 5000)
+        .await
+        .unwrap());
 }
 
 #[tokio::test]

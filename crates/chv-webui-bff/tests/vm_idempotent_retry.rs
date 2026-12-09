@@ -401,6 +401,40 @@ async fn list_vm_ids(state: &AppState, token: &str) -> Vec<String> {
 /// count — while the physical `vms` row is retained as an idempotency/audit
 /// tombstone. A delete retried after success replays 200, never 500.
 #[tokio::test]
+async fn resize_on_a_removed_node_is_refused_and_journals_nothing() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-gone", "10.98.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("tombstone node");
+    let generation_before = desired_generation(&state, &vm_id).await;
+    let key = format!("resize-vm-{vm_id}");
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a resize on a removed node must fail closed: {body}"
+    );
+    assert_eq!(body["code"], "NODE_NOT_FOUND");
+    assert_eq!(
+        operation_rows(&state, &key).await,
+        0,
+        "the refused resize must journal no operation"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_before,
+        "the refused resize must not bump the desired generation"
+    );
+}
+
+#[tokio::test]
 async fn succeeded_delete_hides_vm_from_get_list_and_counts() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;

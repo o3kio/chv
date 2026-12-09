@@ -602,6 +602,29 @@ async fn rejects_core_managed_node_with_400_and_zero_journaling() {
 }
 
 #[tokio::test]
+async fn rejects_a_removed_node_with_404_and_zero_journaling() {
+    let state = build_state().await;
+    seed_node(&state, "n-removed").await;
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-removed'")
+        .execute(&state.pool)
+        .await
+        .expect("tombstone node");
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-removed","node_id":"n-removed","capacity_bytes":1024}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a create targeting a removed node must fail closed: {body}"
+    );
+    assert_eq!(body["code"], "NODE_NOT_FOUND");
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
 async fn core_managed_check_fails_open_on_unreported_mode() {
     // get_authority_mode's None (no inventory row / never reported)
     // fails OPEN — the agent-side fail-closed dispatch (PR 1's

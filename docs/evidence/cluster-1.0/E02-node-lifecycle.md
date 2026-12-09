@@ -67,8 +67,11 @@ background reaper and no live migration.
    non-cleanup operation carries an `EXISTS (nodes.removed_at IS NULL)` guard
    inside the same SQL statement, and acceptance/retry writes are
    status-guarded so `Failed/NODE_REMOVED` is never resurrected. The
-   orchestrator claim query excludes operations resolved to a tombstone, and
-   dispatch re-checks the tombstone before touching the host.
+   orchestrator claim query excludes operations resolved to a tombstone,
+   dispatch and network-policy fanout re-check it, and BFF direct-insert paths
+   (resize, volume create/delete, import) run under `BEGIN IMMEDIATE` with the
+   same guard. Removal fails queued operations and refuses while a non-stop
+   operation is running for the node's VMs, volumes, and node-scoped networks.
 8. Removal is repeated-idempotent and returns the operation that actually
    removed the node (never a synthetic id); `upsert_node` returns `Conflict`
    and `ensure_node_record` returns `NotFound` for a tombstone, so a removed id
@@ -78,7 +81,10 @@ background reaper and no live migration.
    plane (desired state, volume detach, observed tombstone) without dispatching
    to the removed host. The BFF `/v1/vms/delete` route delegates the same
    tombstone case to the lifecycle cleanup path instead of inserting an
-   `Accepted DeleteVm` that can never dispatch.
+   `Accepted DeleteVm` that can never dispatch. Cleanup reads the tombstone
+   after journaling and, if removal commits before acceptance, supersedes only
+   the exact `Failed/NODE_REMOVED` outcome with the control-plane completion
+   (never any other terminal state).
 
 The safety bet is conservative: `workload_may_run` treats missing desired or
 observed evidence as “may run”, and confirmed stop requires an actual observed
@@ -151,12 +157,14 @@ Focused tests that carry the contract:
 | `test_remove_node_refuses_unsafe_running_and_unreachable_workloads`, `test_remove_node_refuses_an_unreachable_node_even_without_workloads` | no tombstone on refusal, including an empty unreachable node |
 | `test_remove_node_tombstones_after_observed_stop_and_revokes_certificate` | confirmed stop then tombstone + revocation, idempotent retry |
 | `test_remove_node_pins_a_desired_running_workload_that_is_currently_stopped` | desired-Running/observed-Stopped is may-run: removal journals `StopVm` before tombstones |
-| `tombstone_node_refuses_while_a_non_stop_operation_is_in_flight`, `operation_admission_and_acceptance_are_tombstone_safe` | in-flight work blocks the tombstone; admission and acceptance cannot race it or resurrect `NODE_REMOVED` |
+| `tombstone_node_refuses_while_a_non_stop_operation_is_in_flight`, `tombstone_node_reconciles_volume_and_network_operations`, `operation_admission_and_acceptance_are_tombstone_safe` | in-flight VM/volume/network work blocks the tombstone; queued volume/network operations fail `NODE_REMOVED`; admission and acceptance cannot race it or resurrect `NODE_REMOVED`; only the exact removal outcome may be superseded by a control-plane cleanup |
 | `test_drain_retries_reconcile_missing_stop_intents_and_return_the_recorded_op` | a retry on an already-Draining node re-journals a missing stop and returns the recorded operation |
 | `test_membership_state_preserves_maintenance_and_pause_independently` | pause does not erase `maintenance`; exit leaves the independent pause as `cordoned` |
 | `node_lifecycle_ages_use_ceiling_for_strict_d_cl3_boundaries` | 15.4 s/45.4 s report 16/46, so strict `>` boundaries are not rounded down |
 | `test_removed_node_refuses_start_but_allows_cleanup_stop_and_delete` | start refused; stop/delete cleanup terminalizes without an agent |
 | `vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup` | the BFF delete route does not insert a direct dispatchable `DeleteVm` for a tombstone |
+| `rejects_a_removed_node_with_404_and_zero_journaling`, `resize_on_a_removed_node_is_refused_and_journals_nothing` | BFF volume-create and VM-resize direct inserts guard the tombstone and journal nothing on refusal |
+| `delete_on_a_removed_node_journals_a_succeeded_control_plane_operation` | a volume delete on a tombstoned node is born `Succeeded` instead of stranding an `Accepted` task |
 | `test_remove_node_escalates_to_force_stop_then_times_out_unsafe` | graceful `StopVm` → `ForceStopVm` → `NODE_REMOVAL_UNSAFE`, no tombstone |
 | `test_removed_node_late_report_is_refused` | late state report is `NotFound` and does not update observation |
 | `removed_node_is_hidden_from_health_surfaces`, `removed_node_is_absent_from_list_and_get` | BFF reads exclude tombstones |

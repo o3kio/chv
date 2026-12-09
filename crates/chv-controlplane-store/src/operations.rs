@@ -78,6 +78,28 @@ WHERE operation_id = $1
   AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
 "#;
 
+/// Cleanup operations (stop/delete of a VM retained on a tombstoned node)
+/// complete in the control plane. If node removal terminalized the operation
+/// as `Failed/NODE_REMOVED` after it was journaled, the cleanup supersedes
+/// that outcome: the VM was confirmed stopped by removal, so the retained
+/// record can now be finalized. The predicate is deliberately narrow to the
+/// exact removal outcome; every other terminal state is still immutable.
+const COMPLETE_CLEANUP_SUCCEEDED_SQL: &str = r#"
+UPDATE operations
+SET
+    status = 'Succeeded',
+    error_code = NULL,
+    error_message = NULL,
+    updated_by = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      OR (status = 'Failed' AND COALESCE(error_code, '') = 'NODE_REMOVED')
+  )
+"#;
+
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
     operation_id,
@@ -126,7 +148,14 @@ SET
 WHERE operation_id = $1
   AND operation_type = 'DeleteVm'
   AND resource_id = $2
-  AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+  -- A DeleteVm retained on a tombstoned node is finalized in the control
+  -- plane after removal already confirmed the VM stopped. If the removal
+  -- transaction terminalized it first, the cleanup supersedes that exact
+  -- NODE_REMOVED outcome; every other terminal state stays immutable.
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      OR (status = 'Failed' AND COALESCE(error_code, '') = 'NODE_REMOVED')
+  )
 "#;
 
 /// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
@@ -341,6 +370,38 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Terminal-complete a cleanup operation that removal may have failed
+    /// with `NODE_REMOVED`. See [`COMPLETE_CLEANUP_SUCCEEDED_SQL`].
+    pub async fn complete_cleanup_succeeded(
+        &self,
+        operation_id: &OperationId,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(COMPLETE_CLEANUP_SUCCEEDED_SQL)
+            .bind(operation_id.as_str())
+            .bind(updated_by)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Current `(status, error_code)` for one operation, used to distinguish
+    /// an idempotent replay from a tombstone's terminal `NODE_REMOVED`.
+    pub async fn operation_outcome(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        let row = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, error_code FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     /// Most recent recorded operation for one resource/type/status, used to
