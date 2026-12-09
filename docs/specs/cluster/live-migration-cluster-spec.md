@@ -108,11 +108,11 @@ stale).
 | 2 | Dest inventory fresh (≤ 45 s) | CP | `MIGRATION_DEST_UNREACHABLE` |
 | 3 | `memory.shared = true` (or hugepages) on **source and dest** | VM hypervisor settings | `MIGRATION_MEMORY_NOT_SHARED` |
 | 4 | Every disk on `nfs`, `migratable=true`, `raw`, `direct=true` (O_DIRECT) | volume rows + VM config + dest stord | `MIGRATION_UNSUPPORTED_LOCAL_STORAGE` / `MIGRATION_UNSUPPORTED_QCOW2` / `MIGRATION_DISK_BUFFERED_IO` |
-| 5 | Same relative path, export identity, mountpoint on dest | dest `ValidateExport` | `MIGRATION_DEST_PATH_MISMATCH` / `NFS_EXPORT_IDENTITY_MISMATCH` |
+| 5 | Same relative path, export identity (`(server:/export, fsid)`), mountpoint on dest | dest `ValidateExport` | `MIGRATION_DEST_PATH_MISMATCH` |
 | 6 | Dest can acquire the volume lease at `E+1` at cutover (standby open now) | dest stord | `MIGRATION_LEASE_CONFLICT` |
 | 7 | CPU baseline fingerprint matches (or masking covers it) | inventory + VM config | `MIGRATION_CPU_INCOMPATIBLE` |
 | 8 | NICs bridged/access-VLAN, same network ids realized on dest, MTU end-to-end | CP network model + dest nwd | `MIGRATION_UNSUPPORTED_NETWORK` |
-| 9 | Migration network declared isolated when security=required | CP config + inventory | `MIGRATION_NETWORK_UNISOLATED` |
+| 9 | Migration network is an exclusive migration VLAN or dedicated tunnel (unconditional, D-CL7; no toggle) | CP config + inventory | `MIGRATION_NETWORK_UNISOLATED` |
 | 10 | Dest capacity: vCPU, memory+overhead, storage free | inventory | `MIGRATION_DEST_CAPACITY` |
 | 11 | No other migration for the VM; host-pair limit | CP migrations table | `MIGRATION_IN_PROGRESS` |
 | 12 | VM `Running`, no transient VMM state, no snapshot job | agent report | `MIGRATION_VM_UNHEALTHY` |
@@ -173,7 +173,7 @@ only via the contract. Disk phases are never entered in shared mode.
 | Transferring, before `send_migration` is invoked | intent not persisted / send not started | → `RolledBack` | none; source still runs |
 | Transferring/Cutover, after `send_migration` is invoked | link error, timeout, dest CH error | → `NeedsAttention` | source MUST NOT resume; operator inspects |
 | Activating | `E+1` not activated within 60 s | → `NeedsAttention` | cutover happened; source stopped |
-| Commit | DB/placement write fails | → `Failed` (retry commit) | dest runs; placement repaired by operator |
+| Commit | DB/placement write fails | → `NeedsAttention` (retry commit; never `Failed`, never resume source) | dest runs; placement repaired by operator |
 | Cleanup | GARP/telemetry failure | stay `Completed` | warning only |
 
 **Cutover is definitive:** it is the successful `send_migration` final round,
@@ -265,10 +265,12 @@ The reaper keys off `updated_at` and `cutover_at`, never agent wall-clock.
 ### 9.1 Before `send_migration` is invoked
 
 The source still runs (it is paused only inside the final round of
-`send_migration`). Any failure → `RolledBack`: resume the source if it is
-paused and the agent confirms it never sent, tear down the destination
-VM/tap, release the prepared `E+1`, and keep the source placement. Partial
-destination state is cleaned by the agent; failed cleanup is reaped boundedly.
+`send_migration`). A failure here is `RolledBack` **only** when the CP confirms
+the source is still running and never entered the send path; then tear down the
+destination VM/tap, release the prepared `E+1`, and keep the source placement.
+If the source may have accepted migration state, it is a post-cutover failure
+(§9.2) and MUST NOT be resumed. Partial destination state is cleaned by the
+agent; failed cleanup is reaped boundedly.
 
 ### 9.2 After `send_migration` is invoked
 
@@ -283,9 +285,10 @@ alert on `NeedsAttention` with `cutover_at != null`.
 ### 9.3 Split-VM
 
 The CP records both VMM ids and `cutover_at`. If both agents report `Running`
-after cutover, it raises `MIGRATION_SPLIT_VM` (critical), instructs the source
-to stop, and escalates to host fencing if it cannot; the design prevents it by
-never resuming the source after cutover.
+after cutover, it opens a critical split-VM incident — a journal event
+(`event=split_vm`), not an API refusal code, because §5.1 is the only refusal
+registry — instructs the source to stop, and escalates to host fencing if it
+cannot; the design prevents it by never resuming the source after cutover.
 
 ### 9.4 Reaper
 
@@ -336,7 +339,6 @@ this spec fixes #394 or enables live migration on local storage.
 | Metric | Type | Labels |
 |---|---|---|
 | `chv_migration_total` | counter | `mode`, `result` |
-| `chv_migration_duration_seconds` | histogram | `mode` |
 | `chv_migration_blackout_seconds` | histogram | `mode` |
 | `chv_migration_preflight_refusal_total` | counter | `code` |
 

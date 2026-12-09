@@ -270,12 +270,11 @@ success or to `BackendUnavailable`.
 
 Required metrics (canonical dictionary in D-CL12 / E06):
 `chv_migration_blackout_seconds{mode}` (histogram),
-`chv_migration_duration_seconds{mode,result}`,
-`chv_migration_preflight_refusal_total{code}`,
-`chv_migration_total{mode,result}`, and
-`chv_migration_bytes_transferred_total` (memory bytes only in shared mode).
-`chv_migration_dirty_rate_bytes_per_second` MAY be exposed when the runtime can
-measure it; it MUST NOT be synthesized from progress percentages.
+`chv_migration_preflight_refusal_total{code}`, and
+`chv_migration_total{mode,result}`. D-CL12 fixes this set; a document MUST NOT
+add a parallel migration metric name. The legacy pre-copy
+`chv_migration_duration_seconds` remains an existing pre-copy series and is not
+part of the cluster dictionary.
 
 Required logs: preflight decision with every refusal code evaluated, phase
 transitions with timestamps, cutover with `placement_generation`, blackout

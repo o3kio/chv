@@ -445,11 +445,14 @@ A gate passes only with the artifact present and reviewed.
    re-creation. Include the measured RPO (time since backup) and restore
    duration.
 6. **Stray-CP rejection**: start a standby restored from the same backup
-   **without** promotion; because it carries the same `cp_instance_id` and the
-   same epoch, every agent MUST fail closed on the ambiguous authority (typed
-   error, counted metric), VMs untouched, failure visible in the CP log.
-   Additionally, a CP with a *different* instance id at the same epoch MUST be
-   rejected by both agents, not accepted by either.
+   **without** promotion. It still carries the original `cp_instance_id` and
+   epoch, so it is the *same* authority, not an ambiguous one; the supported
+   path keeps it stopped and denies it service until `adopt --new-instance`
+   mints a new id and increments the epoch (the stopped/fenced standby
+   procedure). Then simulate the ambiguity D-CL5 actually names: two CPs
+   presenting the same `cluster_epoch` with **different** `cp_instance_id`
+   values MUST both be rejected by every agent (typed error, counted metric),
+   VMs untouched, failure visible in the CP log.
 7. **Node removal**: remove a node with no VMs; serial revoked; endpoint
    tombstoned; in-flight operations reconciled; re-enrollment with the same
    `node_id` refused; new `node_id` accepted.

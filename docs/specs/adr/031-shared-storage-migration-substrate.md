@@ -350,10 +350,10 @@ exist in the tree.
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Two hosts write one volume after a partition | Medium | Critical (corruption) | Lease with epoch; steal only after confirmed fence; `LEASE_HELD` is terminal; negative two-host test in the gate |
+| Two hosts write one volume after a partition | Medium | Critical (corruption) | Lease with epoch; steal only after confirmed fence; `NFS_LEASE_HELD` is terminal; negative two-host test in the gate |
 | Operator mounts a different export at the same path on one host | Medium | High (silent split) | `server:/export` identity recorded per host and compared fleet-wide; mismatch refuses placement |
 | Export materializes sparse holes | Medium | High (capacity exhaustion) | Sparse probe at validation; refuse the export when holes are not preserved |
-| Stale/hung NFS mount wedges the agent | Medium | High | Bounded `statfs`/`stat` probes, `timeo`/`soft` guidance, hard mounts refused; health degrades, agent does not block |
+| Stale/hung NFS mount wedges the agent | Medium | High | Bounded `statfs`/`stat` probes; `hard` mounts with bounded `timeo`/`retrans`, `soft` refused (see the mount-option rule above); health degrades, agent does not block |
 | UID mismatch makes volumes unwritable after migration | Medium | High | Consistent UID/GID or documented `all_squash`; posture recorded in inventory and checked at preflight |
 | Interim class becomes permanent by inertia | High | Medium | Sunset clause, support-matrix label, release-note requirement, P7 gate |
 | Someone "fixes" qcow2 by disabling the image lock | Low | Critical | Explicit non-goal; preflight refusal; PR review rule for `process.rs` disk config |
@@ -448,7 +448,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/031-nfs-substrate/`.
    the qualified export; the same probe on an export that materializes holes
    must fail validation.
 3. **Two-host lease negative test**: host A holds the lease and writes; host B
-   attempts attach — refused with `LEASE_HELD`, no second writer, byte-level
+   attempts attach — refused with `NFS_LEASE_HELD`, no second writer, byte-level
    digest of the file unchanged by B's attempt.
 4. **Concurrent acquisition race**: N hosts (N ≥ 5) request the same volume
    simultaneously; exactly one grant is committed; every loser gets
@@ -472,11 +472,11 @@ Evidence artifacts under `docs/evidence/cluster-1.0/031-nfs-substrate/`.
    volume beyond the documented boundary.
 10. **Offline copy**: local→NFS copy with digest match, VM boots from target,
     source retained; digest mismatch refuses switchover.
-8. **NFSv3 fallback row**: same functional tests on a v3 export, recorded
-   separately, with the locking posture explicitly `nolock`.
-9. **Throughput baseline**: sequential read/write and 4k random IOPS on the
-   qualified export, recorded as a baseline (no scaling claim).
-10. **Ownership refusal**: an `nfs` volume cannot be opened by a Volvisor-owned
+11. **NFSv3 fallback row**: same functional tests on a v3 export, recorded
+    separately, with the locking posture explicitly `nolock`.
+12. **Throughput baseline**: sequential read/write and 4k random IOPS on the
+    qualified export, recorded as a baseline (no scaling claim).
+13. **Ownership refusal**: an `nfs` volume cannot be opened by a Volvisor-owned
     path and vice versa — negative tests both directions.
 
 ## Related documents

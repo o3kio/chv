@@ -190,7 +190,7 @@ One backup = one manifest + one object per volume.
   on upload and again on restore. A mismatch fails the job/restore; it is never
   a warning.
 - **Idempotency**: `backup_id` is **deterministic**:
-  `{vm_id}-{window_start_utc}-{policy_rev}` (D-CL6). Re-running the same job
+  `bk-{vm_id}-{window_start_utc}-{policy_rev}` (D-CL6). Re-running the same job
   with the same id is idempotent on the target (existing object with the same
   checksum is reused; a different checksum is a conflict). Each attempt also
   gets an internal `run_id` (ULID) for logs and retries; it is never used as the

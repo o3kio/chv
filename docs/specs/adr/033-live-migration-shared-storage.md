@@ -245,9 +245,13 @@ records the mechanism. The ordering MUST be:
    placement is committed.
 7. Source cleanup destroys the tap and VMM definition and releases only the
    source's `E` record. It MUST NOT release or rewrite `E+1`.
-8. If any step before step 5's success fails, the destination VM is destroyed,
-   the prepared `E+1` is released, the intent is durably cleared **only if the
-   source confirms it never sent**, and the source is resumed (`RolledBack`).
+8. **Rollback is permitted only before `send_migration` is invoked.** If the CP
+   confirms the source is still running and never entered the send path, it
+   destroys the destination VM, releases the prepared `E+1`, durably clears the
+   intent, and resumes the source (`RolledBack`). A source that may have
+   accepted migration state — even if the send result was not observed — MUST
+   NOT be resumed; that case is a post-cutover failure and follows the rule
+   below.
 
 **After `send_migration` has been invoked the source is never resumed**, even if
 the CP dies, the destination fails to activate, or placement is not persisted.
@@ -457,7 +461,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/033-live-migration/`.
    the destination may create but not boot before cutover; a second migration
    for the same volume is refused; after cutover the source cannot write and a
    resurrected source with `E` is refused/paused; a destination attach without
-   a handoff ticket is refused with `LEASE_HELD`.
+   a handoff ticket is refused with `NFS_LEASE_HELD`.
 5. **Pre-cutover rollback**: drop the stream before `send_migration`; source
    resumes, guest continues, no data loss (guest `fsck`/checksum), prepared
    `E+1` released, lease remains at `E`.

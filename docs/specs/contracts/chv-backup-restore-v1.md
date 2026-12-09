@@ -79,7 +79,7 @@ Field rules:
 ### 3.2 Manifest
 
 ```json
-{"backup_id":"bk-vm-123-20261208T0200Z","vm_id":"vm-123","consistency":"pause",
+{"backup_id":"bk-vm-123-20261208T0200Z-3","vm_id":"vm-123","consistency":"pause",
  "created_at":"2026-12-08T02:00:14Z","window_start":"2026-12-08T02:00:00Z",
  "chv_version":"0.5.0","vm_spec_digest":"sha256:...",
  "encryption":{"algorithm":"aes-256-gcm","key_id":"key-1"},
@@ -110,7 +110,7 @@ Rules:
 `POST /v1/backups/{backup_id}/restores`:
 
 ```json
-{"backup_id":"bk-vm-123-20261208T0200Z","target_vm_name":"vm-123-restored",
+{"backup_id":"bk-vm-123-20261208T0200Z-3","target_vm_name":"vm-123-restored",
  "target_node_id":"node-b","operation_id":"op-01J...","validate":true}
 ```
 
@@ -145,10 +145,11 @@ Rules:
    `0024_backups.sql`). v1 adds manifest metadata: `backup_id` (deterministic),
    `manifest_digest`, `target_ref`, `encryption_key_id`, `validation_status`.
 2. `backup_id` is derived deterministically:
-   `bk-<vm_id>-<window_start_epoch_seconds>-<policy_rev>`. The derivation MUST
-   NOT include attempt counters, random values, or the executing node, so a
-   retry after a crash targets the same object. Each attempt carries a separate
-   `run_id` (ULID) for logs only.
+   `bk-<vm_id>-<window_start_utc>-<policy_rev>`, where `window_start_utc` is the
+   UTC basic-format instant (`20261208T0200Z`) and `policy_rev` is the backup
+   policy revision. The derivation MUST NOT include attempt counters, random
+   values, or the executing node, so a retry after a crash targets the same
+   object. Each attempt carries a separate `run_id` (ULID) for logs only.
 3. Exactly one manifest per `backup_id`. Uploading a second manifest for the
    same id is an `IDEMPOTENCY_CONFLICT`, not an overwrite.
 4. Retention deletes manifests and objects together; an object without a
@@ -280,14 +281,14 @@ Job creation refusal for local storage:
 Checksum mismatch:
 
 ```json
-{"code":"BACKUP_CHECKSUM_MISMATCH","backup_id":"bk-vm-123-20261208T0200Z",
+{"code":"BACKUP_CHECKSUM_MISMATCH","backup_id":"bk-vm-123-20261208T0200Z-3",
  "volume_id":"vol-root","expected":"sha256:ab..","observed":"sha256:cd.."}
 ```
 
 Partial backup:
 
 ```json
-{"code":"BACKUP_PARTIAL","backup_id":"bk-vm-123-20261208T0200Z",
+{"code":"BACKUP_PARTIAL","backup_id":"bk-vm-123-20261208T0200Z-3",
  "missing_objects":["volumes/vol-seed.raw.enc"],
  "message":"no manifest written; the window will be retried"}
 ```
@@ -295,7 +296,7 @@ Partial backup:
 Successful validation:
 
 ```json
-{"backup_id":"bk-vm-123-20261208T0200Z","validation":"passed",
+{"backup_id":"bk-vm-123-20261208T0200Z-3","validation":"passed",
  "boot_seconds":41,"health_check":"guest-agent-ping ok",
  "restore_seconds":1830,"scratch_vm":"vm-123-validate-1",
  "scratch_destroyed":true}
