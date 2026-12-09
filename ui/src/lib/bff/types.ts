@@ -68,6 +68,22 @@ export type ListNodesRequest = {
 	filters: Record<string, string>;
 };
 
+export type NodePlacementProjection = {
+	schedulable: boolean;
+	derived_health: string;
+	evidence_age_seconds: number | null;
+	inventory_age_seconds: number | null;
+	cpu_threads: number;
+	memory_bytes: number;
+	cpu_committed: number;
+	memory_committed: number;
+	cpu_free: number;
+	memory_free: number;
+	storage_classes: string[];
+	network_capabilities: string[];
+	labels: Record<string, string>;
+};
+
 export type NodeListItem = {
 	node_id: string;
 	name: string;
@@ -83,6 +99,9 @@ export type NodeListItem = {
 	active_tasks: number;
 	alerts: number;
 	hypervisor_capabilities?: string[];
+	/** cluster-1.0 E05 placement projection: schedulable + capacity. */
+	schedulable?: boolean;
+	placement?: NodePlacementProjection;
 };
 
 export type ListNodesResponse = {
@@ -121,6 +140,9 @@ export type NodeSummary = {
 	last_checkin?: string;
 	recent_tasks: RelatedTask[];
 	hypervisor_capabilities?: string[];
+	/** cluster-1.0 E05 placement projection: schedulable + capacity. */
+	schedulable?: boolean;
+	placement?: NodePlacementProjection;
 };
 
 export type NodeHostedVm = {
@@ -298,6 +320,11 @@ export type CreateVmRequest = {
 	name?: string;
 	display_name?: string;
 	node_id?: string;
+	placement?: {
+		policy?: 'explicit' | 'least-allocated';
+		anti_affinity_group?: string | null;
+		expected_placement_generation?: number;
+	};
 	cpu_count?: number;
 	vcpu?: number;
 	memory_bytes?: number;

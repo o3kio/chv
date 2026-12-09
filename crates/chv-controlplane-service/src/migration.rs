@@ -2428,6 +2428,24 @@ async fn complete_migration_atomically(
             reason: format!("failed to update VM placement: {e}"),
         })?;
 
+    // cluster-1.0 E05: the durable placement record moves with the same
+    // transaction, so `vms.node_id` and its generation never lag the
+    // desired-state target. The generation bump is the fencing signal a
+    // concurrent placement caller compares against.
+    sqlx::query(
+        "UPDATE vms \
+         SET node_id = ?, placement_generation = placement_generation + 1, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+         WHERE vm_id = ?",
+    )
+    .bind(&state.dest_node_id)
+    .bind(&state.vm_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to update durable VM placement: {e}"),
+    })?;
+
     tx.commit().await.map_err(|e| ChvError::Internal {
         reason: format!("failed to commit migration completion transaction: {e}"),
     })?;
@@ -3277,6 +3295,16 @@ mod tests {
         .execute(&test_db.pool)
         .await
         .expect("seed placement");
+        // The durable placement record (cluster-1.0 E05) moves with the
+        // desired target; the generation bump is the fencing signal.
+        // `seed_migration_row` already inserted the VM shell.
+        sqlx::query(
+            "UPDATE vms SET node_id = 'node-a', placement_generation = 1 \
+             WHERE vm_id = 'vm-agent-completed'",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed durable placement");
 
         update_migration_progress(
             &test_db.pool,
@@ -3321,6 +3349,20 @@ mod tests {
         assert_eq!(
             target, "node-b",
             "placement must move to the destination even when the agent already reported Completed"
+        );
+        let (node_id, generation): (String, i64) = sqlx::query_as(
+            "SELECT node_id, placement_generation FROM vms WHERE vm_id = 'vm-agent-completed'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read durable placement");
+        assert_eq!(
+            node_id, "node-b",
+            "vms.node_id must not lag the desired target after cutover"
+        );
+        assert_eq!(
+            generation, 2,
+            "every committed move bumps the fencing generation exactly once"
         );
         assert_eq!(state.phase, MigrationPhase::Completed);
     }

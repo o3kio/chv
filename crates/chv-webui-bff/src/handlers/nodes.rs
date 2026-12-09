@@ -13,6 +13,10 @@ use chv_controlplane_types::domain::{
     ActorId, EventSeverity, EventType, NodeId, ResourceId, ResourceKind,
 };
 
+use chv_controlplane_types::cluster::{
+    derive_node_health, node_is_schedulable, INVENTORY_STALE_AFTER_SECONDS,
+};
+
 pub async fn list_nodes(
     BearerToken(_claims): BearerToken,
     State(state): State<AppState>,
@@ -66,7 +70,32 @@ pub async fn list_nodes(
             COALESCE(nds.scheduling_paused, false) AS scheduling_paused,
             COALESCE(task_counts.active_tasks, 0) AS active_tasks,
             COALESCE(alert_counts.alerts, 0) AS alerts,
-            COALESCE(ni.hypervisor_capabilities, '') AS hypervisor_capabilities
+            COALESCE(ni.hypervisor_capabilities, '') AS hypervisor_capabilities,
+            COALESCE(ni.cpu_count, 0) AS cpu_threads,
+            COALESCE(ni.memory_bytes, 0) AS memory_bytes,
+            COALESCE((
+                SELECT SUM(COALESCE(vds.cpu_count, 0))
+                FROM live_vms v
+                JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
+            ), 0) AS committed_cpu,
+            COALESCE((
+                SELECT SUM(COALESCE(vds.memory_bytes, 0))
+                FROM live_vms v
+                JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
+            ), 0) AS committed_memory,
+            CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
+                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER))
+            END AS evidence_age_seconds,
+            CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
+            CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
+                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER))
+            END AS inventory_age_seconds,
+            CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
+            COALESCE(ni.storage_classes, '') AS storage_classes,
+            COALESCE(ni.network_capabilities, '') AS network_capabilities,
+            COALESCE(ni.labels, '') AS labels
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
@@ -97,6 +126,11 @@ pub async fn list_nodes(
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let placement = placement_projection(&r);
+            let schedulable = placement
+                .get("schedulable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             json!({
                 "node_id": r.node_id,
                 "name": r.name,
@@ -112,6 +146,8 @@ pub async fn list_nodes(
                 "active_tasks": r.active_tasks,
                 "alerts": r.alerts,
                 "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
+                "schedulable": schedulable,
+                "placement": placement,
             })
         })
         .collect();
@@ -168,7 +204,32 @@ pub async fn get_node(
             COALESCE(nds.scheduling_paused, false) AS scheduling_paused,
             COALESCE(task_counts.active_tasks, 0) AS active_tasks,
             COALESCE(alert_counts.alerts, 0) AS alerts,
-            COALESCE(ni.hypervisor_capabilities, '') AS hypervisor_capabilities
+            COALESCE(ni.hypervisor_capabilities, '') AS hypervisor_capabilities,
+            COALESCE(ni.cpu_count, 0) AS cpu_threads,
+            COALESCE(ni.memory_bytes, 0) AS memory_bytes,
+            COALESCE((
+                SELECT SUM(COALESCE(vds.cpu_count, 0))
+                FROM live_vms v
+                JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
+            ), 0) AS committed_cpu,
+            COALESCE((
+                SELECT SUM(COALESCE(vds.memory_bytes, 0))
+                FROM live_vms v
+                JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
+            ), 0) AS committed_memory,
+            CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
+                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER))
+            END AS evidence_age_seconds,
+            CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
+            CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
+                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER))
+            END AS inventory_age_seconds,
+            CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
+            COALESCE(ni.storage_classes, '') AS storage_classes,
+            COALESCE(ni.network_capabilities, '') AS network_capabilities,
+            COALESCE(ni.labels, '') AS labels
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
@@ -323,6 +384,11 @@ pub async fn get_node(
                 json!({"id": "tasks", "label": "Tasks", "count": tasks_json.len()}),
                 json!({"id": "configuration", "label": "Configuration"}),
             ];
+            let placement = placement_projection(&r);
+            let schedulable = placement
+                .get("schedulable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
 
             Ok(Json(json!({
                 "state": "ready",
@@ -340,6 +406,8 @@ pub async fn get_node(
                     "maintenance": r.maintenance,
                     "scheduling": !r.scheduling_paused,
                     "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
+                    "schedulable": schedulable,
+                    "placement": placement,
                 },
                 "sections": sections,
                 "hostedVms": hosted_vms_json,
@@ -612,6 +680,17 @@ struct NodeRow {
     active_tasks: i32,
     alerts: i32,
     hypervisor_capabilities: String,
+    cpu_threads: i64,
+    memory_bytes: i64,
+    committed_cpu: i64,
+    committed_memory: i64,
+    evidence_age_seconds: Option<i64>,
+    has_observation: i64,
+    inventory_age_seconds: Option<i64>,
+    has_inventory: i64,
+    storage_classes: String,
+    network_capabilities: String,
+    labels: String,
 }
 
 fn parse_caps(raw: &str) -> Vec<String> {
@@ -619,6 +698,50 @@ fn parse_caps(raw: &str) -> Vec<String> {
         return Vec::new();
     }
     serde_json::from_str(raw).unwrap_or_else(|_| vec![raw.to_string()])
+}
+
+/// The cluster-1.0 placement projection for the node list/detail.
+///
+/// `schedulable` is the same predicate placement uses: `TenantReady`, not
+/// paused, fresh CP-received evidence and inventory, derived health
+/// `healthy`, and advertised capacity. Capacity is committed live-VM
+/// vCPU/memory, not a second free-space counter.
+fn placement_projection(row: &NodeRow) -> Value {
+    let health = derive_node_health(
+        row.has_observation != 0,
+        &row.state,
+        Some(row.health.as_str()),
+        row.evidence_age_seconds,
+    );
+    let schedulable = node_is_schedulable(
+        &row.state,
+        health,
+        row.evidence_age_seconds,
+        row.scheduling_paused,
+    ) && row.has_inventory != 0
+        && row
+            .inventory_age_seconds
+            .is_some_and(|age| age <= INVENTORY_STALE_AFTER_SECONDS)
+        && row.cpu_threads > 0
+        && row.memory_bytes > 0;
+    let labels: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&row.labels).unwrap_or_default();
+
+    json!({
+        "schedulable": schedulable,
+        "derived_health": health,
+        "evidence_age_seconds": row.evidence_age_seconds,
+        "inventory_age_seconds": row.inventory_age_seconds,
+        "cpu_threads": row.cpu_threads,
+        "memory_bytes": row.memory_bytes,
+        "cpu_committed": row.committed_cpu,
+        "memory_committed": row.committed_memory,
+        "cpu_free": (row.cpu_threads - row.committed_cpu).max(0),
+        "memory_free": (row.memory_bytes - row.committed_memory).max(0),
+        "storage_classes": parse_caps(&row.storage_classes),
+        "network_capabilities": parse_caps(&row.network_capabilities),
+        "labels": labels,
+    })
 }
 
 #[derive(sqlx::FromRow)]

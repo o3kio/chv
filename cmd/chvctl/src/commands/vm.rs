@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::client::{BffClient, CliError};
 use crate::output::{self, OutputFormat};
@@ -29,9 +29,20 @@ pub enum VmCommands {
         /// Network to attach
         #[arg(long)]
         network: Option<String>,
-        /// Placement node (defaults to the most recently enrolled node)
+        /// Placement node. With `--placement explicit` (or no policy) this
+        /// names the target; omit it to let the control plane place
+        /// implicitly when exactly one node is schedulable.
         #[arg(long)]
         node: Option<String>,
+        /// Placement policy: `explicit` (default when `--node` is given) or
+        /// `least-allocated` (derived, lowest committed ratio, tie-break by
+        /// node id). With more than one schedulable node, give `--node` or
+        /// `--placement least-allocated`; otherwise the request is refused.
+        #[arg(long)]
+        placement: Option<String>,
+        /// Hard anti-affinity group: no two members share a node
+        #[arg(long)]
+        anti_affinity_group: Option<String>,
         /// Boot volume storage class (local, iscsi, ceph, lvm) — validated
         /// against the same shared vocabulary the BFF checks (#372 DP9)
         #[arg(long)]
@@ -129,6 +140,8 @@ pub async fn execute(
             image,
             network,
             node,
+            placement,
+            anti_affinity_group,
             storage_class,
             disk_size_gb,
             cloud_init,
@@ -154,6 +167,44 @@ pub async fn execute(
             }
             if let Some(n) = node {
                 body["node_id"] = json!(n);
+            }
+            // Validate the policy client-side so the operator sees the exact
+            // flag error without a round trip; the BFF re-validates.
+            let policy = match placement.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some("explicit") => Some("explicit".to_string()),
+                Some("least-allocated") => Some("least-allocated".to_string()),
+                Some(other) => {
+                    return Err(CliError::Parse(format!(
+                        "invalid --placement {other:?}: must be 'explicit' or 'least-allocated'"
+                    )))
+                }
+            };
+            if policy.as_deref() == Some("explicit") && body.get("node_id").is_none() {
+                return Err(CliError::Parse(
+                    "--placement explicit requires --node".into(),
+                ));
+            }
+            if policy.as_deref() == Some("least-allocated") && body.get("node_id").is_some() {
+                return Err(CliError::Parse(
+                    "--placement least-allocated does not accept --node; omit it or use --placement explicit".into(),
+                ));
+            }
+            if policy.is_some() || anti_affinity_group.is_some() {
+                let mut block = serde_json::Map::new();
+                if let Some(policy) = policy {
+                    block.insert("policy".into(), json!(policy));
+                }
+                if let Some(group) = anti_affinity_group {
+                    let group = group.trim();
+                    if group.is_empty() {
+                        return Err(CliError::Parse(
+                            "--anti-affinity-group must not be empty".into(),
+                        ));
+                    }
+                    block.insert("anti_affinity_group".into(), json!(group));
+                }
+                body["placement"] = Value::Object(block);
             }
             if let Some(class) = storage_class {
                 // Trim before validating AND before sending (review round

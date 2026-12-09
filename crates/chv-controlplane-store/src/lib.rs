@@ -24,6 +24,7 @@ mod nodes;
 mod notification_outbox;
 mod observed_state;
 mod operations;
+mod placement;
 mod users;
 mod vtep;
 
@@ -104,6 +105,11 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{OperationCreateInput, OperationRepository, OperationStatusUpdateInput};
+pub use placement::{
+    PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
+    PlacementRepository, PlacementRequest, POLICY_EXPLICIT, POLICY_IMPLICIT,
+    POLICY_LEAST_ALLOCATED,
+};
 pub use users::UserRepository;
 pub use vtep::{FabricPeerRecord, VtepEntry, VtepRepository};
 

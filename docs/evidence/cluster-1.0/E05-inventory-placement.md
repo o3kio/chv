@@ -1,0 +1,125 @@
+# E05 — inventory and placement primitives
+
+**Status:** local verification complete; 3-node and 5-node KVM lanes not run in
+this environment (see “Not run”).
+**Program:** `cluster-1.0`
+**Epic:** [E05](../../plans/epics/cluster-1.0/E05-inventory-and-placement.md)
+**Capability claim:** none. `least-allocated` is a documented tie-break, not a
+general scheduler; HA restart placement is E12.
+
+## Environment
+
+| Field | Value |
+|---|---|
+| Source | this branch, branched from `d0105074` |
+| OS | Linux container host |
+| Rust | workspace `rust-toolchain.toml` pin |
+| Database | SQLite in-memory through `run_migrations` |
+| CP + 3-node / 5-node | not available in this environment |
+
+## 1. Schema
+
+`cmd/chv-controlplane/migrations/0073_inventory_and_placement.sql` adds:
+
+- `vms.placement_generation` (default 0; create commits 1, every move bumps);
+- `placement_decisions` (decision id, VM, operation, candidate list, chosen
+  node, policy, inputs);
+- `anti_affinity_groups` / `anti_affinity_members` (hard-only in v1, one group
+  per VM via `PRIMARY KEY(vm_id)`);
+- recreates the `live_vms` view so the new `vms` column is visible.
+
+## 2. Predicate
+
+`crates/chv-controlplane-store/src/placement.rs`:
+
+| Rule | Implementation |
+|---|---|
+| schedulable | `TenantReady` ∧ ¬paused ∧ fresh observed state (≤45 s) ∧ fresh inventory ∧ derived health `healthy` ∧ advertised capacity |
+| immutable target | `Draining`, `Maintenance`, `Degraded`, `Failed`, `Unreachable` are not schedulable |
+| explicit | `policy=explicit` requires `node_id`; target must be schedulable |
+| implicit | no policy and no node id: exactly one eligible node, else `INVALID_ARGUMENT` |
+| least-allocated | lowest committed vCPU ratio, then memory ratio, then `node_id` ascending |
+| capacity | committed = `SUM` over `live_vms` using `COALESCE(vm_desired_state.target_node_id, vms.node_id)`; tombstones excluded |
+| storage | `node_offers_storage_class` (fail open on unreported classes) |
+| network | requested `networks.network_class` must be advertised when the node reported `network_capabilities` (fail open when empty) |
+| anti-affinity | hard; membership joined against `live_vms` so tombstoned VMs do not block |
+| freshness | shared constant `INVENTORY_STALE_AFTER_SECONDS = 45` in `chv-controlplane-types::cluster`, also used by E06 observability |
+
+Every decision writes one `placement_decisions` row in the same transaction as
+`vms` / `vm_desired_state` / `volumes` / `operations`; a refusal rolls back to
+zero rows.
+
+## 3. Commands and results
+
+```bash
+cargo test -p chv-controlplane-types --lib cluster::
+cargo test -p chv-controlplane-store --lib placement::
+cargo test -p chv-webui-bff --test vm_placement
+cargo test -p chv-webui-bff
+cargo test -p chvctl
+cd ui && npm run check && npm test
+```
+
+Captured results:
+
+| Command | Result |
+|---|---|
+| `chv-controlplane-store --lib placement::` | 10 passed |
+| `chv-webui-bff --test vm_placement` | 7 passed |
+| `chv-webui-bff` (all integration binaries) | pass |
+| `chvctl` contract | 54 passed |
+| `ui` `svelte-check` | 0 errors, 0 warnings |
+| `ui` vitest | 453 passed |
+
+The integration rows that matter:
+
+| Test | Proves |
+|---|---|
+| `multi_schedulable_without_node_is_invalid_argument` | >1 schedulable and no `node_id` → 400 `INVALID_ARGUMENT`, no journal |
+| `single_schedulable_places_implicitly` | exactly one eligible node may place implicitly; generation starts at 1 |
+| `least_allocated_picks_lowest_ratio_and_journals_the_decision` | vCPU ratio ordering and candidate audit evidence |
+| `explicit_unschedulable_node_is_refused` | paused node → 409 `NODE_NOT_SCHEDULABLE`, no journal |
+| `capacity_refusal_is_placement_unsatisfiable` | committed + requested > advertised → 409, no journal |
+| `anti_affinity_refuses_before_journaling_and_records_membership` | group auto-created, same-node second member refused (`PLACEMENT_UNSATISFIABLE`), other node accepted |
+| `node_list_projects_schedulability_and_committed_capacity` | BFF projection `schedulable` / `cpu_committed` / `cpu_free` |
+| `least_allocated_breaks_ties_by_node_id` (store) | deterministic tie-break |
+| `stale_inventory_is_not_a_placement_target` (store) | freshness bound |
+| `compare_and_set_commits_exactly_once` (store) | one winner; second writer `STALE_GENERATION` |
+| `committed_capacity_counts_live_vms_only` (store) | delete tombstones release capacity |
+| `vm_create_placement_row` (chvctl) | CLI `--placement least-allocated` + `--anti-affinity-group` reach the journal; `explicit` without `--node` is refused client-side |
+
+## 4. Projection and clients
+
+- `GET /v1/nodes` items now carry `schedulable` and a `placement` object
+  (`derived_health`, evidence/inventory ages, `cpu_threads`, `memory_bytes`,
+  committed/free, storage classes, network capabilities, labels).
+  `chvctl node list` surfaces `schedulable`; `chvctl node get` prints the
+  full projection.
+- `chvctl vm create` gained `--placement explicit|least-allocated` and
+  `--anti-affinity-group`.
+- The WebUI create modal loads nodes, defaults to automatic least-allocated,
+  and offers only schedulable nodes for an explicit pin; the review step shows
+  the choice.
+- Live-migration completion updates `vms.node_id` and bumps
+  `placement_generation` in the same transaction as
+  `vm_desired_state.target_node_id`.
+
+## Not run
+
+- 3-node lane: fill a node, assert least-allocated picks the intended target on
+  real KVM.
+- 5-node lane: anti-affinity across five nodes and a node losing
+  schedulability mid-flight.
+- Concurrency on a real multi-client CP proxy (the store test uses one
+  connection and pins the compare-and-set semantics).
+
+These lanes require the self-hosted KVM runner and real hosts; they remain open
+under E05 and are listed in the epic's test plan.
+
+## Known gaps
+
+- `chv_cluster_placement_decisions_total` is in the E06 dictionary but is not
+  emitted yet: placement runs in the BFF process, while the Prometheus
+  registry lives in the control-plane service. It stays absent (not zero) until
+  placement moves behind the cluster API; the durable `placement_decisions`
+  row is the audit source in the meantime.

@@ -31,8 +31,9 @@ use tracing::warn;
 
 /// Node evidence older than this is not schedulable and is `suspect`/`Unknown`
 /// in the health surface (cluster-control-plane-spec §8.4:
-/// `inventory.stale_after = 45 s`).
-pub const NODE_EVIDENCE_STALE_AFTER_SECONDS: i64 = 45;
+/// `inventory.stale_after = 45 s`). The value lives in `chv-controlplane-types`
+/// so placement and observability cannot drift.
+pub use chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS as NODE_EVIDENCE_STALE_AFTER_SECONDS;
 
 /// Sentinel state for a node with no observation. It is not a lifecycle state
 /// ([`chv_controlplane_types::NodeState`] has no `Unknown`), but it is a real
@@ -81,25 +82,12 @@ pub fn derive_health(
     health_status: Option<&str>,
     age_seconds: Option<i64>,
 ) -> &'static str {
-    if !has_observation {
-        return "unknown";
-    }
-    if state == "Unreachable" {
-        return "unreachable";
-    }
-    if age_seconds.is_none_or(|age| age > NODE_EVIDENCE_STALE_AFTER_SECONDS) {
-        return "suspect";
-    }
-    match health_status
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("healthy") => "healthy",
-        Some("degraded" | "warning" | "critical" | "error") => "suspect",
-        _ => "unknown",
-    }
+    chv_controlplane_types::cluster::derive_node_health(
+        has_observation,
+        state,
+        health_status,
+        age_seconds,
+    )
 }
 
 /// A node is schedulable when it is `TenantReady`, not scheduling-paused, has
@@ -109,12 +97,12 @@ pub fn derive_health(
 /// (`Orchestrator::require_node_schedulable`): capacity, affinity, and storage
 /// class filtering belong to E05 and are not guessed here.
 pub fn is_schedulable(sample: &NodeSample) -> bool {
-    sample.state == "TenantReady"
-        && !sample.scheduling_paused
-        && sample
-            .age_seconds
-            .is_some_and(|age| age <= NODE_EVIDENCE_STALE_AFTER_SECONDS)
-        && sample.health == "healthy"
+    chv_controlplane_types::cluster::node_is_schedulable(
+        &sample.state,
+        sample.health,
+        sample.age_seconds,
+        sample.scheduling_paused,
+    )
 }
 
 /// Load every node with its observed state, derived health, and CP-receipt age.

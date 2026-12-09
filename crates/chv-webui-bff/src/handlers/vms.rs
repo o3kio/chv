@@ -9,6 +9,9 @@ use crate::handlers::hypervisor_settings::validate_vm_overrides;
 use crate::router::AppState;
 use crate::BffError;
 use chv_common::hypervisor::HypervisorOverrides;
+use chv_controlplane_store::{
+    PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Sanity ceilings for user-supplied sizes (see S2 overflow hardening):
@@ -372,6 +375,143 @@ pub async fn get_vm(
     }
 }
 
+/// Parse the optional `placement` object on `POST /v1/vms`.
+///
+/// Absent policy + `node_id` means explicit; absent policy + no `node_id`
+/// means implicit (allowed only with exactly one eligible node). Naming
+/// `least-allocated` is the explicit opt-in to derived placement; the store
+/// rejects incoherent combinations with `INVALID_ARGUMENT`.
+fn parse_placement_fields(
+    payload: &Value,
+    requested_node_id: Option<&str>,
+) -> Result<(PlacementPolicy, Option<String>, Option<u64>), BffError> {
+    let placement = match payload.get("placement") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => return Err(BffError::BadRequest("placement must be an object".into())),
+    };
+
+    let policy = match placement.and_then(|map| map.get("policy")) {
+        None | Some(Value::Null) => {
+            if requested_node_id.is_some() {
+                PlacementPolicy::Explicit
+            } else {
+                PlacementPolicy::Implicit
+            }
+        }
+        Some(Value::String(raw)) => PlacementPolicy::parse(raw).ok_or_else(|| {
+            BffError::BadRequest(format!(
+                "placement.policy must be 'explicit' or 'least-allocated' (got {raw:?})"
+            ))
+        })?,
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "placement.policy must be a string".into(),
+            ))
+        }
+    };
+
+    let anti_affinity_group = match placement.and_then(|map| map.get("anti_affinity_group")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "placement.anti_affinity_group must be a string or null".into(),
+            ))
+        }
+    };
+
+    let expected_placement_generation =
+        match placement.and_then(|map| map.get("expected_placement_generation")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(number.as_u64().ok_or_else(|| {
+                BffError::BadRequest(
+                    "placement.expected_placement_generation must be a non-negative integer".into(),
+                )
+            })?),
+            Some(_) => {
+                return Err(BffError::BadRequest(
+                    "placement.expected_placement_generation must be a non-negative integer".into(),
+                ))
+            }
+        };
+
+    Ok((policy, anti_affinity_group, expected_placement_generation))
+}
+
+/// The requested network's class, when the reference resolves
+/// unambiguously.
+///
+/// Binding is by class, like storage classes: a node that reported
+/// `network_capabilities` must advertise the class; an unreported node
+/// fails open. An exact `network_id` wins (the same precedence the create
+/// path uses); otherwise a name resolves only when every non-deleted match
+/// carries the same non-null class. Anything ambiguous is `None`, so
+/// placement never refuses on a guess. The full id/name resolution (and
+/// implicit network creation) still happens after placement, against the
+/// chosen node.
+async fn request_network_class(
+    conn: &mut sqlx::SqliteConnection,
+    network_ref: &str,
+) -> Result<Option<String>, BffError> {
+    let by_id: Option<Option<String>> = sqlx::query_scalar(
+        r#"
+        SELECT n.network_class FROM networks n
+        LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
+        WHERE n.network_id = ?
+          AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
+        "#,
+    )
+    .bind(network_ref)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to resolve network class: {e}")))?;
+    if let Some(class) = by_id {
+        return Ok(class);
+    }
+
+    let classes: Vec<Option<String>> = sqlx::query_scalar(
+        r#"
+        SELECT n.network_class FROM networks n
+        LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
+        WHERE n.display_name = ?
+          AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
+        "#,
+    )
+    .bind(network_ref)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to resolve network class: {e}")))?;
+
+    let unique: std::collections::BTreeSet<&str> =
+        classes.iter().flatten().map(String::as_str).collect();
+    if classes.iter().any(Option::is_none) || unique.len() != 1 {
+        return Ok(None);
+    }
+    let resolved = unique.into_iter().next().map(str::to_string);
+    Ok(resolved)
+}
+
+fn placement_error(error: PlacementError) -> BffError {
+    match error {
+        PlacementError::Refused(refusal) => BffError::ClusterApi {
+            status: refusal.http_status(),
+            code: refusal.code().into(),
+            message: refusal.to_string(),
+        },
+        PlacementError::Store(error) => {
+            BffError::Internal(format!("placement decision failed: {error}"))
+        }
+    }
+}
+
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -400,20 +540,24 @@ pub async fn create_vm(
 
     tracing::info!(%display_name, "create_vm: parsed display_name");
 
-    let node_id = if let Some(nid) = payload.get("node_id").and_then(|v| v.as_str()) {
-        nid.to_string()
-    } else {
-        // Pick the first enrolled node as default
-        tracing::info!("create_vm: looking up default node");
-        sqlx::query_scalar::<_, String>(
-            "SELECT node_id FROM nodes ORDER BY enrolled_at DESC LIMIT 1",
-        )
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to query nodes: {}", e)))?
-        .ok_or_else(|| BffError::BadRequest("no nodes enrolled and node_id not provided".into()))?
-    };
-    tracing::info!(%node_id, "create_vm: selected node");
+    let requested_node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (policy, anti_affinity_group, expected_placement_generation) =
+        parse_placement_fields(&payload, requested_node_id.as_deref())?;
+    if expected_placement_generation.is_some_and(|generation| generation != 0) {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: format!(
+                "create has no prior placement; expected_placement_generation must be 0 or omitted (got {})",
+                expected_placement_generation.unwrap_or_default()
+            ),
+        });
+    }
 
     let cpu_count = payload
         .get("cpu_count")
@@ -591,35 +735,11 @@ pub async fn create_vm(
         }
     };
 
-    // #379 DP4 (#512 second-pass follow-up): the accept-time
-    // node-capability check, on the production create surface. The
-    // lifecycle RPC's `ensure_node_offers_storage_class` had no
-    // production caller — this handler journals directly — so a create
-    // requesting a class the target node does not offer (or a classless
-    // disk — NULL = local — on an LVM-only node) was accepted with 200
-    // and failed only at the agent/stord open. Same discipline as the
-    // vocabulary check above and the attach-side path: the single
-    // shared composition (`NodeRepository::node_storage_class_rejection`,
-    // the exact code the lifecycle service calls) checks the create's
-    // one disk class against the placement node's advertised
-    // `storage_classes`, BEFORE the transaction — a rejection writes no
-    // vms/vm_desired_state/volumes/volume_desired_state/operations
-    // rows. Fails OPEN on a node that never reported classes,
-    // byte-exactly the lifecycle-side semantics: an unreported node
-    // never rejects (stord's own backend validation at the open is the
-    // backstop). A node_id that does not parse as a NodeId skips the
-    // check (fail-open) and keeps today's behavior — the check adds a
-    // rejection mode, never a new parse error.
-    if let Ok(node) = chv_controlplane_types::domain::NodeId::new(node_id.clone()) {
-        if let Some(reason) = state
-            .node_repo
-            .node_storage_class_rejection(&node, storage_class.as_deref(), "vm create")
-            .await?
-        {
-            tracing::warn!(%node_id, class = ?storage_class, "create_vm: rejecting storage class the node does not offer");
-            return Err(BffError::BadRequest(reason));
-        }
-    }
+    // cluster-1.0 E05: storage classes, capacity, network capabilities,
+    // and anti-affinity are evaluated by the shared placement predicate
+    // inside the create transaction. A refusal is typed
+    // (PLACEMENT_UNSATISFIABLE, NODE_NOT_SCHEDULABLE, STALE_GENERATION)
+    // and, because it happens before any insert, journals nothing.
 
     // Use BEGIN IMMEDIATE to acquire SQLite's RESERVED lock at tx start, serializing
     // concurrent writers from the get-go. This closes the quota-check TOCTOU window:
@@ -648,11 +768,31 @@ pub async fn create_vm(
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
     tracing::info!(%vm_id, %volume_id, %operation_id, "create_vm: generated IDs, continuing transaction");
 
-    // Insert VM
+    // cluster-1.0 E05: resolve the placement inside the transaction (after
+    // quota, before any row is written). A refusal rolls back to zero rows.
+    let network_class = request_network_class(&mut tx, &network_id).await?;
+    let placement_request = PlacementRequest {
+        vm_id: vm_id.clone(),
+        policy,
+        node_id: requested_node_id.clone(),
+        anti_affinity_group: anti_affinity_group.clone(),
+        cpu_count,
+        memory_bytes,
+        storage_class: storage_class.clone(),
+        network_class,
+    };
+    let placement = PlacementRepository::decide_on(&mut tx, &placement_request)
+        .await
+        .map_err(placement_error)?;
+    let node_id = placement.chosen_node_id.clone();
+    tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
+
+    // Insert VM. `placement_generation` starts at 1: this insert is the VM's
+    // first placement commit, and later moves fence on the stored value.
     sqlx::query(
         r#"
-        INSERT INTO vms (vm_id, node_id, display_name, owner_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO vms (vm_id, node_id, display_name, owner_id, placement_generation, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&vm_id)
@@ -662,6 +802,19 @@ pub async fn create_vm(
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm: {}", e)))?;
+
+    // The decision row references the VM, so it is written after the insert
+    // and commits (or rolls back) with it. Group membership is created here
+    // too: v1 groups are hard-only and are created on first use.
+    PlacementRepository::record_decision_on(
+        &mut tx,
+        &chv_common::gen_resource_id(),
+        &operation_id,
+        &placement_request,
+        &placement,
+    )
+    .await
+    .map_err(placement_error)?;
 
     // Insert VM desired state
     sqlx::query(

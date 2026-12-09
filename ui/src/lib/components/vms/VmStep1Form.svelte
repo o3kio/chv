@@ -6,12 +6,21 @@
 		name: string;
 		imageId: string;
 		networkId: string;
+		placementTarget: string;
 		vcpu: number;
 		memoryMb: number;
 		volumeSizeGb: number;
 		nameError: string;
 		images: { image_id: string; name: string }[];
 		networks: { network_id: string; name: string; dhcp_enabled: boolean; ipam_mode: string; is_default: boolean }[];
+		nodes: {
+			node_id: string;
+			name: string;
+			schedulable: boolean;
+			derived_health: string;
+			cpu_free: number;
+			memory_free: number;
+		}[];
 		loadingData: boolean;
 		advancedOpen: boolean;
 		hvOverrides: Record<string, boolean | string | undefined>;
@@ -25,12 +34,14 @@
 		name = $bindable(),
 		imageId = $bindable(),
 		networkId = $bindable(),
+		placementTarget = $bindable(),
 		vcpu = $bindable(),
 		memoryMb = $bindable(),
 		volumeSizeGb = $bindable(),
 		nameError = $bindable(),
 		images,
 		networks,
+		nodes,
 		loadingData,
 		advancedOpen = $bindable(),
 		hvOverrides = $bindable(),
@@ -124,6 +135,33 @@
 					<option value={net.network_id}>{net.name}</option>
 				{/each}
 			</select>
+		{/if}
+	</FormField>
+
+	<FormField label="Placement" labelFor="vm-placement">
+		<select
+			id="vm-placement"
+			bind:value={placementTarget}
+			class="h-9 w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 text-sm"
+			disabled={submitting}
+		>
+			<option value="auto">Automatic — least allocated</option>
+			{#each nodes.filter((n) => n.schedulable) as node}
+				<option value={node.node_id}>
+					{node.name} ({node.cpu_free} vCPU, {node.memory_free} B free)
+				</option>
+			{/each}
+		</select>
+		{#if nodes.filter((n) => n.schedulable).length === 0}
+			<p class="text-xs text-warning mt-1">
+				No node is schedulable; placement will be refused until a node reports fresh healthy
+				evidence and inventory.
+			</p>
+		{:else}
+			<p class="text-xs text-muted mt-1">
+				Automatic picks the schedulable node with the lowest committed vCPU then memory
+				ratio. Pinning is fenced by the placement generation.
+			</p>
 		{/if}
 	</FormField>
 
