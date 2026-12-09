@@ -35,7 +35,7 @@ general scheduler; HA restart placement is E12.
 | Rule | Implementation |
 |---|---|
 | schedulable | `TenantReady` ∧ ¬paused ∧ heartbeat ≤15 s ∧ inventory ≤45 s ∧ derived health `healthy` ∧ advertised capacity (D-CL3) |
-| immutable target | `Draining`, `Maintenance`, `Degraded`, `Failed`, `Unreachable` are not schedulable |
+| immutable target | observed **or desired** `Draining`, `Maintenance`, `Degraded`, `Failed`, `Unreachable` is not schedulable; the desired check blocks a placement before the agent acks a drain/maintenance intent |
 | explicit | `policy=explicit` requires `node_id`; target must be schedulable |
 | implicit | no policy and no node id: exactly one eligible node, else `INVALID_ARGUMENT` |
 | least-allocated | lowest committed vCPU ratio, then memory ratio, then `node_id` ascending |
@@ -64,7 +64,8 @@ Captured results:
 
 | Command | Result |
 |---|---|
-| `chv-controlplane-store --lib placement::` | 10 passed |
+| `chv-controlplane-types --lib cluster::` | 8 passed |
+| `chv-controlplane-store --lib placement::` | 11 passed |
 | `chv-webui-bff --test vm_placement` | 7 passed |
 | `chv-webui-bff` (all integration binaries) | pass |
 | `chvctl` contract | 54 passed |
@@ -84,6 +85,7 @@ The integration rows that matter:
 | `node_list_projects_schedulability_and_committed_capacity` | BFF projection `schedulable` / `cpu_committed` / `cpu_free` |
 | `least_allocated_breaks_ties_by_node_id` (store) | deterministic tie-break |
 | `stale_inventory_is_not_a_placement_target` (store) | freshness bound |
+| `drain_intent_blocks_placement_before_the_agent_acks` (store) | desired `Draining` refuses even while observed state is `TenantReady` |
 | `compare_and_set_commits_exactly_once` (store) | one winner; second writer `STALE_GENERATION` |
 | `committed_capacity_counts_live_vms_only` (store) | delete tombstones release capacity |
 | `vm_create_placement_row` (chvctl) | CLI `--placement least-allocated` + `--anti-affinity-group` reach the journal; `explicit` without `--node` is refused client-side |

@@ -101,19 +101,26 @@ pub fn contract_health(derived: &str) -> &'static str {
     }
 }
 
-/// A node is schedulable when it is `TenantReady`, not scheduling-paused, has
-/// fresh CP-received heartbeat and inventory evidence, and derives `healthy`.
+/// A node is schedulable when both its observed and desired lifecycle state are
+/// `TenantReady`, it is not scheduling-paused, has fresh CP-received heartbeat
+/// and inventory evidence, and derives `healthy`.
 ///
-/// Capacity, affinity, and storage-class filtering are the placement
-/// decision's job; this helper answers only the lifecycle/health question.
+/// The observed state lags an administrative transition, so `Draining` and
+/// `Maintenance` must be checked on the desired state too: a drain writes the
+/// intent immediately while the agent has not yet acked it
+/// (cluster-control-plane-spec §8.4, chv-cluster-api-v1 §3.6 rule 6). Capacity,
+/// affinity, and storage-class filtering are the placement decision's job; this
+/// helper answers only the lifecycle/health question.
 pub fn node_is_schedulable(
     state: &str,
+    desired_state: Option<&str>,
     health: &str,
     evidence_age_seconds: Option<i64>,
     inventory_age_seconds: Option<i64>,
     scheduling_paused: bool,
 ) -> bool {
     state == "TenantReady"
+        && desired_state.unwrap_or("TenantReady") == "TenantReady"
         && !scheduling_paused
         && evidence_age_seconds.is_some_and(|age| age <= HEARTBEAT_SUSPECT_AFTER_SECONDS)
         && inventory_age_seconds.is_some_and(|age| age <= INVENTORY_STALE_AFTER_SECONDS)
@@ -235,6 +242,7 @@ mod tests {
     fn schedulable_requires_every_gate() {
         let ok = node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(1),
             FRESH_INVENTORY,
@@ -243,6 +251,7 @@ mod tests {
         assert!(ok);
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(1),
             FRESH_INVENTORY,
@@ -250,6 +259,7 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_SUSPECT,
             Some(1),
             FRESH_INVENTORY,
@@ -257,6 +267,7 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "Degraded",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(1),
             FRESH_INVENTORY,
@@ -264,6 +275,7 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             None,
             FRESH_INVENTORY,
@@ -271,6 +283,7 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(HEARTBEAT_SUSPECT_AFTER_SECONDS + 1),
             FRESH_INVENTORY,
@@ -278,6 +291,7 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(1),
             Some(INVENTORY_STALE_AFTER_SECONDS + 1),
@@ -285,10 +299,28 @@ mod tests {
         ));
         assert!(!node_is_schedulable(
             "TenantReady",
+            Some("TenantReady"),
             HEALTH_HEALTHY,
             Some(1),
             None,
             false
         ));
+        // A drain/maintenance intent blocks placement before the agent acks it.
+        for desired in [
+            "Draining",
+            "Maintenance",
+            "Degraded",
+            "Failed",
+            "Unreachable",
+        ] {
+            assert!(!node_is_schedulable(
+                "TenantReady",
+                Some(desired),
+                HEALTH_HEALTHY,
+                Some(1),
+                FRESH_INVENTORY,
+                false
+            ));
+        }
     }
 }

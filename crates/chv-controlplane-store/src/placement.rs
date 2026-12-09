@@ -171,6 +171,7 @@ impl From<sqlx::Error> for PlacementError {
 struct CandidateRow {
     node_id: String,
     state: String,
+    desired_state: String,
     health_status: Option<String>,
     evidence_age_seconds: Option<i64>,
     has_observation: i64,
@@ -469,6 +470,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
         SELECT
             n.node_id,
             COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS state,
+            COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
             nos.health_status,
             CASE
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
@@ -564,6 +566,7 @@ fn evaluate_candidate(
 
     if !node_is_schedulable(
         &row.state,
+        Some(&row.desired_state),
         health,
         row.evidence_age_seconds,
         row.inventory_age_seconds,
@@ -575,6 +578,8 @@ fn evaluate_candidate(
                 "no observed state".into()
             } else if row.scheduling_paused != 0 {
                 "scheduling is paused".into()
+            } else if row.desired_state != "TenantReady" {
+                format!("desired lifecycle state is {}", row.desired_state)
             } else if row.state != "TenantReady" {
                 format!("lifecycle state is {}", row.state)
             } else if row
@@ -875,6 +880,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("stale"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn drain_intent_blocks_placement_before_the_agent_acks() {
+        let pool = test_pool().await;
+        // Observed state is still TenantReady: the drain intent has not been
+        // acked yet. Desired state is what protects placement.
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        sqlx::query(
+            "INSERT INTO node_desired_state \
+             (node_id, desired_generation, desired_state, scheduling_paused) \
+             VALUES ('n-a', 1, 'Draining', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = PlacementRepository::new(pool);
+        let error = repo
+            .decide(&request(PlacementPolicy::LeastAllocated))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Draining"), "{error}");
     }
 
     #[tokio::test]

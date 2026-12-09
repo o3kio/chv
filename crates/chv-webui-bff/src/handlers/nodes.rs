@@ -50,6 +50,7 @@ pub async fn list_nodes(
             n.node_id,
             n.display_name AS name,
             COALESCE(nos.observed_state, 'Unknown') AS state,
+            COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
             COALESCE(nos.health_status, 'unknown') AS health,
             COALESCE(CAST(ni.cpu_count AS TEXT), '') AS cpu,
             CASE WHEN ni.memory_bytes IS NULL THEN ''
@@ -184,6 +185,7 @@ pub async fn get_node(
             n.node_id,
             n.display_name AS name,
             COALESCE(nos.observed_state, 'Unknown') AS state,
+            COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
             COALESCE(nos.health_status, 'unknown') AS health,
             COALESCE(CAST(ni.cpu_count AS TEXT), '') AS cpu,
             CASE WHEN ni.memory_bytes IS NULL THEN ''
@@ -667,6 +669,7 @@ struct NodeRow {
     node_id: String,
     name: String,
     state: String,
+    desired_state: String,
     health: String,
     cpu: String,
     memory: String,
@@ -713,6 +716,7 @@ fn placement_projection(row: &NodeRow) -> Value {
     );
     let schedulable = node_is_schedulable(
         &row.state,
+        Some(&row.desired_state),
         health,
         row.evidence_age_seconds,
         row.inventory_age_seconds,

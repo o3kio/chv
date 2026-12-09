@@ -63,6 +63,9 @@ pub struct NodeSample {
     pub node_id: String,
     /// Observed lifecycle state, or `Unknown` when the node never reported.
     pub state: String,
+    /// Desired lifecycle state; a `Draining`/`Maintenance` intent blocks
+    /// placement before the agent acks it.
+    pub desired_state: String,
     /// Derived cluster health (`healthy`/`suspect`/`unreachable`/`unknown`).
     pub health: &'static str,
     /// Heartbeat evidence age from the CP receipt timestamp; `None` when unknown.
@@ -104,6 +107,7 @@ pub fn derive_health(
 pub fn is_schedulable(sample: &NodeSample) -> bool {
     chv_controlplane_types::cluster::node_is_schedulable(
         &sample.state,
+        Some(&sample.desired_state),
         sample.health,
         sample.age_seconds,
         sample.inventory_age_seconds,
@@ -118,6 +122,7 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
         (
             String,
             String,
+            String,
             Option<String>,
             Option<i64>,
             Option<i64>,
@@ -129,6 +134,7 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
         SELECT
             n.node_id,
             COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS state,
+            COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
             nos.health_status,
             CASE
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
@@ -167,6 +173,7 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
             |(
                 node_id,
                 state,
+                desired_state,
                 health_status,
                 age_seconds,
                 inventory_age_seconds,
@@ -184,6 +191,7 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
                 NodeSample {
                     node_id,
                     state,
+                    desired_state,
                     health,
                     age_seconds,
                     inventory_age_seconds,
@@ -331,6 +339,7 @@ mod tests {
         NodeSample {
             node_id: node_id.to_string(),
             state: state.to_string(),
+            desired_state: "TenantReady".to_string(),
             health,
             age_seconds,
             inventory_age_seconds,
