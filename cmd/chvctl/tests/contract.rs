@@ -1975,6 +1975,8 @@ async fn node_drain_row() {
         &h.client(Some(token)),
         node::NodeCommands::Drain {
             node_id: "n-1".to_string(),
+            allow_workload_stop: false,
+            reason: None,
         },
         &OutputFormat::Json,
     )
@@ -1995,6 +1997,8 @@ async fn node_maintenance_enter_row() {
         node::NodeCommands::Maintenance {
             node_id: "n-1".to_string(),
             enable: true,
+            force: false,
+            reason: None,
         },
         &OutputFormat::Json,
     )
@@ -2016,6 +2020,8 @@ async fn node_maintenance_exit_row() {
         node::NodeCommands::Maintenance {
             node_id: "n-1".to_string(),
             enable: false,
+            force: false,
+            reason: None,
         },
         &OutputFormat::Json,
     )
@@ -2023,6 +2029,59 @@ async fn node_maintenance_exit_row() {
     .expect("chvctl node maintenance (exit) against POST /v1/nodes/mutate");
     h.mutations
         .assert_recorded("mutate_node:n-1:exit_maintenance");
+}
+
+/// `chvctl node pause` / `resume` — GREEN; actions forwarded to the
+/// mutation service.
+#[tokio::test]
+async fn node_pause_and_resume_rows() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    node::execute(
+        &client,
+        node::NodeCommands::Pause {
+            node_id: "n-1".to_string(),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl node pause against POST /v1/nodes/mutate");
+    node::execute(
+        &client,
+        node::NodeCommands::Resume {
+            node_id: "n-1".to_string(),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl node resume against POST /v1/nodes/mutate");
+    h.mutations
+        .assert_recorded("mutate_node:n-1:pause_scheduling");
+    h.mutations
+        .assert_recorded("mutate_node:n-1:resume_scheduling");
+}
+
+/// `chvctl node remove` — admin-only destructive action forwarded to the
+/// mutation service with the stop opt-in and reason.
+#[tokio::test]
+async fn node_remove_row() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("admin").await;
+
+    node::execute(
+        &h.client(Some(token)),
+        node::NodeCommands::Remove {
+            node_id: "n-1".to_string(),
+            allow_workload_stop: true,
+            reason: "retire hardware".to_string(),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl node remove against POST /v1/nodes/mutate");
+    h.mutations.assert_recorded("mutate_node:n-1:remove");
 }
 
 /// `chvctl node revoke-certificate` — GREEN (#661). Revokes the node's

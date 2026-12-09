@@ -299,6 +299,7 @@ pub async fn cluster_health(
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
+        WHERE n.removed_at IS NULL
         "#,
     )
     .fetch_all(&state.pool)
@@ -420,7 +421,7 @@ pub async fn node_health(
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
-        WHERE n.node_id = ?
+        WHERE n.node_id = ? AND n.removed_at IS NULL
         "#,
     )
     .bind(&node_id)

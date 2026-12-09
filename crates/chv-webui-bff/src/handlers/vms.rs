@@ -1728,12 +1728,14 @@ pub async fn get_vm_console_url(
         return Err(BffError::BadRequest("invalid vm_id format".into()));
     }
 
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
-    require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
+        require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    }
 
     // #792: no console for a VM whose delete succeeded (tombstone row).
     let node_id: Option<String> =
@@ -1745,12 +1747,27 @@ pub async fn get_vm_console_url(
 
     let node_id = node_id.ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
-    let agent_ws_address: Option<String> =
-        sqlx::query_scalar("SELECT agent_ws_address FROM nodes WHERE node_id = ?")
-            .bind(&node_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to look up node: {}", e)))?;
+    let node_route: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT agent_ws_address, \
+         CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END AS is_removed \
+         FROM nodes WHERE node_id = ?",
+    )
+    .bind(&node_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to look up node: {}", e)))?;
+    let (agent_ws_address, is_removed) =
+        node_route.ok_or_else(|| BffError::NotFound("node not found".into()))?;
+    if is_removed != 0 {
+        // A tombstone has no routable agent: refuse the console URL with the
+        // contract's typed refusal instead of leaking a URL for a node that
+        // was removed (cluster-1.0 E02).
+        return Err(BffError::ClusterApi {
+            status: 503,
+            code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+            message: format!("node {} has been removed; console is unavailable", node_id),
+        });
+    }
 
     let token = generate_console_token(&vm_id, &claims.username, &state.console_jwt_secret)
         .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
@@ -1780,7 +1797,13 @@ pub async fn get_vm_console_url(
             format!("{}://{}/vms/{}/console", ws_scheme, addr, vm_id)
         }
         Some(_) => format!("/ws/vms/{}/{}/console", node_id, vm_id),
-        None => return Err(BffError::NotFound("node not found".into())),
+        None => {
+            return Err(BffError::ClusterApi {
+                status: 503,
+                code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+                message: format!("node {} has no routable agent address", node_id),
+            })
+        }
     };
     let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
 

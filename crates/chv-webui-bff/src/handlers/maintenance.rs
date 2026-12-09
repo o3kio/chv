@@ -27,7 +27,8 @@ pub async fn get_maintenance(
         FROM nodes n
         LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
-        WHERE nds.desired_state = 'Maintenance' OR nds.scheduling_paused = true
+        WHERE (nds.desired_state = 'Maintenance' OR nds.scheduling_paused = true)
+          AND n.removed_at IS NULL
         ORDER BY n.node_id
         "#,
     )

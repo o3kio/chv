@@ -17,23 +17,24 @@ pub async fn get_overview(
         ));
     }
 
-    let nodes_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM nodes")
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or_else(|e| {
-            warn!(error = %e, "overview: failed to query nodes_total");
-            0
-        });
+    let nodes_total =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "overview: failed to query nodes_total");
+                0
+            });
 
     let nodes_degraded = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) IN ('degraded', 'warning', 'critical')"
+        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) IN ('degraded', 'warning', 'critical') AND node_id NOT IN (SELECT node_id FROM nodes WHERE removed_at IS NOT NULL)"
     )
     .fetch_one(&state.pool)
     .await
     .unwrap_or_else(|e| { warn!(error = %e, "overview: failed to query nodes_degraded"); 0 });
 
     let maintenance_nodes = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM node_desired_state WHERE desired_state = 'Maintenance'",
+        "SELECT COUNT(*) FROM node_desired_state WHERE desired_state = 'Maintenance' AND node_id NOT IN (SELECT node_id FROM nodes WHERE removed_at IS NOT NULL)",
     )
     .fetch_one(&state.pool)
     .await

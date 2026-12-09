@@ -38,10 +38,11 @@ pub async fn list_nodes(
     }
 
     let offset = (page - 1) * page_size;
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to count nodes: {}", e)))?;
+    let total_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to count nodes: {}", e)))?;
     let total_pages = (total_count as u64).div_ceil(page_size);
 
     let rows = sqlx::query_as::<_, NodeRow>(
@@ -112,6 +113,7 @@ pub async fn list_nodes(
             WHERE status IN ('open','firing')
             GROUP BY node_id
         ) alert_counts ON n.node_id = alert_counts.node_id
+        WHERE n.removed_at IS NULL
         ORDER BY n.node_id
         LIMIT ? OFFSET ?
         "#,
@@ -247,7 +249,7 @@ pub async fn get_node(
             WHERE status IN ('open','firing')
             GROUP BY node_id
         ) alert_counts ON n.node_id = alert_counts.node_id
-        WHERE n.node_id = $1
+        WHERE n.node_id = $1 AND n.removed_at IS NULL
         "#,
     )
     .bind(node_id)
@@ -437,10 +439,49 @@ pub async fn mutate_node(
         .ok_or_else(|| BffError::BadRequest("missing action".into()))?
         .to_string();
 
-    let response = state
-        .mutations
-        .mutate_node(node_id, action, claims.sub)
-        .await?;
+    let allow_workload_stop = payload
+        .get("allow_workload_stop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let force = payload
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let response = match action.as_str() {
+        "remove" => {
+            // Destructive identity change: admin only.
+            require_admin(&claims)?;
+            state
+                .mutations
+                .remove_node(node_id, allow_workload_stop, reason, claims.sub)
+                .await?
+        }
+        "drain" => {
+            state
+                .mutations
+                .drain_node(node_id, allow_workload_stop, claims.sub)
+                .await?
+        }
+        "enter_maintenance" => {
+            state
+                .mutations
+                .enter_maintenance(node_id, reason, force, claims.sub)
+                .await?
+        }
+        _ => {
+            state
+                .mutations
+                .mutate_node(node_id, action, claims.sub)
+                .await?
+        }
+    };
 
     state.cache.invalidate("nodes:").await;
     state.cache.invalidate("overview").await;

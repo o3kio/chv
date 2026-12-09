@@ -457,3 +457,25 @@ async fn backup_surface_answers_501_not_implemented() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// cluster-1.0 E02: node removal is an admin-only destructive action.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn node_remove_rejects_operator_with_403() {
+    let state = build_state().await;
+    let operator = token_for(&state, "operator");
+    let status = post_with_token(
+        state,
+        "/v1/nodes/mutate",
+        &operator,
+        r#"{"node_id":"n-1","action":"remove","reason":"retire"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "operator must not remove a node; removal changes identity"
+    );
+}

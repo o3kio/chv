@@ -481,6 +481,12 @@ export type GetVolumeResponse = {
 export type MutateNodeRequest = {
 	node_id: string;
 	action: string;
+	/** cluster-1.0 E02: opt in to stopping workloads for drain/remove. */
+	allow_workload_stop?: boolean;
+	/** cluster-1.0 E02: force maintenance even with running workloads. */
+	force?: boolean;
+	/** cluster-1.0 E02: operator reason (required for remove). */
+	reason?: string;
 };
 
 export type MutateNodeResponse = {

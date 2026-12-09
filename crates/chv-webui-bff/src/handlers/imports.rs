@@ -152,7 +152,7 @@ pub async fn import_vm(
 
     // Pick a healthy node (health_status is on node_observed_state, not nodes)
     let node_id = sqlx::query_scalar::<_, String>(
-        "SELECT n.node_id FROM nodes n JOIN node_observed_state nos ON n.node_id = nos.node_id WHERE LOWER(nos.health_status) = 'healthy' ORDER BY n.enrolled_at DESC LIMIT 1",
+        "SELECT n.node_id FROM nodes n JOIN node_observed_state nos ON n.node_id = nos.node_id WHERE LOWER(nos.health_status) = 'healthy' AND n.removed_at IS NULL ORDER BY n.enrolled_at DESC LIMIT 1",
     )
     .fetch_optional(&state.pool)
     .await

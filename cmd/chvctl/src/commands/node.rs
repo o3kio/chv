@@ -17,6 +17,12 @@ pub enum NodeCommands {
     Drain {
         /// Node identifier
         node_id: String,
+        /// Stop workloads that still run on the node
+        #[arg(long)]
+        allow_workload_stop: bool,
+        /// Operator reason recorded on the request
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Put a node into maintenance mode
     Maintenance {
@@ -25,6 +31,33 @@ pub enum NodeCommands {
         /// Enable or disable maintenance mode
         #[arg(long)]
         enable: bool,
+        /// Enter maintenance even with workloads still running
+        #[arg(long)]
+        force: bool,
+        /// Operator reason recorded on the request
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Pause (cordon) a node's scheduling
+    Pause {
+        /// Node identifier
+        node_id: String,
+    },
+    /// Resume a node's scheduling
+    Resume {
+        /// Node identifier
+        node_id: String,
+    },
+    /// Remove (tombstone) a node (admin)
+    Remove {
+        /// Node identifier
+        node_id: String,
+        /// Stop workloads that still run on the node
+        #[arg(long)]
+        allow_workload_stop: bool,
+        /// Why the node is being removed (required)
+        #[arg(long)]
+        reason: String,
     },
     /// Revoke a node certificate (admin; denylist checked per-RPC by the gRPC interceptor)
     RevokeCertificate {
@@ -75,24 +108,70 @@ pub async fn execute(
                 .await?;
             output::print_value(&resp, format);
         }
-        NodeCommands::Drain { node_id } => {
-            let body = json!({ "node_id": node_id, "action": "drain" });
+        NodeCommands::Drain {
+            node_id,
+            allow_workload_stop,
+            reason,
+        } => {
+            let mut body = json!({
+                "node_id": node_id,
+                "action": "drain",
+                "allow_workload_stop": allow_workload_stop,
+            });
+            if let Some(reason) = reason {
+                body["reason"] = json!(reason);
+            }
             client.post("/v1/nodes/mutate", &body).await?;
             println!("Node {node_id} draining.");
         }
-        NodeCommands::Maintenance { node_id, enable } => {
+        NodeCommands::Maintenance {
+            node_id,
+            enable,
+            force,
+            reason,
+        } => {
             let action = if enable {
                 "enter_maintenance"
             } else {
                 "exit_maintenance"
             };
-            let body = json!({ "node_id": node_id, "action": action });
+            let mut body = json!({ "node_id": node_id, "action": action });
+            if enable {
+                body["force"] = json!(force);
+                if let Some(reason) = reason {
+                    body["reason"] = json!(reason);
+                }
+            }
             client.post("/v1/nodes/mutate", &body).await?;
             if enable {
                 println!("Node {node_id} entering maintenance mode.");
             } else {
                 println!("Node {node_id} exiting maintenance mode.");
             }
+        }
+        NodeCommands::Pause { node_id } => {
+            let body = json!({ "node_id": node_id, "action": "pause_scheduling" });
+            client.post("/v1/nodes/mutate", &body).await?;
+            println!("Node {node_id} scheduling paused.");
+        }
+        NodeCommands::Resume { node_id } => {
+            let body = json!({ "node_id": node_id, "action": "resume_scheduling" });
+            client.post("/v1/nodes/mutate", &body).await?;
+            println!("Node {node_id} scheduling resumed.");
+        }
+        NodeCommands::Remove {
+            node_id,
+            allow_workload_stop,
+            reason,
+        } => {
+            let body = json!({
+                "node_id": node_id,
+                "action": "remove",
+                "allow_workload_stop": allow_workload_stop,
+                "reason": reason,
+            });
+            client.post("/v1/nodes/mutate", &body).await?;
+            println!("Node {node_id} removed.");
         }
         NodeCommands::RevokeCertificate {
             node_id,
