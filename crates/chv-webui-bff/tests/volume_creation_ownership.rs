@@ -283,11 +283,22 @@ async fn seed_healthy_node(state: &AppState) {
     .expect("seed node");
     sqlx::query(
         "INSERT INTO node_observed_state (node_id, observed_generation, observed_state, \
-         health_status, runtime_status) VALUES ('n-1', 1, 'TenantReady', 'healthy', 'Running')",
+         health_status, runtime_status, last_seen_at) VALUES ('n-1', 1, 'TenantReady', \
+         'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .execute(&state.pool)
     .await
     .expect("seed node observed state");
+    // Placement (cluster-1.0 E05) requires fresh inventory capacity.
+    sqlx::query(
+        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, \
+         storage_classes, network_capabilities, last_reported_at) \
+         VALUES ('n-1', 'x86_64', 8, 8589934592, '[\"local\"]', '[]', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node inventory");
 }
 
 /// The single volume row in the freshly-migrated store: (volume_id, owner_id).

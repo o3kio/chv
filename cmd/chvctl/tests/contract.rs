@@ -543,6 +543,29 @@ impl Harness {
         .execute(&self.pool)
         .await
         .expect("seed node");
+        self.seed_schedulable_evidence("n-1").await;
+    }
+
+    /// Fresh observed state + inventory: placement's schedulability gate.
+    async fn seed_schedulable_evidence(&self, node_id: &str) {
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed node inventory");
     }
 
     /// A node with a recorded certificate serial — the revocation
@@ -573,11 +596,21 @@ impl Harness {
         .expect("seed node");
         sqlx::query(
             "INSERT INTO node_observed_state (node_id, observed_generation, observed_state, \
-             health_status, runtime_status) VALUES ('n-1', 1, 'TenantReady', 'healthy', 'Running')",
+             health_status, runtime_status, last_seen_at) \
+             VALUES ('n-1', 1, 'TenantReady', 'healthy', 'Running', \
+             strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
         )
         .execute(&self.pool)
         .await
         .expect("seed node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES ('n-1', 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("seed node inventory");
     }
 
     /// An enrolled node plus an inventory row advertising exactly these
@@ -592,8 +625,18 @@ impl Harness {
             .await
             .expect("seed node");
         sqlx::query(
-            "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
-             VALUES (?, 'x86_64', 1, 1024, ?)",
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 17179869184, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
         )
         .bind(node_id)
         .bind(serde_json::to_string(classes).unwrap())
@@ -1063,6 +1106,8 @@ async fn vm_create_row() {
             image: Some("default".to_string()),
             network: Some("default".to_string()),
             node: None,
+            placement: None,
+            anti_affinity_group: None,
             storage_class: None,
             disk_size_gb: None,
             cloud_init: None,
@@ -1099,6 +1144,83 @@ async fn vm_create_row() {
     // — the DP9 flags add their own rows with shape assertions below.
 }
 
+/// `chvctl vm create --placement` — cluster-1.0 E05. `least-allocated`
+/// is the explicit opt-in to derived placement and must reach the BFF
+/// as a `placement` block; `explicit` without `--node` is refused
+/// client-side (the exact flags the operator sees, no round trip).
+#[tokio::test]
+async fn vm_create_placement_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token.clone()));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Create {
+            name: "contract-vm-auto".to_string(),
+            cpu: Some(1),
+            memory: Some("512M".to_string()),
+            image: Some("default".to_string()),
+            network: Some("default".to_string()),
+            node: None,
+            placement: Some("least-allocated".to_string()),
+            anti_affinity_group: Some("contract-web".to_string()),
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm create --placement least-allocated");
+
+    let vm_id: String =
+        sqlx::query_scalar("SELECT vm_id FROM vms WHERE display_name = 'contract-vm-auto'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("created VM row");
+    let (chosen, policy): (String, String) =
+        sqlx::query_as("SELECT chosen_node_id, policy FROM placement_decisions WHERE vm_id = ?")
+            .bind(&vm_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("placement decision row");
+    assert_eq!(chosen, "n-1");
+    assert_eq!(policy, "least-allocated");
+    let group: String =
+        sqlx::query_scalar("SELECT group_id FROM anti_affinity_members WHERE vm_id = ?")
+            .bind(&vm_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("anti-affinity membership");
+    assert_eq!(group, "contract-web");
+
+    let err = vm::execute(
+        &h.client(Some(token)),
+        vm::VmCommands::Create {
+            name: "contract-vm-explicit".to_string(),
+            cpu: None,
+            memory: None,
+            image: None,
+            network: None,
+            node: None,
+            placement: Some("explicit".to_string()),
+            anti_affinity_group: None,
+            storage_class: None,
+            disk_size_gb: None,
+            cloud_init: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("explicit without --node must be refused client-side");
+    assert!(
+        matches!(err, CliError::Parse(ref message) if message.contains("requires --node")),
+        "got {err:?}"
+    );
+}
+
 /// `chvctl vm create --node --storage-class --disk-size-gb --cloud-init`
 /// — GREEN (#372 DP9, design §2.7(b)). The flags map to the BFF
 /// create_vm contract fields `node_id`/`storage_class`/`volume_size_gb`/
@@ -1130,6 +1252,8 @@ async fn vm_create_storage_class_row() {
             image: Some("default".to_string()),
             network: Some("default".to_string()),
             node: Some("n-local".to_string()),
+            placement: None,
+            anti_affinity_group: None,
             // Trailing whitespace ON PURPOSE — see the doc comment: the
             // trimmed value ("local") is what must reach the wire and
             // the journaled boot volume.
@@ -1215,6 +1339,8 @@ async fn vm_create_storage_class_rejection_row() {
             image: Some("default".to_string()),
             network: Some("default".to_string()),
             node: Some("n-local".to_string()),
+            placement: None,
+            anti_affinity_group: None,
             storage_class: Some("lvm".to_string()),
             disk_size_gb: Some(5),
             cloud_init: None,
@@ -1222,7 +1348,10 @@ async fn vm_create_storage_class_rejection_row() {
         &OutputFormat::Json,
     )
     .await;
-    assert_api_error(result, 400);
+    // cluster-1.0 E05: the placement predicate owns storage-class binding,
+    // and the contract maps an unsatisfiable placement to HTTP 409 with
+    // `PLACEMENT_UNSATISFIABLE` (not the old pre-transaction 400).
+    assert_api_error(result, 409);
 
     // A rejected create journals nothing (every table the create tx
     // writes — the `vm_create_storage_class.rs` discipline).
@@ -1806,7 +1935,15 @@ async fn node_list_row() {
     let items = list_items(&client, "/v1/nodes").await;
     assert_columns_present(
         &items,
-        &["node_id", "name", "state", "health", "cpu", "memory"],
+        &[
+            "node_id",
+            "name",
+            "state",
+            "health",
+            "schedulable",
+            "cpu",
+            "memory",
+        ],
     );
 }
 

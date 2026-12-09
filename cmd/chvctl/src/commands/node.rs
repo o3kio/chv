@@ -57,7 +57,15 @@ pub async fn execute(
                 .unwrap_or_default();
             output::print_list(
                 &items,
-                &["node_id", "name", "state", "health", "cpu", "memory"],
+                &[
+                    "node_id",
+                    "name",
+                    "state",
+                    "health",
+                    "schedulable",
+                    "cpu",
+                    "memory",
+                ],
                 format,
             );
         }

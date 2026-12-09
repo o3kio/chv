@@ -9,7 +9,7 @@ use chv_common::migration_auth::{
 };
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
-    StorePool,
+    PlacementError, PlacementRefusal, PlacementRepository, StorePool,
 };
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -208,6 +208,10 @@ pub struct MigrationState {
     pub total_bytes: u64,
     pub convergence_round: u32,
     pub dirty_blocks_remaining: u64,
+    /// The `vms.placement_generation` observed when this migration started.
+    /// Completion is a compare-and-set against it: a concurrent placement
+    /// mutation wins and the stale completion is refused.
+    pub expected_placement_generation: u64,
 }
 
 /// How many optimistic retries the startup recovery pass attempts when a
@@ -2428,6 +2432,41 @@ async fn complete_migration_atomically(
             reason: format!("failed to update VM placement: {e}"),
         })?;
 
+    // cluster-1.0 E05: the durable placement record moves with the same
+    // transaction, so `vms.node_id` and its generation never lag the
+    // desired-state target. The generation bump is the fencing signal a
+    // concurrent placement caller compares against.
+    match PlacementRepository::commit_placement_on(
+        &mut tx,
+        &state.vm_id,
+        &state.dest_node_id,
+        state.expected_placement_generation,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(PlacementError::Refused(PlacementRefusal::StaleGeneration { expected, current })) => {
+            // The transaction rolls back, including the desired-target update.
+            return Err(ChvError::StaleGeneration {
+                resource: "vm".into(),
+                id: state.vm_id.clone(),
+                expected: expected.to_string(),
+                got: current.to_string(),
+            });
+        }
+        Err(PlacementError::Refused(refusal)) => {
+            return Err(ChvError::Conflict {
+                resource: "vm".into(),
+                id: format!("{} ({refusal})", state.vm_id),
+            });
+        }
+        Err(PlacementError::Store(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!("failed to update durable VM placement: {error}"),
+            });
+        }
+    }
+
     tx.commit().await.map_err(|e| ChvError::Internal {
         reason: format!("failed to commit migration completion transaction: {e}"),
     })?;
@@ -3277,6 +3316,16 @@ mod tests {
         .execute(&test_db.pool)
         .await
         .expect("seed placement");
+        // The durable placement record (cluster-1.0 E05) moves with the
+        // desired target; the generation bump is the fencing signal.
+        // `seed_migration_row` already inserted the VM shell.
+        sqlx::query(
+            "UPDATE vms SET node_id = 'node-a', placement_generation = 1 \
+             WHERE vm_id = 'vm-agent-completed'",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed durable placement");
 
         update_migration_progress(
             &test_db.pool,
@@ -3305,6 +3354,7 @@ mod tests {
         state.migration_id = "mig-agent-completed".to_string();
         state.operation_id = "op-agent-completed".to_string();
         state.dest_node_id = "node-b".to_string();
+        state.expected_placement_generation = 1;
         complete_migration_atomically(&test_db.pool, &mut state)
             .await
             .expect("an already-Completed row must complete idempotently");
@@ -3322,7 +3372,89 @@ mod tests {
             target, "node-b",
             "placement must move to the destination even when the agent already reported Completed"
         );
+        let (node_id, generation): (String, i64) = sqlx::query_as(
+            "SELECT node_id, placement_generation FROM vms WHERE vm_id = 'vm-agent-completed'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read durable placement");
+        assert_eq!(
+            node_id, "node-b",
+            "vms.node_id must not lag the desired target after cutover"
+        );
+        assert_eq!(
+            generation, 2,
+            "every committed move bumps the fencing generation exactly once"
+        );
         assert_eq!(state.phase, MigrationPhase::Completed);
+    }
+
+    /// Completion is a compare-and-set: a placement mutation that commits
+    /// after the migration started wins, and the stale completion is refused
+    /// without moving either the desired target or `vms.node_id`.
+    #[tokio::test]
+    async fn completion_refuses_when_placement_generation_changed() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        seed_migration_row(&test_db.pool, "stale", "MemoryMigration", -10).await;
+        for node in ["node-a", "node-b"] {
+            sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+                .bind(node)
+                .bind(node)
+                .bind(node)
+                .execute(&test_db.pool)
+                .await
+                .expect("seed node");
+        }
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+             VALUES ('vm-stale', 1, 'node-a')",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed placement");
+        sqlx::query(
+            "UPDATE vms SET node_id = 'node-a', placement_generation = 1 \
+             WHERE vm_id = 'vm-stale'",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed durable placement");
+
+        let mut state = migration_state_for("vm-stale");
+        state.migration_id = "mig-stale".to_string();
+        state.operation_id = "op-stale".to_string();
+        state.dest_node_id = "node-b".to_string();
+        state.expected_placement_generation = 1;
+
+        // A concurrent placement mutation wins the generation.
+        sqlx::query("UPDATE vms SET placement_generation = 2 WHERE vm_id = 'vm-stale'")
+            .execute(&test_db.pool)
+            .await
+            .expect("simulate concurrent move");
+
+        let error = complete_migration_atomically(&test_db.pool, &mut state)
+            .await
+            .expect_err("a stale completion must be refused");
+        assert!(
+            matches!(error, ChvError::StaleGeneration { .. }),
+            "expected StaleGeneration, got {error:?}"
+        );
+
+        let (node_id, generation): (String, i64) = sqlx::query_as(
+            "SELECT node_id, placement_generation FROM vms WHERE vm_id = 'vm-stale'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read durable placement");
+        assert_eq!(node_id, "node-a");
+        assert_eq!(generation, 2, "the winning move is not overwritten");
+        let target: String = sqlx::query_scalar(
+            "SELECT target_node_id FROM vm_desired_state WHERE vm_id = 'vm-stale'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read desired target");
+        assert_eq!(target, "node-a", "the refused transaction rolls back");
     }
 
     /// The post-memory-migration decision must finalize an agent-reported
@@ -3897,6 +4029,7 @@ mod tests {
             total_bytes: 0,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         }
     }
 

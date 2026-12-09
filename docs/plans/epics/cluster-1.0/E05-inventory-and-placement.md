@@ -47,9 +47,9 @@ operation that changed it.
 ## 6. Design
 
 Inventory is advisory except for the fields that gate placement: storage
-classes, network capabilities, `authority_mode`, and endpoint fields. A node
-that is `Degraded`, `Draining`, `Maintenance`, `Failed`, or `Unreachable` is
-never a placement target, regardless of free capacity.
+classes and network capabilities. A node that is `Degraded`, `Draining`,
+`Maintenance`, `Failed`, or `Unreachable` is never a placement target,
+regardless of free capacity.
 
 Placement is a single durable row per VM, committed in the same transaction as
 the operation journal entry. `expected_placement_generation` fences
@@ -58,18 +58,21 @@ concurrent moves; a stale caller re-reads and retries with a new
 
 ### Files and crates
 
-- `crates/chv-controlplane-types/src/domain.rs` (inventory, placement types)
-- `crates/chv-controlplane-store/src/**` (placement + inventory queries)
-- `crates/chv-controlplane-service/src/orchestrator.rs` (placement decision)
-- `crates/chv-webui-bff/src/handlers/nodes.rs`,
-  `crates/chv-webui-bff/src/handlers/overview.rs`
-- `cmd/chvctl/src/**` (inventory, placement flags)
-- `proto/controlplane/control-plane-node.proto` (`NodeInventory`)
-- `proposed: cmd/chv-controlplane/migrations/<next-free>_inventory_and_placement.sql`
+- `crates/chv-controlplane-types/src/cluster.rs` (shared freshness,
+  derived-health, and schedulability vocabulary)
+- `crates/chv-controlplane-store/src/placement.rs` (predicate, decision
+  journal, anti-affinity, generation fencing)
+- `crates/chv-webui-bff/src/handlers/vms.rs` (create-path placement)
+- `crates/chv-webui-bff/src/handlers/nodes.rs` (capacity and placement
+  projection)
+- `cmd/chvctl/src/**` (placement flags)
+- `ui/src/lib/components/vms/**` (node / auto selector)
+- `cmd/chv-controlplane/migrations/0073_inventory_and_placement.sql`
 
 ## 7. Work breakdown
 
-1. Inventory columns/tables + upsert from reports.
+1. Consume recorded inventory (the existing agent-report upsert already
+   persists CPU, memory, storage classes, network capabilities, labels).
 2. Placement record + generation + atomic commit path.
 3. Explicit-placement requirement and `INVALID_ARGUMENT` refusal.
 4. `least-allocated` selection with tie-break by `node_id`.
@@ -80,14 +83,15 @@ concurrent moves; a stale caller re-reads and retries with a new
 
 | Code | Condition | Mapping |
 |---|---|---|
-| `PLACEMENT_UNSATISFIABLE` | No node meets explicit or derived constraints | `ResourceExhausted`, 409 |
-| `NODE_NOT_SCHEDULABLE` | Target not `TenantReady` or paused | `FailedPrecondition`, 409 |
+| `PLACEMENT_UNSATISFIABLE` | No node meets explicit or derived constraints, including a violated anti-affinity group | `ResourceExhausted`, 409 |
+| `NODE_NOT_SCHEDULABLE` | Target not `TenantReady`, paused, stale evidence/inventory, or no capacity | `FailedPrecondition`, 409 |
 | `STALE_GENERATION` | Placement generation behind expected | `FailedPrecondition`, 409 |
-| `ANTI_AFFINITY_VIOLATION` | Requested node already hosts a group member | `Conflict`, 409 |
-| `INVENTORY_STALE` | Inventory older than the freshness bound | `FailedPrecondition`, 409 |
 
-`PLACEMENT_UNSATISFIABLE` and `ANTI_AFFINITY_VIOLATION` are pre-journal
-refusals: no operation row is created, so there is nothing to retry.
+The contract has no `INVENTORY_STALE` code and no separate create-time
+anti-affinity code: stale evidence folds into `NODE_NOT_SCHEDULABLE` with a
+reason string, and a violated group is `PLACEMENT_UNSATISFIABLE` (§3.6 rule 4).
+`PLACEMENT_UNSATISFIABLE` is a pre-journal refusal: no operation row is
+created, so there is nothing to retry.
 
 ## 9. Tests and evidence
 
@@ -103,8 +107,9 @@ refusals: no operation row is created, so there is nothing to retry.
 
 ## 10. Risks and rollback
 
-- Risk: two placement rows for one VM. Mitigation: unique constraint plus
-  transactional commit; tested under concurrency.
+- Risk: two conflicting placement commits for one VM. Mitigation: one durable
+  `vms.node_id` row updated in the operation transaction, fenced by the
+  `placement_generation` compare-and-set; tested under concurrency.
 - Risk: stale inventory drives a bad placement. Mitigation: freshness bound
   and binding-field checks; refusal over best-guess.
 - Rollback: disable `cluster.enabled`; placement columns are additive.
@@ -115,6 +120,7 @@ refusals: no operation row is created, so there is nothing to retry.
 - `docs/specs/contracts/chv-cluster-api-v1.md` (§3.6, §4, §5)
 - `docs/specs/cluster/cluster-control-plane-spec.md`
 - `docs/specs/contracts/chv-cluster-compatibility-matrix-v1.md` (§3.3)
+- Evidence: `docs/evidence/cluster-1.0/E05-inventory-placement.md`
 
 **No capability claim.** Explicit placement and least-allocated are not a
 general scheduler; do not advertise bin-packing, overcommit, or HA placement.

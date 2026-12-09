@@ -267,7 +267,7 @@ async fn seed_jwt(state: &AppState) -> String {
     seed_jwt_as(state, "operator").await
 }
 
-/// Seed one enrolled node so create_vm has a placement target.
+/// Seed one enrolled, schedulable node so create_vm has a placement target.
 async fn seed_node(state: &AppState) {
     sqlx::query(
         "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
@@ -275,6 +275,22 @@ async fn seed_node(state: &AppState) {
     .execute(&state.pool)
     .await
     .expect("seed node");
+    sqlx::query(
+        "INSERT INTO node_observed_state \
+         (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+         VALUES ('n-1', 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node observed state");
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+         VALUES ('n-1', 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node inventory");
 }
 
 async fn post_with_token(

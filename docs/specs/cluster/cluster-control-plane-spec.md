@@ -240,9 +240,9 @@ and are refused.
 ### 8.3 `placement_decisions`
 
 `decision_id, vm_id, operation_id, candidate_nodes_json, chosen_node_id,
-policy ('least-allocated-v1'), inputs_json, decided_at`. `inputs_json` records
-capacity, per-candidate refusals, and soft violations. Persisted before dispatch;
-losing the race is a `Conflict`, not a re-decision.
+policy ('explicit' | 'least-allocated' | 'implicit'), inputs_json, decided_at`.
+`inputs_json` records capacity, per-candidate refusals, and soft violations.
+Persisted before dispatch; losing the race is a `Conflict`, not a re-decision.
 
 ### 8.4 Freshness windows (single source)
 

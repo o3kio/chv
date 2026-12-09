@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::router::AppState;
 use crate::BffError;
+use chv_controlplane_store::{PlacementRepository, PlacementRequest};
 
 /// Sanity ceilings for user-supplied template/volume sizes (S2 overflow
 /// hardening): memory ≤ 1 TiB, volume size ≤ 64 TiB. The volume ceiling
@@ -276,6 +277,27 @@ pub async fn clone_vm_template(
         .ok_or_else(|| BffError::BadRequest("missing name".into()))?
         .to_string();
 
+    // cluster-1.0 E05: template instantiation is a VM create and obeys the
+    // same placement contract as `POST /v1/vms` (chv-cluster-api-v1 §3.6).
+    let requested_node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (policy, anti_affinity_group, expected_placement_generation) =
+        super::vms::parse_placement_fields(&payload, requested_node_id.as_deref())?;
+    if expected_placement_generation.is_some_and(|generation| generation != 0) {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: format!(
+                "create has no prior placement; expected_placement_generation must be 0 or omitted (got {})",
+                expected_placement_generation.unwrap_or_default()
+            ),
+        });
+    }
+
     // Fetch template
     let template = sqlx::query_as::<_, VMTemplateRow>(
         r#"
@@ -299,14 +321,8 @@ pub async fn clone_vm_template(
     .map_err(|e| BffError::Internal(format!("failed to fetch vm_template: {}", e)))?
     .ok_or_else(|| BffError::NotFound(format!("vm template {} not found", template_id)))?;
 
-    // Pick default node
-    let node_id = sqlx::query_scalar::<_, String>(
-        "SELECT node_id FROM nodes ORDER BY enrolled_at DESC LIMIT 1",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to query nodes: {}", e)))?
-    .ok_or_else(|| BffError::BadRequest("no nodes enrolled".into()))?;
+    // Placement is resolved inside the create transaction below; there is no
+    // "newest node" default (contract §3.6 rule 1, D-MH7).
 
     // Resolve image_ref
     let mut image_ref = template.image_id.clone().unwrap_or_default();
@@ -389,11 +405,35 @@ pub async fn clone_vm_template(
     let volume_id = chv_common::gen_resource_id();
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
 
-    // Insert VM
+    // Resolve one placement before any row is written. A refusal rolls back
+    // to zero rows, exactly like `POST /v1/vms`.
+    let network_class = super::vms::request_network_class(&mut tx, &network_id).await?;
+    let placement_request = PlacementRequest {
+        vm_id: vm_id.clone(),
+        policy,
+        node_id: requested_node_id.clone(),
+        anti_affinity_group: anti_affinity_group.clone(),
+        cpu_count: template.cpu_count,
+        memory_bytes: template.memory_bytes,
+        storage_class: None,
+        network_class,
+    };
+    let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
+        Ok(placement) => placement,
+        Err(error) => {
+            super::vms::record_placement_refusal(placement_request.policy.as_str(), &error);
+            return Err(super::vms::placement_error(error));
+        }
+    };
+    super::vms::record_placement_decision(placement.policy);
+    let node_id = placement.chosen_node_id.clone();
+
+    // Insert VM. This is the VM's first placement commit, so the generation
+    // starts at 1.
     sqlx::query(
         r#"
-        INSERT INTO vms (vm_id, node_id, display_name, owner_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO vms (vm_id, node_id, display_name, owner_id, placement_generation, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&vm_id)
@@ -403,6 +443,17 @@ pub async fn clone_vm_template(
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert vm: {}", e)))?;
+
+    // The decision row references the VM, so it is written after the insert.
+    PlacementRepository::record_decision_on(
+        &mut tx,
+        &chv_common::gen_resource_id(),
+        &operation_id,
+        &placement_request,
+        &placement,
+    )
+    .await
+    .map_err(super::vms::placement_error)?;
 
     // Insert VM desired state
     sqlx::query(

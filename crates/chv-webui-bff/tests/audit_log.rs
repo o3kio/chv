@@ -572,8 +572,8 @@ fn outbox_ticket(action: &str, path: &str) -> AuditOutboxTicket {
     })
 }
 
-/// The FK target both create routes need; classless creates fail open on
-/// a node that never reported classes, so no inventory row is required.
+/// The FK target both create routes need; the VM create path also needs a
+/// schedulable node (fresh evidence + inventory), so seed both here.
 async fn seed_node(state: &AppState, node_id: &str) {
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
         .bind(node_id)
@@ -582,6 +582,24 @@ async fn seed_node(state: &AppState, node_id: &str) {
         .execute(&state.pool)
         .await
         .expect("seed node");
+    sqlx::query(
+        "INSERT INTO node_observed_state \
+         (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+         VALUES (?, 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(node_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed node observed state");
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+         VALUES (?, 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(node_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed node inventory");
 }
 
 #[tokio::test]

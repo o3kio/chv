@@ -37,6 +37,14 @@ pub enum BffError {
     /// The declared deployment topology conflicts with the actual listener
     /// configuration. Mapped to HTTP 409 with `code: "TOPOLOGY_MISMATCH"`.
     TopologyMismatch(String),
+    /// cluster-1.0 E05: a typed cluster-API refusal (placement, scheduling,
+    /// anti-affinity, stale generation). `status` is the contract HTTP status;
+    /// `code` is the stable contract code (`PLACEMENT_UNSATISFIABLE`, ...).
+    ClusterApi {
+        status: u16,
+        code: String,
+        message: String,
+    },
     /// 422 — Phase 1 generate-yaml was called but the topology has no
     /// `latest_yaml` and no graph→YAML mapper has shipped yet (Phase 2).
     /// Surfaced as a stable code so the UI can render a deterministic
@@ -242,6 +250,21 @@ impl IntoResponse for BffError {
             }
             BffError::TopologyMismatch(msg) => {
                 (StatusCode::CONFLICT, msg.clone(), "TOPOLOGY_MISMATCH")
+            }
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                let body = Json(json!({
+                    "message": message,
+                    "code": code,
+                }));
+                return (
+                    StatusCode::from_u16(*status).unwrap_or(StatusCode::CONFLICT),
+                    body,
+                )
+                    .into_response();
             }
             BffError::GraphEmpty => {
                 let body = Json(json!({

@@ -3,6 +3,7 @@
 		name: string;
 		selectedImageName: string;
 		selectedNetworkName: string;
+		placementSummary: string;
 		volumeSizeGb: number;
 		vcpu: number;
 		memoryMb: number;
@@ -15,6 +16,7 @@
 		name,
 		selectedImageName,
 		selectedNetworkName,
+		placementSummary,
 		volumeSizeGb,
 		vcpu,
 		memoryMb,
@@ -39,6 +41,10 @@
 		<div class="flex justify-between border-b border-line pb-2">
 			<span class="text-muted">Network:</span>
 			<span class="font-medium text-ink">{selectedNetworkName}</span>
+		</div>
+		<div class="flex justify-between border-b border-line pb-2">
+			<span class="text-muted">Placement:</span>
+			<span class="font-medium text-ink">{placementSummary}</span>
 		</div>
 		<div class="flex justify-between border-b border-line pb-2">
 			<span class="text-muted">Disk:</span>

@@ -3,6 +3,7 @@
 	import { createVm } from '#lib/bff/vms.ts';
 	import { listImages } from '#lib/bff/images.ts';
 	import { listNetworks } from '#lib/bff/networks.ts';
+	import { listNodes } from '#lib/bff/nodes.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import VmStep1Form from './VmStep1Form.svelte';
@@ -25,12 +26,25 @@
 	// Data loaded from BFF
 	let images = $state<{ image_id: string; name: string }[]>([]);
 	let networks = $state<{ network_id: string; name: string; dhcp_enabled: boolean; ipam_mode: string; is_default: boolean }[]>([]);
+	let nodes = $state<
+		{
+			node_id: string;
+			name: string;
+			schedulable: boolean;
+			derived_health: string;
+			cpu_free: number;
+			memory_free: number;
+		}[]
+	>([]);
 	let loadingData = $state(false);
 
 	// Basic config
 	let name = $state('');
 	let imageId = $state('');
 	let networkId = $state('');
+	// cluster-1.0 E05: 'auto' sends policy=least-allocated (the explicit
+	// opt-in to derived placement); a node id pins explicitly.
+	let placementTarget = $state('auto');
 	let vcpu = $state(2);
 	let memoryMb = $state(2048);
 	let volumeSizeGb = $state(10);
@@ -57,6 +71,7 @@
 		name = '';
 		imageId = '';
 		networkId = '';
+		placementTarget = 'auto';
 		vcpu = 2;
 		memoryMb = 2048;
 		volumeSizeGb = 10;
@@ -74,9 +89,10 @@
 		loadingData = true;
 		try {
 			const token = getStoredToken() ?? undefined;
-			const [imgRes, netRes] = await Promise.all([
+			const [imgRes, netRes, nodeRes] = await Promise.all([
 				listImages(token),
-				listNetworks(token)
+				listNetworks(token),
+				listNodes({ page: 1, page_size: 200, filters: {} }, token)
 			]);
 			images = (imgRes.items as any[]).map((i) => ({
 				image_id: i.image_id as string,
@@ -88,6 +104,14 @@
 				dhcp_enabled: n.dhcp_enabled as boolean,
 				ipam_mode: n.ipam_mode as string,
 				is_default: n.is_default as boolean
+			}));
+			nodes = (nodeRes.items as any[]).map((n) => ({
+				node_id: n.node_id as string,
+				name: n.name as string,
+				schedulable: Boolean(n.placement?.schedulable),
+				derived_health: (n.placement?.derived_health as string) ?? (n.health as string),
+				cpu_free: Number(n.placement?.cpu_free ?? 0),
+				memory_free: Number(n.placement?.memory_free ?? 0)
 			}));
 			if (images.length > 0 && !imageId) {
 				imageId = images[0].image_id;
@@ -185,6 +209,12 @@
 			memory_mb: memoryMb,
 			volume_size_gb: volumeSizeGb,
 			requested_by: 'webui',
+			...(placementTarget === 'auto'
+				? { placement: { policy: 'least-allocated' as const } }
+				: {
+						node_id: placementTarget,
+						placement: { policy: 'explicit' as const }
+					}),
 			...(cloudInitUserdata ? { cloud_init_userdata: cloudInitUserdata } : {}),
 			...(Object.keys(overrides).length > 0 ? { hypervisor_overrides: overrides } : {}),
 			...(vsockEnabled ? { vsock_enabled: true } : {})
@@ -211,6 +241,13 @@
 
 	const selectedImage = $derived(images.find((i) => i.image_id === imageId) ?? { name: imageId || '—' });
 	const selectedNetwork = $derived(networks.find((n) => n.network_id === networkId) ?? { name: networkId || '—' });
+	const schedulableNodes = $derived(nodes.filter((n) => n.schedulable));
+	const selectedNode = $derived(nodes.find((n) => n.node_id === placementTarget));
+	const placementSummary = $derived(
+		placementTarget === 'auto'
+			? `Automatic (least allocated; ${schedulableNodes.length} schedulable)`
+			: `Pin to ${selectedNode?.name ?? placementTarget}`
+	);
 
 	const overrideCount = $derived(Object.values(hvOverrides).filter((v) => v !== undefined).length);
 	const overrideSummary = $derived(() => {
@@ -245,12 +282,14 @@
 			bind:name
 			bind:imageId
 			bind:networkId
+			bind:placementTarget
 			bind:vcpu
 			bind:memoryMb
 			bind:volumeSizeGb
 			bind:nameError
 			{images}
 			{networks}
+			{nodes}
 			{loadingData}
 			bind:advancedOpen
 			bind:hvOverrides
@@ -271,6 +310,7 @@
 			{name}
 			selectedImageName={selectedImage.name}
 			selectedNetworkName={selectedNetwork.name}
+			placementSummary={placementSummary}
 			{volumeSizeGb}
 			{vcpu}
 			{memoryMb}

@@ -228,18 +228,15 @@ async fn seed_jwt(state: &AppState) -> String {
     .expect("encode test token")
 }
 
-/// Seed one enrolled node so create_vm has a placement target.
+/// Seed one enrolled, schedulable node so create_vm has a placement
+/// target. It reports capacity and evidence but no storage classes (the
+/// fail-open unreported shape).
 async fn seed_node(state: &AppState) {
-    sqlx::query(
-        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
-    )
-    .execute(&state.pool)
-    .await
-    .expect("seed node");
+    seed_node_with_storage_classes(state, "n-1", &[]).await;
 }
 
-/// Seed one enrolled node plus an inventory row advertising exactly
-/// these storage classes — the JSON array of strings the inventory
+/// Seed one enrolled, schedulable node plus an inventory row advertising
+/// exactly these storage classes — the JSON array of strings the inventory
 /// paths write (`NodeRepository`'s reader parses the same column).
 async fn seed_node_with_storage_classes(state: &AppState, node_id: &str, classes: &[&str]) {
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'h', 'h')")
@@ -248,11 +245,23 @@ async fn seed_node_with_storage_classes(state: &AppState, node_id: &str, classes
         .await
         .expect("seed node");
     sqlx::query(
-        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
-         VALUES (?, 'x86_64', 1, 1024, ?)",
+        "INSERT INTO node_observed_state \
+         (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+         VALUES (?, 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .bind(node_id)
-    .bind(serde_json::to_string(classes).unwrap())
+    .execute(&state.pool)
+    .await
+    .expect("seed node observed state");
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, storage_classes, last_reported_at) \
+         VALUES (?, 'x86_64', 16, 17179869184, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(node_id)
+    .bind(
+        (!classes.is_empty()).then(|| serde_json::to_string(classes).expect("storage class json")),
+    )
     .execute(&state.pool)
     .await
     .expect("seed node inventory");
@@ -492,8 +501,9 @@ async fn vm_create_accepts_class_the_node_offers() {
 #[tokio::test]
 async fn vm_create_rejects_class_the_node_does_not_offer() {
     // The definite mismatch: a local-only node must not accept an
-    // LVM-class create — 400 BEFORE the transaction, so nothing is
-    // journaled (the attach-side DP4 test's assertion pattern).
+    // LVM-class create — 409 PLACEMENT_UNSATISFIABLE before any insert,
+    // so nothing is journaled (the attach-side DP4 test's assertion
+    // pattern; the cluster contract maps this to 409, not 400).
     let state = build_state().await;
     let token = seed_jwt(&state).await;
     seed_node_with_storage_classes(&state, "n-local", &["local"]).await;
@@ -506,10 +516,14 @@ async fn vm_create_rejects_class_the_node_does_not_offer() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::CONFLICT,
         "a class the node does not offer must reject: {body}"
     );
     let body = body.to_string();
+    assert!(
+        body.contains("PLACEMENT_UNSATISFIABLE"),
+        "the rejection must carry the contract code: {body}"
+    );
     assert!(
         body.contains("n-local does not offer storage class lvm"),
         "the rejection must name the node and class: {body}"
@@ -535,10 +549,14 @@ async fn vm_create_rejects_classless_disk_on_lvm_only_node() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::CONFLICT,
         "a classless create on an LVM-only node must reject: {body}"
     );
     let body = body.to_string();
+    assert!(
+        body.contains("PLACEMENT_UNSATISFIABLE"),
+        "the rejection must carry the contract code: {body}"
+    );
     assert!(
         body.contains("n-lvm does not offer storage class local"),
         "the rejection must name the defaulted class: {body}"
@@ -566,7 +584,7 @@ async fn vm_create_fails_open_on_unreported_storage_classes() {
     .await;
     assert_eq!(status, StatusCode::OK, "vm create body: {body}");
 
-    // An inventory row whose storage_classes list is empty.
+    // An inventory row whose storage_classes column is NULL (unreported).
     seed_node_with_storage_classes(&state, "n-empty", &[]).await;
     let (status, body) = create_vm(
         &state,
