@@ -231,6 +231,22 @@ pub enum NodeState {
 }
 
 impl NodeState {
+    /// Every lifecycle state, in declaration order. Metric emitters and
+    /// exhaustive UI/API surfaces use this instead of a second hand-kept list.
+    pub const ALL: [Self; 11] = [
+        Self::Discovered,
+        Self::Bootstrapping,
+        Self::HostReady,
+        Self::StorageReady,
+        Self::NetworkReady,
+        Self::TenantReady,
+        Self::Degraded,
+        Self::Draining,
+        Self::Maintenance,
+        Self::Failed,
+        Self::Unreachable,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Discovered => "Discovered",
