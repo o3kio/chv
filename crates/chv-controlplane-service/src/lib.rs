@@ -4,6 +4,7 @@ mod backup_shipper;
 mod backup_worker;
 mod bff_mutations;
 pub mod circuit_breaker;
+pub mod cluster_metrics;
 pub mod compat;
 mod container;
 pub mod convergence_metrics;

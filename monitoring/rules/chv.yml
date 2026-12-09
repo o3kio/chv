@@ -270,3 +270,64 @@ groups:
             events outside an incident may be a stale revoked credential probing
             enrollment.
           runbook: "docs/runbooks/node-certificate-compromise.md#4-re-enroll-a-compromised-node"
+
+  # ---------------------------------------------------------------------------
+  # cluster-1.0 node freshness (E06)
+  # ---------------------------------------------------------------------------
+  # Evidence-based, not absence-based: a node whose last observation is old is
+  # Unknown (not healthy), and a scrape that stopped producing the family at all
+  # is its own alert. The 45 s bound is the cluster-control-plane spec's
+  # `inventory.stale_after`; the health endpoint uses the same number.
+  - name: chv.cluster.node_freshness
+    interval: 30s
+    rules:
+      - alert: ClusterNodeEvidenceStale
+        expr: chv_cluster_node_last_seen_age_seconds > 45
+        for: 1m
+        labels:
+          severity: warning
+          slo: cluster-node-evidence
+          team: chv
+        annotations:
+          summary: "Node {{ $labels.node_id }} health evidence is stale"
+          description: >
+            The control plane has not observed this node for more than 45 s
+            (inventory.stale_after). Its health is reported as Unknown and it is
+            not schedulable. Check the agent process and the management
+            transport before assuming the node is down: a paused control plane
+            produces the same series. A resolving sample clears the alert.
+          runbook: "docs/operations/cluster-alerts.md#clusternodeevidencestale"
+
+      - alert: ClusterMetricsAbsent
+        expr: absent(chv_cluster_nodes)
+        for: 10m
+        labels:
+          severity: warning
+          slo: cluster-observability
+          team: chv
+        annotations:
+          summary: "Cluster node metrics are absent"
+          description: >
+            No `chv_cluster_nodes` series has been scraped for 10 minutes. The
+            control plane either stopped emitting (orchestrator tick failing) or
+            the scrape target is wrong. This is not "all nodes healthy"; treat
+            cluster state as unknown until the series returns.
+          runbook: "docs/operations/cluster-alerts.md#clustermetricsabsent"
+
+      - alert: ClusterMetricsCollectionFailing
+        expr: chv_cluster_metrics_collection_success == 0
+        for: 5m
+        labels:
+          severity: warning
+          slo: cluster-observability
+          team: chv
+        annotations:
+          summary: "Cluster metric collection is failing"
+          description: >
+            The control plane's cluster-metric tick cannot read
+            `node_observed_state` (schema drift, database lock, or a failed
+            query). Previous node/age samples are frozen, so treat the cluster
+            view as unknown. A successful tick resets this gauge to 1.
+            `up == 0` covers a dead scrape target; this alert covers a live
+            process whose collector is broken.
+          runbook: "docs/operations/cluster-alerts.md#clustermetricscollectionfailing"

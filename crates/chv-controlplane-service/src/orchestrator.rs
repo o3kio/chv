@@ -235,6 +235,10 @@ pub struct Orchestrator {
     overlay_manager: Option<OverlayManager>,
     fabric_planner: FabricPlanner,
     convergence_metrics: SharedConvergenceMetrics,
+    /// Cross-tick memory for retiring cluster metric label sets that
+    /// disappeared. The recorder has no delete API, so a departed node or
+    /// state/health pair must be explicitly re-written as zero.
+    cluster_metric_tracker: crate::cluster_metrics::ClusterMetricTracker,
     /// Dedicated secret for minting short-lived migration authorizations
     /// (issue #663), plus its token lifetime. `None` means disk migrations
     /// fail closed at dispatch unless the explicit development-only
@@ -266,6 +270,7 @@ impl Orchestrator {
             overlay_manager: None,
             fabric_planner,
             convergence_metrics,
+            cluster_metric_tracker: crate::cluster_metrics::ClusterMetricTracker::default(),
             migration_signing_secret: None,
             migration_token_ttl: chv_common::migration_auth::DEFAULT_MIGRATION_TOKEN_TTL,
             allow_insecure_migration_authorization: false,
@@ -328,12 +333,22 @@ impl Orchestrator {
             .unwrap_or(0);
         metrics::gauge!(CHV_VMS_TOTAL).set(vm_count as f64);
 
-        let node_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE status = 'TenantReady'")
-                .fetch_one(&self.pool)
-                .await
-                .unwrap_or(0);
+        // Lifecycle lives in `node_observed_state`; `nodes` has no `status`
+        // column. This query was silently returning 0 via `unwrap_or(0)`
+        // before E06 fixed it.
+        let node_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM node_observed_state WHERE observed_state = 'TenantReady'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(0);
         metrics::gauge!(CHV_NODES_READY).set(node_count as f64);
+
+        // cluster-1.0 E06: node lifecycle/health, evidence age, and the
+        // schedulability gate. Same rows as convergence; failures are logged
+        // inside the emitter and never fail the tick.
+        crate::cluster_metrics::emit_cluster_metrics(&self.pool, &self.cluster_metric_tracker)
+            .await;
 
         // Compute drift: count resources where desired_generation != observed_generation
         //

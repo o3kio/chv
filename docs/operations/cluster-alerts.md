@@ -1,0 +1,142 @@
+# Cluster alerts and evidence conventions
+
+**Status:** baseline (cluster-1.0 E06). No capability claim; see
+[`docs/evidence/cluster-1.0/INDEX.md`](../evidence/cluster-1.0/INDEX.md).
+
+This page is the operator-facing companion to
+`monitoring/rules/chv.yml`. It lists the cluster alerts that exist, the ones the
+contracts require but whose emitter lands with a later epic, and the field
+conventions cluster logs and audits must use.
+
+## Evidence rules
+
+1. **Unknown is not healthy.** A node whose last observation is older than
+   `inventory.stale_after` (45 s) is reported as `Unknown`, is not schedulable,
+   and keeps the fleet out of `healthy`.
+2. **No data is its own alert.** An absent series is not evidence of health; it
+   is evidence that observability stopped. `ClusterMetricsAbsent` covers the
+   family-level case.
+3. **No fabricated zeros.** A family is emitted only when a component can
+   observe it. Storage, network, migration, and HA families are declared in
+   `chv-observability`'s dictionary but produce no series until their epic
+   lands an observer.
+
+`45 s` appears in three places and must stay in step:
+
+| Place | Constant |
+|---|---|
+| Emitter / schedulability | `chv_controlplane_service::cluster_metrics::NODE_EVIDENCE_STALE_AFTER_SECONDS` |
+| Health endpoint | `chv_webui_bff::handlers::health::NODE_HEALTH_STALE_AFTER_SECONDS` |
+| Alert rule | `chv_cluster_node_last_seen_age_seconds > 45` |
+
+## Alerts that exist now
+
+### ClusterNodeEvidenceStale
+
+Fires when `chv_cluster_node_last_seen_age_seconds{node_id} > 45` for one
+minute. Triage:
+
+1. Check whether the node's agent is running and can reach the control plane.
+2. Check whether the whole control plane is paused or stuck
+   (`ClusterMetricsAbsent`, `process_start_time_seconds` restarts).
+3. Do not treat the node as failed lifecycle state from this alert alone:
+   health is a freshness-bounded observation, not lifecycle
+   (cluster-control-plane-spec §6.1; cluster API §3.7). Evacuation/HA
+   decisions belong to E09/E12.
+
+The series is per node and only emitted for nodes that have at least one
+observation. A node that never reported has no series; `ClusterMetricsAbsent`
+covers a missing family, not a missing node row.
+
+### ClusterMetricsAbsent
+
+Fires when `absent(chv_cluster_nodes)` holds for ten minutes. The control plane's
+orchestrator tick emits this family; absence means the tick is failing, the
+metrics listener is not scraped, or the process is gone. Treat every cluster
+aggregate as unknown until it returns — `absent()` does not mean zero.
+
+### ClusterMetricsCollectionFailing
+
+Fires when `chv_cluster_metrics_collection_success == 0` for five minutes. The
+scrape target is alive (otherwise `up == 0` and `ClusterMetricsAbsent` fire
+instead), but the cluster-metric tick cannot read `node_observed_state`
+(schema drift, database lock, or a failed query). Previous node state and
+evidence-age samples are frozen, so treat the fleet view as unknown. A
+successful tick resets the gauge to 1.
+
+## Alerts required by contract, owned by later epics
+
+The rule is added with the emitter, not before: a rule over a series nothing
+produces is dead on arrival, which is exactly what
+`scripts/check-metric-labels.sh` exists to prevent.
+
+| Alert (contract) | Metric | Emitter epic |
+|---|---|---|
+| NFS export unmounted | `chv_nfs_export_health{status}` | E07 |
+| NFS lease conflict | `chv_nfs_lease_conflicts_total{code}` | E07 |
+| Migration stalled | `chv_migration_total` / non-terminal row age | E09 |
+| Migration blackout over SLO | `chv_migration_blackout_seconds` p99 > 5 s | E09 |
+| Cutover unknown | `MIGRATION_CUTOVER_UNKNOWN` journal code | E09 |
+| Compatibility refusal | `chv_compat_refusals_total{code}` | E10 |
+| Backup RPO violation | `chv_backup_rpo_violations_total{job_id}` | E11 |
+| Fence failed / unknown | `chv_ha_fence_total{result}` | E12 |
+| Quorum lost | `chv_cluster_quorum_state{state="lost"}` | E12 |
+| HA restart over RTO | `chv_ha_restart_latency_seconds` | E12 |
+
+`chv_cluster_quorum_state{state="not_applicable"}` is emitted today because a
+single active control plane (ADR-011) has no voter set. E12 replaces the sample
+when a voter set exists; the name and label are fixed by D-CL12.
+
+## Query set
+
+The baseline set an operator can run against the control-plane scrape:
+
+```promql
+# Nodes by lifecycle state and health
+sum by (state, health) (chv_cluster_nodes)
+
+# Schedulable vs ready
+chv_cluster_schedulable_nodes
+chv_nodes_ready
+
+# Oldest evidence age across the fleet
+max(chv_cluster_node_last_seen_age_seconds)
+
+# Nodes whose evidence is stale
+chv_cluster_node_last_seen_age_seconds > 45
+
+# Is the control plane collecting cluster evidence at all?
+chv_cluster_metrics_collection_success
+```
+
+## Log and audit field conventions
+
+Cluster operations carry these fields so a log line, an audit row, and a metric
+label can be joined without translation:
+
+| Field | Carried by | Meaning |
+|---|---|---|
+| `node_id` | logs, audit, metrics (`node_id` label) | Stable enrolled node identity; never a hostname or IP |
+| `operation_id` | logs, audit | Operation journal id; the join key to desired/observed generations |
+| `code` | logs, audit, metric `code` label | The typed refusal code from `chv-errors` (for example `TOPOLOGY_MISMATCH`), not a prose message |
+| `placement_generation` | logs, audit | Committed generation at the time of the decision |
+
+Rules:
+
+- Log the identity and the code; never log a bootstrap token, certificate
+  private key, or the token hash.
+- Audit rows use the existing `audit_log`/`audit_outbox` pattern; cluster
+  enrollment, rotation, revocation, removal, maintenance, placement override,
+  fences, lease takeovers, and overrides are audited (per the owning ADR).
+- A refusal is logged once at the decision point with its `code`; do not log
+  the same refusal again in the caller with a different spelling.
+
+## Validating changes
+
+```bash
+promtool check rules monitoring/rules/chv.yml
+./scripts/check-metric-labels.sh
+```
+
+Both run in CI. A new alert that references a metric or label outside
+`chv-observability`'s dictionary fails the label gate, which is intentional.

@@ -213,8 +213,20 @@ async fn seed_jwt(state: &AppState) -> String {
     .expect("encode test token")
 }
 
-/// Seed one node with the given observed health status.
+/// Seed one node with the given observed health status and the schema's
+/// default `observed_at` (now).
 async fn seed_node(state: &AppState, node_id: &str, health: Option<&str>) {
+    seed_node_with_observation(state, node_id, health, None).await;
+}
+
+/// Seed one node, optionally pinning the evidence timestamp. `None` keeps the
+/// column default (`now`), i.e. fresh evidence.
+async fn seed_node_with_observation(
+    state: &AppState,
+    node_id: &str,
+    health: Option<&str>,
+    observed_at: Option<&str>,
+) {
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
         .bind(node_id)
         .bind(format!("host-{node_id}"))
@@ -223,15 +235,73 @@ async fn seed_node(state: &AppState, node_id: &str, health: Option<&str>) {
         .await
         .expect("seed node");
 
+    match observed_at {
+        Some(observed_at) => {
+            // Tests that pin evidence also pin the CP receipt time to the same
+            // instant, because freshness is judged by receipt time.
+            sqlx::query(
+                "INSERT INTO node_observed_state (node_id, observed_generation, observed_state, \
+                 health_status, runtime_status, observed_at, last_seen_at) \
+                 VALUES (?, 1, 'TenantReady', ?, 'Running', ?, ?)",
+            )
+            .bind(node_id)
+            .bind(health)
+            .bind(observed_at)
+            .bind(observed_at)
+            .execute(&state.pool)
+            .await
+            .expect("seed observed state");
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO node_observed_state (node_id, observed_generation, observed_state, \
+                 health_status, runtime_status, last_seen_at) \
+                 VALUES (?, 1, 'TenantReady', ?, 'Running', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+            )
+            .bind(node_id)
+            .bind(health)
+            .execute(&state.pool)
+            .await
+            .expect("seed observed state");
+        }
+    }
+}
+
+/// Seed a node whose agent-supplied observation time and CP receipt time
+/// differ, to prove freshness uses receipt time only.
+async fn seed_node_with_times(
+    state: &AppState,
+    node_id: &str,
+    health: Option<&str>,
+    observed_at: &str,
+    received_at: &str,
+) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(node_id)
+        .bind(format!("host-{node_id}"))
+        .bind(format!("Node {node_id}"))
+        .execute(&state.pool)
+        .await
+        .expect("seed node");
     sqlx::query(
         "INSERT INTO node_observed_state (node_id, observed_generation, observed_state, \
-         health_status, runtime_status) VALUES (?, 1, 'TenantReady', ?, 'Running')",
+         health_status, runtime_status, observed_at, last_seen_at) \
+         VALUES (?, 1, 'TenantReady', ?, 'Running', ?, ?)",
     )
     .bind(node_id)
     .bind(health)
+    .bind(observed_at)
+    .bind(received_at)
     .execute(&state.pool)
     .await
     .expect("seed observed state");
+}
+
+fn observed_seconds_ago(seconds: i64) -> String {
+    chv_common::datetime::format_rfc3339_seconds(
+        time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds),
+    )
 }
 
 async fn get_with_token(
@@ -303,6 +373,119 @@ async fn cluster_health_aggregates_node_states() {
 }
 
 #[tokio::test]
+async fn cluster_health_stale_evidence_is_unknown_with_age() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "fresh", Some("healthy")).await;
+    seed_node_with_observation(
+        &state,
+        "stale",
+        Some("healthy"),
+        Some(&observed_seconds_ago(300)),
+    )
+    .await;
+
+    let (status, body) = get_with_token(state, "/v1/cluster/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    // A stale "healthy" row is not healthy evidence: the fleet is degraded,
+    // and the contract status never reports Healthy.
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["cluster"], "Degraded");
+    assert_eq!(body["total_nodes"], 2);
+    assert_eq!(body["healthy"], 1);
+    assert_eq!(body["unknown"], 1);
+    assert_eq!(body["stale_nodes"], 1);
+    assert!(
+        body["age_seconds"].as_i64().unwrap_or(0) >= 290,
+        "age_seconds must expose the oldest evidence: {body}"
+    );
+    assert_eq!(body["dimensions"]["control_plane"]["status"], "Healthy");
+    assert_eq!(body["dimensions"]["nodes"]["status"], "Degraded");
+    assert_eq!(body["dimensions"]["nodes"]["healthy"], 1);
+    assert_eq!(body["dimensions"]["nodes"]["total"], 2);
+    assert_eq!(body["dimensions"]["storage"]["status"], "Unknown");
+    assert_eq!(body["dimensions"]["network"]["status"], "Unknown");
+    assert_eq!(body["dimensions"]["migrations"]["status"], "Unknown");
+    assert_eq!(body["quorum"]["status"], "NotApplicable");
+}
+
+#[tokio::test]
+async fn cluster_health_freshness_uses_control_plane_receipt_time() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    // Agent clock is an hour behind, but the CP received a report a second
+    // ago: the node is fresh and healthy.
+    seed_node_with_times(
+        &state,
+        "agent-behind",
+        Some("healthy"),
+        &observed_seconds_ago(3600),
+        &observed_seconds_ago(1),
+    )
+    .await;
+    // Agent clock is an hour ahead, but the CP has not heard from the node for
+    // 300 s: it is stale, never blessable as fresh by its own clock.
+    seed_node_with_times(
+        &state,
+        "agent-ahead",
+        Some("healthy"),
+        &observed_seconds_ago(-3600),
+        &observed_seconds_ago(300),
+    )
+    .await;
+
+    let (status, body) =
+        get_with_token(state.clone(), "/v1/nodes/agent-behind/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["health"], "healthy");
+    assert_eq!(body["stale"], false);
+    assert!(
+        body["age_seconds"].as_i64().unwrap_or(i64::MAX) <= 5,
+        "receipt-based age must be small: {body}"
+    );
+
+    let (status, body) =
+        get_with_token(state.clone(), "/v1/nodes/agent-ahead/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["health"], "unknown");
+    assert_eq!(body["stale"], true);
+    assert!(
+        body["age_seconds"].as_i64().unwrap_or(0) >= 290,
+        "receipt-based age must expose the stale gap: {body}"
+    );
+
+    let (status, body) = get_with_token(state, "/v1/cluster/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["stale_nodes"], 1);
+    assert_eq!(body["healthy"], 1);
+    assert_eq!(body["unknown"], 1);
+}
+
+#[tokio::test]
+async fn cluster_health_keeps_unobserved_dimensions_unknown() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "n-1", Some("healthy")).await;
+
+    let (status, body) = get_with_token(state, "/v1/cluster/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["dimensions"]["nodes"]["status"], "Healthy");
+    for dimension in ["storage", "network", "migrations"] {
+        assert_eq!(
+            body["dimensions"][dimension]["status"], "Unknown",
+            "{dimension} must be explicitly Unknown, not omitted"
+        );
+        assert!(
+            body["dimensions"][dimension]["age_seconds"].is_null(),
+            "{dimension} must carry an explicit null age"
+        );
+    }
+    // A healthy node fleet does not make an unobserved cluster Healthy.
+    assert_eq!(body["cluster"], "Unknown");
+}
+
+#[tokio::test]
 async fn cluster_health_critical_dominates_and_empty_fleet_is_unknown() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;
@@ -340,6 +523,29 @@ async fn node_health_returns_observed_state() {
     assert_eq!(body["state"], "TenantReady");
     assert_eq!(body["health"], "healthy");
     assert_eq!(body["runtime_status"], "Running");
+}
+
+#[tokio::test]
+async fn node_health_stale_evidence_is_unknown() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_observation(
+        &state,
+        "n-1",
+        Some("healthy"),
+        Some(&observed_seconds_ago(300)),
+    )
+    .await;
+
+    let (status, body) = get_with_token(state, "/v1/nodes/n-1/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["health"], "unknown");
+    assert_eq!(body["health_raw"], "healthy");
+    assert_eq!(body["stale"], true);
+    assert!(
+        body["age_seconds"].as_i64().unwrap_or(0) >= 290,
+        "age_seconds must expose the evidence age: {body}"
+    );
 }
 
 #[tokio::test]
