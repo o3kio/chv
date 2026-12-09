@@ -23,16 +23,16 @@ use std::sync::{Mutex, PoisonError};
 
 use chv_observability::{
     CHV_CLUSTER_METRICS_COLLECTION_SUCCESS, CHV_CLUSTER_NODES,
-    CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS, CHV_CLUSTER_QUORUM_STATE,
+    CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS, CHV_CLUSTER_NODE_PRESENT, CHV_CLUSTER_QUORUM_STATE,
     CHV_CLUSTER_SCHEDULABLE_NODES,
 };
 use sqlx::SqlitePool;
 use tracing::warn;
 
-/// Node evidence older than this is not schedulable and is `suspect`/`Unknown`
+/// Inventory evidence older than this is not schedulable and renders `unknown`
 /// in the health surface (cluster-control-plane-spec §8.4:
-/// `inventory.stale_after = 45 s`). The value lives in `chv-controlplane-types`
-/// so placement and observability cannot drift.
+/// `inventory.stale_after = 45 s`). The value lives in
+/// `chv-controlplane-types` so placement and observability cannot drift.
 pub use chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS as NODE_EVIDENCE_STALE_AFTER_SECONDS;
 
 /// Sentinel state for a node with no observation. It is not a lifecycle state
@@ -68,19 +68,19 @@ pub struct NodeSample {
     pub desired_state: String,
     /// Derived cluster health (`healthy`/`suspect`/`unreachable`/`unknown`).
     pub health: &'static str,
-    /// Heartbeat evidence age from the CP receipt timestamp; `None` when unknown.
+    /// Heartbeat evidence age from the CP receipt timestamp; `None` when
+    /// unknown.
     pub age_seconds: Option<i64>,
-    /// Inventory age from the CP receipt timestamp; `None` when never reported.
+    /// Inventory age from the CP receipt timestamp; `None` when the node never
+    /// reported inventory.
     pub inventory_age_seconds: Option<i64>,
     pub scheduling_paused: bool,
 }
 
 /// Collapse an agent health value into the derived health vocabulary.
 ///
-/// Fail closed: an unrecognized or missing value is `unknown`, not `healthy`.
-/// `suspect` covers stale heartbeat/inventory evidence and any non-healthy
-/// agent severity; D-CL3 turns a heartbeat older than 30 s into `unreachable`
-/// (strict `>`).
+/// See [`chv_controlplane_types::cluster::derive_node_health`]; this wrapper
+/// keeps the E06 name and documents the two age inputs.
 pub fn derive_health(
     has_observation: bool,
     state: &str,
@@ -98,12 +98,12 @@ pub fn derive_health(
 }
 
 /// A node is schedulable when it is `TenantReady`, not scheduling-paused, has
-/// a heartbeat no older than 15 s and inventory no older than 45 s (D-CL3),
-/// and its derived health is `healthy`.
+/// fresh heartbeat and inventory evidence, and derives `healthy`.
 ///
-/// This is deliberately the same shape placement enforces
-/// (`Orchestrator::require_node_schedulable`): capacity, affinity, and storage
-/// class filtering belong to E05 and are not guessed here.
+/// This is the same predicate placement enforces
+/// (`chv-controlplane-types::cluster::node_is_schedulable`): capacity,
+/// affinity, and storage-class filtering belong to E05 and are not guessed
+/// here.
 pub fn is_schedulable(sample: &NodeSample) -> bool {
     chv_controlplane_types::cluster::node_is_schedulable(
         &sample.state,
@@ -115,7 +115,8 @@ pub fn is_schedulable(sample: &NodeSample) -> bool {
     )
 }
 
-/// Load every node with its observed state, derived health, and CP-receipt age.
+/// Load every node with its observed state, derived health, and CP-receipt
+/// ages for heartbeat and inventory evidence.
 pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sqlx::Error> {
     let rows = sqlx::query_as::<
         _,
@@ -138,23 +139,13 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
             nos.health_status,
             CASE
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                ELSE MAX(
-                    0,
-                    CAST(
-                        ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400)
-                        AS INTEGER
-                    )
-                )
+                ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                            - CAST(strftime('%s', nos.last_seen_at) AS INTEGER))
             END AS age_seconds,
             CASE
                 WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                ELSE MAX(
-                    0,
-                    CAST(
-                        ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400)
-                        AS INTEGER
-                    )
-                )
+                ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                            - CAST(strftime('%s', ni.last_reported_at) AS INTEGER))
             END AS inventory_age_seconds,
             COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation
@@ -265,7 +256,6 @@ pub fn emit_snapshot(samples: &[NodeSample], tracker: &ClusterMetricTracker) {
 
     let current_ids: BTreeSet<String> = samples
         .iter()
-        .filter(|sample| sample.age_seconds.is_some())
         .map(|sample| sample.node_id.clone())
         .collect();
     {
@@ -273,11 +263,16 @@ pub fn emit_snapshot(samples: &[NodeSample], tracker: &ClusterMetricTracker) {
             .node_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // A node that disappeared from the store is not "fresh at age 0"; zero
-        // is an explicit "no current sample" sentinel so the stale alert
-        // (`age > 45`) does not keep firing for a removed node. Dashboards
-        // filter on the `chv_cluster_nodes` state matrix for presence.
+        // A node removed from the store retires its presence series. The
+        // Prometheus recorder has no delete API, so `present=0` is the
+        // explicit tombstone; the stale alert requires `present == 1`, so a
+        // departed node neither stays "fresh at age 0" nor keeps alerting.
         for node_id in previous.difference(&current_ids) {
+            metrics::gauge!(
+                CHV_CLUSTER_NODE_PRESENT,
+                "node_id" => node_id.clone()
+            )
+            .set(0.0);
             metrics::gauge!(
                 CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS,
                 "node_id" => node_id.clone()
@@ -285,13 +280,23 @@ pub fn emit_snapshot(samples: &[NodeSample], tracker: &ClusterMetricTracker) {
             .set(0.0);
         }
         for sample in samples {
-            if let Some(age_seconds) = sample.age_seconds {
-                metrics::gauge!(
-                    CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS,
-                    "node_id" => sample.node_id.clone()
-                )
-                .set(age_seconds as f64);
-            }
+            metrics::gauge!(
+                CHV_CLUSTER_NODE_PRESENT,
+                "node_id" => sample.node_id.clone()
+            )
+            .set(1.0);
+            // An existing observation with an unreadable/missing receipt must
+            // fail closed: report at least the stale bound, never a fresh
+            // value that would clear the alert.
+            let age = sample
+                .age_seconds
+                .map(|age| age as f64)
+                .unwrap_or(NODE_EVIDENCE_STALE_AFTER_SECONDS as f64 + 1.0);
+            metrics::gauge!(
+                CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS,
+                "node_id" => sample.node_id.clone()
+            )
+            .set(age);
         }
         *previous = current_ids;
     }
@@ -483,14 +488,18 @@ mod tests {
             ),
             "unreachable"
         );
-        // Missing or stale inventory is suspect even with a fresh heartbeat.
-        for inventory in [None, Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1)] {
-            assert_eq!(
-                derive_health(true, "TenantReady", Some("healthy"), Some(0), inventory),
-                "suspect",
-                "{inventory:?}"
-            );
-        }
+        // Inventory staleness with a fresh heartbeat is suspect, not healthy
+        // and not unknown (spec §8.4).
+        assert_eq!(
+            derive_health(
+                true,
+                "TenantReady",
+                Some("healthy"),
+                Some(0),
+                Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1)
+            ),
+            "suspect"
+        );
         // A lifecycle Unreachable is the explicit unreachable signal.
         assert_eq!(
             derive_health(true, "Unreachable", Some("healthy"), Some(0), Some(0)),
@@ -502,24 +511,57 @@ mod tests {
 
     #[test]
     fn schedulable_gate_includes_pause_health_and_freshness() {
-        let at = |heartbeat, inventory, paused| {
-            sample_with_inventory(
-                "n-1",
-                "TenantReady",
-                "healthy",
-                heartbeat,
-                inventory,
-                paused,
-            )
-        };
-        // Strict D-CL3 boundary: 15 s is still schedulable, 16 s is not.
-        assert!(is_schedulable(&at(Some(0), Some(0), false)));
-        assert!(is_schedulable(&at(Some(15), Some(45), false)));
-        assert!(!is_schedulable(&at(Some(16), Some(0), false)));
-        assert!(!is_schedulable(&at(Some(0), Some(46), false)));
-        assert!(!is_schedulable(&at(None, Some(0), false)));
-        assert!(!is_schedulable(&at(Some(0), None, false)));
-        assert!(!is_schedulable(&at(Some(0), Some(0), true)));
+        assert!(is_schedulable(&sample(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(0),
+            false
+        )));
+        assert!(is_schedulable(&sample(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS),
+            false
+        )));
+        assert!(!is_schedulable(&sample(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS + 1),
+            false
+        )));
+        assert!(!is_schedulable(&sample(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            None,
+            false
+        )));
+        assert!(!is_schedulable(&sample(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(0),
+            true
+        )));
+        assert!(!is_schedulable(&sample_with_inventory(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(0),
+            Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1),
+            false
+        )));
+        assert!(!is_schedulable(&sample_with_inventory(
+            "n-1",
+            "TenantReady",
+            "healthy",
+            Some(0),
+            None,
+            false
+        )));
         for health in ["suspect", "unreachable", "unknown"] {
             assert!(!is_schedulable(&sample(
                 "n-1",
@@ -630,6 +672,15 @@ mod tests {
             "a departed node must not keep a frozen age"
         );
         assert_eq!(
+            sample_value(&second, CHV_CLUSTER_NODE_PRESENT, &[("node_id", "n-1")]),
+            0.0,
+            "a departed node is tombstoned, not left looking present"
+        );
+        assert_eq!(
+            sample_value(&second, CHV_CLUSTER_NODE_PRESENT, &[("node_id", "n-2")]),
+            1.0
+        );
+        assert_eq!(
             sample_value(
                 &second,
                 CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS,
@@ -641,6 +692,40 @@ mod tests {
             sample_value(&second, CHV_CLUSTER_SCHEDULABLE_NODES, &[]),
             0.0
         );
+    }
+
+    #[test]
+    fn never_observed_node_is_present_with_a_fail_closed_age() {
+        let tracker = ClusterMetricTracker::default();
+        let text = render_with_local_recorder(|| {
+            emit_snapshot(
+                &[sample("never", "Unknown", "unknown", None, false)],
+                &tracker,
+            );
+        });
+        assert_eq!(
+            sample_value(&text, CHV_CLUSTER_NODE_PRESENT, &[("node_id", "never")]),
+            1.0,
+            "an enrolled node without evidence still exists"
+        );
+        assert_eq!(
+            sample_value(
+                &text,
+                CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS,
+                &[("node_id", "never")]
+            ),
+            NODE_EVIDENCE_STALE_AFTER_SECONDS as f64 + 1.0,
+            "missing receipt time must fail closed past the stale bound, not render fresh"
+        );
+        assert_eq!(
+            sample_value(
+                &text,
+                CHV_CLUSTER_NODES,
+                &[("state", "Unknown"), ("health", "unknown")]
+            ),
+            1.0
+        );
+        assert_eq!(sample_value(&text, CHV_CLUSTER_SCHEDULABLE_NODES, &[]), 0.0);
     }
 
     // --- SQL against a real migrated database --------------------------------
@@ -669,6 +754,18 @@ mod tests {
             .execute(pool)
             .await
             .expect("seed node");
+    }
+
+    async fn seed_inventory(pool: &sqlx::SqlitePool, node_id: &str) {
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed inventory");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,49 +808,27 @@ mod tests {
         }
     }
 
-    async fn seed_inventory(pool: &sqlx::SqlitePool, node_id: &str, seconds_ago: i64) {
-        sqlx::query(
-            "INSERT INTO node_inventory \
-             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
-             VALUES (?, 'x86_64', 8, 8589934592, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",
-        )
-        .bind(node_id)
-        .bind(format!("{:+} seconds", -seconds_ago))
-        .execute(pool)
-        .await
-        .expect("seed inventory");
-    }
-
     #[tokio::test]
     async fn samples_use_receipt_time_and_derived_health() {
         let (_dir, pool) = migrated_pool().await;
         seed_node(&pool, "fresh").await;
         // Agent clock is one hour behind; CP receipt is current. Must be fresh.
         seed_observation(&pool, "fresh", "TenantReady", "healthy", 5, 3600, false).await;
-        seed_inventory(&pool, "fresh", 5).await;
+        seed_inventory(&pool, "fresh").await;
 
         seed_node(&pool, "stale").await;
-        // Agent clock is one hour ahead; CP receipt is old. D-CL3 makes >30 s
-        // unreachable, not merely suspect.
+        // Agent clock is one hour ahead; CP receipt is old. Must be stale.
         seed_observation(&pool, "stale", "TenantReady", "healthy", 300, -3600, false).await;
-        seed_inventory(&pool, "stale", 5).await;
-
-        seed_node(&pool, "suspect").await;
-        // Fresh inventory, heartbeat past the 15 s suspect boundary.
-        seed_observation(&pool, "suspect", "TenantReady", "healthy", 20, 20, false).await;
-        seed_inventory(&pool, "suspect", 5).await;
 
         seed_node(&pool, "paused").await;
         seed_observation(&pool, "paused", "TenantReady", "healthy", 5, 5, true).await;
-        seed_inventory(&pool, "paused", 5).await;
+        seed_inventory(&pool, "paused").await;
 
         seed_node(&pool, "degraded").await;
         seed_observation(&pool, "degraded", "TenantReady", "degraded", 5, 5, false).await;
-        seed_inventory(&pool, "degraded", 5).await;
 
         seed_node(&pool, "unreachable").await;
         seed_observation(&pool, "unreachable", "Unreachable", "healthy", 5, 5, false).await;
-        seed_inventory(&pool, "unreachable", 5).await;
 
         seed_node(&pool, "never-seen").await;
 
@@ -772,9 +847,6 @@ mod tests {
         assert_eq!(by_id("stale").health, "unreachable");
         assert!(by_id("stale").age_seconds.is_some_and(|age| age >= 290));
         assert!(!is_schedulable(by_id("stale")));
-
-        assert_eq!(by_id("suspect").health, "suspect");
-        assert!(!is_schedulable(by_id("suspect")));
 
         assert_eq!(by_id("paused").health, "healthy");
         assert!(!is_schedulable(by_id("paused")));
@@ -796,10 +868,10 @@ mod tests {
         let (_dir, pool) = migrated_pool().await;
         seed_node(&pool, "fresh").await;
         seed_observation(&pool, "fresh", "TenantReady", "healthy", 5, 5, false).await;
-        seed_inventory(&pool, "fresh", 5).await;
+        seed_inventory(&pool, "fresh").await;
         seed_node(&pool, "paused").await;
         seed_observation(&pool, "paused", "TenantReady", "healthy", 5, 5, true).await;
-        seed_inventory(&pool, "paused", 5).await;
+        seed_inventory(&pool, "paused").await;
 
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

@@ -102,6 +102,12 @@ pub const CLUSTER_METRICS: &[MetricSpec] = &[
         buckets: NO_BUCKETS,
     },
     MetricSpec {
+        name: crate::CHV_CLUSTER_NODE_PRESENT,
+        kind: MetricKind::Gauge,
+        labels: &["node_id"],
+        buckets: NO_BUCKETS,
+    },
+    MetricSpec {
         name: crate::CHV_CLUSTER_PLACEMENT_DECISIONS_TOTAL,
         kind: MetricKind::Counter,
         labels: &["policy", "result"],
@@ -531,8 +537,9 @@ mod tests {
     #[test]
     fn all_contract_families_are_covered() {
         for (family, expected) in [
-            // Seven contract families plus the E06 collector-health gauge.
-            ("chv_cluster_", 8),
+            // Six contract families, the collector-health gauge, the presence
+            // tombstone, and the D-CL12 quorum state.
+            ("chv_cluster_", 9),
             ("chv_migration_", 3),
             ("chv_nfs_", 6),
             ("chv_network_", 5),

@@ -159,6 +159,10 @@ pub const CHV_CP_OPERATIONS_DISPATCHED_TOTAL: &str = "chv_cp_operations_dispatch
 pub const CHV_CLUSTER_NODES: &str = "chv_cluster_nodes";
 pub const CHV_CLUSTER_SCHEDULABLE_NODES: &str = "chv_cluster_schedulable_nodes";
 pub const CHV_CLUSTER_NODE_LAST_SEEN_AGE_SECONDS: &str = "chv_cluster_node_last_seen_age_seconds";
+/// E06 presence gauge: `1` while the node row exists, `0` after it is removed.
+/// The recorder cannot delete a series, so a departed node is tombstoned rather
+/// than left at its final (possibly fresh-looking) age.
+pub const CHV_CLUSTER_NODE_PRESENT: &str = "chv_cluster_node_present";
 pub const CHV_CLUSTER_PLACEMENT_DECISIONS_TOTAL: &str = "chv_cluster_placement_decisions_total";
 pub const CHV_CLUSTER_PLACEMENT_REFUSALS_TOTAL: &str = "chv_cluster_placement_refusals_total";
 pub const CHV_CLUSTER_DRAIN_DURATION_SECONDS: &str = "chv_cluster_drain_duration_seconds";

@@ -10,14 +10,17 @@
 #
 # This gate parses every `metrics::counter!`, `metrics::histogram!`, and
 # `metrics::gauge!` call under crates/ to learn which (metric_name, label_key)
-# pairs the emitters actually produce, then walks every PromQL expression in
-# monitoring/rules/*.yml looking for `chv_*{label_key="value"}` patterns. If
-# any rule references a (metric_name, label_key) pair that is not in the
-# emitter set, the gate fails with a precise diff report.
+# pairs the emitters actually produce, parses the canonical `CLUSTER_METRICS`
+# dictionary, then walks every PromQL expression in monitoring/rules/*.yml
+# looking for `chv_*{label_key="value"}` and bare `chv_*` references. A rule
+# metric must be emitted or dictionary-declared, and a label key must match the
+# emitter (or the dictionary when the family has no observer yet).
 #
 # Detection scope (current iteration):
-#   - Catches: alert rules using a `chv_*` metric with a label key the
-#     emitter does not set (the original CR2 drift).
+#   - Catches: alert rules using a `chv_*` metric that is neither emitted nor
+#     declared (a typo that can never fire), and a label key the emitter or
+#     dictionary does not declare (the original CR2 drift), for both labeled
+#     and bare references.
 #   - Does NOT catch: a label _value_ that is never emitted (e.g. an alert
 #     filtering on `result="failed"` when the emitter only ever emits
 #     `result="ok"` / `result="err"`). Label-value enumeration would require
@@ -51,4 +54,5 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
+python3 "$REPO_ROOT/scripts/check_metric_labels.py" --self-test
 python3 "$REPO_ROOT/scripts/check_metric_labels.py" "$@"

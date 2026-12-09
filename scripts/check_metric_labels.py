@@ -18,11 +18,21 @@ Algorithm
    the matrix selector form `metric{...}[5m]` is supported. The histogram
    suffixes `_bucket`, `_count`, `_sum` are stripped before lookup.
 
-3. For every (metric_name, label_key) pair in the rule set, verify the
-   metric is in the emitter set AND the label_key is in that metric's set.
-   Allow-list known-external metrics (`up`, `http_requests_total`, etc.).
+3. Parse the canonical cluster metric dictionary (`CLUSTER_METRICS` in
+   chv-observability/src/cluster_metrics.rs) into metric -> declared labels.
 
-4. Print a structured drift report; exit 1 if any drift, 0 otherwise.
+4. Every `chv_*` token referenced by a rule (labeled or bare, e.g. inside
+   `increase(...[5m])`) must be either emitted under crates/ or declared in the
+   dictionary. A dictionary family without an emitter is an explicit
+   "observer lands in a later epic" decision, not a typo.
+
+5. For every (metric_name, label_key) pair in the rule set, verify the
+   label_key is in the emitter's set when there is one, otherwise in the
+   dictionary's declared set. Allow-list known-external metrics (`up`,
+   `http_requests_total`, etc.).
+
+6. Print a structured drift report; exit 1 if any drift, 0 otherwise.
+   `--self-test` runs synthetic positive/negative fixtures for this parser.
 
 Output format
 -------------
@@ -46,6 +56,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CRATES_DIR = REPO_ROOT / "crates"
 RULES_DIR = REPO_ROOT / "monitoring" / "rules"
 OBSERVABILITY_LIB = REPO_ROOT / "crates" / "chv-observability" / "src" / "lib.rs"
+CLUSTER_METRICS_SRC = (
+    REPO_ROOT / "crates" / "chv-observability" / "src" / "cluster_metrics.rs"
+)
 
 # Histogram exporter auto-emits these suffixes; strip before lookup.
 HISTOGRAM_SUFFIXES = ("_bucket", "_count", "_sum")
@@ -228,6 +241,43 @@ def parse_emitters(consts: dict[str, str]) -> EmitterSet:
     return EmitterSet(by_metric=dict(by_metric), sources=dict(sources))
 
 
+def load_cluster_metric_dictionary(consts: dict[str, str]) -> dict[str, set[str]]:
+    """Parse the canonical `CLUSTER_METRICS` metric dictionary.
+
+    Returns metric_name -> declared label keys. The dictionary is the contract
+    for cluster-1.0 families that are declared before their observer lands;
+    an alert on a dictionary family is intentionally early, an alert on a name
+    in neither the dictionary nor the emitter set is a typo that will never
+    fire.
+    """
+    dictionary: dict[str, set[str]] = {}
+    if not CLUSTER_METRICS_SRC.exists():
+        return dictionary
+    text = CLUSTER_METRICS_SRC.read_text()
+    start = text.find("pub const CLUSTER_METRICS")
+    if start < 0:
+        return dictionary
+    for block in re.split(r"MetricSpec\s*\{", text[start:])[1:]:
+        end = block.find("}")
+        if end < 0:
+            continue
+        body = block[:end]
+        name_match = re.search(r"name:\s*(?:crate::)?([A-Z][A-Z0-9_]+)", body)
+        if not name_match:
+            continue
+        name = consts.get(name_match.group(1))
+        if not name:
+            continue
+        labels_match = re.search(r"labels:\s*&\[([^\]]*)\]", body)
+        if labels_match:
+            labels = set(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', labels_match.group(1)))
+        else:
+            # `NO_LABELS` and other named constants declare no labels.
+            labels = set()
+        dictionary[name] = labels
+    return dictionary
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: parse rule files
 # ---------------------------------------------------------------------------
@@ -246,7 +296,8 @@ class RuleRef:
     line: int
     alert: str
     metric: str
-    label: str
+    # None for a bare metric reference (no selector), e.g. `increase(x[5m])`.
+    label: str | None
 
 
 def parse_rules(rules_dir: Path) -> list[RuleRef]:
@@ -262,19 +313,38 @@ def parse_rules(rules_dir: Path) -> list[RuleRef]:
             stripped = line.strip()
             if stripped.startswith("- alert:"):
                 current_alert = stripped[len("- alert:") :].strip().strip('"')
+            rel = str(path.relative_to(REPO_ROOT))
             for m in RULE_REF_RE.finditer(line):
                 metric = m.group(1)
                 inner = m.group(2)
                 for lab in LABEL_OP_RE.finditer(inner):
                     refs.append(
                         RuleRef(
-                            file=str(path.relative_to(REPO_ROOT)),
+                            file=rel,
                             line=lineno,
                             alert=current_alert,
                             metric=metric,
                             label=lab.group(1),
                         )
                     )
+            # Bare references: every chv_* token on the line must resolve. A
+            # prefix fragment like `chv_cluster_*` in prose is not a metric,
+            # and a token followed by `{` already produced labeled RuleRefs.
+            for match in re.finditer(r"\bchv_[A-Za-z0-9_]+\b", line):
+                metric = match.group(0)
+                if metric.endswith("_"):
+                    continue
+                if line[match.end() :].lstrip().startswith("{"):
+                    continue
+                refs.append(
+                    RuleRef(
+                        file=rel,
+                        line=lineno,
+                        alert=current_alert,
+                        metric=metric,
+                        label=None,
+                    )
+                )
     return refs
 
 
@@ -297,7 +367,11 @@ class Drift:
     known_labels: set[str]
 
 
-def detect_drift(emitters: EmitterSet, refs: list[RuleRef]) -> list[Drift]:
+def detect_drift(
+    emitters: EmitterSet,
+    refs: list[RuleRef],
+    dictionary: dict[str, set[str]],
+) -> list[Drift]:
     drifts: list[Drift] = []
     for ref in refs:
         base = strip_histogram_suffix(ref.metric)
@@ -313,27 +387,39 @@ def detect_drift(emitters: EmitterSet, refs: list[RuleRef]) -> list[Drift]:
         elif ref.metric in emitters.by_metric:
             emitter_labels = emitters.by_metric[ref.metric]
 
-        if emitter_labels is None:
+        declared_labels = dictionary.get(base)
+        if declared_labels is None and emitter_labels is None:
             drifts.append(
                 Drift(
                     ref=ref,
-                    reason=f"metric '{ref.metric}' has no emitter in crates/",
+                    reason=(
+                        f"metric '{ref.metric}' is neither emitted under crates/ "
+                        "nor declared in CLUSTER_METRICS"
+                    ),
                     known_labels=set(),
                 )
             )
             continue
 
+        if ref.label is None:
+            # Bare reference: resolvable by emitter or dictionary. Nothing more
+            # to compare.
+            continue
+
         if ref.label in IMPLICIT_LABELS:
             continue
-        if ref.label not in emitter_labels:
+
+        known = emitter_labels if emitter_labels is not None else declared_labels or set()
+        if ref.label not in known:
+            source = "emitter" if emitter_labels is not None else "dictionary"
             drifts.append(
                 Drift(
                     ref=ref,
                     reason=(
-                        f"metric '{ref.metric}' is emitted but never with "
-                        f"label key '{ref.label}'"
+                        f"metric '{ref.metric}' does not declare label key "
+                        f"'{ref.label}' in the {source}"
                     ),
-                    known_labels=emitter_labels,
+                    known_labels=known,
                 )
             )
     return drifts
@@ -344,16 +430,96 @@ def detect_drift(emitters: EmitterSet, refs: list[RuleRef]) -> list[Drift]:
 # ---------------------------------------------------------------------------
 
 
+def _self_test() -> int:
+    """Synthetic fixtures: the gate must fail on the drift it claims to catch.
+
+    Positive controls prove dictionary-declared-but-not-yet-emitted families
+    and bare references are accepted; negative controls prove a typo and an
+    undeclared label are rejected.
+    """
+    consts = {
+        "CHV_CLUSTER_NODES": "chv_cluster_nodes",
+        "CHV_CLUSTER_SCHEDULABLE_NODES": "chv_cluster_schedulable_nodes",
+        "CHV_NFS_EXPORT_HEALTH": "chv_nfs_export_health",
+    }
+    emitters = EmitterSet(
+        by_metric={"chv_cluster_nodes": {"state", "health"}},
+        sources={"chv_cluster_nodes": ["fixture"]},
+    )
+    dictionary = {
+        "chv_cluster_nodes": {"state", "health"},
+        "chv_cluster_schedulable_nodes": set(),
+        "chv_nfs_export_health": {"export_id"},
+    }
+
+    def ref(metric: str, label: str | None) -> RuleRef:
+        return RuleRef("fixture.yml", 1, "Fixture", metric, label)
+
+    cases: list[tuple[str, RuleRef, bool]] = [
+        ("labeled emitter metric", ref("chv_cluster_nodes", "state"), False),
+        ("bare emitter metric", ref("chv_cluster_nodes", None), False),
+        (
+            "declared but not yet emitted (bare)",
+            ref("chv_cluster_schedulable_nodes", None),
+            False,
+        ),
+        (
+            "declared label on an unemitted family",
+            ref("chv_nfs_export_health", "export_id"),
+            False,
+        ),
+        ("unknown metric typo", ref("chv_cluster_tpyo_total", None), True),
+        (
+            "labeled typo",
+            ref("chv_cluster_tpyo_total", "state"),
+            True,
+        ),
+        ("emitted metric, undeclared label", ref("chv_cluster_nodes", "node_id"), True),
+        (
+            "declared family, undeclared label",
+            ref("chv_nfs_export_health", "node_id"),
+            True,
+        ),
+        (
+            "histogram-derived series uses the base emitter labels",
+            ref("chv_cluster_nodes_bucket", "state"),
+            False,
+        ),
+    ]
+    failures = 0
+    for description, case, expected_drift in cases:
+        drifts = detect_drift(emitters, [case], dictionary)
+        actual = bool(drifts)
+        if actual != expected_drift:
+            failures += 1
+            sys.stderr.write(
+                f"check-metric-labels self-test FAILED: {description}: "
+                f"expected drift={expected_drift}, got {actual} "
+                f"({drifts[0].reason if drifts else 'no drift'})\n"
+            )
+    if failures:
+        return 1
+    sys.stdout.write(
+        f"check-metric-labels: self-test OK - {len(cases)} parser fixtures.\n"
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+
     consts = load_observability_consts()
     emitters = parse_emitters(consts)
     refs = parse_rules(RULES_DIR)
-    drifts = detect_drift(emitters, refs)
+    dictionary = load_cluster_metric_dictionary(consts)
+    drifts = detect_drift(emitters, refs, dictionary)
 
     if not drifts:
         sys.stdout.write(
-            f"check-metric-labels: OK - {len(refs)} rule label-refs across "
-            f"{len(emitters.by_metric)} emitted metrics align.\n"
+            f"check-metric-labels: OK - {len(refs)} rule metric/label-refs across "
+            f"{len(emitters.by_metric)} emitted metrics and "
+            f"{len(dictionary)} dictionary families align.\n"
         )
         return 0
 

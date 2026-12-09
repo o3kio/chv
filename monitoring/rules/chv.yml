@@ -282,7 +282,12 @@ groups:
     interval: 30s
     rules:
       - alert: ClusterNodeEvidenceStale
-        expr: chv_cluster_node_last_seen_age_seconds > 45
+        # `present == 1` keeps a decommissioned node's tombstoned series from
+        # paging: removal writes present=0 rather than leaving a fresh-looking
+        # age behind.
+        expr: >
+          (chv_cluster_node_last_seen_age_seconds > 45)
+          and on(node_id) (chv_cluster_node_present == 1)
         for: 1m
         labels:
           severity: warning
@@ -292,10 +297,11 @@ groups:
           summary: "Node {{ $labels.node_id }} health evidence is stale"
           description: >
             The control plane has not observed this node for more than 45 s
-            (inventory.stale_after). Its health is reported as Unknown and it is
-            not schedulable. Check the agent process and the management
-            transport before assuming the node is down: a paused control plane
-            produces the same series. A resolving sample clears the alert.
+            (inventory.stale_after). Health reports `unreachable` after 30 s and
+            drops through `degraded` from 16 s (D-CL3); the node is not
+            schedulable. Check the agent process and the management transport
+            before assuming the node is down: a paused control plane produces
+            the same series. A resolving sample clears the alert.
           runbook: "docs/operations/cluster-alerts.md#clusternodeevidencestale"
 
       - alert: ClusterMetricsAbsent
@@ -331,3 +337,20 @@ groups:
             `up == 0` covers a dead scrape target; this alert covers a live
             process whose collector is broken.
           runbook: "docs/operations/cluster-alerts.md#clustermetricscollectionfailing"
+
+      - alert: ControlPlaneReconcileStalled
+        expr: increase(chv_cp_reconcile_ticks_total[5m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+          slo: cluster-observability
+          team: chv
+        annotations:
+          summary: "Control-plane reconcile tick has not advanced for 5m"
+          description: >
+            The orchestrator tick that refreshes cluster metrics is no longer
+            running. `chv_cluster_*` samples keep their last values because the
+            scrape target is still up, so `ClusterMetricsAbsent` cannot fire.
+            Treat all cluster state as unknown; check the control-plane log for
+            a panic, deadlock, or blocked store call.
+          runbook: "docs/operations/cluster-alerts.md#controlplanereconcilestalled"

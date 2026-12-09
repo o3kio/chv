@@ -49,7 +49,9 @@ Metrics are declared once, in `chv-observability`, with a stable name and label
 set; feature epics wire the emitters. A metric that cannot be observed is not
 emitted at all — a fabricated zero is worse than an absent series. The health
 endpoint aggregates dimensions and carries `age_seconds`; `Unknown` is never
-rendered as `Healthy`.
+rendered as `Healthy`. Health follows the D-CL3 timeline on CP receipt time
+(`>15 s` suspect, `>30 s` unreachable) and treats missing/stale inventory
+(45 s) as suspect; a `stale` flag and `age_seconds` expose the evidence gap.
 
 Alerting is evidence-based: "no data" is its own alert, distinct from
 "healthy".
@@ -98,19 +100,21 @@ so migration and HA evidence is comparable before E09/E12 land.
 | Code | Condition | Mapping |
 |---|---|---|
 | `METRIC_EXPORT_UNAVAILABLE` | Metrics listener cannot bind or serve | `Unavailable`, 503 |
-| `HEALTH_STALE` | Dimension evidence older than bound | surfaced as `Unknown`, 200 |
+| `HEALTH_STALE` | Dimension evidence older than bound | surfaced as `Unknown`/`Degraded`/`Unreachable`, 200 |
 | `ALERT_RULE_INVALID` | Rule references an unknown metric or label | `InvalidArgument`, 400 |
 
 `HEALTH_STALE` is a status, not a transport error: the endpoint succeeds and
-reports `Unknown` with the age. `METRIC_EXPORT_UNAVAILABLE` is retried by the
-supervisor, not by a request handler.
+reports the derived health (`degraded`/`unreachable`/`unknown`) with the age.
+`METRIC_EXPORT_UNAVAILABLE` is retried by the supervisor, not by a request
+handler.
 
 ## 9. Tests and evidence
 
 - Unit: health aggregation (worst dimension, `Unknown` never promoted), metric
   label sets match the D-CL12 dictionary, rule validation.
 - Integration: scrape endpoint with features off → declared families absent or
-  zero as specified, no panics; stale node → `Unknown` with age.
+  zero as specified, no panics; stale node → `degraded`/`unreachable` with age,
+  never `healthy`.
 - 3-node lane: scrape from the CP and assert per-node series cardinality.
 - 5-node lane: one node stops reporting; alert fires on staleness, not on a
   missing series alone.

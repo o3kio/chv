@@ -12,6 +12,7 @@ pub use cluster::{
     HEALTH_UNKNOWN, HEALTH_UNREACHABLE, HEARTBEAT_SUSPECT_AFTER_SECONDS,
     HEARTBEAT_UNREACHABLE_AFTER_SECONDS, INVENTORY_STALE_AFTER_SECONDS,
 };
+
 pub use domain::{
     ActorId, DesiredState, EventRecord, EventSeverity, EventType, Generation, IdentifierError,
     NodeId, NodeState, ObservedState, OperationId, OperationRecord, OperationStatus, ResourceId,
