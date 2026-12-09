@@ -1268,7 +1268,7 @@ pub async fn delete_vm(
         SELECT n.removed_at
         FROM vms v
         LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-        LEFT JOIN nodes n ON n.node_id = COALESCE(v.node_id, vds.target_node_id)
+        LEFT JOIN nodes n ON n.node_id = COALESCE(vds.target_node_id, v.node_id)
         WHERE v.vm_id = ?
         "#,
     )
@@ -1370,7 +1370,7 @@ pub async fn delete_vm(
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
     let operation_node_id: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(v.node_id, vds.target_node_id)
+        SELECT COALESCE(vds.target_node_id, v.node_id)
         FROM vms v
         LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
         WHERE v.vm_id = ?
@@ -1547,7 +1547,7 @@ pub async fn resize_vm(
         SELECT n.removed_at
         FROM vms v
         LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
-        LEFT JOIN nodes n ON n.node_id = COALESCE(v.node_id, vds.target_node_id)
+        LEFT JOIN nodes n ON n.node_id = COALESCE(vds.target_node_id, v.node_id)
         WHERE v.vm_id = ?
         "#,
     )

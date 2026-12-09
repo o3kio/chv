@@ -201,7 +201,7 @@ impl MutationService for ControlPlaneMutationService {
         // for a retained VM depends on this).
         let node_id = sqlx::query_scalar::<_, Option<String>>(
             r#"
-            SELECT COALESCE(v.node_id, vds.target_node_id)
+            SELECT COALESCE(vds.target_node_id, v.node_id)
             FROM live_vms v
             LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
             WHERE v.vm_id = ?

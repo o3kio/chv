@@ -70,9 +70,12 @@ background reaper and no live migration.
    orchestrator claim query excludes operations resolved to a tombstone,
    dispatch and network-policy fanout re-check it, and BFF direct-insert paths
    (resize, volume create/delete, import, network policy update) run under
-   `BEGIN IMMEDIATE` with the same guard. Removal fails queued operations and
-   refuses while a non-stop operation is running for the node's VMs, volumes,
-   and node-scoped networks.
+   `BEGIN IMMEDIATE` with the same guard. The BFF tombstone checks resolve a
+   VM's node with the same target-first precedence as the dispatch claim
+   (`COALESCE(target_node_id, vms.node_id)`), so diverged placement columns
+   cannot admit work for a node the orchestrator will never claim. Removal
+   fails queued operations and refuses while a non-stop operation is running
+   for the node's VMs, volumes, and node-scoped networks.
 8. Removal is repeated-idempotent and returns the operation that actually
    removed the node (never a synthetic id); `upsert_node` returns `Conflict`
    and `ensure_node_record` returns `NotFound` for a tombstone, so a removed id
@@ -167,6 +170,7 @@ Focused tests that carry the contract:
 | `node_lifecycle_ages_use_ceiling_for_strict_d_cl3_boundaries` | 15.4 s/45.4 s report 16/46, so strict `>` boundaries are not rounded down |
 | `test_removed_node_refuses_start_but_allows_cleanup_stop_and_delete` | start refused; stop/delete cleanup terminalizes without an agent |
 | `vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup` | the BFF delete route does not insert a direct dispatchable `DeleteVm` for a tombstone |
+| `vm_delete_checks_the_dispatch_target_not_the_recorded_placement`, `resize_checks_the_dispatch_target_not_the_recorded_placement` | BFF cleanup/resize use the same target-first node precedence as dispatch when `vms.node_id` and `vm_desired_state.target_node_id` diverge |
 | `rejects_a_removed_node_with_404_and_zero_journaling`, `resize_on_a_removed_node_is_refused_and_journals_nothing` | BFF volume-create and VM-resize direct inserts guard the tombstone and journal nothing on refusal |
 | `delete_on_a_removed_node_journals_a_succeeded_control_plane_operation` | a volume delete on a tombstoned node is born `Succeeded` instead of stranding an `Accepted` task |
 | `update_on_a_network_anchored_to_a_removed_node_is_refused` | a node-scoped network update refuses without bumping its generation or journaling an unclaimable policy task |

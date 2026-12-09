@@ -434,6 +434,58 @@ async fn resize_on_a_removed_node_is_refused_and_journals_nothing() {
     );
 }
 
+/// Placement precedence: dispatch resolves a VM's node target-first
+/// (`COALESCE(vm_desired_state.target_node_id, vms.node_id)`). The
+/// tombstone admission check must use that same precedence. If a VM's
+/// recorded placement and desired target ever diverge, a vms-first check
+/// could admit a resize for a node the dispatch path will never claim.
+#[tokio::test]
+async fn resize_checks_the_dispatch_target_not_the_recorded_placement() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-2', 'h-2', 'Node 2')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed second node");
+    let net_id = create_network(&state, &token, "net-target", "10.96.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    // The recorded placement says n-2 (live), but the desired target — the
+    // node the orchestrator dispatches to — is n-1 (removed).
+    sqlx::query("UPDATE vms SET node_id = 'n-2' WHERE vm_id = ?")
+        .bind(&vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("diverge recorded placement");
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("tombstone target node");
+    let generation_before = desired_generation(&state, &vm_id).await;
+    let key = format!("resize-vm-{vm_id}");
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a resize targeting a removed node must fail closed: {body}"
+    );
+    assert_eq!(body["code"], "NODE_NOT_FOUND");
+    assert_eq!(
+        operation_rows(&state, &key).await,
+        0,
+        "the refused resize must journal no operation"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_before,
+        "the refused resize must not bump the desired generation"
+    );
+}
+
 #[tokio::test]
 async fn succeeded_delete_hides_vm_from_get_list_and_counts() {
     let state = build_state().await;
