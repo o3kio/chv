@@ -82,8 +82,10 @@ WHERE operation_id = $1
 /// complete in the control plane. If node removal terminalized the operation
 /// as `Failed/NODE_REMOVED` after it was journaled, the cleanup supersedes
 /// that outcome: the VM was confirmed stopped by removal, so the retained
-/// record can now be finalized. The predicate is deliberately narrow to the
-/// exact removal outcome; every other terminal state is still immutable.
+/// record can now be finalized. A `Failed/INTENT_PERSISTENCE_FAILED` row is
+/// likewise superseded only after a retry successfully persisted the intent.
+/// The predicate is deliberately narrow to those two exact outcomes; every
+/// other terminal state is still immutable.
 const COMPLETE_CLEANUP_SUCCEEDED_SQL: &str = r#"
 UPDATE operations
 SET
@@ -96,7 +98,13 @@ SET
 WHERE operation_id = $1
   AND (
       status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
-      OR (status = 'Failed' AND COALESCE(error_code, '') = 'NODE_REMOVED')
+      -- Two failure outcomes are retry/supersede-safe: removal's terminal
+      -- result (the guest was confirmed stopped) and a cleanup admission
+      -- whose intent write failed (a later retry persisted it).
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') IN ('NODE_REMOVED', 'INTENT_PERSISTENCE_FAILED')
+      )
   )
 "#;
 
@@ -151,10 +159,17 @@ WHERE operation_id = $1
   -- A DeleteVm retained on a tombstoned node is finalized in the control
   -- plane after removal already confirmed the VM stopped. If the removal
   -- transaction terminalized it first, the cleanup supersedes that exact
-  -- NODE_REMOVED outcome; every other terminal state stays immutable.
+  -- NODE_REMOVED outcome; a retry that finally persisted the intent
+  -- supersedes only INTENT_PERSISTENCE_FAILED. Every other terminal state
+  -- stays immutable.
   AND (
       status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
-      OR (status = 'Failed' AND COALESCE(error_code, '') = 'NODE_REMOVED')
+      -- Removal's terminal result and a failed cleanup intent write are the
+      -- only two failure outcomes a retried cleanup may supersede.
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') IN ('NODE_REMOVED', 'INTENT_PERSISTENCE_FAILED')
+      )
   )
 "#;
 

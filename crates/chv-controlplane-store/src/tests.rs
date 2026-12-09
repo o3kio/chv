@@ -4300,6 +4300,26 @@ async fn operation_admission_and_acceptance_are_tombstone_safe() {
         .complete_cleanup_succeeded(&failed.operation_id, None, 5000)
         .await
         .unwrap());
+
+    // A cleanup whose intent write failed is retryable: a later successful
+    // attempt may supersede exactly that recorded cause.
+    sqlx::query(
+        "UPDATE operations SET status = 'Failed', error_code = 'INTENT_PERSISTENCE_FAILED' \
+         WHERE operation_id = 'op-cleanup'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(op_repo
+        .complete_cleanup_succeeded(&failed.operation_id, None, 6000)
+        .await
+        .unwrap());
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-cleanup'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Succeeded");
 }
 
 #[tokio::test]

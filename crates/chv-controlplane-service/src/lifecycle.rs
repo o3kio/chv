@@ -939,6 +939,22 @@ impl LifecycleServiceImplementation {
         ))
     }
 
+    /// True when a cleanup operation carries a failure that a later
+    /// successful persistence/retry can truthfully supersede. Other terminal
+    /// outcomes (agent rejection, cancellation) are left untouched.
+    async fn cleanup_needs_completion(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, Some(ref code)))
+                if status == "Failed"
+                    && (code == "NODE_REMOVED" || code == "INTENT_PERSISTENCE_FAILED")
+        ))
+    }
+
     /// True when an admission path failed because a node removal committed
     /// while the cleanup operation was being journaled/accepted. Only the
     /// cleanup races synthesize `NODE_NOT_FOUND` after journaling; callers
@@ -955,23 +971,52 @@ impl LifecycleServiceImplementation {
         operation_id: &OperationId,
         original_error: &ControlPlaneServiceError,
     ) -> Result<(), ControlPlaneServiceError> {
-        self.operation_repo
-            .update_status(&OperationStatusUpdateInput {
-                operation_id: operation_id.clone(),
-                status: OperationStatus::Failed,
-                error_code: Some("INTENT_PERSISTENCE_FAILED".into()),
-                error_message: Some(original_error.to_string()),
-                observed_generation: None,
-                updated_by: None,
-                updated_unix_ms: Self::now_ms(),
-            })
+        self.fail_operation_inner(operation_id, original_error, false)
             .await
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to update operation status: {}",
-                    e
-                ))
-            })?;
+    }
+
+    /// Cleanup-class failure transition. A cleanup operation may already be
+    /// terminal because node removal failed it (`NODE_REMOVED`) or because an
+    /// earlier persistence attempt failed (`INTENT_PERSISTENCE_FAILED`). Never
+    /// overwrite either outcome: the first is the truthful removal result and
+    /// the second must remain retryable so a later successful persistence can
+    /// still complete the cleanup.
+    async fn fail_operation_if_active(
+        &self,
+        operation_id: &OperationId,
+        original_error: &ControlPlaneServiceError,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.fail_operation_inner(operation_id, original_error, true)
+            .await
+    }
+
+    async fn fail_operation_inner(
+        &self,
+        operation_id: &OperationId,
+        original_error: &ControlPlaneServiceError,
+        only_if_active: bool,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let input = OperationStatusUpdateInput {
+            operation_id: operation_id.clone(),
+            status: OperationStatus::Failed,
+            error_code: Some("INTENT_PERSISTENCE_FAILED".into()),
+            error_message: Some(original_error.to_string()),
+            observed_generation: None,
+            updated_by: None,
+            updated_unix_ms: Self::now_ms(),
+        };
+        let updated = if only_if_active {
+            self.operation_repo.complete_if_active(&input).await?
+        } else {
+            self.operation_repo.update_status(&input).await?;
+            true
+        };
+        if !updated {
+            // The recorded terminal outcome (node removal or an earlier
+            // cleanup completion) stands; do not append a contradictory
+            // failure event.
+            return Ok(());
+        }
 
         self.event_repo
             .append(&EventAppendInput {
@@ -1026,6 +1071,7 @@ impl LifecycleServiceImplementation {
     {
         self.persist_intent_and_accept_adopted_inner(operation_id, audit, false, persist)
             .await
+            .map(|_| ())
     }
 
     /// [`Self::persist_intent_and_accept_adopted`] for cleanup-class
@@ -1033,12 +1079,16 @@ impl LifecycleServiceImplementation {
     /// must be persisted even when removal already terminalized the row:
     /// the control-plane completion that follows is truthful only if the
     /// desired power state actually moved to `Stopped`/`Deleted`.
+    /// Returns `true` when the operation was accepted for agent dispatch.
+    /// `false` means it was already terminal (an idempotent replay or a
+    /// removal/persistence outcome); callers decide whether to complete it in
+    /// the control plane.
     pub(crate) async fn persist_cleanup_intent_and_accept_adopted<F, Fut, E>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
         persist: F,
-    ) -> Result<(), ControlPlaneServiceError>
+    ) -> Result<bool, ControlPlaneServiceError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), E>>,
@@ -1054,7 +1104,7 @@ impl LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
         persist_when_removed: bool,
         persist: F,
-    ) -> Result<(), ControlPlaneServiceError>
+    ) -> Result<bool, ControlPlaneServiceError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), E>>,
@@ -1087,11 +1137,17 @@ impl LifecycleServiceImplementation {
                     // any other recorded terminal state keeps its outcome.
                     return Err(Self::node_removed_during_admission());
                 }
-                Ok(())
+                Ok(accepted)
             }
             Err(e) => {
                 let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+                if persist_when_removed {
+                    // Keep a cleanup operation retryable when persistence
+                    // fails; never overwrite a removal's NODE_REMOVED result.
+                    self.fail_operation_if_active(operation_id, &err).await?;
+                } else {
+                    self.fail_operation(operation_id, &err).await?;
+                }
                 Err(err)
             }
         }
@@ -1129,7 +1185,7 @@ impl LifecycleServiceImplementation {
             }
             Err(e) => {
                 let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -1218,7 +1274,7 @@ impl LifecycleServiceImplementation {
             }
             Err(e) => {
                 let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -1407,30 +1463,44 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
-        match self
+        let accepted = match self
             .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
             .await
         {
-            Ok(()) => Ok(Self::ok_ack(&operation_id, "stop vm accepted")),
-            Err(err) if Self::is_removal_race(&err) => {
-                // Removal committed after the tombstone read but before
-                // acceptance. The intent is already `Stopped` and removal
-                // confirmed the VM stopped, so finalize in the control plane
-                // instead of reporting a false failure.
-                let completed = self
-                    .operation_repo
-                    .complete_cleanup_succeeded(&operation_id, None, Self::now_ms())
-                    .await?;
-                if !completed && !self.operation_succeeded(&operation_id).await? {
-                    return Err(err);
-                }
-                Ok(Self::ok_ack(
-                    &operation_id,
-                    "stop vm accepted (node removed)",
-                ))
-            }
-            Err(err) => Err(err),
+            Ok(accepted) => accepted,
+            // Removal committed after the tombstone read but before
+            // acceptance. The intent has still been persisted.
+            Err(err) if Self::is_removal_race(&err) => false,
+            Err(err) => return Err(err),
+        };
+        // Removal can commit between the post-journal read and acceptance.
+        // `accept_if_pending` may resurrect a prior business failure, so an
+        // accepted row is not enough: re-check the tombstone before trusting
+        // agent dispatch.
+        let must_complete = (accepted && self.node_is_removed(&node_id).await?)
+            || (!accepted && self.cleanup_needs_completion(&operation_id).await?);
+        if accepted && !must_complete {
+            return Ok(Self::ok_ack(&operation_id, "stop vm accepted"));
         }
+
+        // A replay of an earlier terminal cleanup, a retry after a failed
+        // persistence, or a removal race completes in the control plane. Only
+        // outcomes this cleanup can truthfully supersede are rewritten.
+        if must_complete {
+            let completed = self
+                .operation_repo
+                .complete_cleanup_succeeded(&operation_id, None, Self::now_ms())
+                .await?;
+            if !completed && !self.operation_succeeded(&operation_id).await? {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "cleanup could not terminalize operation {operation_id}"
+                )));
+            }
+        }
+        Ok(Self::ok_ack(
+            &operation_id,
+            "stop vm accepted (node removed)",
+        ))
     }
 
     async fn reboot_vm(
@@ -1540,27 +1610,36 @@ impl LifecycleService for LifecycleServiceImplementation {
             ));
         }
 
-        match self
+        let accepted = match self
             .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
             .await
         {
-            Ok(()) => Ok(Self::ok_ack(&operation_id, "delete vm accepted")),
-            Err(err) if Self::is_removal_race(&err) => {
-                // Removal committed after the tombstone read. Finish the
-                // delete in the control plane so volume detach and the
-                // observed tombstone still happen; the intent is already
-                // `Deleted`.
-                self.persist_delete_and_complete_adopted(&operation_id, &vm_id, audit, || async {
-                    Ok::<(), ControlPlaneServiceError>(())
-                })
-                .await?;
-                Ok(Self::ok_ack(
-                    &operation_id,
-                    "delete vm accepted (node removed)",
-                ))
-            }
-            Err(err) => Err(err),
+            Ok(accepted) => accepted,
+            Err(err) if Self::is_removal_race(&err) => false,
+            Err(err) => return Err(err),
+        };
+        // Re-check the tombstone after acceptance: `accept_if_pending` may
+        // resurrect a prior business failure, so only a live node may trust
+        // agent dispatch.
+        let must_complete = (accepted && self.node_is_removed(&node_id).await?)
+            || (!accepted && self.cleanup_needs_completion(&operation_id).await?);
+        if accepted && !must_complete {
+            return Ok(Self::ok_ack(&operation_id, "delete vm accepted"));
         }
+
+        // Removal won the race, or an earlier persistence attempt failed and
+        // this retry wrote the intent. Finish the delete in the control plane
+        // so volume detach and the observed tombstone still happen.
+        if must_complete {
+            self.persist_delete_and_complete_adopted(&operation_id, &vm_id, audit, || async {
+                Ok::<(), ControlPlaneServiceError>(())
+            })
+            .await?;
+        }
+        Ok(Self::ok_ack(
+            &operation_id,
+            "delete vm accepted (node removed)",
+        ))
     }
 
     async fn resize_vm(

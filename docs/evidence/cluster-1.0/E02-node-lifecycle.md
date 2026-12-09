@@ -85,7 +85,10 @@ background reaper and no live migration.
    `Accepted DeleteVm` that can never dispatch. Cleanup reads the tombstone
    after journaling and, if removal commits before acceptance, supersedes only
    the exact `Failed/NODE_REMOVED` outcome with the control-plane completion
-   (never any other terminal state).
+   (never any other terminal state). Cleanup admission always persists the
+   stop/delete intent; a failed write records `INTENT_PERSISTENCE_FAILED`
+   without overwriting `NODE_REMOVED`, and a retry may supersede only that
+   exact failure (or the removal result) once persistence succeeds.
 
 The safety bet is conservative: `workload_may_run` treats missing desired or
 observed evidence as “may run”, and confirmed stop requires an actual observed
@@ -168,6 +171,7 @@ Focused tests that carry the contract:
 | `delete_on_a_removed_node_journals_a_succeeded_control_plane_operation` | a volume delete on a tombstoned node is born `Succeeded` instead of stranding an `Accepted` task |
 | `update_on_a_network_anchored_to_a_removed_node_is_refused` | a node-scoped network update refuses without bumping its generation or journaling an unclaimable policy task |
 | `cleanup_admission_persists_intent_when_removal_won_the_race` | cleanup admission still writes `Stopped` when removal terminalized the operation before admission |
+| `cleanup_persistence_failure_never_destroys_the_removal_outcome_and_stays_retryable` | a failed intent write preserves `NODE_REMOVED`, records `INTENT_PERSISTENCE_FAILED`, and a retried stop reaches `Succeeded` |
 | `test_remove_node_escalates_to_force_stop_then_times_out_unsafe` | graceful `StopVm` → `ForceStopVm` → `NODE_REMOVAL_UNSAFE`, no tombstone |
 | `test_removed_node_late_report_is_refused` | late state report is `NotFound` and does not update observation |
 | `removed_node_is_hidden_from_health_surfaces`, `removed_node_is_absent_from_list_and_get` | BFF reads exclude tombstones |

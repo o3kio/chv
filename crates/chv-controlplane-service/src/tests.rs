@@ -8584,6 +8584,114 @@ async fn cleanup_admission_persists_intent_when_removal_won_the_race() {
 }
 
 #[tokio::test]
+async fn cleanup_persistence_failure_never_destroys_the_removal_outcome_and_stays_retryable() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-fail",
+        "TenantReady",
+        Some(120),
+        Some(120),
+        None,
+    )
+    .await;
+    seed_e02_vm(&pool, "vm-fail", "node-fail", "Running", Some("Stopped")).await;
+    for (operation_id, status, code) in [
+        ("op-removed-fail", "Failed", Some("NODE_REMOVED")),
+        ("op-retry-fail", "Pending", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, \
+             operation_type, status, requested_by, desired_generation, error_code, \
+             requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'vm', 'vm-fail', 'StopVm', ?, 'test-operator', 1, ?, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(format!("request:{operation_id}"))
+        .bind(status)
+        .bind(code)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let service = e02_service(&pool);
+    let fail = || async {
+        Err::<(), ControlPlaneServiceError>(ControlPlaneServiceError::Internal(
+            "persist boom".into(),
+        ))
+    };
+
+    // Removal already recorded the truthful terminal outcome: a later
+    // persistence failure must not overwrite it.
+    let removed_id = chv_controlplane_types::domain::OperationId::new("op-removed-fail").unwrap();
+    service
+        .persist_cleanup_intent_and_accept_adopted(&removed_id, None, fail)
+        .await
+        .expect_err("the persistence error is still returned");
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-removed-fail'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+
+    // An active cleanup that fails to persist is recorded as retryable, not
+    // terminally lost.
+    let retry_id = chv_controlplane_types::domain::OperationId::new("op-retry-fail").unwrap();
+    service
+        .persist_cleanup_intent_and_accept_adopted(&retry_id, None, fail)
+        .await
+        .expect_err("the persistence error is still returned");
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-retry-fail'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+
+    // The node is then removed, and the same request id retries the cleanup:
+    // the successful persistence supersedes INTENT_PERSISTENCE_FAILED.
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-fail'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ack = service
+        .stop_vm(
+            proto::StopVmRequest {
+                meta: Some(e02_meta("op-retry-fail", "node-fail")),
+                node_id: "node-fail".into(),
+                vm_id: "vm-fail".into(),
+                force: false,
+            },
+            None,
+        )
+        .await
+        .expect("the retry completes the retained cleanup");
+    assert_eq!(ack.result.unwrap().status, "OK");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-retry-fail'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Succeeded");
+    let desired: String = sqlx::query_scalar(
+        "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-fail'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired, "Stopped");
+}
+
+#[tokio::test]
 async fn test_remove_node_refuses_an_unreachable_node_even_without_workloads() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

@@ -97,6 +97,10 @@ agent dispatch; the BFF `/v1/vms/delete` route delegates the same case to that
 cleanup path. Cleanup reads the tombstone after journaling and, if removal
 commits between acceptance and the read, supersedes only the exact
 `Failed/NODE_REMOVED` outcome with a truthful control-plane completion.
+Cleanup admission always persists the requested stop/delete intent, even when
+removal already terminalized the operation; a failed persistence is recorded as
+`INTENT_PERSISTENCE_FAILED` without overwriting `NODE_REMOVED`, and a later
+retry may supersede only that exact failure.
 
 Rationale: E02 has no live migration and no lease table; a reaper adds durable
 state and a new background component for a workflow whose stop set is small.
