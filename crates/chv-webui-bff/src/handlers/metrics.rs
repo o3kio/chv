@@ -56,13 +56,13 @@ pub async fn get_metrics(
     .await
     .unwrap_or(0);
 
-    let node_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
+    let node_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
         .fetch_one(&state.pool)
         .await
         .unwrap_or(0);
 
     let node_online: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) = 'healthy'",
+        "SELECT COUNT(*) FROM node_observed_state WHERE LOWER(health_status) = 'healthy' AND node_id NOT IN (SELECT node_id FROM nodes WHERE removed_at IS NOT NULL)",
     )
     .fetch_one(&state.pool)
     .await

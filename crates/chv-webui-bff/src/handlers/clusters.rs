@@ -89,7 +89,7 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
             COUNT(*) AS node_count,
             SUM(CASE WHEN LOWER(nos.health_status) IN ('degraded', 'warning', 'critical') THEN 1 ELSE 0 END) AS degraded_count,
             SUM(CASE WHEN nds.desired_state = 'Maintenance' THEN 1 ELSE 0 END) AS maintenance_count,
-            (SELECT agent_version FROM nodes GROUP BY agent_version ORDER BY COUNT(*) DESC LIMIT 1) AS version,
+            (SELECT agent_version FROM nodes WHERE removed_at IS NULL GROUP BY agent_version ORDER BY COUNT(*) DESC LIMIT 1) AS version,
             CASE WHEN COUNT(DISTINCT n.agent_version) > 1 THEN 1 ELSE 0 END AS version_skew,
             (SELECT COUNT(*) FROM operations WHERE status IN ('Pending', 'Accepted', 'Running')) AS active_tasks,
             (SELECT COUNT(*) FROM alerts WHERE status IN ('open','firing')) AS alerts,
@@ -105,7 +105,9 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
                 -- 100% when thin-provisioned volumes overcommit physical
                 -- space. Do not clamp or fabricate it; NULL/zero -> 0.
                 SELECT CAST(COALESCE(ROUND(100.0 * SUM(v.capacity_bytes)
-                    / NULLIF((SELECT SUM(ni.disk_bytes) FROM node_inventory ni), 0)), 0) AS INTEGER)
+                    / NULLIF((SELECT SUM(ni.disk_bytes) FROM node_inventory ni
+                              JOIN nodes n2 ON n2.node_id = ni.node_id
+                              WHERE n2.removed_at IS NULL), 0)), 0) AS INTEGER)
                 FROM volumes v
             ) AS storage_percent
         FROM nodes n
@@ -120,6 +122,7 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
                     / NULLIF(SUM(memory_bytes_total), 0)), 0) AS INTEGER) AS memory_percent
             FROM latest_running_vm_metrics
         ) util
+        WHERE n.removed_at IS NULL
         "#,
     )
     .fetch_one(pool)

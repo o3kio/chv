@@ -418,6 +418,23 @@ pub async fn create_volume(
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
 
+    // cluster-1.0 E02: a tombstoned node can never provision the volume, so
+    // refuse before consuming quota or writing any row. BEGIN IMMEDIATE makes
+    // this check atomic with node removal.
+    let node_removed_at: Option<Option<String>> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(&node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to check node: {}", e)))?;
+    if matches!(node_removed_at, Some(Some(_))) {
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node {node_id} was removed; cannot create a volume on it"),
+        });
+    }
+
     // DP6: quota enforcement with the storage column — the first
     // direct storage-quota consumer outside VM creates
     // (`vm_count_delta = 0`: no VM is created). Inside the
@@ -1006,6 +1023,25 @@ pub async fn delete_volume(
         )));
     }
 
+    // cluster-1.0 E02: a volume whose node was removed cannot be reclaimed by
+    // any agent. The delete tombstone is still the right control-plane state
+    // (it drops the volume from reads and releases quota), so journal the
+    // operation already `Succeeded` instead of stranding an Accepted task
+    // that the claim query excludes.
+    let node_removed = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+        SELECT n.removed_at
+        FROM volumes v
+        LEFT JOIN nodes n ON n.node_id = v.node_id
+        WHERE v.volume_id = ?
+        "#,
+    )
+    .bind(&volume_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check volume node: {}", e)))?
+    .is_some();
+
     // DP1: the tombstone — the `vms.rs` delete statement, volume-
     // shaped. The `volumes` row is deliberately untouched (claim-time
     // class resolution and clone replay depend on living rows).
@@ -1037,15 +1073,21 @@ pub async fn delete_volume(
     // the node by resource_id regardless of kind.
     let insert_operation = sqlx::query(
         r#"
-        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at)
-        VALUES (?, ?, 'volume', ?, 'DeleteVolume', 'Accepted', ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at, completed_at)
+        VALUES (?, ?, 'volume', ?, 'DeleteVolume', ?, ?, ?,
+                strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                CASE WHEN ? = 'Succeeded' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE NULL END)
         "#,
     )
     .bind(&operation_id)
     .bind(&idempotency_key)
     .bind(&volume_id)
+    .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .bind(&requested_by)
     .bind(new_generation)
+    .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .execute(&mut *tx)
     .await;
     if let Err(e) = insert_operation {

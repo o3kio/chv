@@ -512,7 +512,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
                 ELSE MAX(
                     0,
-                    CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER)
+                    (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000
                 )
             END AS evidence_age_seconds,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
@@ -522,7 +522,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
                 WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
                 ELSE MAX(
                     0,
-                    CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER)
+                    (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000
                 )
             END AS inventory_age_seconds,
             COALESCE(ni.cpu_count, 0) AS cpu_count,
@@ -545,6 +545,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
         LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
         LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
         LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
+        WHERE n.removed_at IS NULL
         ORDER BY n.node_id
         "#,
     )
@@ -971,6 +972,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("paused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn removed_node_is_not_a_placement_target() {
+        let pool = test_pool().await;
+        seed_node(
+            &pool,
+            "n-removed",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            None,
+        )
+        .await;
+        seed_node(&pool, "n-live", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        sqlx::query(
+            "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             membership_state = 'removed' WHERE node_id = 'n-removed'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = PlacementRepository::new(pool);
+        let decision = repo
+            .decide(&request(PlacementPolicy::LeastAllocated))
+            .await
+            .unwrap();
+        assert_eq!(decision.chosen_node_id, "n-live");
+        assert!(
+            decision
+                .candidates
+                .iter()
+                .all(|candidate| candidate.node_id != "n-removed"),
+            "a removed node must not even appear as a candidate"
+        );
     }
 
     #[tokio::test]

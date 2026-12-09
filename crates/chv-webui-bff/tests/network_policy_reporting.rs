@@ -337,6 +337,69 @@ async fn create_network(state: &AppState, token: &str, name: &str, cidr: &str) -
 }
 
 #[tokio::test]
+async fn update_on_a_network_anchored_to_a_removed_node_is_refused() {
+    let state = build_state().await;
+    let token = seed_jwt_as(&state, "admin").await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "node-scoped", "10.97.0.0/24").await;
+    sqlx::query("UPDATE networks SET node_id = 'n-1' WHERE network_id = ?")
+        .bind(&net_id)
+        .execute(&state.pool)
+        .await
+        .expect("anchor network to node");
+    sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("tombstone node");
+    let generation_before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM network_desired_state WHERE network_id = ?",
+    )
+    .bind(&net_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("network generation");
+    let operations_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&state.pool)
+        .await
+        .expect("operation count");
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(
+            r#"{{"network_id":"{net_id}","firewall_rules":[{{"direction":"inbound","action":"accept","protocol":"icmp"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a node-scoped network on a removed node must fail closed: {body}"
+    );
+    assert_eq!(body["code"], "NODE_NOT_FOUND");
+    let generation_after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM network_desired_state WHERE network_id = ?",
+    )
+    .bind(&net_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("network generation");
+    assert_eq!(
+        generation_after, generation_before,
+        "a refused update must not bump the generation"
+    );
+    let operations_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&state.pool)
+        .await
+        .expect("operation count");
+    assert_eq!(
+        operations_after, operations_before,
+        "a refused update must not journal a policy operation"
+    );
+}
+
+#[tokio::test]
 async fn update_network_journals_and_returns_the_policy_task() {
     // #355 PR 2 (DP1 + DP6): a firewall-carrying update answers with
     // the standard mutation task surface — NOT the read-after-write

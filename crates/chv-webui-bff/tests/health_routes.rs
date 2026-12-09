@@ -602,3 +602,119 @@ async fn node_health_unknown_node_is_404() {
     let (status, _) = get_with_token(state, "/v1/nodes/nope/health", Some(&token)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn removed_node_is_hidden_from_health_surfaces() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "live", Some("healthy")).await;
+    seed_node(&state, "retired", Some("healthy")).await;
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed' WHERE node_id = 'retired'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tombstone node");
+
+    let (status, body) = get_with_token(state.clone(), "/v1/cluster/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total_nodes"], 1);
+    assert_eq!(body["healthy"], 1);
+
+    let (status, _) = get_with_token(state, "/v1/nodes/retired/health", Some(&token)).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a removed node has no live health surface"
+    );
+}
+
+async fn post_with_token(
+    state: AppState,
+    path: &str,
+    body: serde_json::Value,
+    token: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+#[tokio::test]
+async fn removed_node_is_absent_from_list_and_get() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "live", Some("healthy")).await;
+    seed_node(&state, "retired", Some("healthy")).await;
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed' WHERE node_id = 'retired'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tombstone node");
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes",
+        serde_json::json!({ "page": 1, "page_size": 50 }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["page"]["total_items"], 1);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["node_id"], "live");
+
+    let (status, _) = post_with_token(
+        state,
+        "/v1/nodes/get",
+        serde_json::json!({ "node_id": "retired" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn removed_node_console_url_is_typed_unavailable() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "retired", Some("healthy")).await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abc123', 'retired', 'VM on retired', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed', agent_ws_address = NULL WHERE node_id = 'retired'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tombstone node");
+
+    let (status, body) = get_with_token(state, "/v1/vms/abc123/console-url", Some(&token)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+}

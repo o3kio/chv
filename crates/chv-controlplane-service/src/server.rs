@@ -1504,6 +1504,21 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    async fn remove_node(
+        &self,
+        request: Request<proto::RemoveNodeRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "RemoveNode",
+            "remove_node",
+            remove_node,
+            Some("node"),
+            non_empty(&request.get_ref().node_id)
+        )
+    }
+
     async fn pause_vm(
         &self,
         request: Request<proto::PauseVmRequest>,

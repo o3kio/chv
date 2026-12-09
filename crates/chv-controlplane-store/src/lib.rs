@@ -91,8 +91,9 @@ pub use monitoring_agents::{
 pub use network_exposures::NetworkExposureInput;
 pub use networks::{NetworkRepository, NetworkRow};
 pub use nodes::{
-    NodeBootstrapResultInput, NodeDrainIntentInput, NodeInventoryInput, NodeRepository,
-    NodeSchedulingPatchInput, NodeStatePatchInput, NodeUpsertInput, NodeVersionInput,
+    NodeBootstrapResultInput, NodeDrainIntentInput, NodeInventoryInput, NodeLifecycleRow,
+    NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
+    NodeStatePatchInput, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
     AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
 };
 pub use notification_outbox::{

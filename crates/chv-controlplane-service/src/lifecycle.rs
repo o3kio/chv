@@ -3,10 +3,10 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
-    NodeDrainIntentInput, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput,
-    VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
-    VolumeResizePatchInput,
+    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
+    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput, VmPowerStatePatchInput,
+    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -16,7 +16,7 @@ use chv_controlplane_types::fragment::VmSpec;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[async_trait]
 pub trait LifecycleService: Send + Sync {
@@ -151,6 +151,20 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// Durably remove (tombstone) a node.
+    ///
+    /// Synchronous stop-and-confirm: refuses unsafe removals, journals
+    /// graceful `StopVm`, escalates to `ForceStopVm` after the graceful
+    /// window, and only tombstones once every assigned workload is observed
+    /// `Stopped`. Idempotent for an already-removed node.
+    ///
+    /// `audit` follows [`Self::pause_node_scheduling`].
+    async fn remove_node(
+        &self,
+        request: proto::RemoveNodeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
     /// `audit` follows [`Self::start_vm`].
     async fn pause_vm(
         &self,
@@ -262,6 +276,13 @@ pub struct LifecycleServiceImplementation {
     /// Absent in unit-test constructions — the relay then fails closed
     /// with `Unsupported` instead of silently mis-relaying.
     node_egress: Option<NodeEgress>,
+    /// Bounded synchronous wait for `remove_node` to observe every workload
+    /// `Stopped` after journaling the stop intents.
+    removal_timeout: Duration,
+    removal_poll_interval: Duration,
+    /// How long `remove_node` waits for graceful stops before escalating to
+    /// `ForceStopVm`. Defaults to half of [`Self::removal_timeout`].
+    removal_graceful_timeout: Duration,
 }
 
 /// Control-plane → agent egress for operator relays.
@@ -284,7 +305,19 @@ impl LifecycleServiceImplementation {
             event_repo,
             desired_state_repo,
             node_egress: None,
+            removal_timeout: Duration::from_secs(60),
+            removal_poll_interval: Duration::from_millis(500),
+            removal_graceful_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Override the bounded removal wait (tests use a short timeout and poll
+    /// interval). The graceful stop window defaults to half the timeout.
+    pub fn with_removal_wait(mut self, timeout: Duration, poll_interval: Duration) -> Self {
+        self.removal_timeout = timeout;
+        self.removal_poll_interval = poll_interval;
+        self.removal_graceful_timeout = timeout / 2;
+        self
     }
 
     /// Wires the control-plane → agent egress used to relay operator
@@ -346,6 +379,19 @@ impl LifecycleServiceImplementation {
                 human_summary: summary.into(),
             }),
         }
+    }
+
+    /// Operation id for an idempotent no-op acknowledgement that journals no
+    /// new operation (already-draining / already-removed).
+    fn synthetic_operation_id(
+        operation_type: &str,
+    ) -> Result<OperationId, ControlPlaneServiceError> {
+        OperationId::new(format!(
+            "{}-{}",
+            operation_type,
+            chv_common::gen_resource_id()
+        ))
+        .map_err(|e| ControlPlaneServiceError::Internal(format!("invalid operation_id: {}", e)))
     }
 
     fn parse_node_id(s: String) -> Result<NodeId, ControlPlaneServiceError> {
@@ -520,20 +566,203 @@ impl LifecycleServiceImplementation {
             .map_err(|e| ControlPlaneServiceError::Internal(format!("invalid resource_id: {}", e)))
     }
 
-    async fn require_node_exists(&self, node_id: &NodeId) -> Result<(), ControlPlaneServiceError> {
-        let row = sqlx::query("SELECT 1 FROM nodes WHERE node_id = ?")
-            .bind(node_id.as_str())
-            .fetch_optional(self.node_repo.pool())
+    /// Operations that may still reference a tombstoned node so a retained
+    /// VM can be cleaned up after its host was removed. They are completed
+    /// control-plane-only (or are the removal's own stop intents) and never
+    /// produce a fresh start on the removed host.
+    fn operation_allows_removed_node(operation_type: &str) -> bool {
+        matches!(operation_type, "StopVm" | "ForceStopVm" | "DeleteVm")
+    }
+
+    async fn require_node_admits_operation(
+        &self,
+        operation_type: &str,
+        node_id: &NodeId,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let removed_at = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT removed_at FROM nodes WHERE node_id = ?",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(self.node_repo.pool())
+        .await
+        .map_err(|e| ControlPlaneServiceError::Internal(format!("failed to check node: {}", e)))?;
+
+        match removed_at {
+            None => Err(Self::node_not_found(node_id)),
+            Some(Some(_)) if !Self::operation_allows_removed_node(operation_type) => {
+                Err(Self::node_not_found(node_id))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    async fn node_is_removed(&self, node_id: &NodeId) -> Result<bool, ControlPlaneServiceError> {
+        let removed_at = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT removed_at FROM nodes WHERE node_id = ?",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(self.node_repo.pool())
+        .await
+        .map_err(|e| ControlPlaneServiceError::Internal(format!("failed to check node: {}", e)))?;
+        Ok(matches!(removed_at, Some(Some(_))))
+    }
+
+    fn node_not_found(node_id: &NodeId) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node {} not found", node_id),
+        }
+    }
+
+    fn node_removed_during_admission() -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: "node was removed while the operation was being admitted".into(),
+        }
+    }
+
+    fn cluster_refusal(
+        status: u16,
+        code: &str,
+        message: impl Into<String>,
+    ) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Load a node that is not tombstoned. A missing or removed row is the
+    /// typed `NODE_NOT_FOUND` contract refusal (404).
+    async fn require_live_node(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeLifecycleRow, ControlPlaneServiceError> {
+        let row = self
+            .node_repo
+            .get_node_lifecycle(node_id)
+            .await
+            .map_err(|err| match err {
+                chv_controlplane_store::StoreError::NotFound { .. } => {
+                    Self::node_not_found(node_id)
+                }
+                other => other.into(),
+            })?;
+        if row.is_removed() {
+            return Err(Self::node_not_found(node_id));
+        }
+        Ok(row)
+    }
+
+    /// D-CL3 reachability: a fresh observation with a heartbeat `<= 30 s` and
+    /// no explicit `Unreachable` overlay. Missing evidence is unreachable
+    /// (fail closed).
+    fn node_is_reachable(row: &NodeLifecycleRow) -> bool {
+        if !row.has_observation {
+            return false;
+        }
+        if row.observed_state.eq_ignore_ascii_case("unreachable") {
+            return false;
+        }
+        matches!(row.heartbeat_age_seconds, Some(age) if age <= 30)
+    }
+
+    /// Fail closed: a workload may still run unless both the desired state and
+    /// the observed runtime say `Stopped`. Desired-Stopped with a stale
+    /// `Running` observation still needs a stop intent, and desired-Running
+    /// with a currently `Stopped` runtime must be pinned to Stopped before the
+    /// node is removed.
+    fn workload_may_run(row: &NodeWorkloadRow) -> bool {
+        let desired_stopped = row
+            .desired_power_state
+            .as_deref()
+            .is_some_and(|state| state.eq_ignore_ascii_case("stopped"));
+        let observed_stopped = row.has_observation
+            && row
+                .runtime_status
+                .as_deref()
+                .is_some_and(|state| state.eq_ignore_ascii_case("stopped"));
+        !(desired_stopped && observed_stopped)
+    }
+
+    /// Confirmed stop: the runtime observation says `Stopped`. Absence of an
+    /// observation is not confirmation.
+    fn workload_observed_stopped(row: &NodeWorkloadRow) -> bool {
+        row.has_observation
+            && row
+                .runtime_status
+                .as_deref()
+                .is_some_and(|state| state.eq_ignore_ascii_case("stopped"))
+    }
+
+    async fn journal_workload_stop(
+        &self,
+        node_id: &NodeId,
+        vm_id: &str,
+        force: bool,
+        meta: &proto::RequestMeta,
+    ) -> Result<(), ControlPlaneServiceError> {
+        // Each VM gets its own idempotency key (`meta.operation_id` is empty
+        // and the key includes the VM resource + force discriminator), so a
+        // retried removal does not collide across VMs.
+        let mut stop_meta = meta.clone();
+        stop_meta.operation_id = String::new();
+        self.stop_vm(
+            proto::StopVmRequest {
+                meta: Some(stop_meta),
+                node_id: node_id.to_string(),
+                vm_id: vm_id.to_string(),
+                force,
+            },
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn fail_operation_with_code(
+        &self,
+        operation_id: &OperationId,
+        code: &str,
+        message: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.operation_repo
+            .update_status(&OperationStatusUpdateInput {
+                operation_id: operation_id.clone(),
+                status: OperationStatus::Failed,
+                error_code: Some(code.into()),
+                error_message: Some(message.into()),
+                observed_generation: None,
+                updated_by: None,
+                updated_unix_ms: Self::now_ms(),
+            })
             .await
             .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!("failed to check node: {}", e))
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to update operation status: {}",
+                    e
+                ))
             })?;
-        if row.is_none() {
-            return Err(ControlPlaneServiceError::NotFound(format!(
-                "node {} not found",
-                node_id
-            )));
-        }
+        let _ = self
+            .event_repo
+            .append(&EventAppendInput {
+                occurred_unix_ms: Self::now_ms(),
+                event_type: EventType::OperationFailed,
+                severity: EventSeverity::Error,
+                resource_kind: None,
+                resource_id: None,
+                node_id: None,
+                operation_id: Some(operation_id.clone()),
+                actor_id: None,
+                requested_by: None,
+                correlation_id: None,
+                message: format!("operation failed ({}): {}", code, message),
+                details: None,
+            })
+            .await;
         Ok(())
     }
 
@@ -577,7 +806,8 @@ impl LifecycleServiceImplementation {
         idempotency_discriminator: Option<String>,
         correlation_id_override: Option<String>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
-        self.require_node_exists(&node_id).await?;
+        self.require_node_admits_operation(operation_type, &node_id)
+            .await?;
         let now = Self::now_ms();
         let desired_generation = Self::desired_generation_from_meta(meta)?;
         let desired_generation_str = desired_generation.to_string();
@@ -616,23 +846,36 @@ impl LifecycleServiceImplementation {
             }
         });
 
-        let receipt = self
-            .operation_repo
-            .create_or_get(&OperationCreateInput {
-                operation_id,
-                idempotency_key,
-                resource_kind,
-                resource_id: resource_id.clone(),
-                operation_type: operation_type.into(),
-                status: OperationStatus::Pending,
-                requested_by: Self::normalize_requested_by(meta),
-                updated_by: None,
-                desired_generation: Some(desired_generation),
-                observed_generation: None,
-                correlation_id: caller_correlation_id.clone(),
-                requested_unix_ms: now,
-            })
-            .await?;
+        let create_input = OperationCreateInput {
+            operation_id,
+            idempotency_key,
+            resource_kind,
+            resource_id: resource_id.clone(),
+            operation_type: operation_type.into(),
+            status: OperationStatus::Pending,
+            requested_by: Self::normalize_requested_by(meta),
+            updated_by: None,
+            desired_generation: Some(desired_generation),
+            observed_generation: None,
+            correlation_id: caller_correlation_id.clone(),
+            requested_unix_ms: now,
+        };
+        // Cleanup operations are the one class allowed to reference a
+        // tombstoned node (stop/delete of a retained VM). They are completed
+        // synchronously by the caller and never dispatched. Every other
+        // operation is admitted only while the node is live, atomically with
+        // the journal INSERT.
+        let receipt = if Self::operation_allows_removed_node(operation_type) {
+            self.operation_repo.create_or_get(&create_input).await
+        } else {
+            self.operation_repo
+                .create_or_get_for_node(&create_input, node_id.as_str())
+                .await
+        }
+        .map_err(|err| match err {
+            chv_controlplane_store::StoreError::NotFound { .. } => Self::node_not_found(&node_id),
+            other => other.into(),
+        })?;
 
         self.event_repo
             .append(&EventAppendInput {
@@ -657,17 +900,12 @@ impl LifecycleServiceImplementation {
     async fn accept_operation(
         &self,
         operation_id: &OperationId,
-    ) -> Result<(), ControlPlaneServiceError> {
+    ) -> Result<bool, ControlPlaneServiceError> {
+        // A tombstone may have failed this operation between INSERT and
+        // acceptance. The guarded transition keeps `Failed/NODE_REMOVED`
+        // terminal; an already-accepted replay stays accepted.
         self.operation_repo
-            .update_status(&OperationStatusUpdateInput {
-                operation_id: operation_id.clone(),
-                status: OperationStatus::Accepted,
-                error_code: None,
-                error_message: None,
-                observed_generation: None,
-                updated_by: None,
-                updated_unix_ms: Self::now_ms(),
-            })
+            .accept_if_pending(operation_id, Self::now_ms())
             .await
             .map_err(|e| {
                 ControlPlaneServiceError::Internal(format!(
@@ -677,28 +915,108 @@ impl LifecycleServiceImplementation {
             })
     }
 
+    async fn operation_failed_with_code(
+        &self,
+        operation_id: &OperationId,
+        code: &str,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, Some(ref error_code)))
+                if status == "Failed" && error_code == code
+        ))
+    }
+
+    async fn operation_succeeded(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, _)) if status == "Succeeded"
+        ))
+    }
+
+    /// True when a cleanup operation carries a failure that a later
+    /// successful persistence/retry can truthfully supersede. Other terminal
+    /// outcomes (agent rejection, cancellation) are left untouched.
+    async fn cleanup_needs_completion(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let outcome = self.operation_repo.operation_outcome(operation_id).await?;
+        Ok(matches!(
+            outcome,
+            Some((ref status, Some(ref code)))
+                if status == "Failed"
+                    && (code == "NODE_REMOVED" || code == "INTENT_PERSISTENCE_FAILED")
+        ))
+    }
+
+    /// True when an admission path failed because a node removal committed
+    /// while the cleanup operation was being journaled/accepted. Only the
+    /// cleanup races synthesize `NODE_NOT_FOUND` after journaling; callers
+    /// use this to fall back to control-plane-only completion.
+    fn is_removal_race(err: &ControlPlaneServiceError) -> bool {
+        matches!(
+            err,
+            ControlPlaneServiceError::ClusterApi { code, .. } if code == "NODE_NOT_FOUND"
+        )
+    }
+
     async fn fail_operation(
         &self,
         operation_id: &OperationId,
         original_error: &ControlPlaneServiceError,
     ) -> Result<(), ControlPlaneServiceError> {
-        self.operation_repo
-            .update_status(&OperationStatusUpdateInput {
-                operation_id: operation_id.clone(),
-                status: OperationStatus::Failed,
-                error_code: Some("INTENT_PERSISTENCE_FAILED".into()),
-                error_message: Some(original_error.to_string()),
-                observed_generation: None,
-                updated_by: None,
-                updated_unix_ms: Self::now_ms(),
-            })
+        self.fail_operation_inner(operation_id, original_error, false)
             .await
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to update operation status: {}",
-                    e
-                ))
-            })?;
+    }
+
+    /// Cleanup-class failure transition. A cleanup operation may already be
+    /// terminal because node removal failed it (`NODE_REMOVED`) or because an
+    /// earlier persistence attempt failed (`INTENT_PERSISTENCE_FAILED`). Never
+    /// overwrite either outcome: the first is the truthful removal result and
+    /// the second must remain retryable so a later successful persistence can
+    /// still complete the cleanup.
+    async fn fail_operation_if_active(
+        &self,
+        operation_id: &OperationId,
+        original_error: &ControlPlaneServiceError,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.fail_operation_inner(operation_id, original_error, true)
+            .await
+    }
+
+    async fn fail_operation_inner(
+        &self,
+        operation_id: &OperationId,
+        original_error: &ControlPlaneServiceError,
+        only_if_active: bool,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let input = OperationStatusUpdateInput {
+            operation_id: operation_id.clone(),
+            status: OperationStatus::Failed,
+            error_code: Some("INTENT_PERSISTENCE_FAILED".into()),
+            error_message: Some(original_error.to_string()),
+            observed_generation: None,
+            updated_by: None,
+            updated_unix_ms: Self::now_ms(),
+        };
+        let updated = if only_if_active {
+            self.operation_repo.complete_if_active(&input).await?
+        } else {
+            self.operation_repo.update_status(&input).await?;
+            true
+        };
+        if !updated {
+            // The recorded terminal outcome (node removal or an earlier
+            // cleanup completion) stands; do not append a contradictory
+            // failure event.
+            return Ok(());
+        }
 
         self.event_repo
             .append(&EventAppendInput {
@@ -751,16 +1069,212 @@ impl LifecycleServiceImplementation {
         Fut: std::future::Future<Output = Result<(), E>>,
         E: Into<ControlPlaneServiceError>,
     {
+        self.persist_intent_and_accept_adopted_inner(operation_id, audit, false, persist)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::persist_intent_and_accept_adopted`] for cleanup-class
+    /// operations (`StopVm`/`ForceStopVm`/`DeleteVm`). The requested intent
+    /// must be persisted even when removal already terminalized the row:
+    /// the control-plane completion that follows is truthful only if the
+    /// desired power state actually moved to `Stopped`/`Deleted`.
+    /// Returns `true` when the operation was accepted for agent dispatch.
+    /// `false` means it was already terminal (an idempotent replay or a
+    /// removal/persistence outcome); callers decide whether to complete it in
+    /// the control plane.
+    pub(crate) async fn persist_cleanup_intent_and_accept_adopted<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<bool, ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        self.persist_intent_and_accept_adopted_inner(operation_id, audit, true, persist)
+            .await
+    }
+
+    async fn persist_intent_and_accept_adopted_inner<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist_when_removed: bool,
+        persist: F,
+    ) -> Result<bool, ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        // A retry of a non-cleanup operation that node removal already
+        // terminalized must not rewrite the intent before failing. The
+        // tombstone is durable and the operation can never dispatch.
+        if !persist_when_removed
+            && self
+                .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
         match persist().await {
             Ok(()) => {
                 if let Some(audit) = audit {
                     audit.mark_committed();
                 }
-                self.accept_operation(operation_id).await
+                let accepted = self.accept_operation(operation_id).await?;
+                if !accepted
+                    && self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                {
+                    // A tombstone can terminalize the row between the guarded
+                    // INSERT and this transition. Never report success for an
+                    // operation the node removal already failed; a replay of
+                    // any other recorded terminal state keeps its outcome.
+                    return Err(Self::node_removed_during_admission());
+                }
+                Ok(accepted)
             }
             Err(e) => {
                 let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+                if persist_when_removed {
+                    // Keep a cleanup operation retryable when persistence
+                    // fails; never overwrite a removal's NODE_REMOVED result.
+                    self.fail_operation_if_active(operation_id, &err).await?;
+                } else {
+                    self.fail_operation(operation_id, &err).await?;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Persist a cleanup intent for a tombstoned node and complete the
+    /// operation in the control plane. There is no agent to dispatch to: the
+    /// removal workflow already confirmed the VM stopped before tombstoning.
+    async fn persist_intent_and_succeed_adopted<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        match persist().await {
+            Ok(()) => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                let completed = self
+                    .operation_repo
+                    .complete_cleanup_succeeded(operation_id, None, Self::now_ms())
+                    .await?;
+                if !completed && !self.operation_succeeded(operation_id).await? {
+                    return Err(ControlPlaneServiceError::Internal(format!(
+                        "cleanup could not terminalize operation {operation_id}"
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_operation_if_active(operation_id, &err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Idempotent removal replay: return the operation that actually
+    /// tombstoned the node. A synthetic id would not resolve on the task
+    /// surface and would violate the contract's "recorded outcome" rule.
+    async fn recorded_removal_ack(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let recorded = self
+            .operation_repo
+            .latest_operation_id("RemoveNode", "node", node_id.as_str(), "Succeeded")
+            .await?;
+        // A tombstone committed by this service always records its removal
+        // operation in the same transaction. A missing row means the durable
+        // state is inconsistent; inventing a synthetic id would report a task
+        // that can never resolve, so fail closed instead.
+        let operation_id = OperationId::new(recorded.ok_or_else(|| {
+            ControlPlaneServiceError::Internal(format!(
+                "node {node_id} is tombstoned but has no recorded RemoveNode operation"
+            ))
+        })?)
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("invalid recorded operation_id: {e}"))
+        })?;
+        Ok(Self::ok_ack(&operation_id, "node already removed"))
+    }
+
+    /// Delete completion for a retained VM on a tombstoned node: persist the
+    /// delete intent and run the same terminal transaction the orchestrator
+    /// uses (detach volumes, stamp observed `Deleted`) without dispatching to
+    /// the removed host.
+    async fn persist_delete_and_complete_adopted<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        vm_id: &ResourceId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        match persist().await {
+            Ok(()) => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                // The store returns the number of detached volume attachments,
+                // not the operation-update count (`0` is the normal case for a
+                // VM with no volumes), so verify the terminal status itself.
+                self.operation_repo
+                    .complete_delete_vm_succeeded(
+                        &OperationStatusUpdateInput {
+                            operation_id: operation_id.clone(),
+                            status: OperationStatus::Succeeded,
+                            error_code: None,
+                            error_message: None,
+                            observed_generation: None,
+                            updated_by: None,
+                            updated_unix_ms: Self::now_ms(),
+                        },
+                        vm_id.as_str(),
+                    )
+                    .await?;
+                let status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                        .bind(operation_id.as_str())
+                        .fetch_optional(self.operation_repo.pool())
+                        .await
+                        .map_err(|e| {
+                            ControlPlaneServiceError::Internal(format!(
+                                "failed to verify delete cleanup status: {e}"
+                            ))
+                        })?;
+                if status.as_deref() != Some(OperationStatus::Succeeded.as_str()) {
+                    return Err(ControlPlaneServiceError::Internal(
+                        "delete cleanup could not terminalize the operation".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -914,7 +1428,13 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        // Read the tombstone *after* journaling: the operation now exists, so
+        // a removal that commits from here cannot slip between a stale read
+        // and the INSERT. If it already committed, the cleanup completes in
+        // the control plane.
+        let removed = self.node_is_removed(&node_id).await?;
+
+        let persist = || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -930,10 +1450,57 @@ impl LifecycleService for LifecycleServiceImplementation {
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
-        })
-        .await?;
+        };
+        if removed {
+            // Host is gone; there is no agent to stop. Removal already
+            // confirmed the VM stopped before tombstoning, so this is a
+            // control-plane terminal cleanup.
+            self.persist_intent_and_succeed_adopted(&operation_id, audit, persist)
+                .await?;
+            return Ok(Self::ok_ack(
+                &operation_id,
+                "stop vm accepted (node removed)",
+            ));
+        }
 
-        Ok(Self::ok_ack(&operation_id, "stop vm accepted"))
+        let accepted = match self
+            .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
+            .await
+        {
+            Ok(accepted) => accepted,
+            // Removal committed after the tombstone read but before
+            // acceptance. The intent has still been persisted.
+            Err(err) if Self::is_removal_race(&err) => false,
+            Err(err) => return Err(err),
+        };
+        // Removal can commit between the post-journal read and acceptance.
+        // `accept_if_pending` may resurrect a prior business failure, so an
+        // accepted row is not enough: re-check the tombstone before trusting
+        // agent dispatch.
+        let must_complete = (accepted && self.node_is_removed(&node_id).await?)
+            || (!accepted && self.cleanup_needs_completion(&operation_id).await?);
+        if accepted && !must_complete {
+            return Ok(Self::ok_ack(&operation_id, "stop vm accepted"));
+        }
+
+        // A replay of an earlier terminal cleanup, a retry after a failed
+        // persistence, or a removal race completes in the control plane. Only
+        // outcomes this cleanup can truthfully supersede are rewritten.
+        if must_complete {
+            let completed = self
+                .operation_repo
+                .complete_cleanup_succeeded(&operation_id, None, Self::now_ms())
+                .await?;
+            if !completed && !self.operation_succeeded(&operation_id).await? {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "cleanup could not terminalize operation {operation_id}"
+                )));
+            }
+        }
+        Ok(Self::ok_ack(
+            &operation_id,
+            "stop vm accepted (node removed)",
+        ))
     }
 
     async fn reboot_vm(
@@ -1011,7 +1578,10 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        // Read the tombstone after journaling (same reason as `stop_vm`).
+        let removed = self.node_is_removed(&node_id).await?;
+
+        let persist = || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -1027,10 +1597,49 @@ impl LifecycleService for LifecycleServiceImplementation {
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
-        })
-        .await?;
+        };
+        if removed {
+            // Host is gone; finalize the VM record without an agent dispatch
+            // and retain the same volume-detach/observed-tombstone semantics
+            // as a normal successful delete.
+            self.persist_delete_and_complete_adopted(&operation_id, &vm_id, audit, persist)
+                .await?;
+            return Ok(Self::ok_ack(
+                &operation_id,
+                "delete vm accepted (node removed)",
+            ));
+        }
 
-        Ok(Self::ok_ack(&operation_id, "delete vm accepted"))
+        let accepted = match self
+            .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
+            .await
+        {
+            Ok(accepted) => accepted,
+            Err(err) if Self::is_removal_race(&err) => false,
+            Err(err) => return Err(err),
+        };
+        // Re-check the tombstone after acceptance: `accept_if_pending` may
+        // resurrect a prior business failure, so only a live node may trust
+        // agent dispatch.
+        let must_complete = (accepted && self.node_is_removed(&node_id).await?)
+            || (!accepted && self.cleanup_needs_completion(&operation_id).await?);
+        if accepted && !must_complete {
+            return Ok(Self::ok_ack(&operation_id, "delete vm accepted"));
+        }
+
+        // Removal won the race, or an earlier persistence attempt failed and
+        // this retry wrote the intent. Finish the delete in the control plane
+        // so volume detach and the observed tombstone still happen.
+        if must_complete {
+            self.persist_delete_and_complete_adopted(&operation_id, &vm_id, audit, || async {
+                Ok::<(), ControlPlaneServiceError>(())
+            })
+            .await?;
+        }
+        Ok(Self::ok_ack(
+            &operation_id,
+            "delete vm accepted (node removed)",
+        ))
     }
 
     async fn resize_vm(
@@ -1529,6 +2138,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let lifecycle = self.require_live_node(&node_id).await?;
 
         let resource_id = Self::resource_id_from_node_id(&node_id)?;
         let (operation_id, desired_generation, _operation_created) = self
@@ -1559,6 +2169,18 @@ impl LifecycleService for LifecycleServiceImplementation {
         })
         .await?;
 
+        // Pausing scheduling must not erase a stronger durable lifecycle
+        // base: maintenance stays maintenance, and only an ordinary active
+        // node becomes cordoned.
+        let membership = if lifecycle.desired_state.eq_ignore_ascii_case("maintenance") {
+            "maintenance"
+        } else {
+            "cordoned"
+        };
+        self.node_repo
+            .set_membership_state(&node_id, membership, Self::now_ms())
+            .await?;
+
         Ok(Self::ok_ack(
             &operation_id,
             "pause node scheduling accepted",
@@ -1572,6 +2194,17 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let lifecycle = self.require_live_node(&node_id).await?;
+        if !lifecycle.desired_state.eq_ignore_ascii_case("TenantReady") {
+            return Err(Self::cluster_refusal(
+                409,
+                "NODE_NOT_SCHEDULABLE",
+                format!(
+                    "node {} is in desired state {}; only TenantReady can resume scheduling",
+                    node_id, lifecycle.desired_state
+                ),
+            ));
+        }
 
         let resource_id = Self::resource_id_from_node_id(&node_id)?;
         let (operation_id, desired_generation, _operation_created) = self
@@ -1602,6 +2235,10 @@ impl LifecycleService for LifecycleServiceImplementation {
         })
         .await?;
 
+        self.node_repo
+            .set_membership_state(&node_id, "active", Self::now_ms())
+            .await?;
+
         Ok(Self::ok_ack(
             &operation_id,
             "resume node scheduling accepted",
@@ -1615,6 +2252,75 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let lifecycle = self.require_live_node(&node_id).await?;
+
+        if lifecycle.desired_state.eq_ignore_ascii_case("Maintenance") {
+            return Err(Self::cluster_refusal(
+                409,
+                "NODE_NOT_SCHEDULABLE",
+                format!("node {} is in maintenance; exit maintenance first", node_id),
+            ));
+        }
+
+        // Drain is level-triggered: a retry on an already-Draining node must
+        // re-derive progress from current evidence and reconcile missing stop
+        // intents instead of returning a no-op success.
+        let already_draining = lifecycle.desired_state.eq_ignore_ascii_case("Draining");
+        let workloads = self.node_repo.list_node_workloads(&node_id).await?;
+        let may_run: Vec<&NodeWorkloadRow> = workloads
+            .iter()
+            .filter(|row| Self::workload_may_run(row))
+            .collect();
+        if !may_run.is_empty() && !request.allow_workload_stop {
+            return Err(Self::cluster_refusal(
+                409,
+                "DRAIN_BLOCKED",
+                format!(
+                    "node {} still has {} workload(s) that may run; retry with allow_workload_stop to stop them",
+                    node_id,
+                    may_run.len()
+                ),
+            ));
+        }
+
+        if already_draining {
+            if request.allow_workload_stop {
+                for workload in &may_run {
+                    if let Err(err) = self
+                        .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                        .await
+                    {
+                        return Err(Self::cluster_refusal(
+                            409,
+                            "DRAIN_BLOCKED",
+                            format!(
+                                "failed to journal StopVm for drain of {}: {}",
+                                workload.vm_id, err
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut recorded = self
+                .operation_repo
+                .latest_operation_id("DrainNode", "node", node_id.as_str(), "Accepted")
+                .await?;
+            if recorded.is_none() {
+                recorded = self
+                    .operation_repo
+                    .latest_operation_id("DrainNode", "node", node_id.as_str(), "Succeeded")
+                    .await?;
+            }
+            let operation_id = match recorded {
+                Some(id) => OperationId::new(id).map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "invalid recorded drain operation_id: {e}"
+                    ))
+                })?,
+                None => Self::synthetic_operation_id("DrainNode")?,
+            };
+            return Ok(Self::ok_ack(&operation_id, "drain node already requested"));
+        }
 
         let resource_id = Self::resource_id_from_node_id(&node_id)?;
         let (operation_id, desired_generation, _operation_created) = self
@@ -1630,6 +2336,23 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )),
             )
             .await?;
+
+        if request.allow_workload_stop {
+            for workload in &may_run {
+                if let Err(err) = self
+                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                    .await
+                {
+                    let message = format!(
+                        "failed to journal StopVm for drain of {}: {}",
+                        workload.vm_id, err
+                    );
+                    self.fail_operation_with_code(&operation_id, "DRAIN_BLOCKED", &message)
+                        .await?;
+                    return Err(Self::cluster_refusal(409, "DRAIN_BLOCKED", message));
+                }
+            }
+        }
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.node_repo
@@ -1658,6 +2381,34 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let lifecycle = self.require_live_node(&node_id).await?;
+
+        if lifecycle.desired_state.eq_ignore_ascii_case("Maintenance") {
+            let operation_id = Self::synthetic_operation_id("EnterMaintenance")?;
+            return Ok(Self::ok_ack(&operation_id, "node already in maintenance"));
+        }
+
+        if request.force && request.reason.trim().is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "force entering maintenance requires a non-empty reason".into(),
+            ));
+        }
+
+        let workloads = self.node_repo.list_node_workloads(&node_id).await?;
+        let may_run = workloads
+            .iter()
+            .filter(|row| Self::workload_may_run(row))
+            .count();
+        if may_run > 0 && !request.force {
+            return Err(Self::cluster_refusal(
+                409,
+                "DRAIN_BLOCKED",
+                format!(
+                    "node {} still has {} workload(s) that may run; drain or retry with force and a reason",
+                    node_id, may_run
+                ),
+            ));
+        }
 
         let resource_id = Self::resource_id_from_node_id(&node_id)?;
         let (operation_id, desired_generation, _operation_created) = self
@@ -1680,7 +2431,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_generation,
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
-                        state_reason: Some(request.reason),
+                        state_reason: Some(request.reason.clone()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -1688,6 +2439,10 @@ impl LifecycleService for LifecycleServiceImplementation {
                 .await
         })
         .await?;
+
+        self.node_repo
+            .set_membership_state(&node_id, "maintenance", Self::now_ms())
+            .await?;
 
         Ok(Self::ok_ack(&operation_id, "enter maintenance accepted"))
     }
@@ -1699,6 +2454,22 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let lifecycle = self.require_live_node(&node_id).await?;
+
+        let heartbeat_fresh = lifecycle.has_observation
+            && matches!(lifecycle.heartbeat_age_seconds, Some(age) if age <= 15);
+        let inventory_fresh = lifecycle.has_inventory
+            && matches!(lifecycle.inventory_age_seconds, Some(age) if age <= 45);
+        if !heartbeat_fresh || !inventory_fresh {
+            return Err(Self::cluster_refusal(
+                409,
+                "NODE_NOT_SCHEDULABLE",
+                format!(
+                    "node {} has no fresh heartbeat/inventory evidence (heartbeat age {:?}s, inventory age {:?}s)",
+                    node_id, lifecycle.heartbeat_age_seconds, lifecycle.inventory_age_seconds
+                ),
+            ));
+        }
 
         let resource_id = Self::resource_id_from_node_id(&node_id)?;
         let (operation_id, desired_generation, _operation_created) = self
@@ -1730,7 +2501,249 @@ impl LifecycleService for LifecycleServiceImplementation {
         })
         .await?;
 
+        let membership = if lifecycle.scheduling_paused {
+            "cordoned"
+        } else {
+            "active"
+        };
+        self.node_repo
+            .set_membership_state(&node_id, membership, Self::now_ms())
+            .await?;
+
         Ok(Self::ok_ack(&operation_id, "exit maintenance accepted"))
+    }
+
+    async fn remove_node(
+        &self,
+        request: proto::RemoveNodeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let meta = self.meta_from_request(request.meta)?;
+        let node_id = Self::parse_node_id(request.node_id)?;
+        let reason = request.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "remove requires a non-empty reason".into(),
+            ));
+        }
+
+        let lifecycle =
+            self.node_repo
+                .get_node_lifecycle(&node_id)
+                .await
+                .map_err(|err| match err {
+                    chv_controlplane_store::StoreError::NotFound { .. } => {
+                        Self::node_not_found(&node_id)
+                    }
+                    other => other.into(),
+                })?;
+
+        if lifecycle.is_removed() {
+            return self.recorded_removal_ack(&node_id).await;
+        }
+
+        let resource_id = Self::resource_id_from_node_id(&node_id)?;
+        let create = self
+            .create_operation_and_emit(
+                "RemoveNode",
+                node_id.clone(),
+                ResourceKind::Node,
+                Some(resource_id),
+                &meta,
+                Some(format!(
+                    "allow_workload_stop={}",
+                    request.allow_workload_stop
+                )),
+            )
+            .await;
+        let (operation_id, _desired_generation, _operation_created) = match create {
+            Ok(created) => created,
+            Err(ControlPlaneServiceError::ClusterApi {
+                status: 404, code, ..
+            }) if code == "NODE_NOT_FOUND" => {
+                // A concurrent removal won between the read above and the
+                // guarded INSERT. Replay its recorded outcome instead of
+                // reporting the node as unknown.
+                if self.node_is_removed(&node_id).await? {
+                    return self.recorded_removal_ack(&node_id).await;
+                }
+                return Err(Self::node_not_found(&node_id));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let workloads = self.node_repo.list_node_workloads(&node_id).await?;
+        let reachable = Self::node_is_reachable(&lifecycle);
+        let may_run: Vec<NodeWorkloadRow> = workloads
+            .iter()
+            .filter(|row| Self::workload_may_run(row))
+            .cloned()
+            .collect();
+
+        if !may_run.is_empty() && !request.allow_workload_stop {
+            let message = format!(
+                "node {} still has {} workload(s) that may run; retry with allow_workload_stop",
+                node_id,
+                may_run.len()
+            );
+            self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                .await?;
+            return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+        }
+
+        if !reachable {
+            // ADR-030 §7 / D-CL3: an unreachable host has no confirmed stop
+            // and no confirmed fence. Even with no currently recorded VM, we
+            // cannot prove the machine is off, so removal is refused until
+            // E12 supplies BMC/PDU fencing. Certificate revocation is never
+            // a data-plane fence.
+            let message = format!(
+                "node {} is unreachable; removal needs a confirmed hard power-off (E12)",
+                node_id
+            );
+            self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                .await?;
+            return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+        }
+
+        // Reachable + allow_workload_stop: graceful stop first, then escalate
+        // to ForceStopVm for anything still not observed Stopped.
+        if request.allow_workload_stop && reachable && !may_run.is_empty() {
+            for workload in &may_run {
+                if let Err(err) = self
+                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                    .await
+                {
+                    let message = format!(
+                        "failed to journal graceful StopVm for {}: {}",
+                        workload.vm_id, err
+                    );
+                    self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                        .await?;
+                    return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                }
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.removal_timeout;
+        let graceful_deadline = (started + self.removal_graceful_timeout).min(deadline);
+        let mut escalated = false;
+
+        loop {
+            let current = self.node_repo.list_node_workloads(&node_id).await?;
+            if current.iter().all(Self::workload_observed_stopped) {
+                break;
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let pending: Vec<&str> = current
+                    .iter()
+                    .filter(|row| !Self::workload_observed_stopped(row))
+                    .map(|row| row.vm_id.as_str())
+                    .collect();
+                let message = format!(
+                    "node {} removal timed out; workloads not confirmed Stopped: {}",
+                    node_id,
+                    pending.join(", ")
+                );
+                self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                    .await?;
+                return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+            }
+
+            if !escalated && now >= graceful_deadline {
+                for workload in &current {
+                    if Self::workload_observed_stopped(workload) {
+                        continue;
+                    }
+                    if let Err(err) = self
+                        .journal_workload_stop(&node_id, &workload.vm_id, true, &meta)
+                        .await
+                    {
+                        let message = format!(
+                            "failed to journal ForceStopVm for {}: {}",
+                            workload.vm_id, err
+                        );
+                        self.fail_operation_with_code(
+                            &operation_id,
+                            "NODE_REMOVAL_UNSAFE",
+                            &message,
+                        )
+                        .await?;
+                        return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                    }
+                }
+                escalated = true;
+            }
+
+            tokio::time::sleep(self.removal_poll_interval).await;
+        }
+
+        let removed_by = Self::normalize_requested_by(&meta);
+        let outcome = self
+            .node_repo
+            .tombstone_node(
+                &NodeRemovalInput {
+                    node_id: node_id.clone(),
+                    operation_id: operation_id.to_string(),
+                    reason: reason.clone(),
+                    removed_by: removed_by.clone(),
+                    removed_unix_ms: Self::now_ms(),
+                },
+                audit.map(AdoptedAudit::insert),
+            )
+            .await?;
+
+        if !outcome.in_flight_operations.is_empty() {
+            let message = format!(
+                "node {} still has in-flight operation(s) that may reach the host: {}",
+                node_id,
+                outcome.in_flight_operations.join(", ")
+            );
+            self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                .await?;
+            return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+        }
+
+        if outcome.already_removed {
+            // A concurrent removal committed first. Its transaction already
+            // failed this request's queued operation; return the recorded
+            // winner so both callers observe one outcome.
+            let recorded = outcome.removal_operation_id.ok_or_else(|| {
+                ControlPlaneServiceError::Internal(format!(
+                    "node {node_id} is tombstoned but has no recorded RemoveNode operation"
+                ))
+            })?;
+            let operation_id = OperationId::new(recorded).map_err(|e| {
+                ControlPlaneServiceError::Internal(format!("invalid recorded operation_id: {e}"))
+            })?;
+            return Ok(Self::ok_ack(&operation_id, "node already removed"));
+        }
+
+        if let Some(audit) = audit {
+            audit.mark_committed();
+        }
+        let _ = self
+            .event_repo
+            .append(&EventAppendInput {
+                occurred_unix_ms: Self::now_ms(),
+                event_type: EventType::Maintenance,
+                severity: EventSeverity::Warning,
+                resource_kind: Some(ResourceKind::Node),
+                resource_id: Some(Self::resource_id_from_node_id(&node_id)?),
+                node_id: Some(node_id.clone()),
+                operation_id: Some(operation_id.clone()),
+                actor_id: None,
+                requested_by: removed_by,
+                correlation_id: None,
+                message: format!("node {} removed: {}", node_id, reason),
+                details: None,
+            })
+            .await;
+
+        Ok(Self::ok_ack(&operation_id, "node removed"))
     }
 
     async fn pause_vm(

@@ -113,7 +113,7 @@ load-bearing across the orchestrator, the reaper, and the BFF.
 | `POST /v1/cluster/nodes/enroll` | `EnrollmentRequest{bootstrap_token, inventory, versions}` | Single-use bootstrap token. Returns `node_id`, `node-client` and `node-server` material, and the node CA. |
 | `POST /v1/nodes/{id}/rotate-certificate` | `RotateNodeCertificateRequest` | Issues both identities, bumps `agent_endpoint_generation`, evicts the pooled client. |
 | `POST /v1/nodes/{id}/revoke-certificate` | `{serial, reason}` | Adds the serial to `node_certificate_revocations`; a revoked serial cannot re-enroll without a new bootstrap token. |
-| `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Tombstones the node, fails in-flight operations it owns, removes it from placement. With running VMs it stops them only when `allow_workload_stop=true`, confirms `Stopped`, releases every volume lease, then tombstones. An unreachable node also requires a confirmed hard power-off. Idempotent. |
+| `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Removes the node from placement, fails every queued operation it owns with `NODE_REMOVED`, and tombstones the identity. Refuses (`NODE_REMOVAL_UNSAFE`) while any non-stop operation it owns is still `Running`, because that work may already be on the wire. With running VMs it stops them only when `allow_workload_stop=true` and tombstones only after `Stopped` is observed. Every unreachable node is refused until a confirmed hard power-off/fence exists (E12); certificate revocation is never the fence. Volume-lease release is E07's addition. Idempotent; a replay returns the recorded removal operation. |
 
 Enrollment MUST be idempotent on the bootstrap-token id: replaying the same
 token with the same identity returns the same `node_id`; a consumed token with
@@ -211,7 +211,7 @@ every dimension MUST carry the age of its observation.
 | `NODE_NOT_FOUND` | Unknown or removed node id | `NotFound` | `NOT_FOUND` | 404 |
 | `NODE_NOT_SCHEDULABLE` | Node not `TenantReady`, or paused/drained | `Conflict` | `FAILED_PRECONDITION` | 409 |
 | `NODE_UNREACHABLE` | Endpoint learned but dial fails / circuit open | `BackendUnavailable` | `UNAVAILABLE` | 503 |
-| `NODE_REMOVAL_UNSAFE` | Running VMs remain without a confirmed stop, or an unreachable node has no confirmed hard power-off | `FailedPrecondition` | `FAILED_PRECONDITION` | 409 |
+| `NODE_REMOVAL_UNSAFE` | Running VMs remain without a confirmed stop, a non-stop operation is still in flight, or an unreachable node has no confirmed hard power-off | `FailedPrecondition` | `FAILED_PRECONDITION` | 409 |
 | `STALE_GENERATION` | Observed generation behind expected | `StaleGeneration` | `FAILED_PRECONDITION` | 409 |
 | `QUORUM_LOST` | HA decision requires quorum (produced by `chv-ha-policy-v1`) and quorum is absent | `Conflict` | `FAILED_PRECONDITION` | 409 |
 | `PLACEMENT_UNSATISFIABLE` | No node satisfies explicit/derived constraints | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | 409 |

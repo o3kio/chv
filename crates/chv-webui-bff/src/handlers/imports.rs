@@ -152,7 +152,7 @@ pub async fn import_vm(
 
     // Pick a healthy node (health_status is on node_observed_state, not nodes)
     let node_id = sqlx::query_scalar::<_, String>(
-        "SELECT n.node_id FROM nodes n JOIN node_observed_state nos ON n.node_id = nos.node_id WHERE LOWER(nos.health_status) = 'healthy' ORDER BY n.enrolled_at DESC LIMIT 1",
+        "SELECT n.node_id FROM nodes n JOIN node_observed_state nos ON n.node_id = nos.node_id WHERE LOWER(nos.health_status) = 'healthy' AND n.removed_at IS NULL ORDER BY n.enrolled_at DESC LIMIT 1",
     )
     .fetch_optional(&state.pool)
     .await
@@ -164,9 +164,29 @@ pub async fn import_vm(
 
     let mut tx = state
         .pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE;")
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+
+    // cluster-1.0 E02: node selection happened before this transaction. A
+    // removal that committed in between must not accept an import onto a
+    // tombstoned node. BEGIN IMMEDIATE makes the check atomic with the row
+    // writes below.
+    let node_removed_at: Option<Option<String>> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(&node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to check node: {}", e)))?;
+    if matches!(node_removed_at, Some(Some(_))) {
+        drop(tx);
+        let _ = tokio::fs::remove_dir_all(&vm_dir).await;
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node {node_id} was removed before the import committed"),
+        });
+    }
 
     let disk_path_str = disk_path.to_string_lossy().to_string();
 

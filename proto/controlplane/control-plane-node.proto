@@ -446,11 +446,26 @@ message EnterMaintenanceRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   string reason = 3;
+  // Enter maintenance even though workloads still run on the node. Without
+  // it a node with running VMs is refused (DRAIN_BLOCKED).
+  bool force = 4;
 }
 
 message ExitMaintenanceRequest {
   RequestMeta meta = 1;
   string node_id = 2;
+}
+
+message RemoveNodeRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  // Explicit opt-in to stopping the node's remaining workloads. Removal
+  // journals graceful StopVm, escalates to ForceStopVm, and only tombstones
+  // once every VM is observed Stopped.
+  bool allow_workload_stop = 3;
+  // Operator reason, recorded on the node tombstone and used verbatim in the
+  // certificate-revocation reason ("node removed: <reason>").
+  string reason = 4;
 }
 
 message NodeStateReport {
@@ -577,6 +592,7 @@ service LifecycleService {
   rpc DrainNode(DrainNodeRequest) returns (AckResponse);
   rpc EnterMaintenance(EnterMaintenanceRequest) returns (AckResponse);
   rpc ExitMaintenance(ExitMaintenanceRequest) returns (AckResponse);
+  rpc RemoveNode(RemoveNodeRequest) returns (AckResponse);
   rpc StartNetwork(StartNetworkRequest) returns (AckResponse);
   rpc StopNetwork(StopNetworkRequest) returns (AckResponse);
   rpc RestartNetwork(RestartNetworkRequest) returns (AckResponse);

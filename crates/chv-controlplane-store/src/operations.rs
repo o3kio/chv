@@ -19,7 +19,7 @@ INSERT INTO operations (
     requested_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     $3,
@@ -33,8 +33,79 @@ VALUES (
     $11,
     strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch')
-)
+-- cluster-1.0 E02: `$13` is the operation's target node. When supplied,
+-- the INSERT and the liveness check are one SQLite statement, so it is
+-- atomic with the removal transaction: a tombstone that commits first
+-- makes this statement produce zero rows, and an admission that commits
+-- first is visible to the tombstone's in-flight reconciliation.
+WHERE $13 IS NULL
+   OR EXISTS (
+       SELECT 1 FROM nodes
+       WHERE node_id = $13 AND removed_at IS NULL
+   )
 ON CONFLICT (idempotency_key) DO NOTHING
+"#;
+
+const ACCEPT_OPERATION_SQL: &str = r#"
+UPDATE operations
+SET status = 'Accepted',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  -- An idempotent replay of a business-level failure may be re-accepted
+  -- once the operator fixes the cause. A removal tombstone failure is
+  -- different: the node is gone, so `NODE_REMOVED` must stay terminal.
+  AND (
+      status IN ('Pending', 'Accepted')
+      OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
+  )
+"#;
+
+const COMPLETE_OPERATION_IF_ACTIVE_SQL: &str = r#"
+UPDATE operations
+SET
+    status = $2,
+    error_code = $3,
+    error_message = $4,
+    observed_generation = $5,
+    updated_by = $6,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
+    completed_at = CASE
+        WHEN $2 IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+        THEN strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
+        ELSE completed_at
+    END
+WHERE operation_id = $1
+  AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+"#;
+
+/// Cleanup operations (stop/delete of a VM retained on a tombstoned node)
+/// complete in the control plane. If node removal terminalized the operation
+/// as `Failed/NODE_REMOVED` after it was journaled, the cleanup supersedes
+/// that outcome: the VM was confirmed stopped by removal, so the retained
+/// record can now be finalized. A `Failed/INTENT_PERSISTENCE_FAILED` row is
+/// likewise superseded only after a retry successfully persisted the intent.
+/// The predicate is deliberately narrow to those two exact outcomes; every
+/// other terminal state is still immutable.
+const COMPLETE_CLEANUP_SUCCEEDED_SQL: &str = r#"
+UPDATE operations
+SET
+    status = 'Succeeded',
+    error_code = NULL,
+    error_message = NULL,
+    updated_by = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      -- Two failure outcomes are retry/supersede-safe: removal's terminal
+      -- result (the guest was confirmed stopped) and a cleanup admission
+      -- whose intent write failed (a later retry persisted it).
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') IN ('NODE_REMOVED', 'INTENT_PERSISTENCE_FAILED')
+      )
+  )
 "#;
 
 const SELECT_OPERATION_SQL: &str = r#"
@@ -85,7 +156,21 @@ SET
 WHERE operation_id = $1
   AND operation_type = 'DeleteVm'
   AND resource_id = $2
-  AND status IN ('Accepted', 'Running', 'RetryPending')
+  -- A DeleteVm retained on a tombstoned node is finalized in the control
+  -- plane after removal already confirmed the VM stopped. If the removal
+  -- transaction terminalized it first, the cleanup supersedes that exact
+  -- NODE_REMOVED outcome; a retry that finally persisted the intent
+  -- supersedes only INTENT_PERSISTENCE_FAILED. Every other terminal state
+  -- stays immutable.
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      -- Removal's terminal result and a failed cleanup intent write are the
+      -- only two failure outcomes a retried cleanup may supersede.
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') IN ('NODE_REMOVED', 'INTENT_PERSISTENCE_FAILED')
+      )
+  )
 "#;
 
 /// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
@@ -143,6 +228,27 @@ impl OperationRepository {
         &self,
         input: &OperationCreateInput,
     ) -> Result<OperationReceipt, StoreError> {
+        self.create_or_get_inner(input, None).await
+    }
+
+    /// Create a new operation only while `node_id` is still live. The guard
+    /// is in the INSERT statement itself (see [`INSERT_OPERATION_SQL`]), so
+    /// node removal cannot interleave between the liveness check and the
+    /// journal write. A replay of an already-recorded idempotency key still
+    /// returns that operation even when the node has since been tombstoned.
+    pub async fn create_or_get_for_node(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+    ) -> Result<OperationReceipt, StoreError> {
+        self.create_or_get_inner(input, Some(node_id)).await
+    }
+
+    async fn create_or_get_inner(
+        &self,
+        input: &OperationCreateInput,
+        admission_node_id: Option<&str>,
+    ) -> Result<OperationReceipt, StoreError> {
         let insert = sqlx::query(INSERT_OPERATION_SQL)
             .bind(input.operation_id.as_str())
             .bind(&input.idempotency_key)
@@ -166,6 +272,7 @@ impl OperationRepository {
             )
             .bind(&input.correlation_id)
             .bind(input.requested_unix_ms)
+            .bind(admission_node_id)
             .execute(&self.pool)
             .await?;
 
@@ -178,8 +285,24 @@ impl OperationRepository {
 
         let row = sqlx::query_as::<_, (String, String)>(SELECT_OPERATION_SQL)
             .bind(&input.idempotency_key)
-            .fetch_one(&self.pool)
+            .fetch_optional(&self.pool)
             .await?;
+
+        let Some(row) = row else {
+            // The INSERT was suppressed by the admission guard and no
+            // recorded operation exists: the target node was tombstoned
+            // before this request could be journaled.
+            return Err(match admission_node_id {
+                Some(node_id) => StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                },
+                None => StoreError::InvalidConfiguration {
+                    reason: "operation insert produced no row and has no idempotency record"
+                        .to_string(),
+                },
+            });
+        };
 
         Ok(OperationReceipt {
             operation_id: OperationId::new(row.0).map_err(|e| {
@@ -217,6 +340,113 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Accept a pending operation without ever resurrecting a terminal row.
+    ///
+    /// Node removal can fail an operation between its journal INSERT and the
+    /// separate `Accepted` status write. An unconditional status update would
+    /// flip `Failed/NODE_REMOVED` back to `Accepted`, making the operation
+    /// claimable again. This guarded transition keeps terminal outcomes
+    /// terminal; `false` means the operation was already accepted or
+    /// terminal.
+    pub async fn accept_if_pending(
+        &self,
+        operation_id: &OperationId,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(ACCEPT_OPERATION_SQL)
+            .bind(operation_id.as_str())
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Terminal-complete an active operation. Terminal rows are never
+    /// rewritten.
+    pub async fn complete_if_active(
+        &self,
+        input: &OperationStatusUpdateInput,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(COMPLETE_OPERATION_IF_ACTIVE_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Terminal-complete a cleanup operation that removal may have failed
+    /// with `NODE_REMOVED`. See [`COMPLETE_CLEANUP_SUCCEEDED_SQL`].
+    pub async fn complete_cleanup_succeeded(
+        &self,
+        operation_id: &OperationId,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(COMPLETE_CLEANUP_SUCCEEDED_SQL)
+            .bind(operation_id.as_str())
+            .bind(updated_by)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Current `(status, error_code)` for one operation, used to distinguish
+    /// an idempotent replay from a tombstone's terminal `NODE_REMOVED`.
+    pub async fn operation_outcome(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        let row = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, error_code FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Most recent recorded operation for one resource/type/status, used to
+    /// replay an already-tombstoned node's removal outcome.
+    pub async fn latest_operation_id(
+        &self,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+        status: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let id = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT operation_id
+            FROM operations
+            WHERE operation_type = $1
+              AND resource_kind = $2
+              AND resource_id = $3
+              AND status = $4
+            ORDER BY completed_at DESC, operation_id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(operation_type)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .bind(status)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id)
     }
 
     /// #792 completion hook: mark a `DeleteVm` operation terminal
@@ -323,7 +553,15 @@ impl OperationRepository {
                 error_message = $4,
                 updated_by = 'orchestrator',
                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch')
-            WHERE operation_id = $1"#,
+            WHERE operation_id = $1
+              -- Resurrecting the transient `Failed/AGENT_REJECTED` row that
+              -- a dispatch failure writes is the existing retry contract.
+              -- A `Failed/NODE_REMOVED` row is terminal: the node is gone and
+              -- retrying can never succeed.
+              AND (
+                  status IN ('Accepted', 'Running', 'RetryPending')
+                  OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
+              )"#,
         )
         .bind(operation_id.as_str())
         .bind(retry_count)

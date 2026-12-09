@@ -1257,6 +1257,81 @@ pub async fn delete_vm(
         })));
     }
 
+    // cluster-1.0 E02: a VM retained on a tombstoned node has no agent to
+    // delete from. Route it through the lifecycle cleanup path so the
+    // operation completes in the control plane (desired state, volume
+    // detach, observed tombstone) instead of being inserted as an Accepted
+    // DeleteVm that can never dispatch. The recorded-operation check above
+    // runs first so a retried delete still replays its original outcome.
+    let placed_on_removed_node = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+        SELECT n.removed_at
+        FROM vms v
+        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        LEFT JOIN nodes n ON n.node_id = COALESCE(v.node_id, vds.target_node_id)
+        WHERE v.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check vm placement: {}", e)))?
+    .is_some();
+    if placed_on_removed_node {
+        // The cleanup path journals a `DeleteVm` without the direct
+        // `delete-vm-<id>` idempotency key, so replay the most recent
+        // succeeded cleanup before creating another operation.
+        let cleanup_operation: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT operation_id
+            FROM operations
+            WHERE operation_type = 'DeleteVm'
+              AND resource_kind = 'vm'
+              AND resource_id = ?
+              AND status = 'Succeeded'
+            ORDER BY completed_at DESC, operation_id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(&vm_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to check delete cleanup: {e}")))?;
+        tx.rollback()
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to roll back delete check: {e}")))?;
+        if let Some(operation_id) = cleanup_operation {
+            return Ok(Json(json!({
+                "accepted": true,
+                "task_id": operation_id,
+                "vm_id": vm_id,
+                "recorded_status": "Succeeded",
+                "summary": format!("Deleting VM '{}'", vm_id),
+                "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
+            })));
+        }
+        let response = state
+            .mutations
+            .mutate_vm(
+                vm_id.clone(),
+                "delete".into(),
+                false,
+                requested_by.clone(),
+                ticket.as_ref(),
+            )
+            .await?;
+        state.cache.invalidate("vms:").await;
+        state.cache.invalidate("networks:").await;
+        state.cache.invalidate("overview").await;
+        return Ok(Json(json!({
+            "accepted": true,
+            "task_id": response.task_id,
+            "vm_id": response.vm_id,
+            "summary": response.summary,
+            "next_refresh_path": format!("/api/v1/tasks/{}", response.task_id),
+        })));
+    }
+
     // Remove the VM's NIC desired-state rows (#356): nothing else ever
     // deletes them (the vms/vm_desired_state rows persist as tombstones
     // of the desired-state lifecycle), and lingering rows permanently
@@ -1293,10 +1368,27 @@ pub async fn delete_vm(
             .map_err(|e| BffError::Internal(format!("failed to read generation: {}", e)))?;
 
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
+    let operation_node_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(v.node_id, vds.target_node_id)
+        FROM vms v
+        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        WHERE v.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read vm node: {}", e)))?;
     let insert_operation = sqlx::query(
         r#"
         INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at)
-        VALUES (?, ?, 'vm', ?, 'DeleteVm', 'Accepted', ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        SELECT ?, ?, 'vm', ?, 'DeleteVm', 'Accepted', ?, ?,
+               strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+               strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+               strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        WHERE ? IS NULL
+           OR EXISTS (SELECT 1 FROM nodes WHERE node_id = ? AND removed_at IS NULL)
         "#,
     )
     .bind(&operation_id)
@@ -1304,8 +1396,23 @@ pub async fn delete_vm(
     .bind(&vm_id)
     .bind(&requested_by)
     .bind(new_generation)
+    .bind(&operation_node_id)
+    .bind(&operation_node_id)
     .execute(&mut *tx)
     .await;
+    match &insert_operation {
+        Ok(result) if result.rows_affected() == 0 => {
+            // The node was tombstoned between the precheck and this INSERT.
+            // Fail closed with the contract's typed 404 rather than
+            // accepting an operation that can never reach an agent.
+            return Err(BffError::ClusterApi {
+                status: 404,
+                code: "NODE_NOT_FOUND".into(),
+                message: format!("node for vm {vm_id} was removed"),
+            });
+        }
+        _ => {}
+    }
     if let Err(e) = insert_operation {
         // #406: an idempotency-key collision here must never surface as
         // an opaque 500 — fail closed with a 409 naming the condition
@@ -1429,6 +1536,31 @@ pub async fn resize_vm(
             "summary": format!("Resizing VM '{}' to {} vCPU, {} bytes memory", vm_id, cpu_count, memory_bytes),
             "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
         })));
+    }
+
+    // cluster-1.0 E02: a VM retained on a tombstoned node can only be
+    // stopped or deleted. Resize would journal an Accepted operation that the
+    // claim query excludes forever. The BEGIN IMMEDIATE transaction makes this
+    // check atomic with the operation insert.
+    let placed_on_removed_node = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+        SELECT n.removed_at
+        FROM vms v
+        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        LEFT JOIN nodes n ON n.node_id = COALESCE(v.node_id, vds.target_node_id)
+        WHERE v.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check vm placement: {}", e)))?;
+    if placed_on_removed_node.is_some() {
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("node for vm {vm_id} was removed; only stop/delete are allowed"),
+        });
     }
 
     // Fetch current resource usage for delta-based quota check (inside the tx so
@@ -1728,12 +1860,14 @@ pub async fn get_vm_console_url(
         return Err(BffError::BadRequest("invalid vm_id format".into()));
     }
 
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
-    require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
+        require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    }
 
     // #792: no console for a VM whose delete succeeded (tombstone row).
     let node_id: Option<String> =
@@ -1745,12 +1879,27 @@ pub async fn get_vm_console_url(
 
     let node_id = node_id.ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
-    let agent_ws_address: Option<String> =
-        sqlx::query_scalar("SELECT agent_ws_address FROM nodes WHERE node_id = ?")
-            .bind(&node_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to look up node: {}", e)))?;
+    let node_route: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT agent_ws_address, \
+         CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END AS is_removed \
+         FROM nodes WHERE node_id = ?",
+    )
+    .bind(&node_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to look up node: {}", e)))?;
+    let (agent_ws_address, is_removed) =
+        node_route.ok_or_else(|| BffError::NotFound("node not found".into()))?;
+    if is_removed != 0 {
+        // A tombstone has no routable agent: refuse the console URL with the
+        // contract's typed refusal instead of leaking a URL for a node that
+        // was removed (cluster-1.0 E02).
+        return Err(BffError::ClusterApi {
+            status: 503,
+            code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+            message: format!("node {} has been removed; console is unavailable", node_id),
+        });
+    }
 
     let token = generate_console_token(&vm_id, &claims.username, &state.console_jwt_secret)
         .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
@@ -1780,7 +1929,13 @@ pub async fn get_vm_console_url(
             format!("{}://{}/vms/{}/console", ws_scheme, addr, vm_id)
         }
         Some(_) => format!("/ws/vms/{}/{}/console", node_id, vm_id),
-        None => return Err(BffError::NotFound("node not found".into())),
+        None => {
+            return Err(BffError::ClusterApi {
+                status: 503,
+                code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+                message: format!("node {} has no routable agent address", node_id),
+            })
+        }
     };
     let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
 

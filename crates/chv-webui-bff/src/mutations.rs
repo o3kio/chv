@@ -55,6 +55,43 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError>;
 
+    /// Remove a node (destructive lifecycle change). Defaults to the legacy
+    /// `mutate_node` action so test doubles keep compiling; the control-plane
+    /// adapter overrides it to pass the stop opt-in and reason.
+    async fn remove_node(
+        &self,
+        node_id: String,
+        _allow_workload_stop: bool,
+        _reason: String,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.mutate_node(node_id, "remove".into(), requested_by)
+            .await
+    }
+
+    /// Drain a node with the explicit workload-stop opt-in.
+    async fn drain_node(
+        &self,
+        node_id: String,
+        _allow_workload_stop: bool,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.mutate_node(node_id, "drain".into(), requested_by)
+            .await
+    }
+
+    /// Enter maintenance with an explicit force/reason.
+    async fn enter_maintenance(
+        &self,
+        node_id: String,
+        _reason: String,
+        _force: bool,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.mutate_node(node_id, "enter_maintenance".into(), requested_by)
+            .await
+    }
+
     async fn mutate_volume(
         &self,
         volume_id: String,

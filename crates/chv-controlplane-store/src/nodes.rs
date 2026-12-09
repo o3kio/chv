@@ -41,6 +41,7 @@ ON CONFLICT (node_id) DO UPDATE SET
     enrolled_at = COALESCE(EXCLUDED.enrolled_at, nodes.enrolled_at),
     last_seen_at = EXCLUDED.last_seen_at,
     updated_at = EXCLUDED.updated_at
+WHERE nodes.removed_at IS NULL
 "#;
 
 const ENSURE_NODE_RECORD_SQL: &str = r#"
@@ -69,8 +70,16 @@ ON CONFLICT (node_id) DO UPDATE SET
         WHEN nodes.display_name = nodes.node_id OR nodes.display_name = '' THEN EXCLUDED.display_name
         ELSE nodes.display_name
     END,
+    -- A periodic report promotes the base membership from enrollment to
+    -- active, but never overwrites an operator-set cordoned/maintenance
+    -- state or a removed tombstone (the WHERE below blocks removed rows).
+    membership_state = CASE
+        WHEN nodes.membership_state IN ('enrolled', 'active') THEN 'active'
+        ELSE nodes.membership_state
+    END,
     last_seen_at = EXCLUDED.last_seen_at,
     updated_at = EXCLUDED.updated_at
+WHERE nodes.removed_at IS NULL
 "#;
 
 const UPSERT_NODE_INVENTORY_SQL: &str = r#"
@@ -309,6 +318,197 @@ ON CONFLICT (node_id) DO UPDATE SET
     updated_at = EXCLUDED.updated_at
 "#;
 
+const NODE_LIFECYCLE_SQL: &str = r#"
+SELECT
+    n.node_id,
+    n.removed_at,
+    n.membership_state,
+    COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
+    COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS observed_state,
+    nos.health_status,
+    -- D-CL3 uses strict `>` boundaries (15/30/45 s), so a fractional age
+    -- above the bound must never round back down onto it. CEIL keeps the
+    -- boundary exact: 15.0 is fresh, 15.0001 is not.
+    CASE
+        WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
+        ELSE MAX(
+            0,
+            (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000
+        )
+    END AS heartbeat_age_seconds,
+    CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
+    CASE
+        WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
+        ELSE MAX(
+            0,
+            (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000
+        )
+    END AS inventory_age_seconds,
+    CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
+    COALESCE(nds.scheduling_paused, 0) AS scheduling_paused
+FROM nodes n
+LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
+LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
+LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
+WHERE n.node_id = ?
+"#;
+
+const NODE_WORKLOADS_SQL: &str = r#"
+SELECT
+    v.vm_id,
+    COALESCE(vds.target_node_id, vos.node_id, v.node_id) AS node_id,
+    vds.desired_power_state,
+    vos.runtime_status,
+    CASE WHEN vos.vm_id IS NULL THEN 0 ELSE 1 END AS has_observation
+FROM live_vms v
+LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+LEFT JOIN vm_observed_state vos ON vos.vm_id = v.vm_id
+WHERE vds.target_node_id = ?
+   OR vos.node_id = ?
+   -- Fail closed: the last recorded placement in `vms.node_id` keeps a VM
+   -- in the removal workload set even when a newer desired target points
+   -- elsewhere and no observation exists yet. This file is intentionally
+   -- conservative: a stale record delays removal, it never hides a VM that
+   -- might still run on the host.
+   OR v.node_id = ?
+ORDER BY v.vm_id
+"#;
+
+const SELECT_NODE_TOMBSTONE_SQL: &str = r#"
+SELECT removed_at, certificate_serial
+FROM nodes
+WHERE node_id = ?
+"#;
+
+const TOMBSTONE_NODE_SQL: &str = r#"
+UPDATE nodes SET
+    removed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
+    removed_by = $2,
+    removed_reason = $3,
+    agent_ws_address = NULL,
+    membership_state = 'removed',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch')
+WHERE node_id = $1 AND removed_at IS NULL
+"#;
+
+const PAUSE_NODE_SCHEDULING_ON_REMOVAL_SQL: &str = r#"
+UPDATE node_desired_state SET
+    scheduling_paused = 1,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch')
+WHERE node_id = $1
+"#;
+
+const FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
+UPDATE operations SET
+    status = 'Failed',
+    error_code = 'NODE_REMOVED',
+    error_message = $3,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch')
+WHERE operation_id != $1
+  -- Every remaining non-terminal operation can be failed here: queued work
+  -- has not reached the agent, and a non-stop `Running` operation has
+  -- already caused the caller to refuse this transaction (see the in-flight
+  -- check). A `Running` stop intent is part of the removal itself and is
+  -- safe to terminalize because removal confirmed the VM stopped.
+  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  AND (
+      (resource_kind = 'node' AND resource_id = $2)
+      OR (
+          resource_kind = 'vm'
+          AND (
+              resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
+              OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
+          )
+      )
+      OR (
+          LOWER(resource_kind) = 'volume'
+          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+      )
+      OR (
+          LOWER(resource_kind) = 'network'
+          AND resource_id IN (SELECT network_id FROM networks WHERE node_id = $2)
+      )
+  )
+"#;
+
+const RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
+SELECT operation_id
+FROM operations
+WHERE operation_id != $1
+  AND status = 'Running'
+  -- Stop intents are the removal workflow itself and are safe to leave
+  -- running: they cannot start a VM.
+  AND operation_type NOT IN ('StopVm', 'ForceStopVm')
+  AND (
+      (resource_kind = 'node' AND resource_id = $2)
+      OR (
+          resource_kind = 'vm'
+          AND (
+              resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
+              OR resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
+          )
+      )
+      OR (
+          LOWER(resource_kind) = 'volume'
+          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+      )
+      OR (
+          LOWER(resource_kind) = 'network'
+          AND resource_id IN (SELECT network_id FROM networks WHERE node_id = $2)
+      )
+  )
+ORDER BY operation_id
+"#;
+
+const LATEST_REMOVAL_OPERATION_SQL: &str = r#"
+SELECT operation_id
+FROM operations
+WHERE operation_type = 'RemoveNode'
+  AND resource_kind = 'node'
+  AND resource_id = $1
+  AND status = 'Succeeded'
+ORDER BY completed_at DESC, operation_id DESC
+LIMIT 1
+"#;
+
+const INSERT_REMOVAL_REVOCATION_SQL: &str = r#"
+INSERT INTO node_certificate_revocations (
+    certificate_serial,
+    node_id,
+    reason,
+    revoked_at,
+    revoked_by,
+    expires_at
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
+    $5,
+    NULL
+)
+ON CONFLICT (certificate_serial) DO NOTHING
+"#;
+
+const MARK_REMOVAL_OPERATION_SUCCEEDED_SQL: &str = r#"
+UPDATE operations SET
+    status = 'Succeeded',
+    error_code = NULL,
+    error_message = NULL,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+"#;
+
+const UPDATE_NODE_MEMBERSHIP_SQL: &str = r#"
+UPDATE nodes SET
+    membership_state = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE node_id = $1 AND removed_at IS NULL
+"#;
+
 #[derive(Clone)]
 pub struct NodeRepository {
     pool: StorePool,
@@ -324,7 +524,7 @@ impl NodeRepository {
     }
 
     pub async fn upsert_node(&self, input: &NodeUpsertInput) -> Result<(), StoreError> {
-        sqlx::query(UPSERT_NODE_SQL)
+        let result = sqlx::query(UPSERT_NODE_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.hostname)
             .bind(&input.display_name)
@@ -335,6 +535,15 @@ impl NodeRepository {
             .bind(input.last_seen_unix_ms)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() == 0 {
+            // The only reason the upsert is a no-op is the tombstone guard:
+            // a removed node id must never be resurrected (ADR-030 §3).
+            return Err(StoreError::Conflict {
+                entity: "node",
+                id: input.node_id.to_string(),
+                reason: "node id is a tombstone; re-enroll with a new node_id",
+            });
+        }
         Ok(())
     }
 
@@ -346,13 +555,22 @@ impl NodeRepository {
         seen_unix_ms: i64,
     ) -> Result<(), StoreError> {
         let fallback = node_id.as_str();
-        sqlx::query(ENSURE_NODE_RECORD_SQL)
+        let result = sqlx::query(ENSURE_NODE_RECORD_SQL)
             .bind(fallback)
             .bind(hostname.unwrap_or(fallback))
             .bind(display_name.unwrap_or(fallback))
             .bind(seen_unix_ms)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() == 0 {
+            // A late report from a tombstoned node must be refused as unknown
+            // so the caller surfaces NODE_NOT_FOUND instead of acknowledging
+            // evidence for a node that no longer exists.
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -385,17 +603,18 @@ impl NodeRepository {
         Ok(())
     }
 
-    /// Whether a node record exists. The monitoring ingest path checks
-    /// this before accepting a batch (an unenrolled node gets a typed
-    /// rejection, never an auto-created record — unlike
-    /// [`Self::ensure_node_record`] on the state-report path, telemetry
-    /// batches must not manufacture inventory).
+    /// Whether a live (non-tombstoned) node record exists. The monitoring
+    /// ingest path checks this before accepting a batch (an unenrolled or
+    /// removed node gets a typed rejection, never an auto-created record —
+    /// unlike [`Self::ensure_node_record`] on the state-report path, telemetry
+    /// batches must not manufacture inventory or update a removed node).
     pub async fn node_exists(&self, node_id: &NodeId) -> Result<bool, StoreError> {
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM nodes WHERE node_id = ? LIMIT 1")
-                .bind(node_id.as_str())
-                .fetch_optional(&self.pool)
-                .await?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM nodes WHERE node_id = ? AND removed_at IS NULL LIMIT 1",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(exists.is_some())
     }
 
@@ -684,18 +903,18 @@ impl NodeRepository {
         Ok(())
     }
 
-    /// Read the certificate serial currently recorded for a node.
+    /// Read the certificate serial currently recorded for a live node.
     ///
-    /// A missing node row is a [`StoreError::NotFound`]; an existing legacy
-    /// row whose `certificate_serial` is `NULL` is `Ok(None)` so callers can
-    /// fail closed with an operator-actionable message instead of guessing a
-    /// serial or silently bootstrapping one (#661).
+    /// A missing or tombstoned node row is a [`StoreError::NotFound`]; an
+    /// existing legacy row whose `certificate_serial` is `NULL` is `Ok(None)`
+    /// so callers can fail closed with an operator-actionable message instead
+    /// of guessing a serial or silently bootstrapping one (#661).
     pub async fn get_certificate_serial(
         &self,
         node_id: &NodeId,
     ) -> Result<Option<String>, StoreError> {
         let serial = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT certificate_serial FROM nodes WHERE node_id = ?",
+            "SELECT certificate_serial FROM nodes WHERE node_id = ? AND removed_at IS NULL",
         )
         .bind(node_id.as_str())
         .fetch_optional(&self.pool)
@@ -852,6 +1071,219 @@ impl NodeRepository {
             .await?;
         Ok(())
     }
+
+    /// Read the removal/membership base plus the current D-CL3 liveness
+    /// projection for one node.
+    ///
+    /// Unlike the operator-facing list readers this deliberately returns
+    /// tombstoned rows: removal safety itself needs to see `removed_at` and
+    /// the last observed heartbeat/inventory to decide whether a node is
+    /// reachable. A missing row is [`StoreError::NotFound`].
+    pub async fn get_node_lifecycle(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeLifecycleRow, StoreError> {
+        sqlx::query_as::<_, NodeLifecycleRow>(NODE_LIFECYCLE_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            })
+    }
+
+    /// List the workloads (live VMs) currently associated with a node, by
+    /// desired placement (`vm_desired_state.target_node_id`) falling back to
+    /// the last observed node (`vms.node_id`).
+    ///
+    /// Tombstoned VMs are excluded by the `live_vms` view. Used by removal
+    /// safety and drain reporting.
+    pub async fn list_node_workloads(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<NodeWorkloadRow>, StoreError> {
+        let rows = sqlx::query_as::<_, NodeWorkloadRow>(NODE_WORKLOADS_SQL)
+            .bind(node_id.as_str())
+            .bind(node_id.as_str())
+            .bind(node_id.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Durably tombstone a node.
+    ///
+    /// One `BEGIN IMMEDIATE` transaction performs the whole removal record:
+    /// stamp `removed_at`/`removed_by`/`removed_reason`, clear the console
+    /// endpoint, set membership to `removed`, revoke the recorded
+    /// certificate serial (skip if `NULL`), pause node scheduling, fail every
+    /// **queued** operation owned by the node or one of its VMs with
+    /// `NODE_REMOVED`, and mark the removal operation itself `Succeeded`.
+    ///
+    /// A `Running` operation may already be on the wire to the agent. The
+    /// transaction therefore refuses to tombstone while any non-stop
+    /// operation is `Running` and returns the operation ids in
+    /// [`NodeRemovalOutcome::in_flight_operations`]; the caller must treat
+    /// that as `NODE_REMOVAL_UNSAFE`. Because operation admission and
+    /// claiming are guarded by `removed_at` in their own writes, no new
+    /// operation can enter after this `BEGIN IMMEDIATE` transaction commits.
+    ///
+    /// `removed_at IS NOT NULL` is the tombstone predicate; `upsert_node` and
+    /// `ensure_node_record` refuse an existing tombstone, so a removed id is
+    /// never resurrected. Removal is idempotent: a second call returns
+    /// `already_removed = true` with the original removal operation id,
+    /// without touching the authoritative revocation row or the operation
+    /// history.
+    ///
+    /// Volume-lease fencing is E07's contract and is intentionally a no-op
+    /// here (there is no `volume_leases` table yet).
+    pub async fn tombstone_node(
+        &self,
+        input: &NodeRemovalInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<NodeRemovalOutcome, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let row = sqlx::query(SELECT_NODE_TOMBSTONE_SQL)
+            .bind(input.node_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: input.node_id.to_string(),
+            });
+        };
+
+        let existing_removed_at: Option<String> = sqlx::Row::get(&row, "removed_at");
+        if let Some(removed_at) = existing_removed_at {
+            let removal_operation_id: Option<String> =
+                sqlx::query_scalar(LATEST_REMOVAL_OPERATION_SQL)
+                    .bind(input.node_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            tx.rollback().await?;
+            return Ok(NodeRemovalOutcome {
+                removed_at,
+                already_removed: true,
+                revoked_serial: None,
+                removal_operation_id,
+                in_flight_operations: Vec::new(),
+            });
+        }
+        let certificate_serial: Option<String> = sqlx::Row::get(&row, "certificate_serial");
+
+        // A non-stop `Running` operation may already be on the wire. Refuse
+        // before writing the tombstone; the caller reports
+        // `NODE_REMOVAL_UNSAFE`.
+        let running: Vec<String> = sqlx::query_scalar(RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL)
+            .bind(&input.operation_id)
+            .bind(input.node_id.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+        if !running.is_empty() {
+            tx.rollback().await?;
+            return Ok(NodeRemovalOutcome {
+                removed_at: String::new(),
+                already_removed: false,
+                revoked_serial: None,
+                removal_operation_id: Some(input.operation_id.clone()),
+                in_flight_operations: running,
+            });
+        }
+
+        // Every other non-terminal operation is now known to be queued (or a
+        // stop intent). Terminalize it in the same transaction as the
+        // tombstone so nothing can be claimed afterwards.
+        let error_message = format!("node {} was removed", input.node_id);
+        sqlx::query(FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL)
+            .bind(&input.operation_id)
+            .bind(input.node_id.as_str())
+            .bind(&error_message)
+            .bind(input.removed_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(TOMBSTONE_NODE_SQL)
+            .bind(input.node_id.as_str())
+            .bind(&input.removed_by)
+            .bind(&input.reason)
+            .bind(input.removed_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        let removed_at: String = sqlx::query_scalar(
+            "SELECT removed_at FROM nodes WHERE node_id = ? AND removed_at IS NOT NULL",
+        )
+        .bind(input.node_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let mut revoked_serial = None;
+        if let Some(serial) = certificate_serial {
+            let reason = format!("node removed: {}", input.reason);
+            sqlx::query(INSERT_REMOVAL_REVOCATION_SQL)
+                .bind(&serial)
+                .bind(input.node_id.as_str())
+                .bind(&reason)
+                .bind(input.removed_unix_ms)
+                .bind(&input.removed_by)
+                .execute(&mut *tx)
+                .await?;
+            revoked_serial = Some(serial);
+        }
+
+        sqlx::query(PAUSE_NODE_SCHEDULING_ON_REMOVAL_SQL)
+            .bind(input.node_id.as_str())
+            .bind(input.removed_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(MARK_REMOVAL_OPERATION_SUCCEEDED_SQL)
+            .bind(&input.operation_id)
+            .bind(input.removed_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(NodeRemovalOutcome {
+            removed_at,
+            already_removed: false,
+            revoked_serial,
+            removal_operation_id: Some(input.operation_id.clone()),
+            in_flight_operations: Vec::new(),
+        })
+    }
+
+    /// Persist the durable membership base (`enrolled | active | cordoned |
+    /// maintenance | removed`). Refuses to touch a tombstone.
+    pub async fn set_membership_state(
+        &self,
+        node_id: &NodeId,
+        membership_state: &str,
+        updated_unix_ms: i64,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query(UPDATE_NODE_MEMBERSHIP_SQL)
+            .bind(node_id.as_str())
+            .bind(membership_state)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -941,6 +1373,67 @@ pub struct NodeBootstrapResultInput {
     pub details: Option<serde_json::Value>,
     pub started_unix_ms: Option<i64>,
     pub completed_unix_ms: i64,
+}
+
+/// Removal/membership base plus the current liveness projection for a node.
+#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+pub struct NodeLifecycleRow {
+    pub node_id: String,
+    pub removed_at: Option<String>,
+    pub membership_state: String,
+    pub desired_state: String,
+    pub observed_state: String,
+    pub health_status: Option<String>,
+    pub heartbeat_age_seconds: Option<i64>,
+    pub has_observation: bool,
+    pub inventory_age_seconds: Option<i64>,
+    pub has_inventory: bool,
+    pub scheduling_paused: bool,
+}
+
+impl NodeLifecycleRow {
+    pub fn is_removed(&self) -> bool {
+        self.removed_at.is_some()
+    }
+}
+
+/// One VM associated with a node, for removal safety and drain reporting.
+#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+pub struct NodeWorkloadRow {
+    pub vm_id: String,
+    pub node_id: String,
+    pub desired_power_state: Option<String>,
+    pub runtime_status: Option<String>,
+    pub has_observation: bool,
+}
+
+/// Input for [`NodeRepository::tombstone_node`].
+#[derive(Debug, Clone)]
+pub struct NodeRemovalInput {
+    pub node_id: NodeId,
+    /// The removal operation this transaction must terminate as `Succeeded`.
+    pub operation_id: String,
+    pub reason: String,
+    pub removed_by: Option<String>,
+    pub removed_unix_ms: i64,
+}
+
+/// Result of [`NodeRepository::tombstone_node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRemovalOutcome {
+    pub removed_at: String,
+    /// `true` when the node was already tombstoned; the second call is a
+    /// no-op and `revoked_serial` is `None`.
+    pub already_removed: bool,
+    /// The certificate serial revoked by this call, if the node had one.
+    pub revoked_serial: Option<String>,
+    /// The recorded removal operation: the caller's own operation on a fresh
+    /// removal, or the original operation on an idempotent replay.
+    pub removal_operation_id: Option<String>,
+    /// Non-stop operations that were still `Running`. Non-empty means the
+    /// tombstone was **not** written and the caller must refuse with
+    /// `NODE_REMOVAL_UNSAFE`.
+    pub in_flight_operations: Vec<String>,
 }
 
 fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {

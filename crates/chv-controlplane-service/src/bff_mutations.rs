@@ -147,6 +147,15 @@ impl ControlPlaneMutationService {
             ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
             ControlPlaneServiceError::Unauthorized(msg) => BffError::Unauthorized(msg),
             ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
+            ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message,
+            } => BffError::ClusterApi {
+                status,
+                code,
+                message,
+            },
             _ => BffError::Internal(e.to_string()),
         })?;
         if ack.result.as_ref().map(|r| r.status.as_str()) != Some("OK") {
@@ -158,6 +167,21 @@ impl ControlPlaneMutationService {
             return Err(BffError::BadRequest(msg));
         }
         Ok(ack)
+    }
+
+    fn node_ack_response(
+        ack: proto::AckResponse,
+        node_id: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+        Ok(MutateNodeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            node_id,
+            summary: result.human_summary,
+        })
     }
 }
 
@@ -171,15 +195,24 @@ impl MutationService for ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
-        // Look up the VM's node_id from the vms table.
-        let node_id =
-            // #792: a succeeded-delete tombstone is not mutable.
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
-                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+        // Look up the VM's node_id. `vms.node_id` is the last recorded
+        // placement; fall back to the desired target so a VM whose vms row
+        // was cleared still resolves to the node that owns it (E02 cleanup
+        // for a retained VM depends on this).
+        let node_id = sqlx::query_scalar::<_, Option<String>>(
+            r#"
+            SELECT COALESCE(v.node_id, vds.target_node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(&vm_id)
+        .fetch_one(&self.pool)
+        .await
+        // #792: a succeeded-delete tombstone is not mutable.
+        .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
 
@@ -510,6 +543,7 @@ impl MutationService for ControlPlaneMutationService {
                             meta,
                             node_id: node_id.clone(),
                             reason: "webui initiated".into(),
+                            force: false,
                         },
                         None,
                     )
@@ -540,6 +574,73 @@ impl MutationService for ControlPlaneMutationService {
             node_id,
             summary: result.human_summary,
         })
+    }
+
+    async fn remove_node(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        reason: String,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .remove_node(
+                proto::RemoveNodeRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    allow_workload_stop,
+                    reason,
+                },
+                None,
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+    }
+
+    async fn drain_node(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .drain_node(
+                proto::DrainNodeRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    allow_workload_stop,
+                },
+                None,
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+    }
+
+    async fn enter_maintenance(
+        &self,
+        node_id: String,
+        reason: String,
+        force: bool,
+        requested_by: String,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .enter_maintenance(
+                proto::EnterMaintenanceRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    reason,
+                    force,
+                },
+                None,
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
     }
 
     async fn mutate_volume(
@@ -1118,6 +1219,13 @@ mod tests {
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no exit_maintenance in the A9 tests")
+        }
+        async fn remove_node(
+            &self,
+            _request: proto::RemoveNodeRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            unreachable!("no remove_node in the A9 tests")
         }
         async fn pause_vm(
             &self,

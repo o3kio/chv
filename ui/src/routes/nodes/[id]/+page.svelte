@@ -1,9 +1,13 @@
 <script lang="ts">
-import Button from '#lib/components/primitives/Button.svelte';
 	import type { PageData } from './$types';
-	import { getStoredToken } from '#lib/api/client.ts';
+	import { goto } from '$app/navigation';
+	import { onMount } from 'svelte';
+	import { getStoredToken, getStoredRole } from '#lib/api/client.ts';
 	import { mutateNode } from '#lib/bff/nodes.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import NodeLifecycleDialog from '#lib/components/nodes/NodeLifecycleDialog.svelte';
+	import type { NodeLifecycleAction } from '#lib/components/nodes/node-lifecycle.ts';
+	import NodeLifecycleActions from '#lib/components/nodes/NodeLifecycleActions.svelte';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
@@ -13,7 +17,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
-	import { Wrench, ArrowUpFromLine, Activity, Box, Info, AlertTriangle, ShieldCheck } from 'lucide-svelte';
+	import { Activity, Box, Info, AlertTriangle, ShieldCheck } from 'lucide-svelte';
 	import TargetMonitoringPanel from '#lib/components/monitoring/TargetMonitoringPanel.svelte';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 
@@ -21,6 +25,18 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 	const detail = $derived(data.detail);
 	let pendingAction = $state<string | null>(null);
+	let lifecycleAction = $state<NodeLifecycleAction | null>(null);
+	let lifecycleOpen = $state(false);
+	let isAdmin = $state(false);
+
+	onMount(() => {
+		isAdmin = getStoredRole() === 'admin';
+	});
+
+	function openLifecycle(action: NodeLifecycleAction) {
+		lifecycleAction = action;
+		lifecycleOpen = true;
+	}
 
 	function normalizeTone(status: string): ShellTone {
 		const s = status.toLowerCase();
@@ -30,13 +46,17 @@ import Button from '#lib/components/primitives/Button.svelte';
 		return 'unknown';
 	}
 
-	async function executeAction(action: string) {
+	async function executeAction(
+		action: string,
+		options?: { allow_workload_stop?: boolean; force?: boolean; reason?: string }
+	) {
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
 		const node_id = detail.summary.node_id;
+		let succeeded = true;
 		try {
 			await mutateWithRefresh(
-				() => mutateNode({ node_id, action }, token),
+				() => mutateNode({ node_id, action, ...options }, token),
 				{
 					patterns: ['nodes:'],
 					successMessage: `Node ${action.replace('_', ' ')} accepted`,
@@ -44,10 +64,27 @@ import Button from '#lib/components/primitives/Button.svelte';
 				}
 			);
 		} catch (err: any) {
+			succeeded = false;
 			// Error already toasted by mutateWithRefresh
 		} finally {
 			pendingAction = null;
 		}
+		if (succeeded && action === 'remove') {
+			// The removed node is excluded from every read surface; staying on
+			// its detail route would only render a 404 refresh.
+			await goto('/nodes');
+		}
+	}
+
+	async function confirmLifecycle(options: {
+		allow_workload_stop: boolean;
+		force: boolean;
+		reason: string;
+	}) {
+		const action = lifecycleAction;
+		if (!action) return;
+		await executeAction(action, options);
+		lifecycleAction = null;
 	}
 
 	const postureProps = $derived([
@@ -105,24 +142,13 @@ import Button from '#lib/components/primitives/Button.svelte';
 			parentHref="/nodes"
 		>
 			{#snippet actions()}
-				<div class="header-actions">
-           {#if detail.summary.maintenance}
-							<Button variant="secondary" disabled={pendingAction !== null} onclick={() => executeAction('exit_maintenance')}>
-								<Wrench size={14} />
-								{pendingAction === 'exit_maintenance' ? 'EXECUTING...' : 'EXIT_MAINTENANCE'}
-							</Button>
-						{:else}
-							<Button variant="secondary" disabled={pendingAction !== null} onclick={() => executeAction('enter_maintenance')}>
-								<Wrench size={14} />
-								{pendingAction === 'enter_maintenance' ? 'EXECUTING...' : 'ENTER_MAINTENANCE'}
-							</Button>
-						{/if}
-
-						<Button variant="primary" disabled={pendingAction !== null} onclick={() => executeAction('drain')}>
-							<ArrowUpFromLine size={14} />
-							{pendingAction === 'drain' ? 'EXECUTING...' : 'DRAIN_FABRIC'}
-						</Button>
-				</div>
+				<NodeLifecycleActions
+					maintenance={detail.summary.maintenance}
+					{pendingAction}
+					{isAdmin}
+					onAction={executeAction}
+					onLifecycle={openLifecycle}
+				/>
 			{/snippet}
 		</ResourceDetailHeader>
 
@@ -218,16 +244,20 @@ import Button from '#lib/components/primitives/Button.svelte';
 	{/if}
 </div>
 
+<NodeLifecycleDialog
+	bind:open={lifecycleOpen}
+	action={lifecycleAction ?? 'drain'}
+	nodeId={detail.summary.node_id}
+	busy={pendingAction !== null}
+	onConfirm={confirmLifecycle}
+	onCancel={() => (lifecycleAction = null)}
+/>
+
 <style>
 	.inventory-page {
 		display: flex;
 		flex-direction: column;
 		gap: 0.75rem;
-	}
-
-	.header-actions {
-		display: flex;
-		gap: 0.5rem;
 	}
 
 	.empty-hint {

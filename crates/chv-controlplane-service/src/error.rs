@@ -27,6 +27,18 @@ pub enum ControlPlaneServiceError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A cluster-contract refusal that must keep its documented code all the
+    /// way to the BFF/webui (`NODE_NOT_FOUND`, `NODE_NOT_SCHEDULABLE`,
+    /// `DRAIN_BLOCKED`, `NODE_REMOVAL_UNSAFE`, `CONSOLE_ROUTE_UNAVAILABLE`).
+    /// `status` is the intended HTTP status; gRPC mapping is derived from it
+    /// so the two surfaces cannot drift.
+    #[error("{code}: {message}")]
+    ClusterApi {
+        status: u16,
+        code: String,
+        message: String,
+    },
+
     /// The request was well-formed and authenticated but the server cannot
     /// satisfy it until an operator repairs node state (for example a legacy
     /// node with no recorded certificate serial must be re-enrolled before
@@ -94,6 +106,16 @@ impl From<ControlPlaneServiceError> for tonic::Status {
             ControlPlaneServiceError::Unauthorized(msg) => Status::unauthenticated(msg),
             ControlPlaneServiceError::PermissionDenied(msg) => Status::permission_denied(msg),
             ControlPlaneServiceError::Conflict(msg) => Status::already_exists(msg),
+            ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message,
+            } => match status {
+                404 => Status::not_found(format!("{code}: {message}")),
+                409 => Status::failed_precondition(format!("{code}: {message}")),
+                503 => Status::unavailable(format!("{code}: {message}")),
+                _ => Status::internal(format!("{code}: {message}")),
+            },
             ControlPlaneServiceError::FailedPrecondition(msg) => Status::failed_precondition(msg),
             ControlPlaneServiceError::StaleGeneration { expected, received } => {
                 Status::failed_precondition(format!(

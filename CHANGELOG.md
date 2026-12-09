@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Node lifecycle completion (cluster-1.0 E02).** Nodes now have a durable
+  removal tombstone: `RemoveNode` (admin-only gRPC/`POST /v1/nodes/mutate`/
+  `chvctl node remove`) refuses unsafe removals with typed
+  `NODE_REMOVAL_UNSAFE`/`NODE_NOT_FOUND`/`DRAIN_BLOCKED` responses, journals
+  graceful `StopVm` then `ForceStopVm` for workloads still observed running,
+  and only tombstones after observed `Stopped`; an unreachable node is refused
+  until E12 supplies a confirmed power-off. The same transaction refuses while
+  a non-stop operation is still in flight, fails every queued node/VM
+  operation with `NODE_REMOVED`, revokes the recorded certificate serial, and
+  prevents late reports or re-enrollment from resurrecting a removed id.
+  Drain, maintenance (with `force` + reason), pause, resume, and
+  exit-maintenance now enforce typed lifecycle guards, and removed nodes are
+  excluded from placement, health, metrics/totals, console routing, lists, and
+  the WebUI node detail actions.
 - **`chvctl` now verifies the control plane build before driving it
   (#856).** The control plane exposes an unauthenticated
   `GET /api/v1/version` build-identity probe, and every `chvctl` command

@@ -47,13 +47,20 @@ struct NoopMutations;
 impl MutationService for NoopMutations {
     async fn mutate_vm(
         &self,
-        _vm_id: String,
+        vm_id: String,
         _action: String,
         _force: bool,
         _requested_by: String,
         _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
-        unreachable!()
+        // The lifecycle cleanup path for a VM on a tombstoned node delegates
+        // here instead of inserting a dispatchable DeleteVm directly.
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: format!("cleanup-{vm_id}"),
+            vm_id,
+            summary: "cleanup recorded".to_string(),
+        })
     }
     async fn migrate_vm(
         &self,
@@ -376,6 +383,46 @@ async fn vm_delete_removes_nic_rows() {
         nic_rows_on(&state, &net_id).await,
         0,
         "vm delete must remove the VM's vm_nic_desired_state rows"
+    );
+}
+
+/// A VM retained on a tombstoned node must not be deleted through the direct
+/// "insert Accepted DeleteVm" path: no agent can ever receive it. The route
+/// delegates to the lifecycle cleanup service instead.
+#[tokio::test]
+async fn vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "tenant-a", "10.99.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z', \
+         membership_state = 'removed' WHERE node_id = 'n-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tombstone node");
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "vm delete body: {body}");
+    let expected_task = format!("cleanup-{vm_id}");
+    assert_eq!(
+        body["task_id"].as_str(),
+        Some(expected_task.as_str()),
+        "the delete must be handled by the lifecycle cleanup path"
+    );
+
+    let direct_operations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = ?")
+            .bind(format!("delete-vm-{vm_id}"))
+            .fetch_one(&state.pool)
+            .await
+            .expect("count direct delete operations");
+    assert_eq!(
+        direct_operations, 0,
+        "the BFF must not insert a direct DeleteVm for a removed node"
     );
 }
 
