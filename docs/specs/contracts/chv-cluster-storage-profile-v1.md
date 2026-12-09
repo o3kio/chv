@@ -40,7 +40,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 | NFS export | The server-side filesystem exported to every host, identified by `server:/export` plus its `fsid`. |
 | Mount profile | The operator-provided mount at a fixed absolute path on every host. |
 | Volume profile | The per-volume rules (`raw` vs `qcow2`, `migratable`, sparse allocation). |
-| Lease | A durable single-writer record on the export, carrying a CP-issued epoch. |
+| Lease | A CP-issued single-writer grant, committed in the CP database and mirrored to the export as a fence witness; it carries an epoch. |
 | Epoch | A monotonic per-volume counter allocated by the CP; the fencing token. |
 | Export identity | The tuple `(mount_source, fsid)`. Two hosts with different values are not sharing storage. |
 | Degraded export | Mounted but failing health checks (I/O errors, stale handle, read-only remount). |
@@ -155,7 +155,7 @@ degrades to `unknown`.
    receiver resumes when the transfer completes, coincident with the source
    pausing, and the destination activates `E+1`. A standby create carries no
    epoch and MUST be revoked if cutover fails.
-4. The export record (`<mount>/.chv/leases/<volume_id>.json`) is a **fence
+4. The export record (`<mount>/.chv/leases/<volume_id>.lease`) is a **fence
    witness**, not the arbiter. It is written after the CP commit with temp file
    + `fsync` + `rename` so readers never see a partial record. `O_CREAT|O_EXCL`
    is only first-creation detection. **Atomic rename is not compare-and-swap**

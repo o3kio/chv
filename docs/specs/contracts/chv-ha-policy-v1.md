@@ -253,7 +253,7 @@ downgraded to a warning; without a confirmed fence there is no restart.
 | `chv_ha_fence_duration_seconds` | histogram | `provider` |
 | `chv_ha_restarts_total` | counter | `result` |
 | `chv_ha_restart_latency_seconds` | histogram | `result` |
-| `chv_ha_quorum_status` | gauge | — |
+| `chv_cluster_quorum_state` | gauge | `state` (`healthy`/`lost`/`not_applicable`, D-CL12) |
 | `chv_ha_lease_conflicts_total` | counter | `code` |
 | `chv_ha_overrides_total` | counter | `action` |
 

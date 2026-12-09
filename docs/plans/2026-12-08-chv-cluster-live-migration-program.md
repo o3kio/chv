@@ -413,7 +413,7 @@ The program tracker must show these as blocked/adjacent. They are not
 | R3 | qcow2/shared-disk corruption if raw-only rule is bypassed | Medium | Critical | Typed refusal; preflight; schema constraint; negative tests; audit |
 | R4 | Live migration blackout exceeds SLO under load | Medium | High | Measure at 3/5 hosts under CPU/mem/network/disk load; pin CPU baseline; tune CH; document fallback |
 | R5 | CPU incompatibility causes failed or corrupt migration | Medium | Critical | Homogeneous baseline v1; preflight feature check; refuse rather than guess |
-| R6 | Migration network is plaintext and reachable | Medium | High | Require isolated segment or WireGuard; refuse `security=required` without it; firewall guidance |
+| R6 | Migration network is plaintext and reachable | Medium | High | Mandatory exclusive migration segment or WireGuard/IPsec; preflight refuses `MIGRATION_NETWORK_UNISOLATED`; no toggle; firewall guidance |
 | R7 | HA fencing is wrong or absent → double-writes | Medium | Critical | No fencing = no HA; fence-before-restart; lease epoch; 20× drill; independent review |
 | R8 | Backup restore is untested or corrupt | High | Critical | Restore validation is part of done; checksums; 10 drills; never overwrite in place |
 | R9 | VLAN access mode is mistaken for trunking | Medium | Medium | Explicit refusal + docs; no `trunk` field in v1; UI copy |

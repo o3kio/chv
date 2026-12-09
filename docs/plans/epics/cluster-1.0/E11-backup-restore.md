@@ -63,7 +63,7 @@ manifest is written to the target last, so its existence means the set is
 complete. Checksums cover plaintext before encryption; object integrity is
 verified after upload.
 
-`backup_id = {vm_id}-{window_start_utc}-{policy_rev}`; `run_id` (ULID) exists
+`backup_id = bk-{vm_id}-{window_start_utc}-{policy_rev}`; `run_id` (ULID) exists
 only for one attempt. RPO advances on `Verified`, not on `Uploaded`.
 `RestoreValidated` is required by the weekly drill and before #654 is
 un-fenced.
