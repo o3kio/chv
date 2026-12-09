@@ -426,6 +426,57 @@ async fn vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup() {
     );
 }
 
+/// Placement precedence on the delete path: the cleanup routing decision and
+/// the orchestrator must agree on the node. With `vms.node_id` and
+/// `vm_desired_state.target_node_id` diverged, a vms-first check would take
+/// the direct-delete path and journal an operation for a different node than
+/// the dispatch claim resolves.
+#[tokio::test]
+async fn vm_delete_checks_the_dispatch_target_not_the_recorded_placement() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-2', 'h-2', 'Node 2')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed second node");
+    let net_id = create_network(&state, &token, "tenant-target", "10.95.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    sqlx::query("UPDATE vms SET node_id = 'n-2' WHERE vm_id = ?")
+        .bind(&vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("diverge recorded placement");
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z', \
+         membership_state = 'removed' WHERE node_id = 'n-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tombstone target node");
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "vm delete body: {body}");
+    assert_eq!(
+        body["task_id"].as_str(),
+        Some(format!("cleanup-{vm_id}").as_str()),
+        "the delete must route through the cleanup path for the removed target"
+    );
+    let direct_operations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = ?")
+            .bind(format!("delete-vm-{vm_id}"))
+            .fetch_one(&state.pool)
+            .await
+            .expect("count direct delete operations");
+    assert_eq!(
+        direct_operations, 0,
+        "the BFF must not insert a direct DeleteVm for a removed dispatch target"
+    );
+}
+
 #[tokio::test]
 async fn network_delete_succeeds_after_vm_delete() {
     // The issue #356 reproduction, end to end: create network + VM,
