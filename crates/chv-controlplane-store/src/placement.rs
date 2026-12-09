@@ -512,7 +512,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
                 ELSE MAX(
                     0,
-                    CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER)
+                    (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000
                 )
             END AS evidence_age_seconds,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
@@ -522,7 +522,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
                 WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
                 ELSE MAX(
                     0,
-                    CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER)
+                    (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000
                 )
             END AS inventory_age_seconds,
             COALESCE(ni.cpu_count, 0) AS cpu_count,

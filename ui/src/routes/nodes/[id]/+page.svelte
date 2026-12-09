@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { PageData } from './$types';
+	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { getStoredToken, getStoredRole } from '#lib/api/client.ts';
 	import { mutateNode } from '#lib/bff/nodes.ts';
@@ -52,6 +53,7 @@
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
 		const node_id = detail.summary.node_id;
+		let succeeded = true;
 		try {
 			await mutateWithRefresh(
 				() => mutateNode({ node_id, action, ...options }, token),
@@ -62,9 +64,15 @@
 				}
 			);
 		} catch (err: any) {
+			succeeded = false;
 			// Error already toasted by mutateWithRefresh
 		} finally {
 			pendingAction = null;
+		}
+		if (succeeded && action === 'remove') {
+			// The removed node is excluded from every read surface; staying on
+			// its detail route would only render a 404 refresh.
+			await goto('/nodes');
 		}
 	}
 

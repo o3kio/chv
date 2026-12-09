@@ -14,3 +14,11 @@ ALTER TABLE nodes ADD COLUMN removed_reason TEXT;
 ALTER TABLE nodes ADD COLUMN membership_state TEXT NOT NULL DEFAULT 'enrolled';
 
 CREATE INDEX IF NOT EXISTS nodes_removed_at_idx ON nodes (removed_at);
+
+-- Backfill the durable base for nodes enrolled before this column existed.
+-- `enrolled` is only correct for a fresh bootstrap; an existing row has
+-- already been observed and is an active member.
+UPDATE nodes
+SET membership_state = 'active'
+WHERE membership_state = 'enrolled'
+  AND removed_at IS NULL;

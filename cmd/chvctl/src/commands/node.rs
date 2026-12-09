@@ -13,16 +13,13 @@ pub enum NodeCommands {
         /// Node identifier
         node_id: String,
     },
-    /// Drain a node (evacuate all VMs)
+    /// Drain a node (block new placement; stop workloads only with opt-in)
     Drain {
         /// Node identifier
         node_id: String,
         /// Stop workloads that still run on the node
         #[arg(long)]
         allow_workload_stop: bool,
-        /// Operator reason recorded on the request
-        #[arg(long)]
-        reason: Option<String>,
     },
     /// Put a node into maintenance mode
     Maintenance {
@@ -111,16 +108,12 @@ pub async fn execute(
         NodeCommands::Drain {
             node_id,
             allow_workload_stop,
-            reason,
         } => {
-            let mut body = json!({
+            let body = json!({
                 "node_id": node_id,
                 "action": "drain",
                 "allow_workload_stop": allow_workload_stop,
             });
-            if let Some(reason) = reason {
-                body["reason"] = json!(reason);
-            }
             client.post("/v1/nodes/mutate", &body).await?;
             println!("Node {node_id} draining.");
         }

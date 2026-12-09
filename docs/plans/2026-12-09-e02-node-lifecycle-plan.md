@@ -23,8 +23,8 @@ Close the remaining E02 gaps on top of the merged E05/E06 work:
 
 - Live migration/evacuation (E09). Drain either blocks or stops; it never
   "migrates off".
-- BMC/PDU fencing implementation (E12). An unreachable node with any assigned
-  VM is refused with `NODE_REMOVAL_UNSAFE`; no fence is fabricated.
+- BMC/PDU fencing implementation (E12). Every removal of an unreachable node
+  is refused with `NODE_REMOVAL_UNSAFE`; no fence is fabricated.
 - `volume_leases` schema/ownership (E07). E02 calls a documented lease-release
   hook; today it is a no-op because no lease table exists. E07 MUST wire the
   real release into the same removal transaction.
@@ -52,9 +52,9 @@ Close the remaining E02 gaps on top of the merged E05/E06 work:
    runtime status);
 4. refuses with `NODE_REMOVAL_UNSAFE` when:
    - any workload may still run and `allow_workload_stop=false`;
-   - the node is unreachable and **any** VM is assigned to it (stale
-     observation cannot prove the VM is stopped; certificate revocation is not
-     a fence);
+   - the node is unreachable (**without exception**): no confirmed hard
+     power-off exists until E12, so neither a VM stop nor an empty workload
+     set can prove the host is off. Certificate revocation is not a fence;
 5. with `allow_workload_stop=true` on a reachable node, journals a normal
    `StopVm` intent for every may-run VM, then polls observed
    `runtime_status == "Stopped"`. After the graceful window (`timeout / 2`, or
@@ -70,13 +70,27 @@ Close the remaining E02 gaps on top of the merged E05/E06 work:
      `certificate_serial` (reason `node removed: <operator reason>`,
      `revoked_by` = actor), skipping when the serial is `NULL`; this is
      revocation hygiene, never the data-plane fence;
-   - fails non-terminal operations owned by the node/its VMs with
-     `error_code = "NODE_REMOVED"`;
+   - first refuses with `NODE_REMOVAL_UNSAFE` if any non-stop operation owned
+     by the node/its VMs is still `Running` (it may be on the wire);
+   - then fails every remaining queued operation owned by the node/its VMs
+     with `error_code = "NODE_REMOVED"` (stop intents included, since the VM
+     is confirmed stopped);
    - marks the `RemoveNode` operation `Succeeded`;
 8. emits an audit event and returns accepted.
 
 A repeated removal is an idempotent success: it does not rewrite the
-authoritative revocation row, stop intents, or operation history.
+authoritative revocation row, stop intents, or operation history, and it
+returns the operation that actually removed the node (never a synthetic id).
+
+Admission cannot race the tombstone: a non-cleanup operation's journal INSERT
+carries an `EXISTS (nodes.removed_at IS NULL)` guard in the same SQL statement,
+acceptance/retry transitions are status-guarded against `Failed/NODE_REMOVED`,
+the orchestrator claim excludes operations resolved to a tombstone, and
+dispatch re-checks it. VMs retained on the removed node remain cleanable:
+`start`/`reboot` are `NODE_NOT_FOUND`, while `stop`/`delete` complete in the
+control plane (desired state, volume detach, observed tombstone) without an
+agent dispatch; the BFF `/v1/vms/delete` route delegates the same case to that
+cleanup path.
 
 Rationale: E02 has no live migration and no lease table; a reaper adds durable
 state and a new background component for a workflow whose stop set is small.
@@ -242,14 +256,18 @@ Tests (`crates/chv-controlplane-store/src/tests.rs`):
   - validate not removed;
   - require fresh heartbeat (`<= 15 s`, strict D-CL3) and fresh inventory
     (`<= 45 s`); otherwise `NODE_NOT_SCHEDULABLE`;
-  - persist `TenantReady`, membership `active`.
+  - persist `TenantReady`; membership is `cordoned` if the independent
+    scheduling pause is still set, otherwise `active`.
 - `resume_node_scheduling`:
   - validate not removed;
   - require desired lifecycle `TenantReady`; otherwise
     `NODE_NOT_SCHEDULABLE`;
   - clear pause (idempotent), membership `active`.
-- `pause_node_scheduling`: validate not removed; idempotent; membership
-  `cordoned`.
+- `pause_node_scheduling`: validate not removed; idempotent; membership is
+  `maintenance` if the lifecycle is maintenance, otherwise `cordoned`.
+- `drain_node`: a retry on an already-Draining node is level-triggered — it
+  re-reads workloads, re-journals any missing/failed stop intent when
+  `allow_workload_stop` is set, and returns the recorded drain operation.
 - Add helper `workload_may_run(row)` (fail closed on missing evidence).
 - On removal refusal/timeout, mark the `RemoveNode` operation `Failed` with the
   typed code (add `fail_operation_with_code`; do not reuse
@@ -343,7 +361,8 @@ UI types (`ui/src/lib/bff/types.ts`)
 
 ### 6.4 CLI (`cmd/chvctl/src/commands/node.rs`)
 
-- `Drain`: add `--allow-workload-stop` and `--reason`.
+- `Drain`: add `--allow-workload-stop` (a drain reason is not part of the
+  v1 contract, so the CLI does not accept one).
 - `Maintenance`: add `--force` and `--reason`.
 - Add `Pause` and `Resume` subcommands.
 - Add `Remove`: `node_id`, `--allow-workload-stop`, `--reason`; send
@@ -370,7 +389,7 @@ UI types (`ui/src/lib/bff/types.ts`)
   workload selection, placement exclusion, operation reconciliation.
 - `chv-controlplane-service`: drain blocked → allow → stop intents journaled;
   maintenance guard/force; exit-maintenance freshness; resume guard; removal
-  refusal (running, no allow; unreachable with VM); removal success after
+  refusal (running, no allow; any unreachable node); removal success after
   observed Stopped; removed node's inventory/versions/state refused;
   `ClusterApi` gRPC mapping.
 - `chv-webui-bff`: route tests for `mutate` options, typed 409/404 bodies,
@@ -422,8 +441,8 @@ failures.
 
 - Removal blocks on VMs that never stop. Mitigation: bounded wait, typed
   `NODE_REMOVAL_UNSAFE`, idempotent retry, stop intents remain durable.
-- A tombstone hides a still-running agent. Mitigation: refuse unreachable nodes
-  with assigned VMs; require confirmed `Stopped`; never treat certificate
+- A tombstone hides a still-running agent. Mitigation: refuse every
+  unreachable node; require confirmed `Stopped`; never treat certificate
   revocation as a fence. E12 owns real fencing.
 - Lease release is not wired. Mitigation: explicit E07 dependency; no lease
   table exists today, so no lease can leak in this release.

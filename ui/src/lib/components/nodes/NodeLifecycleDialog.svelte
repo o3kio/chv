@@ -97,10 +97,6 @@
 				<input type="checkbox" bind:checked={allowWorkloadStop} />
 				<span>Stop workloads still running on this node</span>
 			</label>
-			<label class="field">
-				<span>Reason (optional)</span>
-				<input bind:value={reason} placeholder="e.g. rack maintenance" />
-			</label>
 		{:else}
 			<label class="checkbox">
 				<input type="checkbox" bind:checked={force} />

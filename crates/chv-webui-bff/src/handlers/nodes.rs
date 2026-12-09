@@ -86,11 +86,11 @@ pub async fn list_nodes(
                 WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
             ), 0) AS committed_memory,
             CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER))
+                 ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS evidence_age_seconds,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
             CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER))
+                 ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS inventory_age_seconds,
             CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
             COALESCE(ni.storage_classes, '') AS storage_classes,
@@ -222,11 +222,11 @@ pub async fn get_node(
                 WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
             ), 0) AS committed_memory,
             CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(nos.last_seen_at)) * 86400) AS INTEGER))
+                 ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS evidence_age_seconds,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
             CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                 ELSE MAX(0, CAST(ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400) AS INTEGER))
+                 ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS inventory_age_seconds,
             CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
             COALESCE(ni.storage_classes, '') AS storage_classes,
@@ -456,8 +456,15 @@ pub async fn mutate_node(
 
     let response = match action.as_str() {
         "remove" => {
-            // Destructive identity change: admin only.
+            // Destructive identity change: admin only. The reason is durable
+            // evidence on the revocation/tombstone, so require it here rather
+            // than persisting an empty audit reason.
             require_admin(&claims)?;
+            if reason.is_empty() {
+                return Err(BffError::BadRequest(
+                    "reason is required for node removal".into(),
+                ));
+            }
             state
                 .mutations
                 .remove_node(node_id, allow_workload_stop, reason, claims.sub)

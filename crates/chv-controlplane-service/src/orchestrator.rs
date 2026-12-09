@@ -337,7 +337,10 @@ impl Orchestrator {
         // column. This query was silently returning 0 via `unwrap_or(0)`
         // before E06 fixed it.
         let node_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM node_observed_state WHERE observed_state = 'TenantReady'",
+            "SELECT COUNT(*) FROM node_observed_state nos \
+             WHERE nos.observed_state = 'TenantReady' \
+               AND NOT EXISTS (SELECT 1 FROM nodes n \
+                               WHERE n.node_id = nos.node_id AND n.removed_at IS NOT NULL)",
         )
         .fetch_one(&self.pool)
         .await
@@ -434,6 +437,15 @@ impl Orchestrator {
                 SELECT o.operation_id
                 FROM operations o
                 WHERE o.status = 'Accepted'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM nodes n
+                      WHERE n.node_id = COALESCE(
+                          (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                          (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
+                          (SELECT node_id FROM networks WHERE network_id = o.resource_id)
+                      )
+                        AND n.removed_at IS NOT NULL
+                  )
                 ORDER BY o.requested_at ASC
                 LIMIT 10
             )
@@ -470,6 +482,15 @@ impl Orchestrator {
                 FROM operations o
                 WHERE o.status = 'RetryPending'
                   AND o.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM nodes n
+                      WHERE n.node_id = COALESCE(
+                          (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                          (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
+                          (SELECT node_id FROM networks WHERE network_id = o.resource_id)
+                      )
+                        AND n.removed_at IS NOT NULL
+                  )
                 ORDER BY o.next_retry_at ASC
                 LIMIT 5
             )
@@ -1174,6 +1195,38 @@ impl Orchestrator {
                 field: "node_id".to_string(),
                 reason: format!("operation {} has no target node", row.operation_id),
             })?;
+
+        // cluster-1.0 E02 defense in depth: a node may be tombstoned between
+        // the claim and this dispatch. Never send a lifecycle verb to a
+        // removed host; terminalize the operation the same way the removal
+        // transaction would have.
+        if self.node_is_removed(node_id).await? {
+            self.operation_repo
+                .complete_if_active(&OperationStatusUpdateInput {
+                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                        ChvError::Internal {
+                            reason: format!("invalid operation_id: {e}"),
+                        }
+                    })?,
+                    status: OperationStatus::Failed,
+                    error_code: Some("NODE_REMOVED".into()),
+                    error_message: Some(format!("node {node_id} was removed")),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                })
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to terminalize operation for a removed node: {e}"),
+                })?;
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                node_id = %node_id,
+                "refusing dispatch to a removed node"
+            );
+            return Ok(());
+        }
 
         // Schedulability check: operations that place new workloads require TenantReady
         if Self::requires_schedulable_node(&row.operation_type) {
@@ -2222,6 +2275,19 @@ impl Orchestrator {
         )
     }
 
+    async fn node_is_removed(&self, node_id: &str) -> Result<bool, ChvError> {
+        let removed_at = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT removed_at FROM nodes WHERE node_id = ?",
+        )
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to check node tombstone: {e}"),
+        })?;
+        Ok(matches!(removed_at, Some(Some(_))))
+    }
+
     async fn require_node_schedulable(&self, node_id: &str) -> Result<(), ChvError> {
         // One predicate for every surface: the same lifecycle, pause, D-CL3
         // heartbeat timeline, inventory freshness, and derived health the
@@ -2247,13 +2313,11 @@ impl Orchestrator {
                 nos.health_status,
                 CASE
                     WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                    ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
-                                - CAST(strftime('%s', nos.last_seen_at) AS INTEGER))
+                    ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000)
                 END AS evidence_age_seconds,
                 CASE
                     WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                    ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
-                                - CAST(strftime('%s', ni.last_reported_at) AS INTEGER))
+                    ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000)
                 END AS inventory_age_seconds,
                 COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
                 CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation

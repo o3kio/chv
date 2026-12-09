@@ -195,15 +195,24 @@ impl MutationService for ControlPlaneMutationService {
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
-        // Look up the VM's node_id from the vms table.
-        let node_id =
-            // #792: a succeeded-delete tombstone is not mutable.
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
-                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+        // Look up the VM's node_id. `vms.node_id` is the last recorded
+        // placement; fall back to the desired target so a VM whose vms row
+        // was cleared still resolves to the node that owns it (E02 cleanup
+        // for a retained VM depends on this).
+        let node_id = sqlx::query_scalar::<_, Option<String>>(
+            r#"
+            SELECT COALESCE(v.node_id, vds.target_node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(&vm_id)
+        .fetch_one(&self.pool)
+        .await
+        // #792: a succeeded-delete tombstone is not mutable.
+        .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
 

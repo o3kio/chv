@@ -27,7 +27,7 @@ pack.
 | Store | `0074_node_lifecycle_removal.sql` adds `removed_at`, `removed_by`, `removed_reason`, `membership_state`; node tombstone transaction; late-report refusal; workload selection; placement exclusion |
 | Service | typed `ClusterApi` errors; drain/maintenance/exit/resume guards; synchronous remove with graceful → forced stop-and-confirm; certificate revocation in the tombstone transaction; `RemoveNode` gRPC |
 | BFF | mutate options (`allow_workload_stop`, `force`, `reason`), admin-only removal, typed 409/404 bodies, removed-node exclusion from list/get/health/totals/console/imports |
-| CLI | `node drain --allow-workload-stop --reason`, `node maintenance --force --reason`, `node pause`, `node resume`, `node remove --allow-workload-stop --reason` |
+| CLI | `node drain --allow-workload-stop`, `node maintenance --force --reason`, `node pause`, `node resume`, `node remove --allow-workload-stop --reason` |
 | WebUI | node detail pause/resume/drain/maintenance/remove actions with a confirmation dialog (typed node id + workload stop + reason; admin-only remove) |
 
 ## 2. Removal model and safety argument
@@ -41,8 +41,9 @@ background reaper and no live migration.
    `Unreachable` overlay = unreachable).
 3. `NODE_REMOVAL_UNSAFE` refuses:
    - any may-run workload without `allow_workload_stop`;
-   - an unreachable node with **any** assigned VM (stale observation cannot
-     prove the VM stopped; certificate revocation is not a data-plane fence).
+   - **every** unreachable node, whether or not VMs are currently recorded:
+     until E12 there is no confirmed hard power-off, and certificate
+     revocation is not a data-plane fence.
 4. With `allow_workload_stop` on a reachable node, one durable `StopVm` intent
    per may-run VM is journaled. After the graceful window (`timeout / 2`,
    default 30 s) every VM not observed `Stopped` gets a `ForceStopVm`
@@ -52,15 +53,32 @@ background reaper and no live migration.
    `NODE_REMOVAL_UNSAFE` and leaves the stop intents durable; the operator
    retries.
 6. On confirmed `Stopped`, one `BEGIN IMMEDIATE` transaction:
+   - refuses (`NODE_REMOVAL_UNSAFE`) while any non-stop operation for the node
+     or its VMs is still `Running`, because that work may already be on the
+     wire;
+   - fails every remaining queued node/VM operation with `NODE_REMOVED` (this
+     includes a stop intent, since the VM is confirmed stopped);
    - stamps the tombstone, clears `agent_ws_address`, sets
      `membership_state='removed'`;
    - revokes the recorded certificate serial (reason
      `node removed: <operator reason>`, `revoked_by` = actor), skipping `NULL`;
-   - fails non-terminal node/VM operations with `NODE_REMOVED`;
    - marks the removal operation `Succeeded`.
-7. Removal is repeated-idempotent. `upsert_node` returns `Conflict` and
-   `ensure_node_record` returns `NotFound` for a tombstone, so a removed id is
-   never resurrected; re-enrollment requires a new `node_id`.
+7. Operation admission cannot race the tombstone: the INSERT that journals a
+   non-cleanup operation carries an `EXISTS (nodes.removed_at IS NULL)` guard
+   inside the same SQL statement, and acceptance/retry writes are
+   status-guarded so `Failed/NODE_REMOVED` is never resurrected. The
+   orchestrator claim query excludes operations resolved to a tombstone, and
+   dispatch re-checks the tombstone before touching the host.
+8. Removal is repeated-idempotent and returns the operation that actually
+   removed the node (never a synthetic id); `upsert_node` returns `Conflict`
+   and `ensure_node_record` returns `NotFound` for a tombstone, so a removed id
+   is never resurrected; re-enrollment requires a new `node_id`.
+9. VMs retained on a removed node stay cleanable: `start`/`reboot` are
+   `NODE_NOT_FOUND`, but an authorized `stop`/`delete` completes in the control
+   plane (desired state, volume detach, observed tombstone) without dispatching
+   to the removed host. The BFF `/v1/vms/delete` route delegates the same
+   tombstone case to the lifecycle cleanup path instead of inserting an
+   `Accepted DeleteVm` that can never dispatch.
 
 The safety bet is conservative: `workload_may_run` treats missing desired or
 observed evidence as “may run”, and confirmed stop requires an actual observed
@@ -86,8 +104,8 @@ surfaces:
 - **Destructive node removal:** admin-only at the BFF/CLI, guarded by typed
   confirmation (node id + reason) in the WebUI.
 - **Stop-and-confirm safety:** removal cannot complete while a workload may run
-  without opt-in, or while an unreachable node has assigned VMs. Certificate
-  revocation is hygiene, never the fence.
+  without opt-in, while the node is unreachable, or while a non-stop operation
+  is in flight. Certificate revocation is hygiene, never the fence.
 - **Deferred:** `volume_leases` release is E07 (no table exists yet, so no lease
   can leak in this release); BMC/PDU fencing is E12; D-CL4 quorum gating for
   removal is E12 (E02 refuses unsafe removals, it does not implement a quorum).
@@ -101,12 +119,13 @@ All commands run from `/tmp/opencode/chv-e02` with
 |---|---|
 | `cargo fmt --all --check` | clean (`FMT_OK`) |
 | `cargo check -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff -p chvctl` | passed |
-| `cargo test -p chv-controlplane-store` | 223 passed, 0 failed |
-| `cargo test -p chv-controlplane-service` | 677 passed, 0 failed, 6 ignored |
+| `cargo test -p chv-controlplane-store` | 226 passed, 0 failed |
+| `cargo test -p chv-controlplane-service` | 681 passed, 0 failed, 6 ignored |
 | `cargo test -p chv-webui-bff` | 144 unit + all integration suites passed, 0 failed |
 | `cargo test -p chvctl` | 27 unit + 56 contract passed, 0 failed |
-| `cargo nextest run --workspace --no-fail-fast` | 3508 passed, 13 failed, 26 skipped; all 13 failures are the pre-existing `chv-agent-runtime-ch` `UnsafePath` fixture failures, workspace compiled cleanly |
-| `cargo clippy -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff -p chvctl --all-targets -- -D warnings` | passed |
+| `cargo nextest run --workspace --no-fail-fast` | 3516 passed, 13 failed, 26 skipped; all 13 failures are the pre-existing `chv-agent-runtime-ch` `UnsafePath` fixture failures, workspace compiled cleanly |
+| `cargo clippy --workspace -- -D warnings` | passed |
+| `cargo test --workspace --doc` | passed |
 | `cd ui && npm install && npm run build` | passed |
 | `cd ui && npm run check` | 0 errors, 0 warnings |
 
@@ -121,7 +140,7 @@ Focused tests that carry the contract:
 
 | Test | Proves |
 |---|---|
-| `tombstone_node_is_durable_idempotent_and_refuses_resurrection` | durable tombstone, revocation row, idempotent retry, `upsert`/`ensure` refusal, `node_exists`/serial reads exclude tombstones |
+| `tombstone_node_is_durable_idempotent_and_refuses_resurrection` | durable tombstone, revocation row, idempotent retry returning the recorded operation, concurrent loser failed `NODE_REMOVED`, `upsert`/`ensure` refusal, `node_exists`/serial reads exclude tombstones |
 | `tombstone_node_without_certificate_serial_skips_revocation` | `NULL` serial is a no-op, not an error |
 | `list_node_workloads_reports_desired_and_observed_placements` | desired, observed, and historical placement are visible to removal |
 | `removed_node_is_not_a_placement_target` | placement never returns a tombstone |
@@ -129,15 +148,21 @@ Focused tests that carry the contract:
 | `test_enter_maintenance_guards_running_workloads_and_requires_force_reason` | guard, force reason, membership `maintenance` |
 | `test_exit_maintenance_requires_fresh_evidence` | stale heartbeat/inventory → `NODE_NOT_SCHEDULABLE` |
 | `test_resume_scheduling_rejects_non_tenant_ready_lifecycle` | resume guard |
-| `test_remove_node_refuses_unsafe_running_and_unreachable_workloads` | no tombstone on refusal |
+| `test_remove_node_refuses_unsafe_running_and_unreachable_workloads`, `test_remove_node_refuses_an_unreachable_node_even_without_workloads` | no tombstone on refusal, including an empty unreachable node |
 | `test_remove_node_tombstones_after_observed_stop_and_revokes_certificate` | confirmed stop then tombstone + revocation, idempotent retry |
 | `test_remove_node_pins_a_desired_running_workload_that_is_currently_stopped` | desired-Running/observed-Stopped is may-run: removal journals `StopVm` before tombstones |
+| `tombstone_node_refuses_while_a_non_stop_operation_is_in_flight`, `operation_admission_and_acceptance_are_tombstone_safe` | in-flight work blocks the tombstone; admission and acceptance cannot race it or resurrect `NODE_REMOVED` |
+| `test_drain_retries_reconcile_missing_stop_intents_and_return_the_recorded_op` | a retry on an already-Draining node re-journals a missing stop and returns the recorded operation |
+| `test_membership_state_preserves_maintenance_and_pause_independently` | pause does not erase `maintenance`; exit leaves the independent pause as `cordoned` |
+| `node_lifecycle_ages_use_ceiling_for_strict_d_cl3_boundaries` | 15.4 s/45.4 s report 16/46, so strict `>` boundaries are not rounded down |
+| `test_removed_node_refuses_start_but_allows_cleanup_stop_and_delete` | start refused; stop/delete cleanup terminalizes without an agent |
+| `vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup` | the BFF delete route does not insert a direct dispatchable `DeleteVm` for a tombstone |
 | `test_remove_node_escalates_to_force_stop_then_times_out_unsafe` | graceful `StopVm` → `ForceStopVm` → `NODE_REMOVAL_UNSAFE`, no tombstone |
 | `test_removed_node_late_report_is_refused` | late state report is `NotFound` and does not update observation |
 | `removed_node_is_hidden_from_health_surfaces`, `removed_node_is_absent_from_list_and_get` | BFF reads exclude tombstones |
 | `removed_node_console_url_is_typed_unavailable` | a tombstone console request is a typed `CONSOLE_ROUTE_UNAVAILABLE` 503, never a URL |
 | `node_remove_rejects_operator_with_403` | removal is admin-only at the route |
-| `node_pause_and_resume_rows`, `node_remove_row` | CLI forwards the new actions/options |
+| `node_drain_row`, `node_maintenance_enter_row`, `node_pause_and_resume_rows`, `node_remove_row` | CLI forwards the new actions and options (`allow_workload_stop`, `force`, `reason`) |
 
 ## 5. Not run
 
@@ -153,8 +178,8 @@ Focused tests that carry the contract:
 - **E07 volume leases:** no `volume_leases` table exists; removal records the
   dependency but releases no lease. E07 must wire release into the same
   transaction.
-- **E12 fencing:** an unreachable node with assigned VMs is refused, never
-  fenced by revocation.
+- **E12 fencing:** every unreachable node is refused, never fenced by
+  revocation. A confirmed power-off is the E12 unblock criterion.
 - **E12 / D-CL4 quorum:** removal is not quorum-gated in E02; a single active
   control plane (ADR-011) is the authority until E12.
 - **E09 live migration/evacuation:** drain blocks or stops, it never migrates

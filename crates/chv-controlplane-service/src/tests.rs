@@ -8322,7 +8322,8 @@ async fn test_remove_node_tombstones_after_observed_stop_and_revokes_certificate
         )
         .await
         .expect("a confirmed-stopped workload permits removal");
-    assert_eq!(response.result.unwrap().status, "OK");
+    let first_operation = response.result.unwrap();
+    assert_eq!(first_operation.status, "OK");
 
     let (removed_at, membership, endpoint): (Option<String>, String, Option<String>) =
         sqlx::query_as(
@@ -8356,7 +8357,303 @@ async fn test_remove_node_tombstones_after_observed_stop_and_revokes_certificate
         )
         .await
         .expect("removal of an already removed node is an idempotent success");
-    assert_eq!(again.result.unwrap().status, "OK");
+    let replay = again.result.unwrap();
+    assert_eq!(replay.status, "OK");
+    assert_eq!(
+        replay.operation_id, first_operation.operation_id,
+        "an idempotent replay must return the operation that removed the node"
+    );
+}
+
+#[tokio::test]
+async fn test_removed_node_refuses_start_but_allows_cleanup_stop_and_delete() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-cleaned",
+        "TenantReady",
+        Some(120),
+        Some(120),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-clean-stop",
+        "node-cleaned",
+        "Running",
+        Some("Stopped"),
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-clean-delete",
+        "node-cleaned",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z', \
+         membership_state = 'removed' WHERE node_id = 'node-cleaned'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = e02_service(&pool);
+
+    let start = service
+        .start_vm(
+            proto::StartVmRequest {
+                meta: Some(e02_meta("op-clean-start", "node-cleaned")),
+                node_id: "node-cleaned".into(),
+                vm_id: "vm-clean-stop".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            start,
+            Err(ControlPlaneServiceError::ClusterApi { status: 404, code, .. })
+                if code == "NODE_NOT_FOUND"
+        ),
+        "a removed node must never accept a start intent"
+    );
+
+    let stop = service
+        .stop_vm(
+            proto::StopVmRequest {
+                meta: Some(e02_meta("op-clean-stop", "node-cleaned")),
+                node_id: "node-cleaned".into(),
+                vm_id: "vm-clean-stop".into(),
+                force: false,
+            },
+            None,
+        )
+        .await
+        .expect("stop is control-plane cleanup after removal");
+    assert_eq!(stop.result.unwrap().status, "OK");
+    let stop_status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE idempotency_key = 'request:op-clean-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_status, "Succeeded",
+        "cleanup stop must not stay Accepted for a removed host"
+    );
+    let desired: String = sqlx::query_scalar(
+        "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-clean-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(desired, "Stopped");
+
+    let delete = service
+        .delete_vm(
+            proto::DeleteVmRequest {
+                meta: Some(e02_meta("op-clean-delete", "node-cleaned")),
+                node_id: "node-cleaned".into(),
+                vm_id: "vm-clean-delete".into(),
+                force: false,
+            },
+            None,
+        )
+        .await
+        .expect("delete is control-plane cleanup after removal");
+    assert_eq!(delete.result.unwrap().status, "OK");
+    let delete_status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE idempotency_key = 'request:op-clean-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delete_status, "Succeeded");
+    let observed: String = sqlx::query_scalar(
+        "SELECT runtime_status FROM vm_observed_state WHERE vm_id = 'vm-clean-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        observed, "Deleted",
+        "cleanup delete must write the same observed tombstone as a dispatched delete"
+    );
+}
+
+#[tokio::test]
+async fn test_remove_node_refuses_an_unreachable_node_even_without_workloads() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-empty-unreachable",
+        "TenantReady",
+        Some(120),
+        Some(1),
+        None,
+    )
+    .await;
+    let service = e02_service(&pool);
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-empty-unreachable",
+                    "node-rem-empty-unreachable",
+                )),
+                node_id: "node-rem-empty-unreachable".into(),
+                allow_workload_stop: true,
+                reason: "hardware failure".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "without a confirmed power-off, even an empty unreachable host is unsafe to remove"
+    );
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-empty-unreachable'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_none());
+}
+
+#[tokio::test]
+async fn test_drain_retries_reconcile_missing_stop_intents_and_return_the_recorded_op() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-drain-retry",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-drain-retry",
+        "node-drain-retry",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    let service = e02_service(&pool);
+
+    let first = service
+        .drain_node(
+            proto::DrainNodeRequest {
+                meta: Some(e02_meta("op-drain-retry-first", "node-drain-retry")),
+                node_id: "node-drain-retry".into(),
+                allow_workload_stop: true,
+            },
+            None,
+        )
+        .await
+        .expect("first drain succeeds");
+    let first_operation = first.result.unwrap().operation_id;
+
+    // Simulate the stop intent going missing after the first acknowledgement.
+    sqlx::query(
+        "DELETE FROM operations WHERE operation_type = 'StopVm' AND resource_id = 'vm-drain-retry'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let retry = service
+        .drain_node(
+            proto::DrainNodeRequest {
+                meta: Some(e02_meta("op-drain-retry-second", "node-drain-retry")),
+                node_id: "node-drain-retry".into(),
+                allow_workload_stop: true,
+            },
+            None,
+        )
+        .await
+        .expect("a retry on a Draining node re-reconciles");
+    assert_eq!(
+        retry.result.unwrap().operation_id,
+        first_operation,
+        "a retry must return the recorded drain operation, not a synthetic id"
+    );
+    let stop_ops: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'StopVm' AND resource_id = 'vm-drain-retry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stop_ops, 1, "the retry must re-journal the missing stop");
+}
+
+#[tokio::test]
+async fn test_membership_state_preserves_maintenance_and_pause_independently() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-membership",
+        "Maintenance",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    let service = e02_service(&pool);
+
+    service
+        .pause_node_scheduling(
+            proto::PauseNodeSchedulingRequest {
+                meta: Some(e02_meta("op-membership-pause", "node-membership")),
+                node_id: "node-membership".into(),
+            },
+            None,
+        )
+        .await
+        .expect("pause on a maintenance node is accepted");
+    let membership: String =
+        sqlx::query_scalar("SELECT membership_state FROM nodes WHERE node_id = 'node-membership'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        membership, "maintenance",
+        "pausing scheduling must not downgrade a maintenance lifecycle"
+    );
+
+    service
+        .exit_maintenance(
+            proto::ExitMaintenanceRequest {
+                meta: Some(e02_meta("op-membership-exit", "node-membership")),
+                node_id: "node-membership".into(),
+            },
+            None,
+        )
+        .await
+        .expect("exit maintenance succeeds with fresh evidence");
+    let membership: String =
+        sqlx::query_scalar("SELECT membership_state FROM nodes WHERE node_id = 'node-membership'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        membership, "cordoned",
+        "the independent scheduling pause survives exit-maintenance"
+    );
 }
 
 #[tokio::test]

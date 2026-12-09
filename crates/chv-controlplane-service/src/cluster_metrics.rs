@@ -139,13 +139,11 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
             nos.health_status,
             CASE
                 WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
-                            - CAST(strftime('%s', nos.last_seen_at) AS INTEGER))
+                ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS age_seconds,
             CASE
                 WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
-                            - CAST(strftime('%s', ni.last_reported_at) AS INTEGER))
+                ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000)
             END AS inventory_age_seconds,
             COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation
