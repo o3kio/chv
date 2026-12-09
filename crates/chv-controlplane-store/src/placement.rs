@@ -86,6 +86,9 @@ pub struct PlacementRequest {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlacementCandidate {
     pub node_id: String,
+    /// Passes the schedulability gate (lifecycle, pause, freshness, health,
+    /// advertised capacity) before any request-specific constraint.
+    pub schedulable: bool,
     pub eligible: bool,
     pub refusal_code: Option<&'static str>,
     pub refusal_message: Option<String>,
@@ -213,6 +216,22 @@ impl PlacementRepository {
         request: &PlacementRequest,
     ) -> Result<PlacementDecision, PlacementError> {
         validate_request(request)?;
+        // A live VM without its desired-state row has no recorded CPU/memory.
+        // Treating it as zero would overcommit the node, so placement fails
+        // closed until the invariant is repaired.
+        let unaccounted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM live_vms v              LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id              WHERE vds.vm_id IS NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if unaccounted > 0 {
+            return Err(PlacementRefusal::PlacementUnsatisfiable {
+                reason: format!(
+                    "{unaccounted} live VM(s) have no desired-state row; committed capacity cannot be computed"
+                ),
+            }
+            .into());
+        }
         let rows = load_candidates(conn).await?;
         let group_nodes = load_group_nodes(conn, request).await?;
 
@@ -240,18 +259,29 @@ impl PlacementRepository {
             }
             PlacementPolicy::LeastAllocated => choose_least_allocated(&candidates)?,
             PlacementPolicy::Implicit => {
-                let eligible: Vec<&PlacementCandidate> = candidates
+                // Contract §3.6 rule 1 keys the explicit-node requirement on
+                // the schedulable set, not on the request-specific eligible
+                // set: two schedulable nodes require a choice even when only
+                // one of them can serve this particular request.
+                let schedulable: Vec<&PlacementCandidate> = candidates
                     .iter()
-                    .filter(|candidate| candidate.eligible)
+                    .filter(|candidate| candidate.schedulable)
                     .collect();
-                match eligible.as_slice() {
+                match schedulable.as_slice() {
                     [] => {
                         return Err(PlacementRefusal::PlacementUnsatisfiable {
                             reason: summarize_refusals(&candidates),
                         }
                         .into())
                     }
-                    [only] => only.node_id.clone(),
+                    [only] => {
+                        if let Some(code) = only.refusal_code {
+                            return Err(
+                                refusal_from_candidate(&only.node_id, code, only, request).into()
+                            );
+                        }
+                        only.node_id.clone()
+                    }
                     many => {
                         return Err(PlacementRefusal::ExplicitNodeRequired {
                             schedulable_nodes: many.len(),
@@ -453,8 +483,14 @@ fn is_valid_group_id(group_id: &str) -> bool {
 /// `Some(false)`. Comparison is trim + ASCII-lowercase so a probe's casing
 /// cannot create a spurious refusal.
 fn node_offers_network_class(advertised: &[String], requested: Option<&str>) -> Option<bool> {
-    let requested = requested.map(str::trim).filter(|class| !class.is_empty())?;
+    let Some(requested) = requested.map(str::trim).filter(|class| !class.is_empty()) else {
+        return Some(true);
+    };
     if advertised.is_empty() {
+        // Unreported capabilities are "unknown", not "cannot serve": the
+        // agent does not populate this field yet, and treating it as an
+        // affirmative no would refuse every classed network. A node that
+        // does advertise a list is still held to it.
         return None;
     }
     Some(
@@ -562,6 +598,7 @@ fn evaluate_candidate(
     let network_class_missing =
         node_offers_network_class(&advertised_network, request.network_class.as_deref())
             == Some(false);
+    let mut schedulable = true;
     let mut refusal: Option<PlacementRefusal> = None;
 
     if !node_is_schedulable(
@@ -572,6 +609,7 @@ fn evaluate_candidate(
         row.inventory_age_seconds,
         row.scheduling_paused != 0,
     ) {
+        schedulable = false;
         refusal = Some(PlacementRefusal::NodeNotSchedulable {
             node_id: row.node_id.clone(),
             reason: if row.has_observation == 0 {
@@ -599,6 +637,7 @@ fn evaluate_candidate(
             },
         });
     } else if row.cpu_count <= 0 || row.memory_bytes <= 0 {
+        schedulable = false;
         refusal = Some(PlacementRefusal::NodeNotSchedulable {
             node_id: row.node_id.clone(),
             reason: "inventory advertises no capacity".into(),
@@ -664,6 +703,7 @@ fn evaluate_candidate(
 
     PlacementCandidate {
         node_id: row.node_id,
+        schedulable,
         eligible: refusal.is_none(),
         refusal_code: refusal.as_ref().map(PlacementRefusal::code),
         refusal_message: refusal.map(|refusal| refusal.to_string()),
@@ -806,6 +846,15 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed inventory");
+    }
+
+    async fn set_network_capabilities(pool: &StorePool, node_id: &str, classes: &[&str]) {
+        sqlx::query("UPDATE node_inventory SET network_capabilities = ? WHERE node_id = ?")
+            .bind(serde_json::to_string(classes).expect("network classes json"))
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed network capabilities");
     }
 
     async fn seed_vm(pool: &StorePool, vm_id: &str, node_id: &str, cpu: i64, memory: i64) {
@@ -1055,6 +1104,82 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("vCPU"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn implicit_requires_a_choice_even_when_only_one_node_is_eligible() {
+        let pool = test_pool().await;
+        seed_node(
+            &pool,
+            "n-lvm",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            Some(&["lvm"]),
+        )
+        .await;
+        seed_node(
+            &pool,
+            "n-nfs",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            Some(&["nfs"]),
+        )
+        .await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Implicit);
+        placement.storage_class = Some("nfs".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        let PlacementError::Refused(refusal) = error else {
+            panic!("expected a typed refusal");
+        };
+        // Both nodes are schedulable, so contract §3.6 rule 1 requires a
+        // choice even though only n-nfs can serve this storage class.
+        assert_eq!(refusal.code(), "INVALID_ARGUMENT");
+    }
+
+    #[tokio::test]
+    async fn an_advertised_network_list_is_binding_but_unreported_fails_open() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        let repo = PlacementRepository::new(pool.clone());
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+        placement.network_class = Some("vlan-access".into());
+        // No capabilities reported: unknown, so the class is not enforced.
+        repo.decide(&placement).await.unwrap();
+
+        set_network_capabilities(&pool, "n-a", &["bridge"]).await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("network class"), "{error}");
+
+        set_network_capabilities(&pool, "n-a", &["vlan-access"]).await;
+        repo.decide(&placement).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_vm_without_desired_state_still_consumes_capacity() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 4, 4096, None).await;
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES ('vm-orphan', 'n-a', 'vm-orphan')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = PlacementRepository::new(pool);
+        let error = repo
+            .decide(&request(PlacementPolicy::LeastAllocated))
+            .await
+            .unwrap_err();
+        // The missing desired-state row must not make the VM consume zero.
+        assert!(error.to_string().contains("desired-state"), "{error}");
     }
 
     #[tokio::test]

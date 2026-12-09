@@ -381,7 +381,7 @@ pub async fn get_vm(
 /// means implicit (allowed only with exactly one eligible node). Naming
 /// `least-allocated` is the explicit opt-in to derived placement; the store
 /// rejects incoherent combinations with `INVALID_ARGUMENT`.
-fn parse_placement_fields(
+pub(crate) fn parse_placement_fields(
     payload: &Value,
     requested_node_id: Option<&str>,
 ) -> Result<(PlacementPolicy, Option<String>, Option<u64>), BffError> {
@@ -457,7 +457,7 @@ fn parse_placement_fields(
 /// placement never refuses on a guess. The full id/name resolution (and
 /// implicit network creation) still happens after placement, against the
 /// chosen node.
-async fn request_network_class(
+pub(crate) async fn request_network_class(
     conn: &mut sqlx::SqliteConnection,
     network_ref: &str,
 ) -> Result<Option<String>, BffError> {
@@ -492,14 +492,49 @@ async fn request_network_class(
 
     let unique: std::collections::BTreeSet<&str> =
         classes.iter().flatten().map(String::as_str).collect();
-    if classes.iter().any(Option::is_none) || unique.len() != 1 {
-        return Ok(None);
+    if !classes.is_empty() && (classes.iter().any(Option::is_none) || unique.len() != 1) {
+        // A name that maps to different classes (or one classed and one
+        // unclassed row) cannot be bound safely. Require the id instead of
+        // silently dropping the network constraint from placement.
+        return Err(BffError::BadRequest(format!(
+            "network '{}' is ambiguous: matches have different network_class values; reference it by id",
+            network_ref
+        )));
     }
     let resolved = unique.into_iter().next().map(str::to_string);
     Ok(resolved)
 }
 
-fn placement_error(error: PlacementError) -> BffError {
+/// Record the required placement metrics on the same registry the control
+/// plane scrapes (the BFF is mounted in that process). Labels are bounded:
+/// `policy` is the three-value enum, `result` is success/refused, and `code`
+/// is the typed refusal code.
+pub(crate) fn record_placement_decision(policy: &str) {
+    metrics::counter!(
+        chv_observability::CHV_CLUSTER_PLACEMENT_DECISIONS_TOTAL,
+        "policy" => policy.to_string(),
+        "result" => "success"
+    )
+    .increment(1);
+}
+
+pub(crate) fn record_placement_refusal(policy: &str, error: &PlacementError) {
+    metrics::counter!(
+        chv_observability::CHV_CLUSTER_PLACEMENT_DECISIONS_TOTAL,
+        "policy" => policy.to_string(),
+        "result" => "refused"
+    )
+    .increment(1);
+    if let PlacementError::Refused(refusal) = error {
+        metrics::counter!(
+            chv_observability::CHV_CLUSTER_PLACEMENT_REFUSALS_TOTAL,
+            "code" => refusal.code()
+        )
+        .increment(1);
+    }
+}
+
+pub(crate) fn placement_error(error: PlacementError) -> BffError {
     match error {
         PlacementError::Refused(refusal) => BffError::ClusterApi {
             status: refusal.http_status(),
@@ -781,9 +816,14 @@ pub async fn create_vm(
         storage_class: storage_class.clone(),
         network_class,
     };
-    let placement = PlacementRepository::decide_on(&mut tx, &placement_request)
-        .await
-        .map_err(placement_error)?;
+    let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
+        Ok(placement) => placement,
+        Err(error) => {
+            record_placement_refusal(placement_request.policy.as_str(), &error);
+            return Err(placement_error(error));
+        }
+    };
+    record_placement_decision(placement.policy);
     let node_id = placement.chosen_node_id.clone();
     tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
 

@@ -37,11 +37,11 @@ general scheduler; HA restart placement is E12.
 | schedulable | `TenantReady` ∧ ¬paused ∧ heartbeat ≤15 s ∧ inventory ≤45 s ∧ derived health `healthy` ∧ advertised capacity (D-CL3) |
 | immutable target | observed **or desired** `Draining`, `Maintenance`, `Degraded`, `Failed`, `Unreachable` is not schedulable; the desired check blocks a placement before the agent acks a drain/maintenance intent |
 | explicit | `policy=explicit` requires `node_id`; target must be schedulable |
-| implicit | no policy and no node id: exactly one eligible node, else `INVALID_ARGUMENT` |
+| implicit | no policy and no node id: exactly one **schedulable** node, else `INVALID_ARGUMENT`; the count is taken before request-specific eligibility, so two schedulable nodes still require a choice when only one can serve the request |
 | least-allocated | lowest committed vCPU ratio, then memory ratio, then `node_id` ascending |
-| capacity | committed = `SUM` over `live_vms` using `COALESCE(vm_desired_state.target_node_id, vms.node_id)`; tombstones excluded |
+| capacity | committed = `SUM` over `live_vms` using `COALESCE(vm_desired_state.target_node_id, vms.node_id)`; tombstones excluded; a live VM without a desired-state row fails placement closed instead of consuming zero |
 | storage | `node_offers_storage_class` (fail open on unreported classes) |
-| network | requested `networks.network_class` must be advertised when the node reported `network_capabilities` (fail open when empty) |
+| network | a requested `networks.network_class` is binding against a node's advertised list; an unreported (empty) list fails open because the agent does not populate it yet. An ambiguous network name that maps to different classes is a `400` rather than a silent drop |
 | anti-affinity | hard; membership joined against `live_vms` so tombstoned VMs do not block |
 | freshness | one predicate in `chv-controlplane-types::cluster`: D-CL3 heartbeat (suspect >15 s, unreachable >30 s, strict `>`) plus the 45 s inventory bound, also used by E06 observability and the orchestrator |
 
@@ -65,8 +65,8 @@ Captured results:
 | Command | Result |
 |---|---|
 | `chv-controlplane-types --lib cluster::` | 8 passed |
-| `chv-controlplane-store --lib placement::` | 11 passed |
-| `chv-webui-bff --test vm_placement` | 7 passed |
+| `chv-controlplane-store --lib placement::` | 14 passed |
+| `chv-webui-bff --test vm_placement` | 9 passed |
 | `chv-webui-bff` (all integration binaries) | pass |
 | `chvctl` contract | 54 passed |
 | `ui` `svelte-check` | 0 errors, 0 warnings |
@@ -86,6 +86,11 @@ The integration rows that matter:
 | `least_allocated_breaks_ties_by_node_id` (store) | deterministic tie-break |
 | `stale_inventory_is_not_a_placement_target` (store) | freshness bound |
 | `drain_intent_blocks_placement_before_the_agent_acks` (store) | desired `Draining` refuses even while observed state is `TenantReady` |
+| `implicit_requires_a_choice_even_when_only_one_node_is_eligible` (store) | the explicit-node rule counts schedulable nodes, not request-eligible ones |
+| `an_advertised_network_list_is_binding_but_unreported_fails_open` (store) | unreported capabilities are unknown; an advertised list that lacks the class is refused |
+| `live_vm_without_desired_state_still_consumes_capacity` (store) | missing desired row fails closed rather than overcommitting |
+| `template_instantiation_obeys_explicit_node_requirement` | template clone uses the same placement contract as `POST /v1/vms` |
+| `template_instantiation_refuses_a_draining_node_and_journals_the_decision` | template clone refuses a drain intent and records the decision |
 | `compare_and_set_commits_exactly_once` (store) | one winner; second writer `STALE_GENERATION` |
 | `committed_capacity_counts_live_vms_only` (store) | delete tombstones release capacity |
 | `vm_create_placement_row` (chvctl) | CLI `--placement least-allocated` + `--anti-affinity-group` reach the journal; `explicit` without `--node` is refused client-side |
@@ -102,9 +107,13 @@ The integration rows that matter:
 - The WebUI create modal loads nodes, defaults to automatic least-allocated,
   and offers only schedulable nodes for an explicit pin; the review step shows
   the choice.
-- Live-migration completion updates `vms.node_id` and bumps
-  `placement_generation` in the same transaction as
-  `vm_desired_state.target_node_id`.
+- Live-migration completion compares `vms.placement_generation` against the
+  value observed at migration start, updates `vms.node_id`, and bumps the
+  generation in the same transaction as `vm_desired_state.target_node_id`.
+  A concurrent placement wins and the stale completion is refused.
+- Template instantiation (`POST /v1/vm-templates/{id}/clone`) resolves through
+  the same predicate, records a `placement_decisions` row, and starts at
+  generation 1.
 
 ## Not run
 
@@ -120,8 +129,10 @@ under E05 and are listed in the epic's test plan.
 
 ## Known gaps
 
-- `chv_cluster_placement_decisions_total` is in the E06 dictionary but is not
-  emitted yet: placement runs in the BFF process, while the Prometheus
-  registry lives in the control-plane service. It stays absent (not zero) until
-  placement moves behind the cluster API; the durable `placement_decisions`
-  row is the audit source in the meantime.
+- Placement now emits `chv_cluster_placement_decisions_total{policy,result}`
+  and `chv_cluster_placement_refusals_total{code}` through the same metrics
+  facade/registry the control plane scrapes; the durable
+  `placement_decisions` row remains the per-decision audit source.
+- The agent inventory still reports `network_capabilities: []`, so a request
+  that names a non-null network class is refused until inventory advertises
+  real capabilities. Default networks carry a null class and are unaffected.

@@ -239,6 +239,7 @@ async fn test_happy_path_migration_state_progression() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -406,6 +407,7 @@ async fn test_disk_convergence_dirty_block_decrease() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -483,6 +485,7 @@ async fn test_failure_in_precopy_disk_rollback() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -570,6 +573,7 @@ async fn test_failure_in_memory_migration_marked_failed() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -935,6 +939,7 @@ async fn test_performance_baseline_block_streaming_throughput() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -1019,6 +1024,7 @@ async fn test_performance_baseline_total_migration_time() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -1168,6 +1174,7 @@ async fn test_concurrent_migrations_tracked_independently() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
     let state2 = MigrationState {
         migration_id: "mig-conc-2".to_string(),
@@ -1181,6 +1188,7 @@ async fn test_concurrent_migrations_tracked_independently() {
         total_bytes: 0,
         convergence_round: 0,
         dirty_blocks_remaining: 0,
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state1)
@@ -1467,6 +1475,7 @@ async fn test_wait_for_convergence_honors_cancel_flag() {
         total_bytes: 10_737_418_240,
         convergence_round: 1,
         dirty_blocks_remaining: 1_000_000, // far above threshold
+        expected_placement_generation: 0,
     };
 
     create_migration_record(&cluster.pool, &state)
@@ -1509,6 +1518,7 @@ async fn test_wait_for_convergence_honors_cancel_flag() {
             total_bytes: 10_737_418_240,
             convergence_round: 1,
             dirty_blocks_remaining: 1_000_000,
+            expected_placement_generation: 0,
         };
         crate::migration::wait_for_convergence(&pool_for_loop, &local_state).await
     });
@@ -2138,6 +2148,7 @@ mod fabric_dispatch {
             total_bytes: 10_737_418_240,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await
@@ -2261,6 +2272,7 @@ mod fabric_dispatch {
             total_bytes: 10_737_418_240,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await
@@ -2345,6 +2357,7 @@ mod fabric_dispatch {
             total_bytes: 10_737_418_240,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await
@@ -2405,6 +2418,7 @@ mod fabric_dispatch {
             total_bytes: 10_737_418_240,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await
@@ -2471,6 +2485,7 @@ mod fabric_dispatch {
             total_bytes: 10_737_418_240,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await
@@ -2544,6 +2559,7 @@ mod fabric_dispatch {
             total_bytes: 0,
             convergence_round: 0,
             dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
         };
         create_migration_record(&cluster.pool, &state)
             .await

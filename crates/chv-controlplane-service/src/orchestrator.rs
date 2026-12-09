@@ -1606,6 +1606,18 @@ impl Orchestrator {
                 }
 
                 let migration_id = format!("mig-{}", row.operation_id);
+                // Capture the generation before the migration starts; the
+                // completion CAS refuses if a concurrent placement moved the
+                // VM in the meantime.
+                let expected_placement_generation: i64 =
+                    sqlx::query_scalar("SELECT placement_generation FROM vms WHERE vm_id = ?")
+                        .bind(&row.resource_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!("failed to read placement generation: {e}"),
+                        })?
+                        .unwrap_or(0);
                 let mut state = crate::migration::MigrationState {
                     migration_id: migration_id.clone(),
                     operation_id: row.operation_id.clone(),
@@ -1618,6 +1630,8 @@ impl Orchestrator {
                     total_bytes: 0,
                     convergence_round: 0,
                     dirty_blocks_remaining: 0,
+                    expected_placement_generation: u64::try_from(expected_placement_generation)
+                        .unwrap_or(0),
                 };
 
                 // Create migration record in DB

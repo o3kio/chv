@@ -416,6 +416,87 @@ async fn least_allocated_picks_lowest_ratio_and_journals_the_decision() {
     );
 }
 
+async fn seed_template(state: &AppState) {
+    sqlx::query(
+        "INSERT INTO vm_templates (template_id, name, cpu_count, memory_bytes, disk_size_bytes) \
+         VALUES ('tpl-1', 'tpl-one', 1, 536870912, 10737418240)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_template");
+}
+
+async fn clone_template(
+    state: &AppState,
+    token: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    post_with_token(state.clone(), "/v1/vm-templates/tpl-1/clone", token, body).await
+}
+
+#[tokio::test]
+async fn template_instantiation_obeys_explicit_node_requirement() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "n-a", 8, 8 * 1024 * 1024 * 1024).await;
+    seed_node(&state, "n-b", 8, 8 * 1024 * 1024 * 1024).await;
+    seed_template(&state).await;
+
+    let (status, body) = clone_template(&state, &token, r#"{"name":"inst-one"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "INVALID_ARGUMENT", "{body}");
+    assert_eq!(count(&state, "vms").await, 0, "a refusal journals nothing");
+}
+
+#[tokio::test]
+async fn template_instantiation_refuses_a_draining_node_and_journals_the_decision() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "n-a", 8, 8 * 1024 * 1024 * 1024).await;
+    seed_node(&state, "n-drain", 8, 8 * 1024 * 1024 * 1024).await;
+    seed_template(&state).await;
+    sqlx::query(
+        "INSERT INTO node_desired_state \
+         (node_id, desired_generation, desired_state, scheduling_paused) \
+         VALUES ('n-drain', 1, 'Draining', 0)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("mark node draining");
+
+    let (status, body) = clone_template(
+        &state,
+        &token,
+        r#"{"name":"inst-drain","node_id":"n-drain"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "NODE_NOT_SCHEDULABLE", "{body}");
+
+    let (status, body) = clone_template(
+        &state,
+        &token,
+        r#"{"name":"inst-ok","placement":{"policy":"least-allocated"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let vm_id = body["vm_id"].as_str().expect("vm_id");
+    let node_id: String = sqlx::query_scalar("SELECT node_id FROM vms WHERE vm_id = ?")
+        .bind(vm_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(node_id, "n-a");
+    let (chosen, policy): (String, String) =
+        sqlx::query_as("SELECT chosen_node_id, policy FROM placement_decisions WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(chosen, "n-a");
+    assert_eq!(policy, "least-allocated");
+}
+
 #[tokio::test]
 async fn explicit_unschedulable_node_is_refused() {
     let state = build_state().await;
