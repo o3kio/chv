@@ -159,6 +159,12 @@ jobs:
         # installer's trust checks cannot silently rot.
         run: ./tests/scripts/install-signature-negative.sh
 
+      - name: Installer role negative path
+        # cluster-1.0 E00 (ADR-029 P2.1): node/control-plane role installs fail
+        # closed with exit 2 until the authenticated transport (E01) and remote
+        # enrollment (E02) exist. A silent fallback to all-in-one is the bug.
+        run: ./tests/scripts/install-role-negative.sh
+
       - name: Qualification harness config invariants
         # Offline guards for the self-hosted KVM lane (#659): the shared
         # CP→agent auth master, the per-scenario stord metrics ports, and the

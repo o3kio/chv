@@ -42,6 +42,20 @@ pub enum ChvError {
     #[error("unimplemented: {reason}")]
     Unimplemented { reason: String },
 
+    /// A cluster capability is present but disabled by configuration
+    /// (`cluster.enabled`/`migration.live.enabled`/… is false). Distinct from
+    /// `Unimplemented` so callers and operators can tell "not built" from
+    /// "built but switched off". Maps to `FEATURE_DISABLED` (HTTP 501,
+    /// gRPC `UNIMPLEMENTED`).
+    #[error("feature disabled: {feature}")]
+    FeatureDisabled { feature: String },
+
+    /// The declared deployment topology conflicts with the configured
+    /// listeners (`deployment.topology` vs `[agent.grpc]`/gRPC bind). Maps to
+    /// `TOPOLOGY_MISMATCH` (HTTP 409, gRPC `INVALID_ARGUMENT`).
+    #[error("topology mismatch: {reason}")]
+    TopologyMismatch { reason: String },
+
     #[error("conflict: {resource} {id}")]
     Conflict { resource: String, id: String },
 
@@ -124,6 +138,8 @@ impl ErrorCode {
     pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
     pub const NETWORK_UNAVAILABLE: &str = "NETWORK_UNAVAILABLE";
     pub const UNIMPLEMENTED: &str = "UNIMPLEMENTED";
+    pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
+    pub const TOPOLOGY_MISMATCH: &str = "TOPOLOGY_MISMATCH";
     pub const CONFLICT: &str = "CONFLICT";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
@@ -147,6 +163,8 @@ impl ChvError {
             ChvError::ResourceExhausted { .. } => ErrorCode::RESOURCE_EXHAUSTED,
             ChvError::NetworkUnavailable { .. } => ErrorCode::NETWORK_UNAVAILABLE,
             ChvError::Unimplemented { .. } => ErrorCode::UNIMPLEMENTED,
+            ChvError::FeatureDisabled { .. } => ErrorCode::FEATURE_DISABLED,
+            ChvError::TopologyMismatch { .. } => ErrorCode::TOPOLOGY_MISMATCH,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
@@ -227,6 +245,12 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::unavailable(format!("{resource} unavailable"))
             }
             ChvError::Unimplemented { reason } => tonic::Status::unimplemented(reason.clone()),
+            ChvError::FeatureDisabled { feature } => {
+                tonic::Status::unimplemented(format!("feature disabled: {feature}"))
+            }
+            ChvError::TopologyMismatch { reason } => {
+                tonic::Status::invalid_argument(format!("topology mismatch: {reason}"))
+            }
             ChvError::Timeout { operation, secs } => {
                 tonic::Status::deadline_exceeded(format!("{operation} timed out after {secs}s"))
             }
@@ -308,6 +332,37 @@ mod tests {
                 .to_str()
                 .unwrap(),
             STALE_GENERATION_REFUSAL
+        );
+    }
+
+    /// E00: a built-but-disabled cluster feature is `FEATURE_DISABLED`, not
+    /// the generic `UNIMPLEMENTED` code, and still maps to gRPC
+    /// `UNIMPLEMENTED`.
+    #[test]
+    fn feature_disabled_preserves_its_code_and_maps_to_unimplemented() {
+        let err = ChvError::FeatureDisabled {
+            feature: "migration.live".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::FEATURE_DISABLED);
+        assert_eq!(err.error_code(), "FEATURE_DISABLED");
+        let (_, code, message) = err.to_result_fields();
+        assert_eq!(code, ErrorCode::FEATURE_DISABLED);
+        assert!(message.contains("migration.live"), "{message}");
+        assert_eq!(tonic::Status::from(err).code(), tonic::Code::Unimplemented);
+    }
+
+    /// E00: a topology declaration that disagrees with the listeners is
+    /// `TOPOLOGY_MISMATCH` and maps to gRPC `INVALID_ARGUMENT`.
+    #[test]
+    fn topology_mismatch_preserves_its_code_and_maps_to_invalid_argument() {
+        let err = ChvError::TopologyMismatch {
+            reason: "multi-host with a loopback bind".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::TOPOLOGY_MISMATCH);
+        assert_eq!(err.error_code(), "TOPOLOGY_MISMATCH");
+        assert_eq!(
+            tonic::Status::from(err).code(),
+            tonic::Code::InvalidArgument
         );
     }
 }

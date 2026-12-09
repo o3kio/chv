@@ -223,6 +223,8 @@ fn err_status(e: &BffError) -> u16 {
         BffError::MonitoringQuery { .. } => 400,
         BffError::Internal(_) => 500,
         BffError::NotImplemented(_) => 501,
+        BffError::FeatureDisabled(_) => 501,
+        BffError::TopologyMismatch(_) => 409,
         BffError::QuotaExceeded { .. } => 422,
         BffError::GraphEmpty => 422,
         BffError::PlanExpired { .. } => 409,

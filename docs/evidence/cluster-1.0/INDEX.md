@@ -1,0 +1,49 @@
+# cluster-1.0 evidence index
+
+This directory holds the verification evidence for the `cluster-1.0` program.
+An epic is **not** complete because code merged: it is complete when the rows
+below have an evidence file with reproducible commands and captured results.
+
+**No capability claim.** Until E13 records the qualification pack, no document,
+UI string, or release note may describe the cluster as production-capable.
+
+## Evidence rule
+
+Each file records:
+
+1. the commit/version under test and the environment (bare metal, nested KVM,
+   container — labelled honestly);
+2. the exact command or scenario, including seed/config inputs;
+3. the observed result, with the failing lines included when a negative test is
+   the point;
+4. what was **not** run, and which lane owns it.
+
+A container leg or several processes on one kernel never counts as
+`MULTI-HOST-VERIFIED` (ADR-029 qualification gates).
+
+## Required evidence by epic
+
+| Epic | Evidence file | Required content | Lane |
+|---|---|---|---|
+| E00 | [`E00-scaffolding.md`](E00-scaffolding.md) | flag matrix (all default off), topology refusal matrix, package dependency split, contract/ADR index | unit + package build |
+| E01 | `E01-transport.md` | enroll → inventory → rotate → revoke; revoked reconnect refused; endpoint generation eviction; CP restart mid-session | 3-node and 5-node KVM |
+| E02 | `E02-node-lifecycle.md` | explicit placement, drain block/allow-stop, maintenance, removal tombstone, console routing | 3-node KVM |
+| E03 | `E03-vlan-networking.md` | same VLAN realized on all nodes, untagged tap, cross-host ping, MTU mismatch refusal, no wrong-bridge tap | 3-node and 5-node KVM |
+| E04 | `E04-snapshot-clone.md` | stopped/running snapshot, clone, agent restart mid-copy, no second writer | 3-node and 5-node KVM |
+| E05 | `E05-inventory-placement.md` | tie-break determinism, unsatisfiable refusal, stale generation, anti-affinity | 3-node and 5-node KVM |
+| E06 | `E06-observability.md` | scrape output, canonical metric/label sets, stale evidence → `Unknown`, alert firing | CP + 3-node and 5-node KVM |
+| E07 | `E07-nfs-class.md` | mount validation, raw lifecycle, lease acquire/renew/release/steal, witness crash recovery | 3-node KVM + NFS server |
+| E08 | `E08-volume-migration.md` | offline local→NFS copy, checksum, rollback, lease handoff | 3-node KVM + NFS server |
+| E09 | `E09-live-migration.md` | preflight refusal matrix, cutover, measured blackout, activation failure, split-VM prevention, no source resume | 3-node and 5-node KVM + NFS |
+| E10 | `E10-rolling-upgrade.md` | N-1 lane with real binaries, drain/evacuate, abort, stop-based bootstrap | 3-node and 5-node KVM |
+| E11 | `E11-backup-restore.md` | pause-window, manifest/checksums/`fsck -n`, `Uploaded→Verified→RestoreValidated`, restore drill | 3-node KVM + NFS/S3 |
+| E12 | `E12-ha-lite.md` | quorum loss, confirmed IPMI/Redfish fence, restart after fence, split-brain refusal, no fencing = no HA | bare-metal 3-node + BMC |
+| E13 | `E13-qualification.md` | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off | 3-node and 5-node bare metal |
+
+## Cross-references
+
+- Canonical decisions: [`docs/plans/2026-12-08-cluster-canonical-decisions.md`](../../plans/2026-12-08-cluster-canonical-decisions.md)
+- Program plan: [`docs/plans/2026-12-08-chv-cluster-live-migration-program.md`](../../plans/2026-12-08-chv-cluster-live-migration-program.md)
+- Program brief: [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md)
+- Contracts index: [`docs/specs/contracts/README.md`](../../specs/contracts/README.md)
+- Epics: [`docs/plans/epics/cluster-1.0/`](../../plans/epics/cluster-1.0/)

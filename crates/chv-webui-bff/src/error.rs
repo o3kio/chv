@@ -30,6 +30,13 @@ pub enum BffError {
     /// callers get a deterministic signal during phased rollouts. The string
     /// payload describes the phase / reason (e.g., `"phase 0"`).
     NotImplemented(String),
+    /// The route is built but its cluster feature gate is off. Mapped to HTTP
+    /// 501 with `code: "FEATURE_DISABLED"` so the UI can distinguish "not
+    /// built" from "built but switched off" (E00).
+    FeatureDisabled(String),
+    /// The declared deployment topology conflicts with the actual listener
+    /// configuration. Mapped to HTTP 409 with `code: "TOPOLOGY_MISMATCH"`.
+    TopologyMismatch(String),
     /// 422 — Phase 1 generate-yaml was called but the topology has no
     /// `latest_yaml` and no graph→YAML mapper has shipped yet (Phase 2).
     /// Surfaced as a stable code so the UI can render a deterministic
@@ -229,6 +236,12 @@ impl IntoResponse for BffError {
             }
             BffError::NotImplemented(msg) => {
                 (StatusCode::NOT_IMPLEMENTED, msg.clone(), "NOT_IMPLEMENTED")
+            }
+            BffError::FeatureDisabled(msg) => {
+                (StatusCode::NOT_IMPLEMENTED, msg.clone(), "FEATURE_DISABLED")
+            }
+            BffError::TopologyMismatch(msg) => {
+                (StatusCode::CONFLICT, msg.clone(), "TOPOLOGY_MISMATCH")
             }
             BffError::GraphEmpty => {
                 let body = Json(json!({
@@ -554,6 +567,23 @@ mod tests {
     /// `BffError::Conflict` and must render HTTP 409 — the honest code
     /// for a well-formed request whose target was materialized by a
     /// concurrent request (the accept-time pre-check keeps 400).
+    /// E00: a disabled cluster feature is HTTP 501 with the stable
+    /// `FEATURE_DISABLED` code, distinct from `NOT_IMPLEMENTED`.
+    #[test]
+    fn feature_disabled_renders_http_501_with_its_code() {
+        let response =
+            BffError::FeatureDisabled("migration.live is off".to_string()).into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+    }
+
+    /// E00: a topology mismatch is a conflict (409), not a server error.
+    #[test]
+    fn topology_mismatch_renders_http_409() {
+        let response = BffError::TopologyMismatch("multi-host with a loopback bind".to_string())
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    }
+
     #[test]
     fn conflict_renders_http_409() {
         let response = BffError::Conflict(
