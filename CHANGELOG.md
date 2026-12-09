@@ -22,10 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `chvctl node remove`) refuses unsafe removals with typed
   `NODE_REMOVAL_UNSAFE`/`NODE_NOT_FOUND`/`DRAIN_BLOCKED` responses, journals
   graceful `StopVm` then `ForceStopVm` for workloads still observed running,
-  and only tombstones after observed `Stopped`. The same transaction revokes
-  the recorded certificate serial, fails in-flight node/VM operations with
-  `NODE_REMOVED`, and prevents late reports or re-enrollment from resurrecting
-  a removed id. Drain, maintenance (with `force` + reason), pause, resume, and
+  and only tombstones after observed `Stopped`; an unreachable node is refused
+  until E12 supplies a confirmed power-off. The same transaction refuses while
+  a non-stop operation is still in flight, fails every queued node/VM
+  operation with `NODE_REMOVED`, revokes the recorded certificate serial, and
+  prevents late reports or re-enrollment from resurrecting a removed id.
+  Drain, maintenance (with `force` + reason), pause, resume, and
   exit-maintenance now enforce typed lifecycle guards, and removed nodes are
   excluded from placement, health, metrics/totals, console routing, lists, and
   the WebUI node detail actions.
