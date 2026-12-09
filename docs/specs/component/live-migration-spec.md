@@ -153,6 +153,14 @@ the agent runs disk pre-copy to completion, then calls send-migration
 
 ## Rollback Behavior
 
+**Scope note.** This section governs the existing `local_precopy` (disk plus
+memory) path only. The cluster shared-storage, memory-only live mode is
+specified by [ADR-033](../adr/033-live-migration-shared-storage.md) and
+`docs/specs/cluster/live-migration-cluster-spec.md`; in that mode the source is
+**never** auto-resumed once `send_migration` has been invoked, even on a
+post-cutover failure. The `PausedVmGuard` behaviour below MUST NOT be applied to
+a shared-mode migration with a persisted `migration_intent`.
+
 | Failure Point | Action | VM Continuity |
 |---|---|---|
 | Phase 1 (PreCopyDisk) | Mark migration RolledBack (`rollback_precopy`, `crates/chv-controlplane-service/src/migration.rs`); the agent's cancel/failure paths stop the disk phase. Partial destination volumes are not auto-deleted (see Recovery model) | VM never stopped, continues on source |
@@ -414,6 +422,9 @@ constants above.
 - Post-copy disk fallback (v1 is pre-copy only)
 - Cross-control-plane migration (each CP manages its own cluster)
 - Concurrent-write ("live") disk migration — not claimed; see *Claimed mode / not claimed* (issue #394)
+- Shared-storage, memory-only live migration — specified separately in
+  [ADR-033](../adr/033-live-migration-shared-storage.md); this component spec
+  remains authoritative only for the `local_precopy` path.
 
 ## Recovery model
 - If CP crashes during migration: on the next startup the control-plane

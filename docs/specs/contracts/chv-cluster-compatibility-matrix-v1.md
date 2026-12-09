@@ -1,0 +1,301 @@
+# CHV Cluster Compatibility Matrix v1
+**Status:** Proposed — 2026-12-08
+**Consumers:** `chv-controlplane-service` (`crates/chv-controlplane-service/src/compat.rs`), `chv-agent-core` (handshake), `chvctl` (`cmd/chvctl/src/compat.rs`), CI, release engineering, support-matrix docs
+**Authority:** ADR-035 (rolling upgrade and cluster compatibility), constrained by ADR-014 (API evolution) and ADR-011 (single active control plane)
+
+## 1. Purpose and scope
+
+This contract defines the machine-readable compatibility matrix for a
+mixed-version cluster, the handshake that populates it, the refusal rules, and
+the upgrade/downgrade policy.
+
+In scope:
+
+- CP ↔ agent N-1 compatibility during a rolling upgrade;
+- required handshake fields;
+- feature capability tokens and their negotiation;
+- upgrade order, downgrade prohibition, and rollback posture;
+- storage owner/class and volume-schema compatibility;
+- the table format consumed by CI and rendered into support docs.
+
+Out of scope:
+
+- control-plane HA or multi-CP version skew (ADR-011 stands);
+- Volvisor's own API compatibility (`chv-volume-backend-v1` owns the pin);
+- Cloud Hypervisor version compatibility with guest operating systems;
+- package repository layout and signing (release pipeline).
+
+## 2. Normative terms
+
+The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
+
+| Term | Meaning |
+|---|---|
+| Release pair | A `(control plane version, agent version)` combination that this contract declares supported. |
+| N-1 | The immediately preceding minor release of a component. |
+| Handshake | The version/capability exchange at enrollment, at agent startup against the CP, and on every inventory cycle. |
+| Feature token | A stable string a component advertises when it can execute a capability. |
+| Schema version | A monotonic integer for a durable store schema (`volume_schema_version`), independent of semver. |
+| Downgrade | Running a component version lower than one it has previously run against the same store. |
+
+## 3. Wire/API shape
+
+### 3.1 Handshake fields
+
+`ServiceVersions` in `proto/controlplane/control-plane-node.proto` already
+carries `node_id`, `chv_agent_version`, `chv_stord_version`,
+`chv_nwd_version`, `cloud_hypervisor_version`, and `host_bundle_version`. v1
+adds, additively and with generated numbering:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `control_plane_version` | string | The CP version the agent last handshook with. |
+| `api_schema` | string | `v1`; a CP bumping the major HTTP schema changes this. |
+| `feature_capabilities` | repeated string | §3.3 tokens. |
+| `deployment_topology` | string | `single-host` \| `multi-host` (ADR-029 §7). |
+| `agent_endpoint_generation` | uint64 | Endpoint fence (ADR-029 §4). |
+| `volume_schema_version` | uint32 | Durable volume-store schema the agent understands. |
+| `build_commit` | string | Optional; used for support evidence, not gating. |
+
+The CP MUST record the handshake per node and re-evaluate on change. The agent
+MUST send the handshake at enrollment and on every inventory cycle; a value
+that changes without a restart is a bug and is logged.
+
+### 3.2 Matrix file
+
+The matrix is a TOML document loaded the same way `CHV_COMPAT_MATRIX_PATH`
+already loads `docs/examples/compat.toml`, extended with release pairs and
+feature rows:
+
+```toml
+[compatibility]
+schema = 1
+
+[[compatibility.entry]]
+component = "agent"
+min_version = "0.4.0"
+max_version = "0.5.x"
+
+[[compatibility.release_pair]]
+cp = "0.5.0"
+agent = "0.5.0"
+status = "supported"
+
+[[compatibility.release_pair]]
+cp = "0.5.0"
+agent = "0.4.0"
+status = "supported"        # N-1 during the upgrade window
+
+[[compatibility.release_pair]]
+cp = "0.5.0"
+agent = "0.3.0"
+status = "refused"
+
+[[compatibility.feature]]
+token = "live-migration"
+min_cp = "0.5.0"
+min_agent = "0.5.0"
+default = false
+
+[[compatibility.feature]]
+token = "nfs"
+min_cp = "0.5.0"
+min_agent = "0.5.0"
+default = false
+```
+
+`status` values: `supported`, `preview`, `refused`. Only `supported` is a
+capability claim; `preview` MUST be surfaced to the operator and MUST NOT be
+used in the support matrix as a shipped capability.
+
+### 3.3 Feature tokens
+
+| Token | Meaning | Absent means |
+|---|---|---|
+| `cluster` | Node supports the multi-host cluster API (ADR-030). | Single-host semantics; placement by explicit node only. |
+| `live-migration` | Shared-storage memory migration (ADR-033). | Live route refused; pause-first only. |
+| `live-migration.shared-storage` | Optional sub-token; the concrete mode. | `live-migration` alone does not imply it. |
+| `nfs` | `nfs` class and lease support (ADR-031). | Class not advertised; placement refuses. |
+| `vlan` | Access-mode VLAN realization (ADR-032). | VLAN fields refused. |
+| `ha` | HA-lite policy and fencing (ADR-034). | HA requests refused. |
+| `ha.fencing.ipmi`, `ha.fencing.redfish` | Concrete fencing providers. | The corresponding provider is unavailable. |
+| `backup` | Backup engine (ADR-036). | Backup routes stay fenced (501). |
+| `backup.nfs`, `backup.s3` | Backup target kinds. | Target refused. |
+
+Negotiation rules:
+
+1. The effective capability set per node is the intersection of what the
+   component advertises, what the CP is allowed to use at its version, and what
+   the operator enabled. A token is enabled only if all three agree.
+2. The CP MUST refuse to place or dispatch an operation whose required token is
+   absent, **before** journaling. It MUST NOT degrade to an older behaviour
+   silently.
+3. A token disappearing on re-handshake (downgrade, config change) MUST
+   invalidate in-flight eligibility for new operations and MUST NOT abort
+   running ones.
+
+## 4. Data model and invariants
+
+1. The compatibility matrix is versioned (`schema = 1`). A matrix the CP cannot
+   parse is a startup error, not a permissive default.
+2. Every enrolled node has a recorded handshake: component versions, schema
+   version, feature tokens, topology, and observation time.
+3. A node whose version is outside every `supported`/`preview` entry is
+   `VERSION_INCOMPATIBLE` and MUST NOT be schedulable.
+4. `volume_schema_version` is monotonic and separate from semver. It fences
+   whether an agent can read the durable volume rows the CP writes.
+5. `storage_owner` values (`legacy-stord`, `volvisor`) are never translated
+   across versions. A CP that does not understand an owner value MUST refuse
+   to schedule, not guess.
+6. Class vocabularies are per-owner and additive. `nfs` joins the
+   `legacy-stord` set; a pre-`nfs` agent MUST refuse it, and the CP MUST NOT
+   place it on that agent.
+7. The matrix is the single source for the support-matrix docs and the CI
+   gate; a hand-maintained second table is a review defect.
+
+## 5. Error codes and mapping
+
+| Contract code | Condition | `ChvError` | gRPC | HTTP |
+|---|---|---|---|---|
+| `VERSION_INCOMPATIBLE` | Release pair absent or `refused`; major schema mismatch | `InvalidArgument` | `FAILED_PRECONDITION` | 409 |
+| `FEATURE_UNAVAILABLE` | Required token absent on CP, agent, or operator enablement | `Unimplemented` | `UNIMPLEMENTED` | 501 |
+| `DOWNGRADE_UNSUPPORTED` | Store schema or component version lower than the recorded high-water mark | `Conflict` | `FAILED_PRECONDITION` | 409 |
+
+Rules:
+
+1. `VERSION_INCOMPATIBLE` and `DOWNGRADE_UNSUPPORTED` are terminal. A retry
+   cannot fix a version.
+2. `FEATURE_UNAVAILABLE` is terminal for the operation but is not a node
+   failure; the node remains schedulable for other work.
+3. Unknown versions are treated as incompatible (`fail closed`), never as
+   "probably fine".
+4. A `401`/`403` from an agent is an identity problem, not a version problem,
+   and maps to `AccessDenied`.
+
+## 6. Idempotency and retries
+
+1. The handshake is idempotent: re-sending the same values is a no-op and does
+   not bump any generation.
+2. A refused operation is journaled as terminal and is not retried by a reaper.
+3. During a rolling upgrade, a node that is temporarily unreachable keeps its
+   last handshake; the CP MUST mark the handshake stale after the freshness
+   bound and MUST NOT schedule new work on stale capability data.
+4. Re-running an upgrade step is idempotent at the package level; the CP's
+   per-node upgrade state machine is durable and resumable.
+
+## 7. Compatibility and versioning
+
+### 7.1 CP/agent N-1 matrix
+
+| CP | Agent | Status | Notes |
+|---|---|---|---|
+| N | N | supported | Steady state. |
+| N | N-1 | supported | Upgrade window; CP must not use N-only fields against N-1 agents. |
+| N-1 | N | refused | Worker-first is not supported; the CP refuses `VERSION_INCOMPATIBLE`. |
+| N | N-2 | refused | `VERSION_INCOMPATIBLE`. |
+| N-1 | N-1 | supported | Pre-upgrade steady state. |
+| pre-cluster | N | bootstrap only | Stop-based upgrade (D-CL11); no live evacuation; `BootstrapUpgradeRequired` if the steady-state path is attempted. |
+
+The release workflow MUST regenerate this table from the TOML and fail if the
+two disagree.
+
+### 7.2 Upgrade order and downgrade
+
+1. **Upgrade order: control plane first, then agents one host at a time.**
+   This matches D8 and keeps DB migrations ahead of the components that read
+   them. Worker-first is refused; it MUST NOT be the documented procedure or a
+   passing qualification path.
+2. Every DB migration is forward-only and additive for the N-1 window: an N-1
+   agent must continue to read and write the columns it knows.
+3. **Downgrade is prohibited in v1.** There are no down migrations. Rolling
+   back means restore-from-backup plus package reinstall, per the release
+   docs.
+4. A failed host upgrade blocks the rollout. "Skip and continue" is not
+   permitted.
+5. The CP MUST record a `store_schema_high_water_mark`; starting a component
+   against a higher mark is `DOWNGRADE_UNSUPPORTED`.
+
+### 7.3 Storage compatibility
+
+| Concern | Rule |
+|---|---|
+| Owner vocabulary | `legacy-stord \| volvisor`; unknown value refuses scheduling. |
+| Class vocabulary | Per-owner, additive. `nfs` is legacy-stord-only. |
+| Volume schema | Additive columns; `volume_schema_version` fences readability. |
+| Lease epoch | Persisted in the CP store; must survive agent upgrade. |
+| Attachment fencing | Generations are opaque; never compared across components. |
+
+## 8. Security
+
+1. The handshake is authenticated by the ADR-029 mTLS channel; claimed
+   versions are untrusted input and MUST be validated, not executed.
+2. A component MUST NOT disable a security control (mTLS, denylist, lease)
+   because a peer advertised an older version. Compatibility never weakens
+   authentication.
+3. The matrix file is operator-controlled; a writable matrix path by a
+   non-privileged user is a privilege defect.
+4. Capability tokens are claims, not permissions. A token never grants access
+   the caller did not already have.
+5. Version strings are logged but MUST be sanitized (bounded length, no control
+   characters) before entering logs or UI.
+
+## 9. Observability
+
+| Metric | Type | Labels |
+|---|---|---|
+| `chv_compat_nodes_total` | gauge | `status` (`supported`/`preview`/`refused`) |
+| `chv_compat_refusals_total` | counter | `code` |
+| `chv_compat_handshake_age_seconds` | gauge | `node_id` |
+| `chv_compat_feature_enabled` | gauge | `node_id`, `token` |
+| `chv_upgrade_nodes_total` | gauge | `phase` |
+
+Required logs: handshake accepted/refused with versions and tokens; feature
+token transitions; every `VERSION_INCOMPATIBLE`/`DOWNGRADE_UNSUPPORTED` with
+the concrete pair. Required audit: upgrade start/finish per node, matrix file
+change, downgrade attempt.
+
+## 10. Examples
+
+Handshake refusal:
+
+```json
+{"code":"VERSION_INCOMPATIBLE","node_id":"node-c",
+ "cp_version":"0.5.0","agent_version":"0.3.1",
+ "message":"release pair (0.5.0, 0.3.1) is refused; N-1 is 0.4.x"}
+```
+
+Feature unavailable:
+
+```json
+{"code":"FEATURE_UNAVAILABLE","operation":"migrate","vm_id":"vm-9",
+ "token":"live-migration",
+ "message":"destination node-b does not advertise live-migration"}
+```
+
+Downgrade attempt:
+
+```json
+{"code":"DOWNGRADE_UNSUPPORTED","component":"controlplane",
+ "store_schema_high_water_mark":14,"offered_schema":12}
+```
+
+Supported matrix row as rendered in docs:
+
+| CP | Agent | `cluster` | `live-migration` | `nfs` | `vlan` | `ha` | `backup` |
+|---|---|---|---|---|---|---|---|
+| 0.5.0 | 0.5.0 | yes | yes | yes | yes | yes | yes |
+| 0.5.0 | 0.4.x | yes | no | no | yes | no | no |
+
+## 11. Open questions
+
+1. Is the N-1 window counted per component or per release? A single minor for
+   every component is simpler but may strand `chvctl` users.
+2. Should `preview` pairs be schedulable at all, or only usable for
+   management-plane operations? Recommended: management only.
+3. How is `store_schema_high_water_mark` stored so a restored backup does not
+   inherit a stale mark that blocks a legitimate reinstall?
+4. Does a feature token belong to the node, the owner (stord/volvisor), or
+   both? Today nodes advertise classes and capabilities separately.
+5. Should the matrix be signed and shipped in the release artifact so support
+   can prove which pairs were qualified?
+6. Does `chvctl` skew follow the same N-1 rule as agents, or a looser one?

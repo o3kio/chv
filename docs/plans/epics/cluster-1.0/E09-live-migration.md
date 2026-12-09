@@ -1,0 +1,175 @@
+---
+title: "E09 — Live migration v1 (shared storage)"
+labels:
+  - p1
+  - pre-production
+program: cluster-1.0
+wave: 5
+depends_on:
+  - E01
+  - E02
+  - E03
+  - E05
+  - E07
+---
+
+## 1. Summary
+
+Deliver shared-storage, memory-only live migration end to end: preflight with
+typed refusals, tap pre-creation, the migration phase machine, measured
+blackout, cutover with placement commit, rollback, and the API/CLI/UI surface.
+
+## 2. Goal
+
+A migratable VM moves between two hosts on the same NFS export with a measured
+blackout and no disk transfer, and any unmet precondition is refused before
+journaling with a code the operator can act on.
+
+## 3. Scope
+
+- Migration request with explicit `mode=shared_storage_memory`.
+- Preflight across both agents, side-effect free and idempotent.
+- Durable `migration_intent` before `send_migration`; CP pre-commits
+  `handoff_prepared` at `E+1`.
+- Destination definition **standby (created, not booted)**, tap pre-create, GARP
+  after cutover.
+- Phase machine, cutover at successful `send_migration`, activation deadline.
+- Rollback only before `send_migration`; no source resume afterwards.
+- Progress, blackout histogram, refusal metrics.
+
+## 4. Non-goals
+
+- Local-storage block migration; #394 is out of scope.
+- Post-copy, multi-VM batch, cross-cluster migration.
+- Disk pre-copy (ADR-012 pause-first remains the fallback).
+- Encrypted migration; the memory stream is plaintext TCP and shared migration
+  requires unconditional network isolation (an exclusive migration VLAN or an
+  operator tunnel).
+
+## 5. Dependencies
+
+- E01 transport, E02 drain/placement, E03 VLAN/tap, E05 placement record,
+  E07 NFS/raw/lease.
+
+## 6. Design
+
+> reuse `send_migration`/`receive_migration`; do not reimplement Cloud
+> Hypervisor migration; #394 is out of scope.
+
+The CP performs preflight against fresh observations from both nodes, then
+journals the migration and pre-commits a `handoff_prepared` grant at `E+1` for
+every volume. The destination VM definition is created **standby (created, not
+booted)** with identical disk paths, MACs, CPU features, device topology,
+`direct=true`, and `memory.shared=true`. Disk bytes never move: the destination
+holds a standby no-write open of the same raw file on the same export while the
+source keeps the write lease at epoch `E`.
+
+The source agent persists `migration_intent` **before** invoking
+`send_migration` on the still-running source. Cloud Hypervisor pre-copies
+memory, pauses the source for the final round, and, on success, the receiver is
+already resuming (`crates/chv-agent-core/src/migration.rs:142`). That success is
+the cutover point; the destination then activates `E+1` within 60 s and the CP
+commits placement. The source is **never** resumed after `send_migration` has
+been invoked. `Completed` requires both activation and placement commit.
+
+A failure before `send_migration` rolls back to the source. A failure at or after
+it is `NeedsAttention`, not a rollback: the reaper sets
+`reaper_resume_state = blocked` and the operator follows the runbook.
+
+### Files and crates
+
+- `crates/chv-controlplane-service/src/orchestrator.rs`
+- `crates/chv-controlplane-service/src/migration_reaper.rs`
+- `crates/chv-agent-core/src/agent_server.rs` (migration RPCs)
+- `crates/chv-agent-runtime-ch/src/process.rs` (`send_migration`,
+  `receive_migration`)
+- `crates/chv-nwd-core/src/**` (tap pre-create, `SendGratuitousArp`)
+- `proto/controlplane/control-plane-node.proto` (`MigrateVmRequest`,
+  `MigrationPhase`, `CancelMigration`)
+- `crates/chv-webui-bff/src/handlers/migrations.rs`,
+  `crates/chv-webui-bff/src/handlers/vms.rs` (`target_node_id`,
+  `pause_first`)
+- `cmd/chvctl/src/**`
+- `proposed: docs/specs/cluster/live-migration-cluster-spec.md` addendum
+
+## 7. Work breakdown
+
+1. Request shape + `mode` validation + generation fence
+   (`mode` present → `shared_storage_memory`; absent → legacy `local_precopy`).
+2. Preflight checks and the contract §5.1 refusal registry (storage, image,
+   O_DIRECT, network, CPU, memory, capacity, in-flight, anti-affinity).
+3. Durable `migration_intent` write, `handoff_prepared(E+1)` commit,
+   destination standby create + tap pre-create.
+4. Phase machine wiring onto existing CH migration; cutover at successful
+   `send_migration`; activation deadline and placement commit.
+5. Rollback only before `send_migration`; `NeedsAttention` + blocked resume
+   after; cancellation.
+6. GARP, blackout measurement, SLO metrics.
+7. CLI/UI and refusal rendering.
+
+## 8. Error handling
+
+Preflight refusals — all `FAILED_PRECONDITION`, 409, never retried by the
+reaper; the normative registry is
+`docs/specs/contracts/chv-live-migration-v1.md` §5.1, and a code not in it MUST
+NOT be used: `MIGRATION_UNSUPPORTED_LOCAL_STORAGE`,
+`MIGRATION_UNSUPPORTED_QCOW2`, `MIGRATION_DISK_BUFFERED_IO`,
+`MIGRATION_UNSUPPORTED_NETWORK`, `MIGRATION_UNSUPPORTED_NAT`,
+`MIGRATION_CPU_INCOMPATIBLE`, `MIGRATION_MEMORY_NOT_SHARED`,
+`MIGRATION_DEST_PATH_MISMATCH`, `MIGRATION_DEST_CAPACITY`,
+`MIGRATION_IN_PROGRESS`, `MIGRATION_NETWORK_UNISOLATED`,
+`MIGRATION_LEASE_CONFLICT`, `MIGRATION_PAUSE_FIRST_UNSUPPORTED`,
+`MIGRATION_VM_UNHEALTHY`, `MIGRATION_SEED_LOCAL`,
+`MIGRATION_ANTI_AFFINITY`, `MIGRATION_DEST_CONFLICT`.
+
+Runtime: `MIGRATION_PRECONDITION_FAILED` (re-preflight),
+`MIGRATION_DEST_UNREACHABLE` / `MIGRATION_SOURCE_UNREACHABLE` (bounded),
+`MIGRATION_ACTIVATION_FAILED` (no rollback, `NeedsAttention`),
+`MIGRATION_DID_NOT_CONVERGE` (pre-copy cap),
+`MIGRATION_CUTOVER_UNKNOWN` (in-doubt; never mapped to success).
+
+## 9. Tests and evidence
+
+- Unit: preflight matrix per code, phase guards, generation fence, blackout
+  math, rollback selection, intent-before-send ordering.
+- Integration: preflight pass/refuse; destination crashes pre-cutover →
+  rollback; **failure after `send_migration` → `NeedsAttention`, no source
+  resume, even across a CP restart**; cancel is idempotent. Kill the CP
+  immediately after cutover and assert `reaper_resume_state = blocked`.
+- Integration: a `pause_first=true` request with
+  `mode=shared_storage_memory` is refused with
+  `MIGRATION_PAUSE_FIRST_UNSUPPORTED`; an absent `mode` still runs the legacy
+  pause-first path.
+- 3-node lane: 100 consecutive migrations under CPU/memory/network/disk load,
+  zero integrity failures, blackout p99 ≤ 5 s (target ≤ 1 s) measured on the
+  host timeline with `blackout_clock_verified`.
+- 5-node lane: same 100-migration run plus a concurrent drain and a network
+  partition during preflight.
+- Evidence (proposed): `docs/evidence/cluster-1.0/E09-live-migration.md` with the run
+  matrix, blackout percentiles, and rollback results.
+
+## 10. Risks and rollback
+
+- Risk: two hosts write the same disk. Mitigation: the destination gets only a
+  **standby no-write** open before cutover; it activates `E+1` only after
+  `send_migration` has definitively stopped the source. Preflight, attach, and
+  resume all check the CP-committed lease. `direct=true` (O_DIRECT) keeps the
+  two hosts' caches coherent.
+- Risk: in-doubt cutover. Mitigation: `migration_intent` + durable phase + audit;
+  operator inspection, never a blind retry, never a source resume.
+- Risk: blackout SLO missed under load. Mitigation: measured histogram and an
+  alert; it never aborts a cutover and the SLO is not claimed until the 3/5-node
+  runs pass (D-CL8).
+
+## 11. References
+
+- `docs/specs/adr/033-live-migration-shared-storage.md`
+- `docs/specs/adr/012-*` (pause-first fallback)
+- `docs/specs/adr/029-multi-host-dispatch.md` (dispatch transport)
+- `docs/specs/cluster/live-migration-cluster-spec.md`
+- `docs/specs/component/live-migration-spec.md` (#394/#656 gate)
+- `docs/specs/contracts/chv-live-migration-v1.md` (§3–§6)
+
+**No capability claim.** Passing E09 proves shared-storage memory migration
+only; local-storage live migration, post-copy, and encrypted migration remain
+unclaimed and must not appear in UI or release notes.

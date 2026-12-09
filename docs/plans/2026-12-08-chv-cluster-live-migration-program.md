@@ -1,0 +1,554 @@
+# CHV Cluster 1.0 Program Plan — 3–5 Hosts with Live Migration
+
+**Status:** Proposed — for maintainer approval
+**Date:** 2026-12-08
+**Program:** `cluster-1.0`
+**Owner:** Architecture / Platform
+**Audience:** maintainers, engineering leads, LLM implementation agents, reviewers
+
+**Related:**
+- Canonical decision annex: [`2026-12-08-cluster-canonical-decisions.md`](2026-12-08-cluster-canonical-decisions.md) (D-CL1…D-CL12; wins over any conflicting cluster doc)
+- Program brief: [`2026-12-08-chv-cluster-program-brief.md`](2026-12-08-chv-cluster-program-brief.md) (authoritative decisions)
+- Ratified multi-host/Volvisor plan: [`2026-11-02-multihost-and-volvisor-transition.md`](2026-11-02-multihost-and-volvisor-transition.md)
+- Assessment: [`../analysis/2026-12-08-smb-vmware-exit-chv-assessment.md`](../analysis/2026-12-08-smb-vmware-exit-chv-assessment.md)
+- ADRs: [`../specs/adr/029-multi-host-dispatch.md`](../specs/adr/029-multi-host-dispatch.md), 030–036 (proposed)
+- Specs: [`../specs/cluster/`](../specs/cluster/) (proposed)
+- Contracts: [`../specs/contracts/`](../specs/contracts/) (proposed)
+- Epics: [`epics/cluster-1.0/`](epics/cluster-1.0/) (proposed)
+
+---
+
+## 1. Executive summary
+
+CHV today is a credible **single-host** Cloud Hypervisor control plane. The
+SMB assessment found that a 3–5 host VMware replacement fails on
+multi-host dispatch, live migration, shared storage, VLANs, HA, and
+backup/restore. This program closes the **cluster-critical subset** in an
+order that delivers working capability early and defers the hardest,
+riskiest work (HA fencing) until its prerequisites are proven.
+
+The program does **not** re-invent the platform. Three load-bearing pieces
+already exist and are reused:
+
+1. **Cloud Hypervisor send/receive migration** is implemented
+   (`crates/chv-agent-runtime-ch/src/process.rs:5312`, `:5379`) and driven by
+   the existing migration orchestrator.
+2. **The local file backend** already manages qcow2/raw volumes on a
+   directory (`crates/chv-stord-backends/src/local.rs`), so an NFS-backed
+   shared class is a validation/lease layer, not a new data path.
+3. **ADR-029 and the ratified P1/P2 work packages** already define
+   multi-host transport, identity, endpoint discovery, console routing,
+   and packaging. This program executes them; it does not redesign them.
+
+**Program outcome:** a supported 3–5 host cluster for **Linux-first**
+workloads with shared-storage live migration, VLAN access networking,
+rolling upgrades, backup/restore, and HA-lite with fencing — each gated on
+evidence, not on merged PRs.
+
+**Explicit non-outcome:** this program does not make CHV a complete VMware
+replacement. Windows production support, AD/SSO/MFA, Ceph/iSCSI-first
+storage, overlay networking, and control-plane HA remain adjacent tracks
+(§11).
+
+---
+
+## 2. Problem statement
+
+The baseline SMB profile from the assessment is 3–5 hosts, ~40–100 VMs,
+mixed workloads, existing VLAN-segmented LAN, NFS/SAN, and a 4-hour RTO.
+Against that profile CHV currently fails because:
+
+| Blocker | Current reality | Program response |
+|---|---|---|
+| Multi-host | CP→agent is a Unix socket; agent has no TCP listener; ADR-029 unimplemented | Execute ADR-029 P1/P2 (E01/E02) |
+| Live migration | Pause-first stop-the-world; live path gated by #656 | Shared-storage memory migration (E09) |
+| Shared storage | Local file/LVM only; NFS a non-goal; iSCSI/Ceph unqualified | Interim qualified `nfs` class (E07) + offline copy (E08) |
+| VLAN | No VLAN tagging at any layer (#517) | Access-mode VLAN per network (E03) |
+| Snapshots/clones | Rejected in core-managed mode | Core-managed snapshot/clone (E04) |
+| Backup/restore | Hard-fenced `501 NOT_IMPLEMENTED` | Pause-snapshot-export-restore (E11) |
+| HA | None; ADR-011 single CP | HA-lite with mandatory fencing (E12) |
+| Rolling upgrade | Forward-only, single-host downtime | Drain via live migration (E10) |
+| Placement | "Newest enrolled node" | Capacity-aware placement (E05) |
+| Observability | Per-component metrics; no cluster truth | Cluster/migration/storage/network metrics (E06) |
+
+---
+
+## 3. Goals and success criteria
+
+### 3.1 Program goals
+
+| # | Goal | Success criterion |
+|---|---|---|
+| G1 | 3–5 host cluster | 3-node and 5-node fleets installed from packages, enrolled, inventoried, placed, and operated |
+| G2 | Live migration | 100 consecutive shared-storage migrations per fleet size; blackout p99 ≤ 5 s (target ≤ 1 s); zero data-integrity failures |
+| G3 | Shared storage | Raw `nfs` volumes usable by every host; single-writer lease enforced; no double-write in failure injection |
+| G4 | VLAN networking | VMs join access-mode VLANs without external bridge hacks; migration preserves MAC/IP/VLAN |
+| G5 | Snapshots/clones | Core-managed snapshot, restore, delete, clone work and are visible in API/CLI/UI |
+| G6 | Rolling upgrade | A host can be drained, upgraded, rebooted, and rejoined with VMs live-migrating away and back |
+| G7 | Backup/restore | Scheduled backups, 30-day retention, 10 successful restore drills, checksums verified |
+| G8 | HA-lite | Fenced host failure restarts VMs on survivors within RTO; no double-writes; 20× drill |
+| G9 | Evidence | Every gate has a published evidence file under `docs/evidence/cluster-1.0/` |
+| G10 | Honesty | No support-matrix or README claim exceeds the evidence tier |
+
+### 3.2 Non-goals
+
+- Windows production qualification, virtio-win tooling, graphical console.
+- AD/LDAP/OIDC/SAML/MFA.
+- Ceph/iSCSI-first storage; Volvisor production flip.
+- VXLAN/overlay tenant networking; trunked VM NICs.
+- Control-plane HA, leader election, replicated database.
+- Local-storage live migration (#394 block migration).
+- Multi-site DR, Kubernetes/CNI, GPU/PCI passthrough, ARM, nested virt claims.
+
+These are tracked as adjacent tracks (§11), not silently included.
+
+---
+
+## 4. Program principles
+
+1. **Execute ratified decisions; do not re-litigate them.** ADR-029 owns
+   transport. ADR-028 owns the storage end-state. ADR-011 owns the
+   single-control-plane posture. New ADRs must state extends/amends/supersedes.
+2. **Easiest defensible path first.** Shared storage + memory migration
+   avoids the #394 block-dirty-tracking problem. VLAN access mode avoids
+   trunk filtering. NFS reuses the existing file backend.
+3. **Evidence over claims.** A capability is not done until the 3-node and
+   5-node lanes and the failure campaign pass, with artifacts.
+4. **Fail closed.** Every new feature is behind a default-off flag and
+   refuses unsafe configurations at startup or preflight.
+5. **One epic per PR series.** Small vertical slices, tests included, no
+   drive-by refactors.
+6. **No hidden scope.** Adjacent tracks stay visible and blocked.
+7. **No silent deviation.** The interim NFS class is an explicit amendment
+   with a sunset clause, not an accident.
+8. **Truthful observability.** No `Active` without evidence, no `Healthy`
+   without a probe, no `Completed` without verification.
+
+---
+
+## 5. Architecture at a glance
+
+```
+                       ┌─────────────────────────────────────┐
+                       │         chv-controlplane            │
+                       │  cluster membership / placement     │
+                       │  migration orchestration / backup   │
+                       │  SQLite (single writer)             │
+                       └───────┬─────────────────┬───────────┘
+                               │                 │
+                    Unix (single-host)     mTLS TCP 9443 (cluster)
+                               │                 │
+              ┌────────────────▼─────────────────▼────────────────┐
+              │                     chv-agent                     │
+              │  gRPC (Unix | TCP+mTLS)   console   inventory     │
+              │  Core runtime ── Cloud Hypervisor ── VMs          │
+              └───────┬───────────────────────┬───────────────────┘
+                      │                       │
+              ┌───────▼────────┐      ┌───────▼────────┐
+              │   chv-stord    │      │    chv-nwd     │
+              │ local / lvm    │      │ bridge / tap   │
+              │ nfs (interim)  │      │ VLAN access    │
+              └───────┬────────┘      │ nftables/DHCP  │
+                      │               └────────────────┘
+              ┌───────▼─────────────────────────────────┐
+              │  Shared NFS export (same path all hosts)│
+              │  raw disks for migratable VMs           │
+              └─────────────────────────────────────────┘
+
+              Memory migration: Cloud Hypervisor send/receive
+              over isolated migration network (plaintext TCP)
+```
+
+**Key invariants:**
+
+- One active control plane; nodes autonomous during CP outage.
+- `storage_owner` stays `legacy-stord | volvisor`; no third owner.
+- Migratable VM: raw disk on `nfs`, `memory.shared=true`, homogeneous CPU,
+  bridged/access-VLAN network, identical destination path.
+- Non-migratable VM: pause-first fallback, unchanged.
+- Every mutation carries an operation id and a generation fence.
+
+---
+
+## 6. Workstreams and epics
+
+| Epic | Title | Wave | Depends on | Primary artifacts |
+|---|---|---|---|---|
+| E00 | Foundations, flags, harness, packaging split | 0 | — | config schema, 3/5-node harness, metrics baseline |
+| E01 | Multi-host transport (ADR-029 P1) | 1 | E00 | `node_endpoint`, TCP+mTLS listener, split identities |
+| E02 | Node lifecycle and operability (P2) | 2 | E01 | install roles, console routing, placement, drain |
+| E03 | VLAN access networking | 3 | E00 | `vlan_id`, nwd realization, preflight |
+| E04 | Snapshot/clone in core-managed | 3 | E00 | Core executor, BFF, CLI/UI, snapshot lifecycle |
+| E05 | Cluster inventory and placement | 3 | E00 | capacity model, scheduler v1, anti-affinity |
+| E06 | Cluster observability | 3 | E00 | cluster/migration/storage/network metrics, alerts |
+| E07 | NFS shared storage class | 4 | E00 | mount validation, raw volumes, lease, health |
+| E08 | Volume migration local→NFS | 4 | E07 | offline copy tool, checksums, rollback |
+| E09 | Live migration v1 | 5 | E01,E02,E03,E05,E07 | shared-storage mode, preflight, GARP, SLO |
+| E10 | Rolling upgrade | 5 | E09 | drain/upgrade/rejoin, N-1 compat |
+| E11 | Backup/restore | 6 | E04,E07 | pause-snapshot-export, restore validation |
+| E12 | HA-lite | 7 | E07,E09,E11 | quorum, lease, fencing, admission control |
+| E13 | Qualification | 8 | all | 3/5-node evidence, chaos, performance, support matrix |
+
+Epic bodies with acceptance criteria and validation ladders live in
+[`epics/cluster-1.0/`](epics/cluster-1.0/).
+
+---
+
+## 7. Dependency graph and critical path
+
+```
+E00 ──┬── E01 ── E02 ───────────────┐
+      │                             │
+      ├── E03 ──────────────────────┤
+      ├── E05 ──────────────────────┤
+      ├── E07 ── E08 ───────────────┤
+      │        │                    │
+      │        └──────┬─────────────┘
+      │               ▼
+      │             E09 ── E10
+      │               │
+      ├── E04 ────────┼── E11 ── E12
+      │               │
+      └── E06 ────────┴────────── E13
+```
+
+**Critical path:** E00 → E01 → E02 → E09 → E10 → E13.
+
+E03, E05, E07, E04, and E06 can run in parallel with E01/E02. E07 (NFS) is
+the long-lead storage dependency for E09, so it should start in Wave 0
+alongside the harness.
+
+**Why this order:**
+
+- Multi-host transport is unavoidable for anything cluster-wide.
+- NFS is independent of transport and must be ready before live migration.
+- VLAN is independent and small; doing it early removes a migration blocker.
+- Snapshots are independent and unlock backup.
+- HA is last because it needs quorum, leases, fencing, migration, and
+  backup; attempting it earlier risks double-writes.
+
+---
+
+## 8. Milestones and gates
+
+A milestone is complete only when its gate evidence is published. Merged
+code is not a milestone.
+
+### M0 — Program foundations (end of Wave 0)
+
+- Feature flags and config schema merged, default off.
+- 3-node and 5-node KVM harness reproducible in CI.
+- Packaging split decided and scaffolded.
+- Metrics baseline defined.
+- **Gate:** harness boots 3 and 5 nodes from packages; flags fail closed.
+
+### M1 — Remote management (end of E01/E02, ADR-029 Gate P1/P2)
+
+- Node B enrolls over mTLS, reports inventory, appears with
+  `agent_grpc_address`.
+- CP dispatches lifecycle to B and never uses a local socket for B.
+- Negative tests: node A cert cannot authenticate to node B; CN mismatch
+  rejected; plaintext rejected; revoked serial rejected.
+- Three-node fleet installed from packages, consoled, drained, removed.
+- **Gate:** ADR-029 Gate P1 + P2 evidence.
+
+### M2 — Easy wins (end of Wave 3)
+
+- VLAN access networks work end to end.
+- Core-managed snapshots/clones work via API/CLI/UI.
+- Placement primitives and cluster inventory exist.
+- Cluster observability dashboards and alerts exist.
+- **Gate:** per-epic acceptance evidence; no regression in single-host.
+
+### M3 — Shared storage (end of E07/E08)
+
+- `nfs` class validates mounts, stores raw volumes, enforces a single-writer
+  lease, reports capacity/health.
+- Offline local→NFS copy works with checksums and rollback.
+- **Gate:** two hosts mount the same export; lease contention and crash
+  recovery tested; qcow2 refusal tested.
+
+### M4 — Live migration (end of E09)
+
+- Shared-storage memory migration works at 3 and 5 hosts.
+- Preflight refuses every unsupported combination with a typed error.
+- Blackout p99 ≤ 5 s; zero data-integrity failures over 100 migrations.
+- Pre-cutover rollback tested; post-cutover ambiguity handled by the reaper.
+- **Gate:** live-migration evidence report + SLO measurement.
+
+### M5 — Rolling upgrade (end of E10)
+
+- Drain via live migration; upgrade; reboot; rejoin; uncordon.
+- N-1 CP/agent compatibility verified in both directions.
+- Failed upgrade blocks rollout; rollback procedure tested.
+- **Gate:** rolling-upgrade evidence on 3 and 5 hosts.
+
+### M6 — Backup/restore (end of E11)
+
+- Scheduled pause-snapshot-export; 30-day retention; checksums.
+- 10 restore drills boot and pass application health checks.
+- Restore never overwrites in place.
+- **Gate:** backup/restore evidence + measured RPO/RTO.
+
+### M7 — HA-lite (end of E12)
+
+- Quorum, lease, fencing, admission control, anti-affinity.
+- Host kill drill restarts VMs on survivors within RTO, 20×.
+- No double-writes; no split-brain; no HA without fencing.
+- **Gate:** HA failure-campaign report.
+
+### M8 — Qualification (end of E13)
+
+- 3-node and 5-node soak at 40–100 VMs.
+- Chaos matrix: node kill, network partition, storage disconnect, CP
+  restart, migration cancel, upgrade interruption.
+- Performance envelope published; support matrix updated; release notes.
+- **Gate:** qualification report + maintainer sign-off.
+
+---
+
+## 9. Timeline (indicative, LLM-assisted)
+
+The estimates below assume parallel LLM implementation agents with human
+review, not a traditional staffing model. They are planning ranges, not
+commitments.
+
+| Wave | Scope | Duration | Parallelism |
+|---|---|---|---|
+| 0 | Foundations, harness, flags | 1–2 weeks | 1–2 agents |
+| 1 | E01 transport (ADR-029 P1) | 5–7 weeks | 2 agents |
+| 2 | E02 node lifecycle (P2) | 4–5 weeks | 2 agents |
+| 3 | E03/E04/E05/E06 | 2–4 weeks | 4 agents |
+| 4 | E07/E08 NFS | 4–6 weeks | 2 agents |
+| 5 | E09/E10 migration + upgrade | 6–10 weeks | 2–3 agents |
+| 6 | E11 backup | 6–10 weeks | 2 agents |
+| 7 | E12 HA | 8–12 weeks | 2 agents |
+| 8 | E13 qualification | 4–6 weeks + soak | 2 agents |
+
+**Critical-path duration:** roughly 30–40 working weeks with parallelism,
+dominated by E01/E02, E09, and E12. The program should not promise a date
+until M1 passes; transport estimates are the least reliable.
+
+**Sequencing rule:** do not start E12 (HA) before M4 (live migration) and
+M6 (backup) pass. A failed HA implementation can cause data loss; it must
+not be rushed.
+
+---
+
+## 10. Governance and quality
+
+### 10.1 Decision governance
+
+- The program brief is authoritative for cross-document decisions.
+- ADRs 030–036 are `Proposed` until maintainer approval.
+- Any change to a fixed decision requires an ADR amendment, not an epic
+  comment.
+- Adjacent tracks require their own ADR/spec; they cannot be folded into
+  an epic.
+
+### 10.2 Review model
+
+| Artifact | Reviewer | Gate |
+|---|---|---|
+| ADR | Architecture reviewer + maintainer | Approval before spec/contract |
+| Spec | Component owner + architecture reviewer | Approval before epic |
+| Contract | Consumer owner + security reviewer | Approval before implementation |
+| Code | Separate implementation/review agent | No self-review |
+| High-risk change | Security + maintainer | PR disclosure + evidence |
+| Qualification | Independent reviewer | Evidence report sign-off |
+
+### 10.3 High-risk change classes
+
+The following require the disclosure and evidence mandated by
+`CONTRIBUTING.md`:
+
+- Data-loss paths: volume delete, snapshot/restore, migration cutover,
+  backup export/restore.
+- Isolation/sandboxing: network namespaces, VLAN uplink, NFS mount access.
+- mTLS/authz: new listener, split identities, console tokens, fencing
+  credentials.
+- Lifecycle authority: placement, drain, HA restart, CP partition behavior.
+- Migrations: SQLite schema changes, volume ownership, N-1 compatibility.
+- Privilege grants: NFS mount, IPMI/Redfish, raw block access.
+
+### 10.4 Evidence standard
+
+Every gate publishes `docs/evidence/cluster-1.0/<milestone>.md` with:
+
+- exact commit SHA, package versions, host count, hardware/VM profile;
+- commands run and their exit status;
+- pass/fail per scenario, with logs/artifacts linked;
+- known deviations and their disposition;
+- reviewer name/session and date.
+
+No "known flake". A flaky test is a failure until classified and fixed or
+explicitly refused.
+
+---
+
+## 11. Adjacent tracks (visible, blocked, not in this program)
+
+| Track | Why it blocks SMB go-live | Entry point | Owner |
+|---|---|---|---|
+| Windows qualification | ~30% Windows estate; no virtio-win/guest tools/graphical console | After M4 | Separate ADR/spec |
+| AD/LDAP/OIDC + MFA | Identity and privileged access | Parallel to E12 | Separate ADR/spec |
+| Ceph/iSCSI storage | Sites without NFS; block semantics | After M3 | Reuse storage provider interface |
+| VXLAN/overlay | Cross-subnet/multi-site L2 | After M4 | ADR-021 / fabric plan |
+| Control-plane HA | Management SPOF | After M7 | Requires DB/consensus ADR |
+| Local-storage migration | Sites without shared storage | Only if NFS impossible | #394 |
+| VMware import/V2V | Migration tooling | After M4 | Separate tooling spec |
+| Terraform/Ansible/SNMP | Ecosystem | After M8 | Separate integration work |
+
+The program tracker must show these as blocked/adjacent. They are not
+"stretch goals" and must not be merged into cluster epics.
+
+---
+
+## 12. Risk register
+
+| # | Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|---|
+| R1 | ADR-029 P1 takes longer than estimated (PKI, SAN, rotation, packaging) | High | High | Start first; timebox; publish Gate P1 evidence before E09; do not parallelize E09 on an unproven transport |
+| R2 | NFS semantics differ across NAS vendors (locking, fsid, UID, cache) | High | High | Qualify at least two NAS implementations; publish mount matrix; fail closed on validation |
+| R3 | qcow2/shared-disk corruption if raw-only rule is bypassed | Medium | Critical | Typed refusal; preflight; schema constraint; negative tests; audit |
+| R4 | Live migration blackout exceeds SLO under load | Medium | High | Measure at 3/5 hosts under CPU/mem/network/disk load; pin CPU baseline; tune CH; document fallback |
+| R5 | CPU incompatibility causes failed or corrupt migration | Medium | Critical | Homogeneous baseline v1; preflight feature check; refuse rather than guess |
+| R6 | Migration network is plaintext and reachable | Medium | High | Require isolated segment or WireGuard; refuse `security=required` without it; firewall guidance |
+| R7 | HA fencing is wrong or absent → double-writes | Medium | Critical | No fencing = no HA; fence-before-restart; lease epoch; 20× drill; independent review |
+| R8 | Backup restore is untested or corrupt | High | Critical | Restore validation is part of done; checksums; 10 drills; never overwrite in place |
+| R9 | VLAN access mode is mistaken for trunking | Medium | Medium | Explicit refusal + docs; no `trunk` field in v1; UI copy |
+| R10 | Multiple DHCP servers on one L2 | Medium | High | Refuse CHV DHCP for cluster networks; preflight check; docs |
+| R11 | Interim NFS class becomes permanent and blocks Volvisor | Medium | Medium | Sunset clause in ADR-031; ownership label; P7 migration plan |
+| R12 | CP remains a management SPOF | High | Medium | Cold standby + DB/cert backup; document RTO; CP HA as separate track |
+| R13 | Single-host regression from cluster changes | Medium | High | Keep Unix default; feature flags; regression suite; no behavior change when flags off |
+| R14 | LLM agents invent APIs or skip contracts | Medium | High | Contract-first rule; review agent; CI schema checks; no capability claims |
+| R15 | Qualification is skipped under schedule pressure | Medium | Critical | Gates are binary; no support-matrix update without evidence; maintainer sign-off |
+
+---
+
+## 13. LLM development operating model
+
+### 13.1 Session protocol
+
+1. Read the epic, its ADR, spec, and contract before writing code.
+2. Confirm the affected packages and files; do not rediscover the repo.
+3. Implement one vertical slice with tests.
+4. Run the validation ladder:
+   `cargo check -p <pkg>` → `cargo test -p <pkg>` →
+   `cargo clippy -p <pkg> --all-targets -- -D warnings`.
+5. Run the relevant 3-node scenario when the slice touches cluster behavior.
+6. Write/update the evidence file.
+7. Hand off to a separate review agent/session.
+8. Only then open/merge the PR.
+
+### 13.2 Prompt contract for implementation agents
+
+Every implementation prompt must include:
+
+- the epic file path and the exact acceptance criteria in scope;
+- the ADR/spec/contract paths;
+- the affected crates/files;
+- the validation commands;
+- the evidence file to update;
+- the explicit "do not" list (no proto hand-editing, no capability claims,
+  no scope widening, no self-review).
+
+### 13.3 Review agent contract
+
+The review agent must:
+
+- verify the change against the contract, not against the implementation;
+- check error codes, idempotency, generation fences, and rollback;
+- check for data-loss, double-write, and privilege-escalation paths;
+- run or inspect the validation evidence;
+- refuse a capability claim without a gate;
+- produce a written verdict with blocking/non-blocking findings.
+
+### 13.4 Anti-patterns to reject
+
+- "It works on my host" without a 3-node run.
+- A green unit test presented as a qualified capability.
+- A new proto field hand-edited in `gen/rust/`.
+- A migration that resumes the source after cutover "just in case".
+- HA enabled without a fencing provider.
+- qcow2 on the shared class "because it is thinner".
+- Multiple dnsmasq instances on one L2.
+- A support-matrix update before the qualification gate.
+
+---
+
+## 14. Issue creation plan
+
+GitHub epics are created **only after** the ADRs, specs, and contracts pass
+independent review. Creation order:
+
+1. E00 (foundations) — no dependencies.
+2. E01 (transport) — depends on E00.
+3. E07 (NFS) — independent, long lead.
+4. E03, E04, E05, E06 — independent, parallel.
+5. E02 — depends on E01.
+6. E08 — depends on E07.
+7. E09 — depends on E01/E02/E03/E05/E07.
+8. E10 — depends on E09.
+9. E11 — depends on E04/E07.
+10. E12 — depends on E07/E09/E11.
+11. E13 — depends on all.
+
+Labels:
+
+- `p1`, `pre-production` for E00, E01, E02, E07, E09.
+- `p2`, `pre-production` for E03, E04, E05, E06, E08, E10, E11, E12, E13.
+- Add `data-protection` to E04, E11; `security` to E01, E12; `observability`
+  to E06; `release` to E10, E13.
+
+Each issue body must include the dependency list, acceptance criteria,
+validation ladder, evidence requirement, and the "no capability claim" rule.
+
+---
+
+## 15. Definition of program done
+
+The program is done when:
+
+1. M0–M8 gates have published evidence and maintainer sign-off.
+2. A 3-node and a 5-node fleet run the qualification scenario at 40–100 VMs.
+3. Live migration meets the blackout SLO with zero integrity failures.
+4. HA passes the 20× host-kill drill with no double-writes.
+5. Backup/restore passes 10 drills with measured RPO/RTO.
+6. Rolling upgrade passes on both fleet sizes with N-1 compatibility.
+7. The support matrix, README, and release notes claim exactly what the
+   evidence proves — no more.
+8. Adjacent tracks are explicitly listed as remaining blockers for the
+   baseline SMB, with owners and entry points.
+
+---
+
+## 16. First 30 days
+
+| Week | Action | Output |
+|---|---|---|
+| 1 | Review ADRs 030–036, specs, contracts; resolve open questions | Approved design baseline |
+| 1 | Approve epic bodies; create E00/E01/E07 issues | Trackable backlog |
+| 2 | E00: flags, harness, packaging split, metrics baseline | Harness boots 3/5 nodes |
+| 2–3 | E01: `NodeEndpoint`, resolver, TCP+mTLS, split identities | Two-host dispatch demo |
+| 3 | E07: mount validation, `nfs` class, raw volume lifecycle | Two hosts share an export |
+| 4 | E03/E05: VLAN + placement primitives | VMs on VLANs; deterministic placement |
+| 4 | Gate P1 dry run; fix negative-test failures | Gate P1 evidence draft |
+
+The first 30 days deliberately produce **two independent proofs**: remote
+dispatch works across hosts, and shared storage works across hosts. Live
+migration is not attempted until both are true.
+
+---
+
+## 17. Approval
+
+| Role | Name | Decision | Date |
+|---|---|---|---|
+| Architecture lead | | ☐ Approve ☐ Reject ☐ Revise | |
+| Platform maintainer | | ☐ Approve ☐ Reject ☐ Revise | |
+| Security reviewer | | ☐ Approve ☐ Reject ☐ Revise | |
+| Release manager | | ☐ Approve ☐ Reject ☐ Revise | |
+
+Approval of this plan approves the **sequence and gates**, not the
+individual ADRs. Each ADR, spec, and contract is approved separately.

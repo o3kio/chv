@@ -461,7 +461,12 @@ project id must not default to a shared tenant.
 
 ### 6.1 Migrations
 
-`cmd/chv-controlplane/migrations/0063_node_endpoints.sql`
+> **Filename note (2026-12-08):** the numbers `0063` and `0064` are already
+> used in the tree (`0063_migration_reaper_resume.sql`, schema through `0072`).
+> The plan keeps the *intent* below; the implementing PR MUST allocate the next
+> free numbers and MUST NOT reuse `0063`/`0064`.
+
+`cmd/chv-controlplane/migrations/<next-free>_node_endpoints.sql`
 
 ```sql
 ALTER TABLE nodes ADD COLUMN advertise_addr text;
@@ -471,7 +476,7 @@ ALTER TABLE nodes ADD COLUMN agent_endpoint_generation integer NOT NULL DEFAULT 
 ALTER TABLE nodes ADD COLUMN agent_transport text NOT NULL DEFAULT 'unix';  -- unix | tcp
 ```
 
-`cmd/chv-controlplane/migrations/0064_volume_storage_owner.sql`
+`cmd/chv-controlplane/migrations/<next-free>_volume_storage_owner.sql`
 
 ```sql
 ALTER TABLE volumes ADD COLUMN storage_owner text NOT NULL DEFAULT 'legacy-stord';
@@ -618,7 +623,7 @@ have no control-plane process or CA key.
 | P3.3 | Route both the Core path and the legacy reconcile path through the router | `core_runtime.rs`, `reconcile.rs`, `agent_server.rs` |
 | P3.4 | `chv-storage-volvisor` client (create/inspect/attach/detach/grow/delete/capabilities), token handling, error mapping | new crate |
 | P3.5 | Contract-conformance tests against the pinned Volvisor source (schema + fake provider) | new crate tests + CI job |
-| P3.6 | `storage_owner` schema + integrity checks + `chvctl volume owner` | migration 0064, `chvctl` |
+| P3.6 | `storage_owner` schema + integrity checks + `chvctl volume owner` | next-free migration, `chvctl` |
 | P3.7 | Shadow mode: `volvisord` runs on a node, reports capabilities/health, **no volume is created or attached** | agent config, observability |
 
 **Gate P3:**
@@ -939,8 +944,8 @@ Ordering rules:
 - `crates/chv-controlplane-service/src/node_endpoint.rs`
 - `crates/chv-storage-api/` (trait + router) or a module in `chv-hypervisor-api`
 - `crates/chv-storage-volvisor/` (client, types, capabilities, errors)
-- `cmd/chv-controlplane/migrations/0063_node_endpoints.sql`
-- `cmd/chv-controlplane/migrations/0064_volume_storage_owner.sql`
+- `cmd/chv-controlplane/migrations/<next-free>_node_endpoints.sql`
+- `cmd/chv-controlplane/migrations/<next-free>_volume_storage_owner.sql`
 - packaging: `chv-node-common`, meta-package, `volvisord.service`, config examples
 - `scripts/integration/qual/multihost-*.sh`, `volvisor-*.sh`
 

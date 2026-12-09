@@ -1,0 +1,336 @@
+# CHV Live Migration v1
+**Status:** Proposed — 2026-12-08
+**Consumers:** `chv-webui-bff`, `chvctl`, `chv-controlplane-service` (orchestrator, migration, reaper), `chv-agent-core` (migration), `chv-nwd-core` (tap pre-create + GARP), qualification harness
+**Authority:** ADR-033 (live migration over shared storage), extending ADR-012 (disk pre-copy, which remains the pause-first path), with ADR-029 owning dispatch transport and ADR-031 owning the storage substrate
+
+## 1. Purpose and scope
+
+This contract defines the operator-facing and CP↔agent shape for
+**shared-storage, memory-only live migration**: the VM's disks stay on the
+same NFS export at the same absolute path on both hosts; only memory, CPU, and
+device state move.
+
+In scope:
+
+- the migration request/response shape, including the mode discriminator;
+- preflight, with typed refusal codes, executed before journaling;
+- progress, blackout measurement, and the definitive cutover point;
+- rollback and no-rollback semantics per phase;
+- interaction with the existing pause-first path.
+
+Out of scope, and explicitly **not claimed**:
+
+- local-storage live migration (block migration). Issue **#394** is not
+  solved by this contract and remains out of scope. The pause-first path
+  (`pause_first=true`) stays the fallback for local-disk, NAT, overlay,
+  passthrough, and non-shared-memory VMs.
+- concurrent-write disk convergence, dirty-bitmap interception of guest
+  writes, or post-pause dirty sweeps.
+- cross-control-plane migration, multi-VM batch migration, and post-copy.
+- Volvisor-owned `native-local` volumes, which remain migration-ineligible
+  (`chv-volume-backend-v1` §10).
+
+The implementation MUST reuse `send_migration`/`receive_migration`
+(`crates/chv-agent-runtime-ch/src/process.rs`) and the existing orchestrator
+phases; it MUST NOT reimplement Cloud Hypervisor migration.
+
+## 2. Normative terms
+
+The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
+
+| Term | Meaning |
+|---|---|
+| Shared-storage mode | `mode = shared_storage_memory`. Disk bytes do not cross hosts. |
+| Pause-first mode | The existing `pause_first=true` path (`mode = local_precopy`). VM paused for the whole disk+memory transfer. Not live migration. |
+| Preflight | A side-effect-free evaluation of every precondition, returning either `ok` or one typed refusal. |
+| Cutover | Successful `send_migration`: the source is paused and the destination receiver has accepted the final state. Before it, rollback to the source is permitted; after it, the source is never resumed. Placement commit follows. |
+| Blackout | Host-timeline interval `destination_running_at − source_paused_at` on NTP-synced hosts; guest probe reported separately (D-CL8). |
+| Migration network | The L2/L3 segment carrying Cloud Hypervisor's plaintext memory stream. |
+
+## 3. Wire/API shape
+
+### 3.1 Request
+
+`POST /v1/vms/mutate` with `action = "migrate"` (JSON), the existing route used
+by the WebUI and `chvctl`; preflight is the same route with
+`"preflight": true`. No new migration route is invented. The gRPC carrier is
+the existing `MigrateVmRequest` in
+`proto/controlplane/control-plane-node.proto`; new fields are additive and
+generated code owns numbering.
+
+```json
+{
+  "action": "migrate",
+  "vm_id": "vm-123",
+  "target_node_id": "node-b",
+  "mode": "shared_storage_memory",
+  "expected_placement_generation": 7,
+  "operation_id": "op-01J...",
+  "options": {
+    "blackout_budget_ms": 5000,
+    "bandwidth_limit_bytes_per_second": null
+  }
+}
+```
+
+Rules:
+
+1. `mode` is **required** for new clients. `shared_storage_memory` is the only
+   live value. An **absent** `mode` retains the legacy `local_precopy`
+   (pause-first) behavior on the same route, unchanged; it MUST NOT be treated
+   as shared. A client that explicitly sends an unknown mode is
+   `INVALID_ARGUMENT`.
+2. `pause_first` MUST NOT be accepted with `shared_storage_memory`; it is
+   `MIGRATION_PAUSE_FIRST_UNSUPPORTED`. A caller that wants pause-first sends
+   `mode = local_precopy` with `pause_first = true`.
+3. `source_node_id` MUST equal the VM's recorded placement, and MUST NOT equal
+   `dest_node_id`.
+4. `expected_placement_generation` fences concurrent placement changes.
+5. `operation_id` MUST be stable across client retries of the same logical
+   migration.
+6. In shared-storage mode the CP MUST NOT mint per-volume migration
+   authorizations (`MigrationVolumeAuthorization`). No disk stream is opened;
+   minting them would imply a disk phase that does not exist.
+
+### 3.2 Response
+
+```json
+{
+  "migration_id": "mig-...",
+  "operation_id": "op-01J...",
+  "vm_id": "vm-123",
+  "mode": "shared_storage_memory",
+  "phase": "PreflightPassed|Prepared|Transferring|Cutover|Activating|Completed|Failed|RolledBack|NeedsAttention",
+  "placement_generation": 8
+}
+```
+
+`placement_generation` is the generation the migration intends to commit
+(`expected_placement_generation + 1`); it is not applied until cutover.
+
+### 3.3 Preflight
+
+Preflight is idempotent, read-only, and safe to call repeatedly. It MUST be
+executed by the CP with fresh observations from **both** agents before the
+migration is journaled. A refusal is terminal for that request; the caller
+gets a new request only after the operator changes the configuration.
+
+```json
+{
+  "ok": false,
+  "refusals": [
+    {"code": "MIGRATION_UNSUPPORTED_QCOW2", "volume_id": "vol-9",
+     "detail": "qcow2 image lock prevents a two-host open; class nfs requires raw"}
+  ],
+  "evaluated_at": "2026-12-08T10:00:00Z",
+  "source_node_id": "node-a",
+  "dest_node_id": "node-b"
+}
+```
+
+Preflight MUST check, at minimum: every disk's storage class, image type, and
+`direct=true` (O_DIRECT) mode; `memory.shared` (or hugepages) on **both**
+source and destination; CPU baseline compatibility; the destination's mount
+path and export identity for every volume; destination capacity; network
+identity and tap pre-creation feasibility; **unconditional** migration-network
+isolation (D-CL7); and the absence of another in-flight migration for the VM.
+
+## 4. Data model and invariants
+
+1. Migration mode is durable on the migration row. A row without a mode is a
+   pre-v1 pause-first row and MUST NOT be resumed as live.
+2. The phase set for shared-storage mode is D-CL2: `Pending` →
+   `PreflightPassed` → `Prepared` → `Transferring` → `Cutover` →
+   `Activating` → `Completed`, with `Failed`, `RolledBack`, and
+   `NeedsAttention` terminal. `PreCopyDisk` and `ConvergingDisk` MUST NOT be
+   entered. (The existing `MigrationPhase` enum already reserves `PENDING`,
+   `MEMORY_MIGRATION`, `PAUSED`, `COMPLETED`, `FAILED`, `ROLLED_BACK`; the new
+   values are additive.)
+3. At most one non-terminal migration per VM, enforced in the store, not only
+   in the handler.
+4. The source **and destination** VMs MUST be created with
+   `memory.shared=true` (or hugepages) for the migration to be eligible.
+   Preflight refuses otherwise. Cluster-created VMs default `migratable=true`
+   and shared memory on.
+5. Disks MUST be `raw` on the `nfs` class for `migratable=true` VMs, opened
+   with `direct=true` (O_DIRECT) to keep the two hosts' caches coherent. The
+   destination must see the **same absolute path** and the same export
+   identity; a path, export, or buffered-I/O mismatch is a typed refusal.
+6. Every volume MUST have a CP-committed `handoff_prepared` grant at `E+1`
+   before `Transferring`, and the destination VM definition MUST be created
+   before `receive-migration`, **standby (created, not booted)**, with identical
+   device topology, disk paths, MAC addresses, CPU model/features,
+   `direct=true`, and `memory.shared=true` as the source. No guest vCPU runs
+   until the receiver resumes at transfer completion, which is coincident with
+   the source pausing. The destination MUST activate `E+1` within 60 s and the
+   CP MUST NOT mark `Completed` before activation.
+7. The source agent MUST persist `migration_intent` before invoking
+   `send_migration`, and reconciliation MUST NEVER resume or restart a VM with
+   an unresolved intent. `send_migration` success is the point of no return:
+   the CP MUST NOT resume the source afterwards, even if placement or
+   activation fails (ADR-033 §5, D-CL2).
+7. The VM's networks MUST be access-mode VLANs or bridged networks with the
+   same network identity on both hosts. NAT, overlay/VXLAN, SR-IOV, and
+   passthrough are refused.
+8. Placement is committed atomically with the terminal `Completed` transition.
+9. The source volume and its backing file are **not** deleted after migration.
+   Cleanup is an operator action.
+
+## 5. Error codes and mapping
+
+### 5.1 Preflight refusals
+
+| Code | Condition |
+|---|---|
+| `MIGRATION_UNSUPPORTED_LOCAL_STORAGE` | Any disk is on `local`, `lvm`, `iscsi`, `ceph`, or a Volvisor `native-local` class. |
+| `MIGRATION_UNSUPPORTED_QCOW2` | Any migratable volume is qcow2 (Cloud Hypervisor image locking). |
+| `MIGRATION_DISK_BUFFERED_IO` | A migratable disk is not opened with `direct=true` (O_DIRECT); shared-export page caches would be incoherent. |
+| `MIGRATION_UNSUPPORTED_NETWORK` | Any NIC is NAT, overlay/VXLAN, SR-IOV, passthrough, or otherwise not access-mode/bridged. |
+| `MIGRATION_UNSUPPORTED_NAT` | Explicit NAT refusal, kept distinct for operator clarity. |
+| `MIGRATION_CPU_INCOMPATIBLE` | Destination lacks a required CPU model/feature. |
+| `MIGRATION_MEMORY_NOT_SHARED` | Source or destination VM was not created with `memory.shared=true`/hugepages. |
+| `MIGRATION_DEST_PATH_MISMATCH` | Disk path or NFS export identity differs on the destination. |
+| `MIGRATION_DEST_CAPACITY` | Destination lacks vCPU/memory headroom, or the export lacks free space for snapshot/scratch needs. |
+| `MIGRATION_IN_PROGRESS` | A non-terminal migration already exists for the VM. |
+| `MIGRATION_NETWORK_UNISOLATED` | The migration channel is neither an exclusive migration VLAN nor a dedicated tunnel (unconditional, D-CL7). |
+| `MIGRATION_LEASE_CONFLICT` | A volume already has a `handoff_prepared` grant, or the CP cannot commit `E+1`. |
+| `MIGRATION_PAUSE_FIRST_UNSUPPORTED` | `pause_first=true` was sent with `mode=shared_storage_memory`. |
+| `MIGRATION_VM_UNHEALTHY` | The VM is not `Running`, has a transient VMM state, or has a snapshot/restore job in flight. |
+| `MIGRATION_SEED_LOCAL` | A seed ISO or other file-backed device is local to the source and is neither on the shared export nor regenerable. |
+| `MIGRATION_ANTI_AFFINITY` | Placing the VM on the destination violates its anti-affinity group. |
+| `MIGRATION_DEST_CONFLICT` | A stale tap or VM definition with the same id already exists on the destination. |
+
+### 5.2 Runtime errors
+
+| Contract code | Condition | `ChvError` | Retry |
+|---|---|---|---|
+| `MIGRATION_PRECONDITION_FAILED` | Post-preflight state changed (node went unreachable, placement moved) | `Conflict` | No; re-preflight |
+| `MIGRATION_SOURCE_UNREACHABLE` | Source agent dial fails | `BackendUnavailable` | Bounded |
+| `MIGRATION_DEST_UNREACHABLE` | Destination agent dial fails | `BackendUnavailable` | Bounded |
+| `MIGRATION_ACTIVATION_FAILED` | `E+1` was not activated within 60 s of cutover | `Internal` | No; `NeedsAttention`, no rollback |
+| `MIGRATION_CUTOVER_UNKNOWN` | Cutover outcome ambiguous | `Conflict` (in-doubt) | No until inspected |
+| `MIGRATION_DID_NOT_CONVERGE` | Pre-copy exceeded `max_precopy_rounds`/`max_precopy_seconds` and forcing stop-and-copy was not permitted | `DeadlineExceeded` | No; operator may retry with a higher cap |
+
+Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
+never retried by the reaper. `MIGRATION_CUTOVER_UNKNOWN` MUST NOT be mapped to
+success or to `BackendUnavailable`.
+
+## 6. Idempotency and retries
+
+1. `operation_id` keys the migration row and the agent-side detached task, as
+   with the existing pause-first path. Replaying the same `operation_id`
+   returns the same `migration_id`.
+2. Reusing an `operation_id` with a different source/destination/mode is
+   `CONFLICT`.
+3. Preflight is free of side effects and MAY be retried freely.
+4. The migration itself MUST NOT be retried automatically. A failed
+   migration requires operator review; the reaper terminalises stale rows and
+   queues agent cancellation, it does not re-dispatch.
+5. `expected_placement_generation` mismatch aborts before journaling. A retry
+   must re-read placement and carry the fresh generation with a **new**
+   `operation_id`.
+6. Agent-side cancellation follows the existing `CancelMigration` RPC;
+   `not_tracked` counts as success.
+
+## 7. Compatibility and versioning
+
+1. `mode` is additive; pre-v1 requests (no `mode`) remain pause-first and MUST
+   continue to work unchanged until removed by a documented breaking change.
+2. A CP that understands `shared_storage_memory` MUST refuse to dispatch it to
+   an agent that does not advertise the capability
+   (`live-migration` token in the compatibility matrix), rather than falling
+   back to pause-first silently.
+3. New preflight codes are additive. Removing or repurposing one requires a
+   contract version bump, because automation branches on them.
+4. The existing `MigrateVmRequest.config.pause_first` field remains for the
+   pause-first path and is not redefined.
+5. Migration rows created by a newer CP with an unknown `mode` are refused on
+   downgrade, not reinterpreted.
+
+## 8. Security
+
+1. Dispatch authentication is ADR-029's mTLS. This contract adds no transport
+   of its own.
+2. Cloud Hypervisor's memory migration stream is **plaintext TCP**. Shared
+   migration therefore requires an exclusive migration VLAN with no tenant or
+   management access, or an operator-provided WireGuard/IPsec tunnel. This is
+   **unconditional**: there is no `transport.security` toggle and no insecure
+   override. The CP MUST refuse an unisolated network with
+   `MIGRATION_NETWORK_UNISOLATED` before journaling (D-CL7).
+3. The migration port pool (`49152–49200`) MUST be reachable only from the
+   destination host on the migration network, never from tenants or the internet.
+4. Both agents MUST pin the peer identity to the expected `node_id` per
+   ADR-029; a migration request naming a node whose certificate CN does not
+   match is refused.
+5. Migration moves guest memory in the clear over the migration network. The
+   spec MUST document this residual risk; it MUST NOT be described as
+   "encrypted migration".
+
+## 9. Observability
+
+Required metrics (canonical dictionary in D-CL12 / E06):
+`chv_migration_blackout_seconds{mode}` (histogram),
+`chv_migration_duration_seconds{mode,result}`,
+`chv_migration_preflight_refusal_total{code}`,
+`chv_migration_total{mode,result}`, and
+`chv_migration_bytes_transferred_total` (memory bytes only in shared mode).
+`chv_migration_dirty_rate_bytes_per_second` MAY be exposed when the runtime can
+measure it; it MUST NOT be synthesized from progress percentages.
+
+Required logs: preflight decision with every refusal code evaluated, phase
+transitions with timestamps, cutover with `placement_generation`, blackout
+measurement and `blackout_source`, rollback reason.
+
+Alerts: blackout p99 > 5 s; any `MIGRATION_CUTOVER_UNKNOWN`; migration row
+non-terminal beyond the stall timeout.
+
+Blackout measurement follows D-CL8: `blackout_ms = t_dest_running −
+t_source_paused` on NTP-synchronized hosts, with `blackout_clock_verified`.
+A guest/network probe result is recorded separately as `blackout_guest_ms` or
+`null`. When host clocks are not comparable the record carries
+`blackout_unknown=true`; the CP MUST NOT fabricate a value, and progress
+percentages MUST NOT be used as a measurement.
+
+## 10. Examples
+
+QCOW2 refusal:
+
+```json
+{"ok": false, "refusals": [{"code": "MIGRATION_UNSUPPORTED_QCOW2", "volume_id": "vol-9",
+  "detail": "qcow2 image lock prevents a two-host open; rewrite as raw on nfs"}]}
+```
+
+Progress:
+
+```json
+{"migration_id": "mig-1", "phase": "MemoryMigration", "bytes_transferred": 8589934592,
+ "total_bytes": 17179869184, "progress_percent": 50.0, "blackout_ms": null}
+```
+
+Cutover:
+
+```json
+{"migration_id": "mig-1", "phase": "Completed", "placement_generation": 8,
+ "blackout_ms": 420, "cutover_at": "2026-12-08T10:04:12.310Z"}
+```
+
+## 11. Open questions
+
+1. Do hugepages satisfy "shared memory" for Cloud Hypervisor migration as
+   reliably as `memory.shared=true`? Evidence needed before preflight accepts
+   them.
+2. How is the CPU baseline detected and compared — CPUID leaves, a curated
+   model list, or operator-declared `cpu_baseline` labels? v1 assumes a
+   homogeneous fleet plus an explicit `--cpu` mask.
+3. Resolved: blackout uses the host timeline on NTP-synchronized hosts
+   (`blackout_clock_verified`). If skew is not verified the record is
+   `blackout_unknown`; no monotonic-counter anchoring is required in v1
+   (D-CL8).
+4. Resolved: `blackout_budget_ms` is an **SLO reported after the fact**, not a
+   pre-cutover abort. Cloud Hypervisor exposes no dirty-rate projection through
+   the current wrappers, so v1 does not claim one. An overrun emits
+   `migration_blackout_exceeded` and an alert; it never rolls back a completed
+   cutover (D-CL8).
+5. Resolved: storage and migration are separate roles (ADR-032). The migration
+   VLAN MUST NOT carry NFS data; a deployment that combines them is refused by
+   preflight.
