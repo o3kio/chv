@@ -182,6 +182,7 @@ mock_lifecycle_impl! {
     drain_node(proto::DrainNodeRequest),
     enter_maintenance(proto::EnterMaintenanceRequest),
     exit_maintenance(proto::ExitMaintenanceRequest),
+    remove_node(proto::RemoveNodeRequest),
 }
 
 #[derive(Default)]
@@ -1479,6 +1480,25 @@ async fn server_audit_node_transitions_adopt_outbox_per_rpc() {
         // real transition.
         let (seed_state, seed_paused, seed_reason) = rpc.seed();
         seed_node_desired_state(&db.pool, "node-a", seed_state, 1, seed_paused, seed_reason).await;
+        // Exit-maintenance requires fresh heartbeat + inventory evidence
+        // (D-CL3); give every arm current observation/inventory so the
+        // transition is tested rather than the freshness guard.
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+             VALUES ('node-a', 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("seed node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES ('node-a', 'x86_64', 8, 8192, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("seed node inventory");
         let server = adopted_lifecycle_server(&db);
         let op = format!("op-{rpc:?}");
 
@@ -1523,6 +1543,7 @@ async fn server_audit_node_transitions_adopt_outbox_per_rpc() {
                         meta: Some(node_transition_meta("node-a", &op)),
                         node_id: "node-a".into(),
                         reason: "upgrade".into(),
+                        force: false,
                     },
                     "node-a",
                     &op,

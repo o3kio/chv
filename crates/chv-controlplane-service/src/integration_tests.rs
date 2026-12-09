@@ -1818,6 +1818,13 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn remove_node(
+            &self,
+            _request: tonic::Request<proto::RemoveNodeRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         async fn start_network(
             &self,
             _request: tonic::Request<proto::StartNetworkRequest>,

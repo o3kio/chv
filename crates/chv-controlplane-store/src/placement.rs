@@ -545,6 +545,7 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
         LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
         LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
         LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
+        WHERE n.removed_at IS NULL
         ORDER BY n.node_id
         "#,
     )
@@ -971,6 +972,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("paused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn removed_node_is_not_a_placement_target() {
+        let pool = test_pool().await;
+        seed_node(
+            &pool,
+            "n-removed",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            None,
+        )
+        .await;
+        seed_node(&pool, "n-live", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        sqlx::query(
+            "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             membership_state = 'removed' WHERE node_id = 'n-removed'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = PlacementRepository::new(pool);
+        let decision = repo
+            .decide(&request(PlacementPolicy::LeastAllocated))
+            .await
+            .unwrap();
+        assert_eq!(decision.chosen_node_id, "n-live");
+        assert!(
+            decision
+                .candidates
+                .iter()
+                .all(|candidate| candidate.node_id != "n-removed"),
+            "a removed node must not even appear as a candidate"
+        );
     }
 
     #[tokio::test]

@@ -2261,7 +2261,7 @@ impl Orchestrator {
             LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
             LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
             LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
-            WHERE n.node_id = ?
+            WHERE n.node_id = ? AND n.removed_at IS NULL
             "#,
         )
         .bind(node_id)
@@ -7030,6 +7030,13 @@ mod tests {
         async fn exit_maintenance(
             &self,
             _request: tonic::Request<proto::ExitMaintenanceRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn remove_node(
+            &self,
+            _request: tonic::Request<proto::RemoveNodeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }

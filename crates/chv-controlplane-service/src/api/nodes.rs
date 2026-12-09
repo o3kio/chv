@@ -8,7 +8,7 @@ use chv_webui_bff::AppState;
 
 pub async fn list_nodes(State(state): State<AppState>) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, NodeRow>(
-        r#"SELECT node_id, hostname, display_name FROM nodes ORDER BY node_id"#,
+        r#"SELECT node_id, hostname, display_name FROM nodes WHERE removed_at IS NULL ORDER BY node_id"#,
     )
     .fetch_all(&state.pool)
     .await;
@@ -27,7 +27,7 @@ pub async fn list_nodes(State(state): State<AppState>) -> impl IntoResponse {
 
 pub async fn get_node(Path(id): Path<String>, State(state): State<AppState>) -> impl IntoResponse {
     let row = sqlx::query_as::<_, NodeRow>(
-        r#"SELECT node_id, hostname, display_name FROM nodes WHERE node_id = $1"#,
+        r#"SELECT node_id, hostname, display_name FROM nodes WHERE node_id = $1 AND removed_at IS NULL"#,
     )
     .bind(&id)
     .fetch_optional(&state.pool)

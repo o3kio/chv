@@ -3713,3 +3713,321 @@ async fn test_upsert_vm_vsock_opt_in_defaults_off_and_is_preserved_by_unspecifie
     .unwrap();
     assert_eq!(stored, Some(0));
 }
+
+#[tokio::test]
+async fn tombstone_node_is_durable_idempotent_and_refuses_resurrection() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, certificate_serial, agent_ws_address) \
+         VALUES ('node-remove', 'host', 'host', '0a3f7b2c', 'ws://node-remove:8080')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-on-node', 'node-remove', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-on-node', 1, 'node-remove')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-remove").unwrap(),
+            idempotency_key: "remove:node-remove".into(),
+            resource_kind: ResourceKind::Node,
+            resource_id: Some(ResourceId::new("node-remove").unwrap()),
+            operation_type: "RemoveNode".into(),
+            status: OperationStatus::Pending,
+            requested_by: Some("admin".into()),
+            updated_by: Some("admin".into()),
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-vm-start").unwrap(),
+            idempotency_key: "start:vm-on-node".into(),
+            resource_kind: ResourceKind::Vm,
+            resource_id: Some(ResourceId::new("vm-on-node").unwrap()),
+            operation_type: "StartVm".into(),
+            status: OperationStatus::Running,
+            requested_by: Some("admin".into()),
+            updated_by: Some("admin".into()),
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    let repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-remove").unwrap();
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove".into(),
+                reason: "decommission".into(),
+                removed_by: Some("admin".into()),
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert_eq!(outcome.revoked_serial.as_deref(), Some("0a3f7b2c"));
+    assert!(!outcome.removed_at.is_empty());
+
+    let row = repo.get_node_lifecycle(&node_id).await.unwrap();
+    assert!(row.is_removed());
+    assert_eq!(row.membership_state, "removed");
+    assert!(
+        !repo.node_exists(&node_id).await.unwrap(),
+        "a tombstone is not a live node for monitoring ingest"
+    );
+    assert!(matches!(
+        repo.get_certificate_serial(&node_id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let endpoint: Option<String> =
+        sqlx::query_scalar("SELECT agent_ws_address FROM nodes WHERE node_id = 'node-remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        endpoint.is_none(),
+        "removal must clear the console endpoint"
+    );
+
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM node_certificate_revocations WHERE certificate_serial = '0a3f7b2c'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "node removed: decommission");
+
+    let inflight_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-vm-start'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inflight_status, "Failed");
+    let inflight_code: Option<String> =
+        sqlx::query_scalar("SELECT error_code FROM operations WHERE operation_id = 'op-vm-start'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inflight_code.as_deref(), Some("NODE_REMOVED"));
+
+    let removal_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(removal_status, "Succeeded");
+
+    // A repeated removal is a no-op that preserves the authoritative row.
+    let second = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-2".into(),
+                reason: "decommission again".into(),
+                removed_by: Some("operator".into()),
+                removed_unix_ms: 3000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(second.already_removed);
+    assert!(second.revoked_serial.is_none());
+    assert_eq!(second.removed_at, outcome.removed_at);
+
+    // Neither enrollment write path may resurrect the tombstone.
+    let upsert_err = repo
+        .upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host".into(),
+            display_name: "host".into(),
+            certificate_serial: Some("ffffffff".into()),
+            agent_version: None,
+            control_plane_version: None,
+            enrolled_unix_ms: 4000,
+            last_seen_unix_ms: 4000,
+        })
+        .await
+        .expect_err("an explicit re-enrollment must refuse a tombstone");
+    assert!(matches!(
+        upsert_err,
+        StoreError::Conflict { entity: "node", .. }
+    ));
+    let ensure_err = repo
+        .ensure_node_record(&node_id, Some("host"), Some("host"), 5000)
+        .await
+        .expect_err("a late report must refuse a tombstone");
+    assert!(matches!(
+        ensure_err,
+        StoreError::NotFound { entity: "node", .. }
+    ));
+
+    let row = repo.get_node_lifecycle(&node_id).await.unwrap();
+    assert!(row.is_removed());
+    assert_eq!(row.membership_state, "removed");
+    let serial: Option<String> =
+        sqlx::query_scalar("SELECT certificate_serial FROM nodes WHERE node_id = 'node-remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        serial.as_deref(),
+        Some("0a3f7b2c"),
+        "a tombstoned row must not be rewritten by enrollment"
+    );
+}
+
+#[tokio::test]
+async fn tombstone_node_without_certificate_serial_skips_revocation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-no-serial', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: chv_controlplane_types::domain::OperationId::new("op-remove-ns").unwrap(),
+            idempotency_key: "remove:node-no-serial".into(),
+            resource_kind: chv_controlplane_types::domain::ResourceKind::Node,
+            resource_id: Some(ResourceId::new("node-no-serial").unwrap()),
+            operation_type: "RemoveNode".into(),
+            status: chv_controlplane_types::domain::OperationStatus::Pending,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: None,
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    let repo = NodeRepository::new(pool.clone());
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-no-serial").unwrap(),
+                operation_id: "op-remove-ns".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(outcome.revoked_serial.is_none());
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM node_certificate_revocations WHERE node_id = 'node-no-serial'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "a NULL serial has nothing to revoke");
+}
+
+#[tokio::test]
+async fn list_node_workloads_reports_desired_and_observed_placements() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-w', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-elsewhere', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-desired', 'node-w', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id, desired_power_state) \
+         VALUES ('vm-desired', 1, 'node-w', 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Observed on node-w but last desired elsewhere.
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-observed', 'node-w', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-observed', 1, 'node-elsewhere')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status, node_id) \
+         VALUES ('vm-observed', 1, 'Running', 'node-w')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Neither desired nor observed here.
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-other', 'node-elsewhere', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = NodeRepository::new(pool);
+    let workloads = repo
+        .list_node_workloads(&NodeId::new("node-w").unwrap())
+        .await
+        .unwrap();
+    let ids: Vec<&str> = workloads.iter().map(|w| w.vm_id.as_str()).collect();
+    assert_eq!(ids, vec!["vm-desired", "vm-observed"]);
+    let desired = &workloads[0];
+    assert_eq!(desired.node_id, "node-w");
+    assert_eq!(desired.desired_power_state.as_deref(), Some("Running"));
+}

@@ -2855,6 +2855,19 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    async fn remove_node(
+        &self,
+        _req: Request<proto::RemoveNodeRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        // Node removal is a control-plane lifecycle authority: the control
+        // plane tombstones identity after stop-and-confirm. An agent must
+        // never remove the node it runs on (and cannot revoke its own
+        // certificate as a fence).
+        Err(Status::unimplemented(
+            "remove_node is a control-plane lifecycle action",
+        ))
+    }
+
     async fn pause_vm(
         &self,
         req: Request<proto::PauseVmRequest>,
@@ -7752,6 +7765,7 @@ mod tests {
             meta: Some(test_meta("1")),
             node_id: "node-1".to_string(),
             reason: "".to_string(),
+            force: false,
         };
         let resp = proto::lifecycle_service_server::LifecycleService::enter_maintenance(
             &server,
