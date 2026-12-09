@@ -69,9 +69,10 @@ background reaper and no live migration.
    status-guarded so `Failed/NODE_REMOVED` is never resurrected. The
    orchestrator claim query excludes operations resolved to a tombstone,
    dispatch and network-policy fanout re-check it, and BFF direct-insert paths
-   (resize, volume create/delete, import) run under `BEGIN IMMEDIATE` with the
-   same guard. Removal fails queued operations and refuses while a non-stop
-   operation is running for the node's VMs, volumes, and node-scoped networks.
+   (resize, volume create/delete, import, network policy update) run under
+   `BEGIN IMMEDIATE` with the same guard. Removal fails queued operations and
+   refuses while a non-stop operation is running for the node's VMs, volumes,
+   and node-scoped networks.
 8. Removal is repeated-idempotent and returns the operation that actually
    removed the node (never a synthetic id); `upsert_node` returns `Conflict`
    and `ensure_node_record` returns `NotFound` for a tombstone, so a removed id
@@ -165,6 +166,8 @@ Focused tests that carry the contract:
 | `vm_delete_on_a_removed_node_routes_to_lifecycle_cleanup` | the BFF delete route does not insert a direct dispatchable `DeleteVm` for a tombstone |
 | `rejects_a_removed_node_with_404_and_zero_journaling`, `resize_on_a_removed_node_is_refused_and_journals_nothing` | BFF volume-create and VM-resize direct inserts guard the tombstone and journal nothing on refusal |
 | `delete_on_a_removed_node_journals_a_succeeded_control_plane_operation` | a volume delete on a tombstoned node is born `Succeeded` instead of stranding an `Accepted` task |
+| `update_on_a_network_anchored_to_a_removed_node_is_refused` | a node-scoped network update refuses without bumping its generation or journaling an unclaimable policy task |
+| `cleanup_admission_persists_intent_when_removal_won_the_race` | cleanup admission still writes `Stopped` when removal terminalized the operation before admission |
 | `test_remove_node_escalates_to_force_stop_then_times_out_unsafe` | graceful `StopVm` → `ForceStopVm` → `NODE_REMOVAL_UNSAFE`, no tombstone |
 | `test_removed_node_late_report_is_refused` | late state report is `NotFound` and does not update observation |
 | `removed_node_is_hidden_from_health_surfaces`, `removed_node_is_absent_from_list_and_get` | BFF reads exclude tombstones |

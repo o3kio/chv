@@ -8486,6 +8486,104 @@ async fn test_removed_node_refuses_start_but_allows_cleanup_stop_and_delete() {
 }
 
 #[tokio::test]
+async fn cleanup_admission_persists_intent_when_removal_won_the_race() {
+    // Interleaving: the cleanup op is journaled, removal commits and marks it
+    // Failed/NODE_REMOVED, and only then does admission run. The cleanup
+    // helper must still write the requested power state before the caller
+    // supersedes the operation; otherwise it reports success while the VM
+    // keeps displaying Running.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-race",
+        "TenantReady",
+        Some(120),
+        Some(120),
+        None,
+    )
+    .await;
+    seed_e02_vm(&pool, "vm-race", "node-race", "Running", Some("Running")).await;
+    sqlx::query(
+        "INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, \
+         operation_type, status, requested_by, desired_generation, error_code, \
+         requested_at, created_at, updated_at) \
+         VALUES ('op-race', 'StopVm:vm-race', 'vm', 'vm-race', 'StopVm', 'Failed', \
+                 'test-operator', 1, 'NODE_REMOVED', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = e02_service(&pool);
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+
+    let error = service
+        .persist_cleanup_intent_and_accept_adopted(
+            &chv_controlplane_types::domain::OperationId::new("op-race").unwrap(),
+            None,
+            move || async move {
+                desired_repo
+                    .set_vm_power_state(
+                        &VmPowerStatePatchInput {
+                            vm_id: chv_controlplane_types::domain::ResourceId::new("vm-race")
+                                .unwrap(),
+                            desired_generation: Generation::new(1),
+                            desired_status: None,
+                            requested_by: Some("test-operator".into()),
+                            updated_by: None,
+                            target_node_id: Some(NodeId::new("node-race").unwrap()),
+                            desired_power_state: Some("Stopped".into()),
+                            requested_unix_ms: 2000,
+                        },
+                        None,
+                    )
+                    .await
+            },
+        )
+        .await
+        .expect_err("removal already terminalized the operation");
+
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 404, ref code, .. }
+                if code == "NODE_NOT_FOUND"
+        ),
+        "the caller must see the removal race, not success: {error:?}"
+    );
+    let desired: String = sqlx::query_scalar(
+        "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-race'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        desired, "Stopped",
+        "cleanup admission must persist the requested intent before completion"
+    );
+
+    // The caller's cleanup completion then supersedes the recorded outcome.
+    let operation_repo = OperationRepository::new(pool.clone());
+    assert!(operation_repo
+        .complete_cleanup_succeeded(
+            &chv_controlplane_types::domain::OperationId::new("op-race").unwrap(),
+            None,
+            3000,
+        )
+        .await
+        .unwrap());
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-race'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Succeeded");
+}
+
+#[tokio::test]
 async fn test_remove_node_refuses_an_unreachable_node_even_without_workloads() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

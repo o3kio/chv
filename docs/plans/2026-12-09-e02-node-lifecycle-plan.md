@@ -88,7 +88,9 @@ acceptance/retry transitions are status-guarded against `Failed/NODE_REMOVED`,
 the orchestrator claim excludes operations resolved to a tombstone, dispatch and
 network-policy fanout re-check it, and the BFF direct-insert paths (resize,
 volume create/delete, import) run under `BEGIN IMMEDIATE` with the same
-tombstone guard. VMs retained on the removed node remain cleanable:
+tombstone guard, and a node-scoped network update refuses before bumping its
+generation when its anchor node is removed. VMs retained on the removed node
+remain cleanable:
 `start`/`reboot` are `NODE_NOT_FOUND`, while `stop`/`delete` complete in the
 control plane (desired state, volume detach, observed tombstone) without an
 agent dispatch; the BFF `/v1/vms/delete` route delegates the same case to that

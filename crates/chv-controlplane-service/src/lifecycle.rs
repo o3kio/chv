@@ -1024,12 +1024,49 @@ impl LifecycleServiceImplementation {
         Fut: std::future::Future<Output = Result<(), E>>,
         E: Into<ControlPlaneServiceError>,
     {
-        // A retry of an operation that node removal already terminalized must
-        // not rewrite the intent before failing. The tombstone is durable and
-        // the operation can never dispatch.
-        if self
-            .operation_failed_with_code(operation_id, "NODE_REMOVED")
-            .await?
+        self.persist_intent_and_accept_adopted_inner(operation_id, audit, false, persist)
+            .await
+    }
+
+    /// [`Self::persist_intent_and_accept_adopted`] for cleanup-class
+    /// operations (`StopVm`/`ForceStopVm`/`DeleteVm`). The requested intent
+    /// must be persisted even when removal already terminalized the row:
+    /// the control-plane completion that follows is truthful only if the
+    /// desired power state actually moved to `Stopped`/`Deleted`.
+    pub(crate) async fn persist_cleanup_intent_and_accept_adopted<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        self.persist_intent_and_accept_adopted_inner(operation_id, audit, true, persist)
+            .await
+    }
+
+    async fn persist_intent_and_accept_adopted_inner<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist_when_removed: bool,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        // A retry of a non-cleanup operation that node removal already
+        // terminalized must not rewrite the intent before failing. The
+        // tombstone is durable and the operation can never dispatch.
+        if !persist_when_removed
+            && self
+                .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                .await?
         {
             return Err(Self::node_removed_during_admission());
         }
@@ -1371,7 +1408,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         }
 
         match self
-            .persist_intent_and_accept_adopted(&operation_id, audit, persist)
+            .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
             .await
         {
             Ok(()) => Ok(Self::ok_ack(&operation_id, "stop vm accepted")),
@@ -1504,7 +1541,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         }
 
         match self
-            .persist_intent_and_accept_adopted(&operation_id, audit, persist)
+            .persist_cleanup_intent_and_accept_adopted(&operation_id, audit, persist)
             .await
         {
             Ok(()) => Ok(Self::ok_ack(&operation_id, "delete vm accepted")),

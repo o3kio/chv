@@ -668,6 +668,31 @@ pub async fn update_network(
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
 
+    // cluster-1.0 E02: a node-scoped network anchored to a tombstoned node
+    // cannot reach any agent. Refuse the update instead of bumping its
+    // generation and journaling an `UpdateNetworkPolicy` that the claim
+    // query will exclude forever. Fleet-wide networks (`node_id IS NULL`)
+    // are unaffected; BEGIN IMMEDIATE makes the check atomic with removal.
+    let network_node_removed: Option<Option<String>> = sqlx::query_scalar(
+        r#"
+        SELECT n.removed_at
+        FROM networks net
+        LEFT JOIN nodes n ON n.node_id = net.node_id
+        WHERE net.network_id = ?
+        "#,
+    )
+    .bind(&network_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check network node: {}", e)))?;
+    if matches!(network_node_removed, Some(Some(_))) {
+        return Err(BffError::ClusterApi {
+            status: 404,
+            code: "NODE_NOT_FOUND".into(),
+            message: format!("network {network_id} is anchored to a removed node"),
+        });
+    }
+
     // The #355 policy operation minted by this update, if any (None
     // until the desired-state write below bumps the generation).
     let mut policy_operation_id: Option<String> = None;
