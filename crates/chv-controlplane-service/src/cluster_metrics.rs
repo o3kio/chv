@@ -65,33 +65,38 @@ pub struct NodeSample {
     pub state: String,
     /// Derived cluster health (`healthy`/`suspect`/`unreachable`/`unknown`).
     pub health: &'static str,
-    /// Evidence age from the CP receipt timestamp; `None` when unknown.
+    /// Heartbeat evidence age from the CP receipt timestamp; `None` when unknown.
     pub age_seconds: Option<i64>,
+    /// Inventory age from the CP receipt timestamp; `None` when never reported.
+    pub inventory_age_seconds: Option<i64>,
     pub scheduling_paused: bool,
 }
 
 /// Collapse an agent health value into the derived health vocabulary.
 ///
 /// Fail closed: an unrecognized or missing value is `unknown`, not `healthy`.
-/// `suspect` covers stale evidence and any non-healthy agent severity; a
-/// lifecycle `Unreachable` is the one explicit `unreachable` signal available
-/// until E02 adds the heartbeat failure clock.
+/// `suspect` covers stale heartbeat/inventory evidence and any non-healthy
+/// agent severity; D-CL3 turns a heartbeat older than 30 s into `unreachable`
+/// (strict `>`).
 pub fn derive_health(
     has_observation: bool,
     state: &str,
     health_status: Option<&str>,
     age_seconds: Option<i64>,
+    inventory_age_seconds: Option<i64>,
 ) -> &'static str {
     chv_controlplane_types::cluster::derive_node_health(
         has_observation,
         state,
         health_status,
         age_seconds,
+        inventory_age_seconds,
     )
 }
 
 /// A node is schedulable when it is `TenantReady`, not scheduling-paused, has
-/// fresh CP-received evidence, and its derived health is `healthy`.
+/// a heartbeat no older than 15 s and inventory no older than 45 s (D-CL3),
+/// and its derived health is `healthy`.
 ///
 /// This is deliberately the same shape placement enforces
 /// (`Orchestrator::require_node_schedulable`): capacity, affinity, and storage
@@ -101,13 +106,25 @@ pub fn is_schedulable(sample: &NodeSample) -> bool {
         &sample.state,
         sample.health,
         sample.age_seconds,
+        sample.inventory_age_seconds,
         sample.scheduling_paused,
     )
 }
 
 /// Load every node with its observed state, derived health, and CP-receipt age.
 pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, String, Option<String>, Option<i64>, i64, i64)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+            i64,
+        ),
+    >(
         r#"
         SELECT
             n.node_id,
@@ -123,11 +140,22 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
                     )
                 )
             END AS age_seconds,
+            CASE
+                WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
+                ELSE MAX(
+                    0,
+                    CAST(
+                        ROUND((julianday('now') - julianday(ni.last_reported_at)) * 86400)
+                        AS INTEGER
+                    )
+                )
+            END AS inventory_age_seconds,
             COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation
         FROM nodes n
         LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
         LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
+        LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
         "#,
     )
     .fetch_all(pool)
@@ -136,19 +164,29 @@ pub async fn load_node_samples(pool: &SqlitePool) -> Result<Vec<NodeSample>, sql
     Ok(rows
         .into_iter()
         .map(
-            |(node_id, state, health_status, age_seconds, scheduling_paused, has_observation)| {
+            |(
+                node_id,
+                state,
+                health_status,
+                age_seconds,
+                inventory_age_seconds,
+                scheduling_paused,
+                has_observation,
+            )| {
                 let has_observation = has_observation != 0;
                 let health = derive_health(
                     has_observation,
                     &state,
                     health_status.as_deref(),
                     age_seconds,
+                    inventory_age_seconds,
                 );
                 NodeSample {
                     node_id,
                     state,
                     health,
                     age_seconds,
+                    inventory_age_seconds,
                     scheduling_paused: scheduling_paused != 0,
                 }
             },
@@ -282,11 +320,12 @@ mod tests {
     use super::*;
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    fn sample(
+    fn sample_with_inventory(
         node_id: &str,
         state: &str,
         health: &'static str,
         age_seconds: Option<i64>,
+        inventory_age_seconds: Option<i64>,
         scheduling_paused: bool,
     ) -> NodeSample {
         NodeSample {
@@ -294,8 +333,26 @@ mod tests {
             state: state.to_string(),
             health,
             age_seconds,
+            inventory_age_seconds,
             scheduling_paused,
         }
+    }
+
+    fn sample(
+        node_id: &str,
+        state: &str,
+        health: &'static str,
+        age_seconds: Option<i64>,
+        scheduling_paused: bool,
+    ) -> NodeSample {
+        sample_with_inventory(
+            node_id,
+            state,
+            health,
+            age_seconds,
+            Some(0),
+            scheduling_paused,
+        )
     }
 
     #[test]
@@ -364,84 +421,96 @@ mod tests {
     fn derived_health_is_fail_closed() {
         // Fresh, explicitly healthy evidence is the only healthy result.
         assert_eq!(
-            derive_health(true, "TenantReady", Some("Healthy"), Some(0)),
+            derive_health(true, "TenantReady", Some("Healthy"), Some(0), Some(0)),
             "healthy"
         );
-        for severity in ["degraded", "warning", "critical", "error"] {
+        for severity in ["degraded", "warning", "critical"] {
             assert_eq!(
-                derive_health(true, "TenantReady", Some(severity), Some(0)),
+                derive_health(true, "TenantReady", Some(severity), Some(0), Some(0)),
                 "suspect",
                 "{severity} must not be healthy"
             );
         }
-        for value in [None, Some(""), Some("throttled")] {
+        for value in [None, Some(""), Some("throttled"), Some("error")] {
             assert_eq!(
-                derive_health(true, "TenantReady", value, Some(0)),
+                derive_health(true, "TenantReady", value, Some(0), Some(0)),
                 "unknown",
                 "{value:?} must fail closed"
             );
         }
         // Missing receipt time cannot prove freshness.
         assert_eq!(
-            derive_health(true, "TenantReady", Some("healthy"), None),
-            "suspect"
+            derive_health(true, "TenantReady", Some("healthy"), None, Some(0)),
+            "unknown"
         );
-        // Stale evidence is suspect even when the last stored health was healthy.
+        // D-CL3: suspect after 15 s, unreachable after 30 s (strict >).
         assert_eq!(
             derive_health(
                 true,
                 "TenantReady",
                 Some("healthy"),
-                Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1)
+                Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS),
+                Some(0)
+            ),
+            "healthy"
+        );
+        assert_eq!(
+            derive_health(
+                true,
+                "TenantReady",
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS + 1),
+                Some(0)
             ),
             "suspect"
         );
+        assert_eq!(
+            derive_health(
+                true,
+                "TenantReady",
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_UNREACHABLE_AFTER_SECONDS + 1),
+                Some(0)
+            ),
+            "unreachable"
+        );
+        // Missing or stale inventory is suspect even with a fresh heartbeat.
+        for inventory in [None, Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1)] {
+            assert_eq!(
+                derive_health(true, "TenantReady", Some("healthy"), Some(0), inventory),
+                "suspect",
+                "{inventory:?}"
+            );
+        }
         // A lifecycle Unreachable is the explicit unreachable signal.
         assert_eq!(
-            derive_health(true, "Unreachable", Some("healthy"), Some(0)),
+            derive_health(true, "Unreachable", Some("healthy"), Some(0), Some(0)),
             "unreachable"
         );
         // Never observed.
-        assert_eq!(derive_health(false, "Unknown", None, None), "unknown");
+        assert_eq!(derive_health(false, "Unknown", None, None, None), "unknown");
     }
 
     #[test]
     fn schedulable_gate_includes_pause_health_and_freshness() {
-        assert!(is_schedulable(&sample(
-            "n-1",
-            "TenantReady",
-            "healthy",
-            Some(0),
-            false
-        )));
-        assert!(is_schedulable(&sample(
-            "n-1",
-            "TenantReady",
-            "healthy",
-            Some(NODE_EVIDENCE_STALE_AFTER_SECONDS),
-            false
-        )));
-        assert!(!is_schedulable(&sample(
-            "n-1",
-            "TenantReady",
-            "healthy",
-            Some(NODE_EVIDENCE_STALE_AFTER_SECONDS + 1),
-            false
-        )));
-        assert!(!is_schedulable(&sample(
-            "n-1",
-            "TenantReady",
-            "healthy",
-            None,
-            false
-        )));
-        assert!(!is_schedulable(&sample(
-            "n-1",
-            "TenantReady",
-            "healthy",
-            Some(0),
-            true
-        )));
+        let at = |heartbeat, inventory, paused| {
+            sample_with_inventory(
+                "n-1",
+                "TenantReady",
+                "healthy",
+                heartbeat,
+                inventory,
+                paused,
+            )
+        };
+        // Strict D-CL3 boundary: 15 s is still schedulable, 16 s is not.
+        assert!(is_schedulable(&at(Some(0), Some(0), false)));
+        assert!(is_schedulable(&at(Some(15), Some(45), false)));
+        assert!(!is_schedulable(&at(Some(16), Some(0), false)));
+        assert!(!is_schedulable(&at(Some(0), Some(46), false)));
+        assert!(!is_schedulable(&at(None, Some(0), false)));
+        assert!(!is_schedulable(&at(Some(0), None, false)));
+        assert!(!is_schedulable(&at(Some(0), Some(0), true)));
         for health in ["suspect", "unreachable", "unknown"] {
             assert!(!is_schedulable(&sample(
                 "n-1",
@@ -633,25 +702,49 @@ mod tests {
         }
     }
 
+    async fn seed_inventory(pool: &sqlx::SqlitePool, node_id: &str, seconds_ago: i64) {
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",
+        )
+        .bind(node_id)
+        .bind(format!("{:+} seconds", -seconds_ago))
+        .execute(pool)
+        .await
+        .expect("seed inventory");
+    }
+
     #[tokio::test]
     async fn samples_use_receipt_time_and_derived_health() {
         let (_dir, pool) = migrated_pool().await;
         seed_node(&pool, "fresh").await;
         // Agent clock is one hour behind; CP receipt is current. Must be fresh.
         seed_observation(&pool, "fresh", "TenantReady", "healthy", 5, 3600, false).await;
+        seed_inventory(&pool, "fresh", 5).await;
 
         seed_node(&pool, "stale").await;
-        // Agent clock is one hour ahead; CP receipt is old. Must be stale.
+        // Agent clock is one hour ahead; CP receipt is old. D-CL3 makes >30 s
+        // unreachable, not merely suspect.
         seed_observation(&pool, "stale", "TenantReady", "healthy", 300, -3600, false).await;
+        seed_inventory(&pool, "stale", 5).await;
+
+        seed_node(&pool, "suspect").await;
+        // Fresh inventory, heartbeat past the 15 s suspect boundary.
+        seed_observation(&pool, "suspect", "TenantReady", "healthy", 20, 20, false).await;
+        seed_inventory(&pool, "suspect", 5).await;
 
         seed_node(&pool, "paused").await;
         seed_observation(&pool, "paused", "TenantReady", "healthy", 5, 5, true).await;
+        seed_inventory(&pool, "paused", 5).await;
 
         seed_node(&pool, "degraded").await;
         seed_observation(&pool, "degraded", "TenantReady", "degraded", 5, 5, false).await;
+        seed_inventory(&pool, "degraded", 5).await;
 
         seed_node(&pool, "unreachable").await;
         seed_observation(&pool, "unreachable", "Unreachable", "healthy", 5, 5, false).await;
+        seed_inventory(&pool, "unreachable", 5).await;
 
         seed_node(&pool, "never-seen").await;
 
@@ -667,9 +760,12 @@ mod tests {
         assert!(by_id("fresh").age_seconds.is_some_and(|age| age <= 45));
         assert!(is_schedulable(by_id("fresh")));
 
-        assert_eq!(by_id("stale").health, "suspect");
+        assert_eq!(by_id("stale").health, "unreachable");
         assert!(by_id("stale").age_seconds.is_some_and(|age| age >= 290));
         assert!(!is_schedulable(by_id("stale")));
+
+        assert_eq!(by_id("suspect").health, "suspect");
+        assert!(!is_schedulable(by_id("suspect")));
 
         assert_eq!(by_id("paused").health, "healthy");
         assert!(!is_schedulable(by_id("paused")));
@@ -691,8 +787,10 @@ mod tests {
         let (_dir, pool) = migrated_pool().await;
         seed_node(&pool, "fresh").await;
         seed_observation(&pool, "fresh", "TenantReady", "healthy", 5, 5, false).await;
+        seed_inventory(&pool, "fresh", 5).await;
         seed_node(&pool, "paused").await;
         seed_observation(&pool, "paused", "TenantReady", "healthy", 5, 5, true).await;
+        seed_inventory(&pool, "paused", 5).await;
 
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

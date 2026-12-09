@@ -34,7 +34,7 @@ general scheduler; HA restart placement is E12.
 
 | Rule | Implementation |
 |---|---|
-| schedulable | `TenantReady` ∧ ¬paused ∧ fresh observed state (≤45 s) ∧ fresh inventory ∧ derived health `healthy` ∧ advertised capacity |
+| schedulable | `TenantReady` ∧ ¬paused ∧ heartbeat ≤15 s ∧ inventory ≤45 s ∧ derived health `healthy` ∧ advertised capacity (D-CL3) |
 | immutable target | `Draining`, `Maintenance`, `Degraded`, `Failed`, `Unreachable` are not schedulable |
 | explicit | `policy=explicit` requires `node_id`; target must be schedulable |
 | implicit | no policy and no node id: exactly one eligible node, else `INVALID_ARGUMENT` |
@@ -43,7 +43,7 @@ general scheduler; HA restart placement is E12.
 | storage | `node_offers_storage_class` (fail open on unreported classes) |
 | network | requested `networks.network_class` must be advertised when the node reported `network_capabilities` (fail open when empty) |
 | anti-affinity | hard; membership joined against `live_vms` so tombstoned VMs do not block |
-| freshness | shared constant `INVENTORY_STALE_AFTER_SECONDS = 45` in `chv-controlplane-types::cluster`, also used by E06 observability |
+| freshness | one predicate in `chv-controlplane-types::cluster`: D-CL3 heartbeat (suspect >15 s, unreachable >30 s, strict `>`) plus the 45 s inventory bound, also used by E06 observability and the orchestrator |
 
 Every decision writes one `placement_decisions` row in the same transaction as
 `vms` / `vm_desired_state` / `volumes` / `operations`; a refusal rolls back to

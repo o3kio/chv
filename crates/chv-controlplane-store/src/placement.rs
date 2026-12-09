@@ -9,8 +9,9 @@
 //! - `explicit` carries a node id; `least-allocated` derives one; a request
 //!   with neither is implicit and is allowed only with exactly one eligible
 //!   node.
-//! - a target must be `TenantReady`, not scheduling-paused, have fresh
-//!   CP-received evidence and inventory, and derive health `healthy`;
+//! - a target must be `TenantReady`, not scheduling-paused, have a heartbeat no
+//!   older than 15 s and inventory no older than 45 s (D-CL3), and derive
+//!   health `healthy`;
 //! - advertised storage classes and a node-scoped network are binding;
 //! - hard anti-affinity forbids two members of one group on one node;
 //! - capacity is the committed vCPU/memory of live VMs on the node.
@@ -19,7 +20,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use chv_controlplane_types::cluster::{
-    derive_node_health, node_is_schedulable, INVENTORY_STALE_AFTER_SECONDS,
+    derive_node_health, node_is_schedulable, HEARTBEAT_SUSPECT_AFTER_SECONDS,
+    INVENTORY_STALE_AFTER_SECONDS,
 };
 use chv_hypervisor_api::resources::node_offers_storage_class;
 use serde::Serialize;
@@ -547,6 +549,7 @@ fn evaluate_candidate(
         &row.state,
         row.health_status.as_deref(),
         row.evidence_age_seconds,
+        row.inventory_age_seconds,
     );
     let anti_affinity_conflict = group_nodes.contains(&row.node_id);
     let advertised_network: Vec<String> = row
@@ -563,6 +566,7 @@ fn evaluate_candidate(
         &row.state,
         health,
         row.evidence_age_seconds,
+        row.inventory_age_seconds,
         row.scheduling_paused != 0,
     ) {
         refusal = Some(PlacementRefusal::NodeNotSchedulable {
@@ -575,25 +579,19 @@ fn evaluate_candidate(
                 format!("lifecycle state is {}", row.state)
             } else if row
                 .evidence_age_seconds
+                .is_none_or(|age| age > HEARTBEAT_SUSPECT_AFTER_SECONDS)
+            {
+                "heartbeat evidence is stale".into()
+            } else if row.has_inventory == 0 {
+                "no inventory reported".into()
+            } else if row
+                .inventory_age_seconds
                 .is_none_or(|age| age > INVENTORY_STALE_AFTER_SECONDS)
             {
-                "node evidence is stale".into()
+                "inventory is stale".into()
             } else {
                 format!("derived health is {health}")
             },
-        });
-    } else if row.has_inventory == 0 {
-        refusal = Some(PlacementRefusal::NodeNotSchedulable {
-            node_id: row.node_id.clone(),
-            reason: "no inventory reported".into(),
-        });
-    } else if row
-        .inventory_age_seconds
-        .is_none_or(|age| age > INVENTORY_STALE_AFTER_SECONDS)
-    {
-        refusal = Some(PlacementRefusal::NodeNotSchedulable {
-            node_id: row.node_id.clone(),
-            reason: "inventory is stale".into(),
         });
     } else if row.cpu_count <= 0 || row.memory_bytes <= 0 {
         refusal = Some(PlacementRefusal::NodeNotSchedulable {

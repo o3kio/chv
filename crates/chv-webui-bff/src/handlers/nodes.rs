@@ -13,9 +13,7 @@ use chv_controlplane_types::domain::{
     ActorId, EventSeverity, EventType, NodeId, ResourceId, ResourceKind,
 };
 
-use chv_controlplane_types::cluster::{
-    derive_node_health, node_is_schedulable, INVENTORY_STALE_AFTER_SECONDS,
-};
+use chv_controlplane_types::cluster::{derive_node_health, node_is_schedulable};
 
 pub async fn list_nodes(
     BearerToken(_claims): BearerToken,
@@ -687,7 +685,6 @@ struct NodeRow {
     evidence_age_seconds: Option<i64>,
     has_observation: i64,
     inventory_age_seconds: Option<i64>,
-    has_inventory: i64,
     storage_classes: String,
     network_capabilities: String,
     labels: String,
@@ -712,17 +709,15 @@ fn placement_projection(row: &NodeRow) -> Value {
         &row.state,
         Some(row.health.as_str()),
         row.evidence_age_seconds,
+        row.inventory_age_seconds,
     );
     let schedulable = node_is_schedulable(
         &row.state,
         health,
         row.evidence_age_seconds,
+        row.inventory_age_seconds,
         row.scheduling_paused,
-    ) && row.has_inventory != 0
-        && row
-            .inventory_age_seconds
-            .is_some_and(|age| age <= INVENTORY_STALE_AFTER_SECONDS)
-        && row.cpu_threads > 0
+    ) && row.cpu_threads > 0
         && row.memory_bytes > 0;
     let labels: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&row.labels).unwrap_or_default();
