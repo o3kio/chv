@@ -95,7 +95,7 @@ projection (§3.7). The BFF's `ListNodes`/`GetNode`/`ListClusters` project it.
 | `agent_endpoint_generation` | u64 | Bumped on re-enroll/address change/rotation. |
 | `agent_transport` | `unix` \| `tcp` | Persisted; `unix` for same-host installs. |
 | `lifecycle_state` | enum | §2 vocabulary. |
-| `schedulable` | bool | Derived: `TenantReady` ∧ ¬paused ∧ ¬drained ∧ lease-free. |
+| `schedulable` | bool | Derived: `TenantReady` ∧ ¬paused ∧ ¬drained ∧ heartbeat ≤ 15 s ∧ inventory ≤ 45 s ∧ derived health `Healthy` (D-CL3, §8.4). |
 | `health` | enum | `Unknown` default; never rendered healthy without a fresh observation. |
 | `labels` | map | Scheduling and anti-affinity selectors. |
 | `inventory` | object | `cpu_threads`, `memory_bytes`, `storage_classes`, `network_capabilities`, `hypervisor_capabilities`, `authority_mode`. |
@@ -198,7 +198,11 @@ every dimension MUST carry the age of its observation.
    changes it; a VM MUST NOT have two recorded placements.
 5. Inventory is advisory except for advertised storage classes, network
    capabilities, `authority_mode`, and endpoint fields — those are binding.
-6. Node health older than the freshness bound MUST degrade to `Unknown`.
+6. Node health follows D-CL3 on the control-plane receipt clock: heartbeat older
+   than 15 s is `Degraded`, older than 30 s is `Unreachable` (strict `>`), and
+   an explicit `Unreachable` overlay wins immediately. A missing or
+   older-than-45 s inventory report is `Degraded` (capacity evidence cannot be
+   trusted). A stale projection MUST never be rendered as `Healthy`.
 
 ## 5. Error codes and mapping
 
@@ -274,6 +278,7 @@ Rules:
 
 Required metrics: `chv_cluster_nodes{state,health}`,
 `chv_cluster_schedulable_nodes`, `chv_cluster_node_last_seen_age_seconds{node_id}`,
+`chv_cluster_node_present{node_id}`,
 `chv_cluster_placement_decisions_total{policy,result}`,
 `chv_cluster_placement_refusals_total{code}`, and
 `chv_cluster_drain_duration_seconds{result}`.

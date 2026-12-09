@@ -12,11 +12,11 @@
 //! - `/v1/cluster/health` — fleet aggregate of `node_observed_state`.
 //! - `/v1/nodes/{node_id}/health` — per-node observed health.
 //!
-//! Health-status vocabulary matches the rest of the BFF
-//! (`healthy`, `degraded`, `warning`, `critical`, `unknown` for NULL/absent
-//! rows — see `handlers::overview`). Evidence age is measured from the
-//! control-plane receipt time (`node_observed_state.last_seen_at`), never the
-//! agent-supplied `observed_at`.
+//! Health-status vocabulary matches the rest of the BFF (`healthy`, `degraded`,
+//! `warning`, `critical`, `unreachable`, `unknown` for NULL/absent rows — see
+//! `handlers::overview`), with D-CL3 applied on top. Evidence age is measured
+//! from the control-plane receipt time (`node_observed_state.last_seen_at`),
+//! never the agent-supplied `observed_at`.
 
 use std::collections::BTreeMap;
 
@@ -49,13 +49,13 @@ pub async fn health(
     })))
 }
 
-/// Node health evidence older than this renders as `Unknown` and is not
-/// schedulable. 45 s is the cluster-control-plane spec's `inventory.stale_after`
-/// (cluster-control-plane-spec §8.4); it matches
-/// `chv_controlplane_service::cluster_metrics::NODE_EVIDENCE_STALE_AFTER_SECONDS`
-/// (the BFF cannot depend on the service crate, so the two are pinned together
-/// by contract and by tests in both crates).
-pub(crate) const NODE_HEALTH_STALE_AFTER_SECONDS: i64 = 45;
+/// Node evidence older than this is not schedulable and its capacity can no
+/// longer be trusted. 45 s is the cluster-control-plane spec's
+/// `inventory.stale_after` (cluster-control-plane-spec §8.4); the constant is
+/// shared with placement/observability through `chv-controlplane-types` so the
+/// three surfaces cannot drift.
+pub(crate) const NODE_HEALTH_STALE_AFTER_SECONDS: i64 =
+    chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS;
 
 /// One node's health evidence, already stripped of the SQL row shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,24 +64,37 @@ pub(crate) struct NodeHealthSample {
     pub health: String,
     /// Age of the evidence, `None` when the node never reported.
     pub age_seconds: Option<i64>,
-    /// True when an observation exists but is older than the freshness bound.
+    /// True when the node's capacity evidence cannot be trusted: heartbeat or
+    /// inventory older than the placement freshness bound, a missing inventory
+    /// report, or an unreadable receipt timestamp.
     pub stale: bool,
 }
 
-/// Classify one node's stored health evidence against the freshness bound.
+/// Classify one node's stored health evidence against the D-CL3 timeline.
 ///
 /// `received_at` is the control-plane receipt time (`last_seen_at`), never the
 /// agent's own `observed_at`. Freshness is a property of when the CP heard from
 /// the node; an agent clock that is ahead or behind must not be able to make
 /// itself look fresh or stale (cluster-control-plane-spec §9.5).
 ///
+/// Health is `Healthy`/`Degraded`/`Unreachable`/`Unknown` (contract §2), mapped
+/// onto the operator vocabulary as `healthy`/`degraded`/`unreachable`/`unknown`.
+/// The agent's finer severities (`warning`, `critical`) are preserved when the
+/// evidence is fresh, but a missed heartbeat always wins: more than 15 s is
+/// `degraded` and more than 30 s is `unreachable` (D-CL3, strict `>`), no matter
+/// what the last stored severity claimed.
+///
 /// A node with no observation is `Unknown` but not stale (nothing has aged);
-/// an unparseable receipt timestamp is treated as stale — the control plane
-/// cannot prove the evidence is fresh, and guessing healthy is the failure this
-/// endpoint exists to prevent.
+/// an unparseable receipt timestamp is treated as stale and `Unknown` — the
+/// control plane cannot prove the evidence is fresh, and guessing healthy is
+/// the failure this endpoint exists to prevent. A missing or older-than-45 s
+/// inventory report is `degraded` and `stale`: the capacity can no longer be
+/// trusted even when the heartbeat is current (spec §8.4).
 pub(crate) fn classify_node(
+    observed_state: Option<&str>,
     health_status: Option<&str>,
     received_at: Option<&str>,
+    inventory_reported_at: Option<&str>,
     now_unix: i64,
 ) -> NodeHealthSample {
     let Some(received_at) = received_at else {
@@ -94,25 +107,48 @@ pub(crate) fn classify_node(
     let age_seconds = chv_common::datetime::parse_rfc3339(received_at)
         .ok()
         .map(|received| (now_unix - received.unix_timestamp()).max(0));
-    let stale = age_seconds
-        .map(|age| age > NODE_HEALTH_STALE_AFTER_SECONDS)
-        .unwrap_or(true);
-    if stale {
+    let Some(age_seconds) = age_seconds else {
+        // The row exists but its receipt time is unreadable: fail closed.
         return NodeHealthSample {
             health: "unknown".to_string(),
-            age_seconds,
+            age_seconds: None,
             stale: true,
         };
-    }
-    let health = health_status
+    };
+
+    let severity = health_status
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_else(|| "unknown".to_string());
+    let inventory_age_seconds = inventory_reported_at
+        .and_then(|reported| chv_common::datetime::parse_rfc3339(reported).ok())
+        .map(|reported| (now_unix - reported.unix_timestamp()).max(0));
+    let derived = chv_controlplane_types::cluster::derive_node_health(
+        true,
+        observed_state.unwrap_or("Unknown"),
+        Some(&severity),
+        Some(age_seconds),
+        inventory_age_seconds,
+    );
+    let health = match derived {
+        chv_controlplane_types::cluster::HEALTH_UNREACHABLE => "unreachable",
+        chv_controlplane_types::cluster::HEALTH_SUSPECT => match severity.as_str() {
+            // Fresh-but-impaired severities keep their operator-facing name.
+            "warning" | "critical" => severity.as_str(),
+            // Stale heartbeat (16–30 s) or an agent-reported `degraded`.
+            _ => "degraded",
+        },
+        chv_controlplane_types::cluster::HEALTH_HEALTHY => "healthy",
+        _ => "unknown",
+    };
     NodeHealthSample {
-        health,
-        age_seconds,
-        stale: false,
+        health: health.to_string(),
+        age_seconds: Some(age_seconds),
+        // "Stale" means capacity evidence cannot be trusted: old heartbeat
+        // evidence or a missing/old inventory report.
+        stale: age_seconds > NODE_HEALTH_STALE_AFTER_SECONDS
+            || inventory_age_seconds.is_none_or(|age| age > NODE_HEALTH_STALE_AFTER_SECONDS),
     }
 }
 
@@ -128,7 +164,14 @@ pub(crate) struct ClusterSummary {
     pub contract_status: &'static str,
 }
 
-const HEALTH_KEYS: [&str; 5] = ["healthy", "degraded", "warning", "critical", "unknown"];
+const HEALTH_KEYS: [&str; 6] = [
+    "healthy",
+    "degraded",
+    "warning",
+    "critical",
+    "unreachable",
+    "unknown",
+];
 
 impl ClusterSummary {
     pub fn count(&self, key: &str) -> i64 {
@@ -167,6 +210,7 @@ pub(crate) fn aggregate_nodes(samples: &[NodeHealthSample]) -> ClusterSummary {
         "critical"
     } else if count("degraded") > 0
         || count("warning") > 0
+        || count("unreachable") > 0
         || count("unknown") > 0
         || stale_nodes > 0
     {
@@ -181,6 +225,7 @@ pub(crate) fn aggregate_nodes(samples: &[NodeHealthSample]) -> ClusterSummary {
         "Unavailable"
     } else if count("degraded") > 0
         || count("warning") > 0
+        || count("unreachable") > 0
         || count("unknown") > 0
         || stale_nodes > 0
     {
@@ -224,8 +269,9 @@ fn worst_dimension_status(statuses: &[&str]) -> &'static str {
 /// GET /v1/cluster/health — aggregate node health across the fleet.
 ///
 /// Legacy fields (`status`, `total_nodes`, per-health counts) keep their
-/// meaning and gain staleness: a node whose control-plane receipt is older
-/// than the freshness bound counts as `unknown`. The contract-shaped additions
+/// meaning and gain staleness: health follows D-CL3 on the control-plane
+/// receipt clock (`degraded` > 15 s, `unreachable` > 30 s) plus the 45 s
+/// inventory-trust bound. The contract-shaped additions
 /// are `cluster` (the worst dimension), `age_seconds`, `stale_nodes`,
 /// `dimensions`, and `quorum`.
 ///
@@ -238,11 +284,21 @@ pub async fn cluster_health(
     BearerToken(_claims): BearerToken,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, BffError> {
-    let rows = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
         r#"
-        SELECT nos.health_status, nos.last_seen_at
+        SELECT nos.observed_state, nos.health_status, nos.last_seen_at,
+               ni.last_reported_at
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
+        LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
         "#,
     )
     .fetch_all(&state.pool)
@@ -252,9 +308,17 @@ pub async fn cluster_health(
     let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
     let samples: Vec<NodeHealthSample> = rows
         .iter()
-        .map(|(health, received_at)| {
-            classify_node(health.as_deref(), received_at.as_deref(), now_unix)
-        })
+        .map(
+            |(observed_state, health, received_at, inventory_reported_at)| {
+                classify_node(
+                    observed_state.as_deref(),
+                    health.as_deref(),
+                    received_at.as_deref(),
+                    inventory_reported_at.as_deref(),
+                    now_unix,
+                )
+            },
+        )
         .collect();
     let summary = aggregate_nodes(&samples);
 
@@ -317,9 +381,10 @@ pub async fn cluster_health(
 
 /// GET /v1/nodes/{node_id}/health — per-node observed health.
 ///
-/// Adds `age_seconds` and `stale`. A stale observation is reported as
-/// `health: "unknown"`: health is a freshness-bounded observation, so an old
-/// "healthy" row must never be served as current.
+/// Adds `age_seconds` and `stale`. Health follows D-CL3 (heartbeat) plus the
+/// inventory bound: a node whose heartbeat or inventory evidence is too old is
+/// never served as current, and a missing inventory report is treated like a
+/// stale one (fail closed).
 pub async fn node_health(
     BearerToken(_claims): BearerToken,
     State(state): State<AppState>,
@@ -331,6 +396,7 @@ pub async fn node_health(
             String,
             String,
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -349,9 +415,11 @@ pub async fn node_health(
             nos.state_reason,
             nos.entered_at,
             nos.observed_at,
-            nos.last_seen_at
+            nos.last_seen_at,
+            ni.last_reported_at
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
+        LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
         WHERE n.node_id = ?
         "#,
     )
@@ -372,10 +440,17 @@ pub async fn node_health(
         entered_at,
         observed_at,
         last_seen_at,
+        inventory_reported_at,
     ) = row;
 
     let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
-    let sample = classify_node(health_status.as_deref(), last_seen_at.as_deref(), now_unix);
+    let sample = classify_node(
+        Some(state_.as_str()),
+        health_status.as_deref(),
+        last_seen_at.as_deref(),
+        inventory_reported_at.as_deref(),
+        now_unix,
+    );
 
     Ok(Json(json!({
         "node_id": node_id,
@@ -406,9 +481,28 @@ mod tests {
         )
     }
 
+    fn classify(health: Option<&str>, age: Option<i64>) -> NodeHealthSample {
+        match age {
+            Some(age) => classify_node(
+                Some("TenantReady"),
+                health,
+                Some(&observed_at(age)),
+                Some(&observed_at(1)),
+                NOW,
+            ),
+            None => classify_node(
+                Some("TenantReady"),
+                health,
+                None,
+                Some(&observed_at(1)),
+                NOW,
+            ),
+        }
+    }
+
     #[test]
     fn fresh_healthy_evidence_stays_healthy() {
-        let sample = classify_node(Some("Healthy"), Some(&observed_at(5)), NOW);
+        let sample = classify(Some("Healthy"), Some(5));
         assert_eq!(sample.health, "healthy");
         assert_eq!(sample.age_seconds, Some(5));
         assert!(!sample.stale);
@@ -419,39 +513,86 @@ mod tests {
         assert_eq!(summary.stale_nodes, 0);
     }
 
+    /// D-CL3: suspect strictly after 15 s, unreachable strictly after 30 s.
     #[test]
-    fn stale_evidence_is_unknown_and_never_promoted_to_healthy() {
-        let stale = classify_node(Some("Healthy"), Some(&observed_at(120)), NOW);
-        assert_eq!(stale.health, "unknown");
-        assert!(stale.stale);
-        assert_eq!(stale.age_seconds, Some(120));
-
-        let fresh = classify_node(Some("Healthy"), Some(&observed_at(5)), NOW);
-        let summary = aggregate_nodes(&[fresh, stale]);
-        assert_eq!(summary.count("healthy"), 1);
-        assert_eq!(summary.count("unknown"), 1);
-        assert_eq!(summary.stale_nodes, 1);
-        // A partially stale fleet is degraded, not healthy — the legacy
-        // status must not hide the unknown node.
-        assert_eq!(summary.legacy_status, "degraded");
-        assert_eq!(summary.contract_status, "Degraded");
-        assert_eq!(summary.contract_status, "Degraded");
+    fn heartbeat_timeline_uses_the_canonical_strict_boundaries() {
+        assert_eq!(
+            classify(
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS)
+            )
+            .health,
+            "healthy"
+        );
+        assert_eq!(
+            classify(
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_SUSPECT_AFTER_SECONDS + 1)
+            )
+            .health,
+            "degraded"
+        );
+        assert_eq!(
+            classify(
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_UNREACHABLE_AFTER_SECONDS)
+            )
+            .health,
+            "degraded"
+        );
+        assert_eq!(
+            classify(
+                Some("healthy"),
+                Some(chv_controlplane_types::HEARTBEAT_UNREACHABLE_AFTER_SECONDS + 1)
+            )
+            .health,
+            "unreachable"
+        );
     }
 
     #[test]
-    fn exactly_at_the_bound_is_still_fresh() {
+    fn unreachable_overlay_wins_over_a_freshly_stored_healthy_value() {
         let sample = classify_node(
+            Some("Unreachable"),
             Some("healthy"),
-            Some(&observed_at(NODE_HEALTH_STALE_AFTER_SECONDS)),
+            Some(&observed_at(1)),
+            Some(&observed_at(1)),
             NOW,
         );
-        assert!(!sample.stale);
-        assert_eq!(sample.health, "healthy");
+        assert_eq!(sample.health, "unreachable");
+    }
+
+    #[test]
+    fn old_evidence_is_unreachable_and_never_promoted_to_healthy() {
+        let stale = classify(Some("healthy"), Some(120));
+        assert_eq!(stale.health, "unreachable");
+        assert!(stale.stale);
+        assert_eq!(stale.age_seconds, Some(120));
+
+        let fresh = classify(Some("healthy"), Some(5));
+        let summary = aggregate_nodes(&[fresh, stale]);
+        assert_eq!(summary.count("healthy"), 1);
+        assert_eq!(summary.count("unreachable"), 1);
+        assert_eq!(summary.count("unknown"), 0);
+        assert_eq!(summary.stale_nodes, 1);
+        // A partly unreachable fleet is degraded, not healthy.
+        assert_eq!(summary.legacy_status, "degraded");
+        assert_eq!(summary.contract_status, "Degraded");
+    }
+
+    /// `stale` marks the placement/inventory bound (45 s), which is a different
+    /// clock from the heartbeat failure timeline.
+    #[test]
+    fn stale_flag_tracks_the_placement_freshness_bound() {
+        let at_bound = classify(Some("healthy"), Some(NODE_HEALTH_STALE_AFTER_SECONDS));
+        assert!(!at_bound.stale, "exactly at the bound is still fresh");
+        let past_bound = classify(Some("healthy"), Some(NODE_HEALTH_STALE_AFTER_SECONDS + 1));
+        assert!(past_bound.stale);
     }
 
     #[test]
     fn never_observed_is_unknown_but_not_stale() {
-        let sample = classify_node(None, None, NOW);
+        let sample = classify(None, None);
         assert_eq!(sample.health, "unknown");
         assert_eq!(sample.age_seconds, None);
         assert!(!sample.stale);
@@ -467,43 +608,82 @@ mod tests {
         let summary = aggregate_nodes(&[]);
         assert_eq!(summary.legacy_status, "unknown");
         assert_eq!(summary.contract_status, "Unknown");
-        assert_eq!(summary.contract_status, "Unknown");
         assert_eq!(summary.total, 0);
     }
 
     #[test]
     fn malformed_timestamp_fails_closed() {
-        let sample = classify_node(Some("healthy"), Some("not-a-timestamp"), NOW);
+        let sample = classify_node(
+            Some("TenantReady"),
+            Some("healthy"),
+            Some("not-a-timestamp"),
+            Some(&observed_at(1)),
+            NOW,
+        );
         assert_eq!(sample.health, "unknown");
         assert!(sample.stale);
         assert_eq!(sample.age_seconds, None);
     }
 
     #[test]
+    fn missing_or_stale_inventory_is_degraded() {
+        let missing = classify_node(
+            Some("TenantReady"),
+            Some("healthy"),
+            Some(&observed_at(1)),
+            None,
+            NOW,
+        );
+        assert_eq!(missing.health, "degraded");
+        assert!(missing.stale, "missing inventory is capacity-stale");
+
+        let stale = classify_node(
+            Some("TenantReady"),
+            Some("healthy"),
+            Some(&observed_at(1)),
+            Some(&observed_at(NODE_HEALTH_STALE_AFTER_SECONDS + 1)),
+            NOW,
+        );
+        assert_eq!(stale.health, "degraded");
+    }
+
+    #[test]
     fn future_timestamp_clamps_to_zero_age() {
         let future = observed_at(-3600);
-        let sample = classify_node(Some("healthy"), Some(&future), NOW);
+        let sample = classify_node(
+            Some("TenantReady"),
+            Some("healthy"),
+            Some(&future),
+            Some(&observed_at(1)),
+            NOW,
+        );
         assert_eq!(sample.age_seconds, Some(0));
         assert!(!sample.stale);
+        assert_eq!(sample.health, "healthy");
+    }
+
+    #[test]
+    fn fresh_critical_and_warning_keep_their_operator_names() {
+        assert_eq!(classify(Some("critical"), Some(1)).health, "critical");
+        assert_eq!(classify(Some("warning"), Some(1)).health, "warning");
     }
 
     #[test]
     fn critical_outranks_degraded_and_unknown() {
         let samples = [
-            classify_node(Some("healthy"), Some(&observed_at(1)), NOW),
-            classify_node(Some("critical"), Some(&observed_at(1)), NOW),
-            classify_node(Some("degraded"), Some(&observed_at(1)), NOW),
+            classify(Some("healthy"), Some(1)),
+            classify(Some("critical"), Some(1)),
+            classify(Some("degraded"), Some(1)),
         ];
         let summary = aggregate_nodes(&samples);
         assert_eq!(summary.legacy_status, "critical");
-        assert_eq!(summary.contract_status, "Unavailable");
         assert_eq!(summary.contract_status, "Unavailable");
     }
 
     #[test]
     fn unknown_health_values_count_as_unknown() {
-        let sample = classify_node(Some("Error"), Some(&observed_at(1)), NOW);
-        assert_eq!(sample.health, "error");
+        let sample = classify(Some("Error"), Some(1));
+        assert_eq!(sample.health, "unknown");
         let summary = aggregate_nodes(&[sample]);
         assert_eq!(summary.count("unknown"), 1);
         assert_eq!(summary.count("error"), 0);
@@ -516,9 +696,9 @@ mod tests {
     #[test]
     fn oldest_age_is_the_maximum_and_missing_ages_are_skipped() {
         let samples = [
-            classify_node(Some("healthy"), Some(&observed_at(5)), NOW),
-            classify_node(Some("healthy"), Some(&observed_at(30)), NOW),
-            classify_node(None, None, NOW),
+            classify(Some("healthy"), Some(5)),
+            classify(Some("healthy"), Some(30)),
+            classify(None, None),
         ];
         let summary = aggregate_nodes(&samples);
         assert_eq!(summary.oldest_age_seconds, Some(30));

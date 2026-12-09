@@ -10,9 +10,12 @@ conventions cluster logs and audits must use.
 
 ## Evidence rules
 
-1. **Unknown is not healthy.** A node whose last observation is older than
-   `inventory.stale_after` (45 s) is reported as `Unknown`, is not schedulable,
-   and keeps the fleet out of `healthy`.
+1. **Unknown is not healthy.** Health follows D-CL3 on the control-plane
+   receipt clock: `> 15 s` is `degraded`, `> 30 s` is `unreachable`, and an
+   explicit `Unreachable` overlay wins immediately. A missing or older-than-45 s
+   (`inventory.stale_after`) inventory report is `degraded`/`suspect`: capacity
+   cannot be trusted. No such node is schedulable, and any of them keeps the
+   fleet out of `healthy`.
 2. **No data is its own alert.** An absent series is not evidence of health; it
    is evidence that observability stopped. `ClusterMetricsAbsent` covers the
    family-level case.
@@ -21,20 +24,23 @@ conventions cluster logs and audits must use.
    `chv-observability`'s dictionary but produce no series until their epic
    lands an observer.
 
-`45 s` appears in three places and must stay in step:
+The `45 s` inventory bound appears in three places and must stay in step; the
+value itself lives once in `chv-controlplane-types`:
 
 | Place | Constant |
 |---|---|
-| Emitter / schedulability | `chv_controlplane_service::cluster_metrics::NODE_EVIDENCE_STALE_AFTER_SECONDS` |
-| Health endpoint | `chv_webui_bff::handlers::health::NODE_HEALTH_STALE_AFTER_SECONDS` |
-| Alert rule | `chv_cluster_node_last_seen_age_seconds > 45` |
+| Shared source | `chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS` |
+| Emitter / schedulability | `chv_controlplane_service::cluster_metrics::NODE_EVIDENCE_STALE_AFTER_SECONDS` (re-export) |
+| Health endpoint | `chv_webui_bff::handlers::health::NODE_HEALTH_STALE_AFTER_SECONDS` (delegates) |
+| Alert rule | `chv_cluster_node_last_seen_age_seconds > 45 and present == 1` |
 
 ## Alerts that exist now
 
 ### ClusterNodeEvidenceStale
 
-Fires when `chv_cluster_node_last_seen_age_seconds{node_id} > 45` for one
-minute. Triage:
+Fires when
+`chv_cluster_node_last_seen_age_seconds{node_id} > 45 and on(node_id)
+chv_cluster_node_present == 1` for one minute. Triage:
 
 1. Check whether the node's agent is running and can reach the control plane.
 2. Check whether the whole control plane is paused or stuck
@@ -44,9 +50,10 @@ minute. Triage:
    (cluster-control-plane-spec §6.1; cluster API §3.7). Evacuation/HA
    decisions belong to E09/E12.
 
-The series is per node and only emitted for nodes that have at least one
-observation. A node that never reported has no series; `ClusterMetricsAbsent`
-covers a missing family, not a missing node row.
+The series is per enrolled node. A node that never reported renders the stale
+bound + 1 with `chv_cluster_node_present = 1`, so missing evidence is never
+mistaken for fresh. A removed node is tombstoned (`present = 0`) and stops
+alerting; `ClusterMetricsAbsent` still covers a missing family.
 
 ### ClusterMetricsAbsent
 
@@ -63,6 +70,15 @@ instead), but the cluster-metric tick cannot read `node_observed_state`
 (schema drift, database lock, or a failed query). Previous node state and
 evidence-age samples are frozen, so treat the fleet view as unknown. A
 successful tick resets the gauge to 1.
+
+### ControlPlaneReconcileStalled
+
+Fires when `increase(chv_cp_reconcile_ticks_total[5m]) == 0` for five minutes.
+The orchestrator tick itself stopped advancing, so the cluster gauges keep
+their last values while `/metrics` still answers. Neither `ClusterMetricsAbsent`
+(the family exists) nor `ClusterMetricsCollectionFailing` (collection never ran
+and failed) can catch this. Treat all cluster state as unknown and check the
+control-plane log for a panic, deadlock, or blocked store call.
 
 ## Alerts required by contract, owned by later epics
 
@@ -102,8 +118,13 @@ chv_nodes_ready
 # Oldest evidence age across the fleet
 max(chv_cluster_node_last_seen_age_seconds)
 
-# Nodes whose evidence is stale
+# Nodes whose evidence is stale (ignore decommissioned tombstones)
 chv_cluster_node_last_seen_age_seconds > 45
+  and on(node_id) chv_cluster_node_present == 1
+
+# Inventory/placement trust: present but not fresh
+chv_cluster_node_present == 1
+  unless on(node_id) chv_cluster_node_last_seen_age_seconds <= 45
 
 # Is the control plane collecting cluster evidence at all?
 chv_cluster_metrics_collection_success

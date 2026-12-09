@@ -2223,49 +2223,129 @@ impl Orchestrator {
     }
 
     async fn require_node_schedulable(&self, node_id: &str) -> Result<(), ChvError> {
-        let observed_state: Option<String> =
-            sqlx::query_scalar("SELECT observed_state FROM node_observed_state WHERE node_id = ?")
-                .bind(node_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!("failed to check node state for {}: {e}", node_id),
-                })?;
-
-        let scheduling_paused: Option<bool> = sqlx::query_scalar(
-            "SELECT scheduling_paused FROM node_desired_state WHERE node_id = ?",
+        // One predicate for every surface: the same lifecycle, pause, D-CL3
+        // heartbeat timeline, inventory freshness, and derived health the
+        // placement path and the metrics emitter enforce. Divergence here was
+        // the E06 review finding: a node could be "schedulable" in the
+        // orchestrator while the scrape said `suspect`.
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<i64>,
+                i64,
+                i64,
+            ),
+        >(
+            r#"
+            SELECT
+                COALESCE(NULLIF(nos.observed_state, ''), 'Unknown') AS state,
+                COALESCE(NULLIF(nds.desired_state, ''), 'TenantReady') AS desired_state,
+                nos.health_status,
+                CASE
+                    WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
+                    ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                                - CAST(strftime('%s', nos.last_seen_at) AS INTEGER))
+                END AS evidence_age_seconds,
+                CASE
+                    WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
+                    ELSE MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                                - CAST(strftime('%s', ni.last_reported_at) AS INTEGER))
+                END AS inventory_age_seconds,
+                COALESCE(nds.scheduling_paused, 0) AS scheduling_paused,
+                CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation
+            FROM nodes n
+            LEFT JOIN node_observed_state nos ON nos.node_id = n.node_id
+            LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
+            LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
+            WHERE n.node_id = ?
+            "#,
         )
         .bind(node_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| ChvError::Internal {
-            reason: format!("failed to check scheduling_paused for {}: {e}", node_id),
+            reason: format!("failed to check node schedulability for {}: {e}", node_id),
+        })?
+        .ok_or_else(|| ChvError::InvalidArgument {
+            field: "node_id".to_string(),
+            reason: format!("node {} is not enrolled", node_id),
         })?;
 
-        if scheduling_paused.unwrap_or(false) {
-            return Err(ChvError::InvalidArgument {
-                field: "node_id".to_string(),
-                reason: format!("node {} has scheduling paused", node_id),
-            });
+        let (
+            state,
+            desired_state,
+            health_status,
+            evidence_age,
+            inventory_age,
+            paused,
+            has_observation,
+        ) = row;
+        let has_observation = has_observation != 0;
+        let health = chv_controlplane_types::cluster::derive_node_health(
+            has_observation,
+            &state,
+            health_status.as_deref(),
+            evidence_age,
+            inventory_age,
+        );
+        let paused = paused != 0;
+
+        if chv_controlplane_types::cluster::node_is_schedulable(
+            &state,
+            Some(&desired_state),
+            health,
+            evidence_age,
+            inventory_age,
+            paused,
+        ) {
+            return Ok(());
         }
 
-        match observed_state.as_deref() {
-            Some("TenantReady") => Ok(()),
-            Some(state) => Err(ChvError::InvalidArgument {
-                field: "node_id".to_string(),
-                reason: format!(
-                    "node {} is in state '{}', must be TenantReady for placement",
-                    node_id, state
-                ),
-            }),
-            None => Err(ChvError::InvalidArgument {
-                field: "node_id".to_string(),
-                reason: format!(
-                    "node {} has no observed state, cannot accept placements",
-                    node_id
-                ),
-            }),
-        }
+        let reason = if !has_observation {
+            format!(
+                "node {} has no observed state, cannot accept placements",
+                node_id
+            )
+        } else if desired_state != "TenantReady" {
+            format!(
+                "node {} has desired state '{}', must be TenantReady for placement",
+                node_id, desired_state
+            )
+        } else if state != "TenantReady" {
+            format!(
+                "node {} is in state '{}', must be TenantReady for placement",
+                node_id, state
+            )
+        } else if paused {
+            format!("node {} has scheduling paused", node_id)
+        } else if evidence_age.is_none_or(|age| {
+            age > chv_controlplane_types::cluster::HEARTBEAT_SUSPECT_AFTER_SECONDS
+        }) {
+            format!(
+                "node {} has no fresh heartbeat evidence (health '{}'), cannot accept placements",
+                node_id, health
+            )
+        } else if inventory_age
+            .is_none_or(|age| age > chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS)
+        {
+            format!(
+                "node {} has stale or missing inventory, cannot accept placements",
+                node_id
+            )
+        } else {
+            format!(
+                "node {} is not healthy ('{}'), cannot accept placements",
+                node_id, health
+            )
+        };
+        Err(ChvError::InvalidArgument {
+            field: "node_id".to_string(),
+            reason,
+        })
     }
 
     /// Build the agent-compatible VmSpec JSON from control-plane DB records.
@@ -2855,16 +2935,114 @@ mod tests {
 
     /// #513 PR 1: the CreateVolume dispatch arm joins the placement
     /// discipline (`requires_schedulable_node`), so its tests seed the
-    /// TenantReady observed state the VM-create paths' nodes carry.
+    /// TenantReady observed state the VM-create paths' nodes carry. Since E06
+    /// the orchestrator enforces the same shared predicate as placement:
+    /// fresh heartbeat evidence, fresh inventory, and derived health.
     async fn seed_node_tenant_ready(pool: &StorePool, node_id: &str) {
         sqlx::query(
-            "INSERT INTO node_observed_state (node_id, observed_generation, observed_state) \
-             VALUES (?, 1, 'TenantReady')",
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
         )
         .bind(node_id)
         .execute(pool)
         .await
         .expect("insert node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("insert node inventory");
+    }
+
+    #[tokio::test]
+    async fn require_node_schedulable_matches_the_shared_predicate() {
+        let pool = create_test_pool().await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+
+        seed_node(&pool, "n-ok").await;
+        seed_node_tenant_ready(&pool, "n-ok").await;
+        assert!(orchestrator.require_node_schedulable("n-ok").await.is_ok());
+
+        seed_node(&pool, "n-stale-heartbeat").await;
+        seed_node_tenant_ready(&pool, "n-stale-heartbeat").await;
+        sqlx::query(
+            "UPDATE node_observed_state \
+             SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 seconds') \
+             WHERE node_id = ?",
+        )
+        .bind("n-stale-heartbeat")
+        .execute(&pool)
+        .await
+        .expect("age heartbeat");
+        let err = orchestrator
+            .require_node_schedulable("n-stale-heartbeat")
+            .await
+            .expect_err("20 s heartbeat must not be schedulable");
+        assert!(
+            format!("{err}").contains("fresh heartbeat"),
+            "the refusal must name the heartbeat gate: {err}"
+        );
+
+        seed_node(&pool, "n-stale-inventory").await;
+        seed_node_tenant_ready(&pool, "n-stale-inventory").await;
+        sqlx::query(
+            "UPDATE node_inventory \
+             SET last_reported_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds') \
+             WHERE node_id = ?",
+        )
+        .bind("n-stale-inventory")
+        .execute(&pool)
+        .await
+        .expect("age inventory");
+        let err = orchestrator
+            .require_node_schedulable("n-stale-inventory")
+            .await
+            .expect_err("stale inventory must not be schedulable");
+        assert!(
+            format!("{err}").contains("inventory"),
+            "the refusal must name the inventory gate: {err}"
+        );
+
+        seed_node(&pool, "n-paused").await;
+        seed_node_tenant_ready(&pool, "n-paused").await;
+        sqlx::query(
+            "INSERT INTO node_desired_state \
+             (node_id, desired_generation, desired_state, scheduling_paused) \
+             VALUES (?, 1, 'TenantReady', 1)",
+        )
+        .bind("n-paused")
+        .execute(&pool)
+        .await
+        .expect("pause node");
+        let err = orchestrator
+            .require_node_schedulable("n-paused")
+            .await
+            .expect_err("a paused node must not be schedulable");
+        assert!(format!("{err}").contains("paused"), "{err}");
+
+        seed_node(&pool, "n-degraded").await;
+        seed_node_tenant_ready(&pool, "n-degraded").await;
+        sqlx::query("UPDATE node_observed_state SET health_status = 'degraded' WHERE node_id = ?")
+            .bind("n-degraded")
+            .execute(&pool)
+            .await
+            .expect("degrade node");
+        let err = orchestrator
+            .require_node_schedulable("n-degraded")
+            .await
+            .expect_err("degraded health must not be schedulable");
+        assert!(format!("{err}").contains("not healthy"), "{err}");
+
+        let err = orchestrator
+            .require_node_schedulable("n-missing")
+            .await
+            .expect_err("an unenrolled node is refused");
+        assert!(format!("{err}").contains("not enrolled"), "{err}");
     }
 
     async fn seed_vm(pool: &StorePool, vm_id: &str, target_node_id: &str) {

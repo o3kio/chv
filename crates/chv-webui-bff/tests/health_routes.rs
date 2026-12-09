@@ -219,6 +219,22 @@ async fn seed_node(state: &AppState, node_id: &str, health: Option<&str>) {
     seed_node_with_observation(state, node_id, health, None).await;
 }
 
+/// Seed fresh inventory. Health is capacity-bounded: a node without an
+/// inventory report is `degraded` (fail closed), so every "healthy" fixture
+/// carries one.
+async fn seed_inventory(state: &AppState, node_id: &str, reported_at: &str) {
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+         VALUES (?, 'x86_64', 8, 8589934592, ?)",
+    )
+    .bind(node_id)
+    .bind(reported_at)
+    .execute(&state.pool)
+    .await
+    .expect("seed inventory");
+}
+
 /// Seed one node, optionally pinning the evidence timestamp. `None` keeps the
 /// column default (`now`), i.e. fresh evidence.
 async fn seed_node_with_observation(
@@ -266,6 +282,8 @@ async fn seed_node_with_observation(
             .expect("seed observed state");
         }
     }
+
+    seed_inventory(state, node_id, &observed_seconds_ago(1)).await;
 }
 
 /// Seed a node whose agent-supplied observation time and CP receipt time
@@ -296,6 +314,8 @@ async fn seed_node_with_times(
     .execute(&state.pool)
     .await
     .expect("seed observed state");
+
+    seed_inventory(state, node_id, &observed_seconds_ago(1)).await;
 }
 
 fn observed_seconds_ago(seconds: i64) -> String {
@@ -373,7 +393,7 @@ async fn cluster_health_aggregates_node_states() {
 }
 
 #[tokio::test]
-async fn cluster_health_stale_evidence_is_unknown_with_age() {
+async fn cluster_health_stale_evidence_is_unreachable_with_age() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;
     seed_node(&state, "fresh", Some("healthy")).await;
@@ -387,13 +407,14 @@ async fn cluster_health_stale_evidence_is_unknown_with_age() {
 
     let (status, body) = get_with_token(state, "/v1/cluster/health", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
-    // A stale "healthy" row is not healthy evidence: the fleet is degraded,
-    // and the contract status never reports Healthy.
+    // A node whose heartbeat stopped is not healthy evidence: it is
+    // `unreachable` (D-CL3, >30 s) and the fleet is degraded.
     assert_eq!(body["status"], "degraded");
     assert_eq!(body["cluster"], "Degraded");
     assert_eq!(body["total_nodes"], 2);
     assert_eq!(body["healthy"], 1);
-    assert_eq!(body["unknown"], 1);
+    assert_eq!(body["unreachable"], 1);
+    assert_eq!(body["unknown"], 0);
     assert_eq!(body["stale_nodes"], 1);
     assert!(
         body["age_seconds"].as_i64().unwrap_or(0) >= 290,
@@ -407,6 +428,30 @@ async fn cluster_health_stale_evidence_is_unknown_with_age() {
     assert_eq!(body["dimensions"]["network"]["status"], "Unknown");
     assert_eq!(body["dimensions"]["migrations"]["status"], "Unknown");
     assert_eq!(body["quorum"]["status"], "NotApplicable");
+}
+
+#[tokio::test]
+async fn cluster_health_heartbeat_suspect_window_is_degraded() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    // 20 s: past the 15 s suspect bound, inside the 30 s unreachable bound.
+    seed_node_with_observation(
+        &state,
+        "suspect",
+        Some("healthy"),
+        Some(&observed_seconds_ago(20)),
+    )
+    .await;
+
+    let (status, body) = get_with_token(state, "/v1/cluster/health", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["degraded"], 1);
+    assert_eq!(body["unreachable"], 0);
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["cluster"], "Degraded");
+    // 20 s is inside the 45 s placement freshness bound, so it is not "stale"
+    // in the capacity sense even though the heartbeat is suspect.
+    assert_eq!(body["stale_nodes"], 0);
 }
 
 #[tokio::test]
@@ -448,7 +493,8 @@ async fn cluster_health_freshness_uses_control_plane_receipt_time() {
     let (status, body) =
         get_with_token(state.clone(), "/v1/nodes/agent-ahead/health", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["health"], "unknown");
+    assert_eq!(body["health"], "unreachable");
+    assert_eq!(body["health_raw"], "healthy");
     assert_eq!(body["stale"], true);
     assert!(
         body["age_seconds"].as_i64().unwrap_or(0) >= 290,
@@ -459,7 +505,8 @@ async fn cluster_health_freshness_uses_control_plane_receipt_time() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["stale_nodes"], 1);
     assert_eq!(body["healthy"], 1);
-    assert_eq!(body["unknown"], 1);
+    assert_eq!(body["unreachable"], 1);
+    assert_eq!(body["unknown"], 0);
 }
 
 #[tokio::test]
@@ -526,7 +573,7 @@ async fn node_health_returns_observed_state() {
 }
 
 #[tokio::test]
-async fn node_health_stale_evidence_is_unknown() {
+async fn node_health_stale_evidence_is_unreachable() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;
     seed_node_with_observation(
@@ -539,7 +586,7 @@ async fn node_health_stale_evidence_is_unknown() {
 
     let (status, body) = get_with_token(state, "/v1/nodes/n-1/health", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["health"], "unknown");
+    assert_eq!(body["health"], "unreachable");
     assert_eq!(body["health_raw"], "healthy");
     assert_eq!(body["stale"], true);
     assert!(
