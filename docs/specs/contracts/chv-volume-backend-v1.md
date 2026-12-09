@@ -22,6 +22,20 @@ the exact Volvisor v2 binding used by the native-local implementation
   no `VolumeBackend` seam, Volvisor client, migration, or CHV code reference
   exists. Capability claims remain gated by the P3/P4 evidence gates.
 
+## Amendment 2026-12-08 — interim `nfs` class
+
+[ADR-031](../adr/031-shared-storage-migration-substrate.md) adds `nfs` to the
+`legacy-stord` class vocabulary for the shared-storage live-migration
+substrate. This is additive: every existing class keeps its meaning,
+`storage_owner` stays `legacy-stord | volvisor`, and no third owner is
+introduced. The amendment is time-boxed and has a sunset clause (ADR-031 §6):
+`nfs` is retired when Volvisor advertises an equivalent shared-filesystem
+provider and the P7 ownership flip lands.
+
+A consumer that does not know `nfs` MUST refuse it with `INVALID_ARGUMENT`,
+never fall back to `local` or `local-file`. The class is `legacy-stord`-owned;
+`storage_owner = volvisor` with `class = nfs` is `INVALID_ARGUMENT`.
+
 The normative content below is ratified as written; the "pin pending P3"
 references describe work not yet done, not a gap in the decision.
 
@@ -103,7 +117,7 @@ There is no `both`, no `auto`, and no empty value.
 
 | Owner | Permitted classes |
 |---|---|
-| `legacy-stord` | `local`, `lvm`, `iscsi`, `ceph` (existing meaning, unchanged) |
+| `legacy-stord` | `local`, `lvm`, `iscsi`, `ceph` (existing meaning, unchanged), `nfs` (amendment 2026-12-08, ADR-031; interim) |
 | `volvisor` | `native-local` (v1) |
 
 `native-local` MUST NOT be treated as a synonym for `lvm`, `local`, or
@@ -276,10 +290,13 @@ attributed to a new one.
 ### 4.9 Unsupported operations
 
 `snapshot`, `clone`, `restore`, `delete_snapshot`, and
-`same-host-backing-move` are **not implemented by any v1 backend**. The
-capability vocabulary in §5 includes tokens for them so a future backend can
-advertise them truthfully, but v1 MUST refuse the operations via capabilities
-(§5), not by returning an empty success.
+`same-host-backing-move` are **not advertised by the `nfs` class in this
+contract**. The capability vocabulary in §5 includes tokens for them so a
+future backend can advertise them truthfully, but v1 MUST refuse the operations
+via capabilities (§5), not by returning an empty success. Shared-storage
+snapshot/clone/restore for `nfs` are implemented by **E11** as explicit stord
+RPCs with a snapshot lease; they do not travel through this contract's
+capability set and MUST NOT be inferred from it (D-CL9). E04 remains local-only.
 
 ## 5. Capabilities
 
@@ -531,21 +548,21 @@ Rules:
 
 ## 10. Refusal matrix (v1)
 
-| Operation | `legacy-stord` | `volvisor` (`native-local`) |
-|---|---|---|
-| ensure / open | yes (existing) | yes |
-| attach / detach | yes (existing) | yes |
-| close | yes | yes |
-| grow | yes (existing) | yes (grow-only) |
-| destroy | yes (existing) | yes (detached only) |
-| snapshot | yes (existing) | **refused** (`UNIMPLEMENTED`) |
-| clone | yes (existing) | **refused** |
-| restore | yes (existing) | **refused** |
-| shrink | not specified by this contract (legacy behaviour unchanged) | **refused** |
-| live cross-host migration | stord pre-copy (existing, single backend) | **refused**; the Volvisor mobility surface is not enabled for LVM (404), and CHV refuses before calling it |
-| same-host backing move | absent | **refused** (capability not enabled in v1) |
-| offline copy | not applicable | **refused** (not enabled in v1) |
-| disk seeding (`seed_from`) | yes (existing) | **refused** in v1 (no Volvisor field; see §12) |
+| Operation | `legacy-stord` (existing classes) | `legacy-stord` (`nfs`, ADR-031) | `volvisor` (`native-local`) |
+|---|---|---|---|
+| ensure / open | yes (existing) | yes (raw for migratable) | yes |
+| attach / detach | yes (existing) | yes (lease epoch) | yes |
+| close | yes | yes | yes |
+| grow | yes (existing) | yes (grow-only) | yes (grow-only) |
+| destroy | yes (existing) | yes (detached, lease released) | yes (detached only) |
+| snapshot | yes (existing) | **not advertised** — E11 stord RPC (D-CL9) | **refused** (`UNIMPLEMENTED`) |
+| clone | yes (existing) | **not advertised** — E11 stord RPC (D-CL9) | **refused** |
+| restore | yes (existing) | **not advertised** — E11 stord RPC (D-CL9) | **refused** |
+| shrink | not specified by this contract (legacy behaviour unchanged) | **refused** | **refused** |
+| live cross-host migration | stord pre-copy (existing, single backend) | yes — shared-storage memory-only (ADR-033) | **refused**; the Volvisor mobility surface is not enabled for LVM (404), and CHV refuses before calling it |
+| same-host backing move | absent | **refused** (not in v1) | **refused** (capability not enabled in v1) |
+| offline copy | not applicable | yes (E08, offline) | **refused** (not enabled in v1) |
+| disk seeding (`seed_from`) | yes (existing) | yes (file copy; seed must be on the export for migratable VMs) | **refused** in v1 (no Volvisor field; see §12) |
 
 Refusals MUST be terminal. They MUST NOT be journaled as retryable
 operations, and they MUST NOT be re-attempted by a reaper.
@@ -702,7 +719,9 @@ fall back to stord for Volvisor-owned volumes.
 1. The legacy binding keeps its existing semantics exactly. This contract
    adds no new stord features.
 2. `seed_from`, snapshot, clone, restore, and disk migration remain available
-   **only** for `legacy-stord` volumes.
+   **only** for `legacy-stord` volumes through the existing stord paths. The
+   `nfs` class does not gain them through this contract: E11 adds separate
+   shared-storage snapshot/clone/restore RPCs and the snapshot lease.
 3. The legacy path MUST route through the same backend interface so that both
    the Core runtime and the legacy reconcile path share one dispatch point.
    Behaviour MUST be equivalent to the current stord calls, including error

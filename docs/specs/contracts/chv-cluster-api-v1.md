@@ -1,0 +1,314 @@
+# CHV Cluster API v1
+**Status:** Proposed — 2026-12-08
+**Consumers:** `chv-controlplane-service`, `chv-controlplane-store`, `chv-webui-bff`, `chvctl`, `chv-agent` (enrollment/inventory client), operator automation, qualification scripts
+**Authority:** ADR-030 (cluster topology and control-plane availability), with transport owned by ADR-029, single-CP posture owned by ADR-011, and node-state vocabulary already implemented in `crates/chv-controlplane-types/src/domain.rs`
+
+## 1. Purpose and scope
+
+This contract defines the **logical** cluster and node API: enrollment,
+inventory, endpoint advertisement, health, drain, maintenance, removal, and
+placement. It is the surface `chvctl`, the WebUI (through the BFF), and
+qualification scripts program against.
+
+In scope:
+
+- the cluster resource and its status/health projection;
+- the node resource, its lifecycle states, and its advertised endpoint;
+- enrollment, rotation, revocation, and removal;
+- drain, maintenance, scheduling pause/resume, and explicit placement;
+- generation fencing for node and placement mutations.
+
+Out of scope, owned elsewhere:
+
+- **Transport crypto and listener posture.** ADR-029 owns mTLS, certificate
+  content, the `9443/tcp` agent listener, endpoint authority, and
+  `deployment.topology` enforcement. This contract owns only the signature of
+  the logical operations and must not restate or weaken ADR-029.
+- Storage owner selection (`chv-volume-backend-v1`), the NFS class
+  (`chv-cluster-storage-profile-v1`), network fields
+  (`chv-network-model-v1`), version refusal
+  (`chv-cluster-compatibility-matrix-v1`), and HA restart policy
+  (`chv-ha-policy-v1`).
+- Control-plane HA. ADR-011 stands: one active control plane; no leader
+  election and no replicated SQLite in v1.
+
+## 2. Normative terms
+
+The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
+
+| Term | Meaning |
+|---|---|
+| Cluster | The single control plane plus every enrolled node it manages. `cluster_id` is stable for the control plane's lifetime. |
+| Node | An enrolled `chv-agent` host. A node is not present in the cluster until enrollment succeeds. |
+| Lifecycle state | The durable `NodeState` value. Reuses the implemented vocabulary: `Discovered`, `Bootstrapping`, `HostReady`, `StorageReady`, `NetworkReady`, `TenantReady`, `Degraded`, `Draining`, `Maintenance`, `Failed`, `Unreachable`. |
+| Schedulable | `NodeState::TenantReady` and not scheduling-paused. Nothing else is schedulable. |
+| Health | A freshness-bounded observation (`Unknown`, `Healthy`, `Degraded`, `Unreachable`). Health is not lifecycle state. |
+| Endpoint generation | `agent_endpoint_generation`: monotonic counter bumped on re-enrollment, address change, or certificate rotation (ADR-029 §4). |
+| Placement generation | The VM's durable placement counter, bumped on every placement commit. |
+
+A node that reports `Degraded` or `Unreachable` MUST NOT be treated as
+schedulable because its last inventory advertised free capacity.
+
+## 3. Wire/API shape
+
+### 3.1 Surfaces
+
+| Surface | Transport | Owner |
+|---|---|---|
+| Operator API | HTTP/JSON under `/v1/cluster/**`, `/v1/nodes/**`, `/v1/vms` placement fields | CP/BFF |
+| CP → agent dispatch | gRPC `proto/controlplane/control-plane-node.proto` | existing generated stubs |
+| Agent → CP report | gRPC `EnrollmentService`, `InventoryService`, `TelemetryService` | existing generated stubs |
+
+The protobuf files are the source of truth for field names and types; **the
+generated code owns field numbering**. This contract names fields, never tag
+numbers. New fields are additive per ADR-014 and `buf breaking`.
+
+### 3.2 Cluster resource
+
+```json
+{"cluster_id":"cl-...","display_name":"string",
+ "control_plane":{"version":"x.y.z","topology":"single-host|multi-host",
+   "cp_instance_id":"uuid","cp_boot_id":"uuid","cluster_epoch":41},
+ "node_count":3,"schedulable_node_count":2,
+ "lifecycle":"Forming|Ready|Degraded|QuorumLost","generation":41,
+ "observed_at":"2026-12-08T10:00:00Z"}
+```
+
+`cp_instance_id` is the stable, operator-trusted control-plane identity.
+`cp_boot_id` is diagnostic only. `cluster_epoch` increments on a promoted
+restore (`chv-controlplane adopt --new-instance`); an agent accepts a higher
+epoch for the same `cluster_id` and **fails closed on equal epoch with a
+different `cp_instance_id`** (ADR-030 §2, D-CL5). The BFF exposes these as
+read-only; they are not operator-settable.
+
+`GET /v1/cluster` returns this; `GET /v1/cluster/health` returns the health
+projection (§3.7). The BFF's `ListNodes`/`GetNode`/`ListClusters` project it.
+
+### 3.3 Node resource
+
+| Field | Type | Notes |
+|---|---|---|
+| `node_id` | string | Immutable after enrollment; also the TLS identity (ADR-029). |
+| `hostname`, `display_name` | string | Observed vs operator-editable; neither is identity. |
+| `advertise_addr` | string \| null | Learned from inventory; MUST be unicast, non-loopback, non-link-local (ADR-029 §4). |
+| `agent_grpc_port` / `agent_grpc_server_name` | u16 / string | Port defaults to `9443`; server name is `node_id`, never operator-set. |
+| `agent_endpoint_generation` | u64 | Bumped on re-enroll/address change/rotation. |
+| `agent_transport` | `unix` \| `tcp` | Persisted; `unix` for same-host installs. |
+| `lifecycle_state` | enum | §2 vocabulary. |
+| `schedulable` | bool | Derived: `TenantReady` ∧ ¬paused ∧ ¬drained ∧ lease-free. |
+| `health` | enum | `Unknown` default; never rendered healthy without a fresh observation. |
+| `labels` | map | Scheduling and anti-affinity selectors. |
+| `inventory` | object | `cpu_threads`, `memory_bytes`, `storage_classes`, `network_capabilities`, `hypervisor_capabilities`, `authority_mode`. |
+| `certificate_serial` | string | Denylist key (ADR-029 §3). |
+| `last_seen_at` | timestamp | Freshness source. |
+| `removed_at` | timestamp \| null | Tombstone marker. |
+
+The node vocabulary is not extended by this contract: `is_schedulable()` is
+load-bearing across the orchestrator, the reaper, and the BFF.
+
+### 3.4 Enrollment and identity operations
+
+| Operation | Shape | Semantics |
+|---|---|---|
+| `POST /v1/cluster/nodes/enroll` | `EnrollmentRequest{bootstrap_token, inventory, versions}` | Single-use bootstrap token. Returns `node_id`, `node-client` and `node-server` material, and the node CA. |
+| `POST /v1/nodes/{id}/rotate-certificate` | `RotateNodeCertificateRequest` | Issues both identities, bumps `agent_endpoint_generation`, evicts the pooled client. |
+| `POST /v1/nodes/{id}/revoke-certificate` | `{serial, reason}` | Adds the serial to `node_certificate_revocations`; a revoked serial cannot re-enroll without a new bootstrap token. |
+| `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Tombstones the node, fails in-flight operations it owns, removes it from placement. With running VMs it stops them only when `allow_workload_stop=true`, confirms `Stopped`, releases every volume lease, then tombstones. An unreachable node also requires a confirmed hard power-off. Idempotent. |
+
+Enrollment MUST be idempotent on the bootstrap-token id: replaying the same
+token with the same identity returns the same `node_id`; a consumed token with
+a different identity is a refusal, not a new node.
+
+Removal is not a certificate operation. Revoking the certificate does not stop
+vCPUs or release a volume lease, so it MUST NOT be used as the removal fence.
+If no confirmed stop and no confirmed hard power-off are available, removal is
+refused with `NODE_REMOVAL_UNSAFE` (ADR-030 §7, D-CL3).
+
+### 3.5 Lifecycle operations
+
+| Operation | Request | Notes |
+|---|---|---|
+| `POST /v1/nodes/{id}/drain` | `{allow_workload_stop: bool, timeout_seconds?: u32}` | Moves `TenantReady` → `Draining`; blocks new placement immediately. With live migration available, evacuates migratable VMs; otherwise blocks on local-storage VMs unless `allow_workload_stop`. |
+| `POST /v1/nodes/{id}/maintenance` | `{reason}` | `Draining` or `Degraded` → `Maintenance`. Requires the node to be empty of running VMs, or `force` with an audit reason. |
+| `POST /v1/nodes/{id}/exit-maintenance` | `{}` | Returns to `TenantReady` only after health and inventory are fresh again. |
+| `POST /v1/nodes/{id}/pause-scheduling` | `{}` | Sets a scheduling pause without changing lifecycle state. |
+| `POST /v1/nodes/{id}/resume-scheduling` | `{}` | Clears the pause; refuses if lifecycle is not schedulable. |
+
+Drain MUST be level-triggered and resumable: a CP restart during a drain
+re-derives progress from durable state.
+
+### 3.6 Placement
+
+`POST /v1/vms` and template instantiation accept a placement block:
+
+```json
+{"node_id":"node-a","placement":{"policy":"explicit|least-allocated",
+ "anti_affinity_group":"string|null","expected_placement_generation":7}}
+```
+
+Rules:
+
+1. When more than one schedulable node exists, `node_id` is **required**. A
+   request without it is `INVALID_ARGUMENT`; there is no "newest node"
+   default (D-MH7).
+2. With exactly one schedulable node and no `node_id`, the CP MAY place
+   implicitly and MUST record the chosen node in the operation journal.
+3. `least-allocated` selects the schedulable node with the lowest committed
+   vCPU then memory ratio, breaking ties by `node_id` ascending. It MUST NOT
+   select a node whose advertised storage classes or network capabilities
+   cannot serve the request.
+4. `anti_affinity_group` forbids two members of the same group on one node.
+   An unsatisfiable group is `PLACEMENT_UNSATISFIABLE` before journaling.
+5. A placement mutation carries `expected_placement_generation`. A mismatch
+   is `STALE_GENERATION`; the caller re-reads placement and retries with the
+   fresh generation, never by forcing.
+6. Placement MUST NOT select a node that is `Draining`, `Maintenance`,
+   `Degraded`, `Failed`, or `Unreachable`, even if inventory looks free.
+
+### 3.7 Status and health endpoints
+
+`GET /v1/cluster/health` returns per-dimension status plus the evidence age:
+
+```json
+{"cluster":"Degraded","dimensions":{"control_plane":{"status":"Healthy","age_seconds":0},
+ "nodes":{"status":"Degraded","healthy":2,"total":3},
+ "storage":{"status":"Unknown","detail":"nfs export health stale"},
+ "network":{"status":"Healthy"},"migrations":{"status":"Healthy","in_flight":1}},
+ "quorum":{"voters":4,"majority":3,"reachable":3,"status":"Held|Lost|NotApplicable"}}
+```
+
+`status` is one of `Healthy`, `Degraded`, `Unknown`, `Unavailable`. Aggregate
+`cluster` is the worst dimension; `Unknown` is never promoted to `Healthy`, and
+every dimension MUST carry the age of its observation.
+
+## 4. Data model and invariants
+
+1. `nodes` gains `advertise_addr`, `agent_grpc_address`,
+   `agent_grpc_server_name`, `agent_endpoint_generation`,
+   `agent_transport`, `removed_at` (proposed migration: next free number —
+   the transition plan's `0063`/`0064` are already used).
+2. `node_desired_state.desired_generation` and
+   `node_observed_state.observed_generation` remain the fencing pair; a lower
+   ack is ignored. `agent_endpoint_generation` is a third, separate counter
+   that fences the **endpoint**, not the desired state.
+3. A removed node's row is a tombstone: `removed_at` set, endpoint cleared,
+   identity retained for audit. A late inventory report is refused as
+   `NODE_NOT_FOUND`, never resurrected.
+4. Placement is durable and committed atomically with the operation that
+   changes it; a VM MUST NOT have two recorded placements.
+5. Inventory is advisory except for advertised storage classes, network
+   capabilities, `authority_mode`, and endpoint fields — those are binding.
+6. Node health older than the freshness bound MUST degrade to `Unknown`.
+
+## 5. Error codes and mapping
+
+| Contract code | Condition | `ChvError` | gRPC | HTTP |
+|---|---|---|---|---|
+| `NODE_NOT_FOUND` | Unknown or removed node id | `NotFound` | `NOT_FOUND` | 404 |
+| `NODE_NOT_SCHEDULABLE` | Node not `TenantReady`, or paused/drained | `Conflict` | `FAILED_PRECONDITION` | 409 |
+| `NODE_UNREACHABLE` | Endpoint learned but dial fails / circuit open | `BackendUnavailable` | `UNAVAILABLE` | 503 |
+| `NODE_REMOVAL_UNSAFE` | Running VMs remain without a confirmed stop, or an unreachable node has no confirmed hard power-off | `FailedPrecondition` | `FAILED_PRECONDITION` | 409 |
+| `STALE_GENERATION` | Observed generation behind expected | `StaleGeneration` | `FAILED_PRECONDITION` | 409 |
+| `QUORUM_LOST` | HA decision requires quorum (produced by `chv-ha-policy-v1`) and quorum is absent | `Conflict` | `FAILED_PRECONDITION` | 409 |
+| `PLACEMENT_UNSATISFIABLE` | No node satisfies explicit/derived constraints | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | 409 |
+| `TOPOLOGY_MISMATCH` | Declared `deployment.topology` contradicts configured listeners or the peer's declared topology | `InvalidArgument` | `FAILED_PRECONDITION` | 409 |
+
+Rules:
+
+1. `NODE_UNREACHABLE` is retryable with bounded backoff; the other six are
+   terminal and MUST NOT be retried by a reaper. `TOPOLOGY_MISMATCH` MUST be
+   raised at startup where possible and at dispatch otherwise; it is never a
+   warning.
+
+## 6. Idempotency and retries
+
+1. Every mutating call carries an `operation_id` and an `idempotency_key`.
+   Replay of an accepted key returns the recorded outcome without a new side
+   effect; a different payload under the same key is `CONFLICT`.
+2. `enroll`, `drain`, `enter-maintenance`, `exit-maintenance`, `remove`, and
+   `revoke-certificate` MUST be idempotent. Removing a removed node succeeds
+   with the recorded outcome.
+3. Placement mutations are fenced by `expected_placement_generation`, not by
+   `operation_id` alone. A retry after a lost reply MUST reuse the original
+   `operation_id` and the original expected generation; changing either
+   creates a new logical operation.
+4. Endpoint changes bump `agent_endpoint_generation`; the client pool is
+   keyed by `(node_id, endpoint_generation)` so a rotation never reuses a
+   stale channel (ADR-029 I7).
+5. A drain is a long-running operation whose progress is durable: a CP restart
+   resumes polling, it does not restart evacuation from scratch.
+6. Refusals are journaled as terminal outcomes and are replay-visible; they
+   MUST NOT be silently converted into retries.
+
+## 7. Compatibility and versioning
+
+1. New request/response fields are additive. Field numbers are never reused
+   and removals emit `reserved` (ADR-014).
+2. `cluster_id` is a read-only projection in v1; a deployment without it
+   reports the control plane's stable installation id rather than minting a
+   new cluster on upgrade.
+3. `deployment.topology` accepts `single-host` and `multi-host`; a third value
+   is a new contract version, not a new enum member. CP/agent skew is governed
+   by `chv-cluster-compatibility-matrix-v1`, not by this contract.
+4. Unknown enum values from a newer peer MUST degrade to `Unspecified`/
+   `unknown` handling, never to the most permissive value.
+
+## 8. Security
+
+1. Transport authentication, node identity, certificate content, and
+   revocation are owned by ADR-029; this contract defines no second identity
+   mechanism.
+2. Enrollment bootstrap tokens are single-use, short-lived, and scoped to one
+   intended `node_id` where supplied. A token MUST NOT be reusable after a
+   successful enrollment.
+3. A node MUST NOT enroll or re-enroll another node's identity. The CP derives
+   identity from the certificate, never from a request field.
+4. `DELETE /v1/nodes/{id}` and `revoke-certificate` are privileged and MUST be
+   audited with actor, reason, and affected serial.
+5. `advertise_addr` MUST NOT be accepted from a request body; it is learned
+   from the authenticated agent's inventory only.
+6. Cluster status endpoints MUST require an authenticated operator session and
+   MUST NOT be reachable from a tenant network.
+
+## 9. Observability
+
+Required metrics: `chv_cluster_nodes{state,health}`,
+`chv_cluster_schedulable_nodes`, `chv_cluster_node_last_seen_age_seconds{node_id}`,
+`chv_cluster_placement_decisions_total{policy,result}`,
+`chv_cluster_placement_refusals_total{code}`, and
+`chv_cluster_drain_duration_seconds{result}`.
+
+Required logs: enrollment accepted/refused (token id, never the token),
+rotation, revocation, drain start/finish, and each placement decision with
+`node_id`, policy, and committed generation. Required audits: enrollment,
+rotation, revocation, removal, maintenance entry/exit, and placement override,
+following the existing `audit_log`/`audit_outbox` pattern.
+
+## 10. Examples
+
+Enrollment (agent → CP):
+
+```json
+{"bootstrap_token":"bst_...","inventory":{"node_id":"","hostname":"hv-02",
+ "cpu_threads":64,"memory_bytes":274877906944,"storage_classes":["local","nfs"],
+ "network_capabilities":["vlan-access"],"authority_mode":"CORE_MANAGED"},
+ "versions":{"chv_agent_version":"0.5.0"}}
+```
+
+Drain refusal with a local-storage VM present:
+
+```json
+{"code":"NODE_NOT_SCHEDULABLE","message":"node hv-02 holds 2 VMs with
+ local-storage volumes; set allow_workload_stop or migrate them first",
+ "operation_id":"op-..."}
+```
+
+## 11. Open questions
+
+1. Quorum arithmetic for even-sized clusters (2 and 4 nodes): is a witness
+   required, or is HA refused below 3 nodes? ADR-034 must answer; this
+   contract only transports `QUORUM_LOST`.
+2. Should `least-allocated` consider committed disk on shared classes, or only
+   CPU/memory in v1? Disk on NFS is pool-wide.
+3. Are labels free-form or validated against a registry? A registry prevents
+   typo-driven anti-affinity that silently never matches.

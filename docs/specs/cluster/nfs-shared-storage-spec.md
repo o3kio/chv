@@ -1,0 +1,429 @@
+# NFS Shared Storage Spec (interim `legacy-stord` class)
+
+**Status:** Proposed — 2026-12-08
+**Owner:** `chv-stord-backends` (`LocalFileBackend` directory mechanics) and `chv-stord-core` (mount validation, lease service, health)
+**Authority:** [ADR-004](../adr/004-storage-datapath.md) (**amended**: replaces the blanket "NFS-backed tenant disks" non-goal with this constrained class), [ADR-028](../adr/028-volvisor-storage-orchestration.md) (**deviation** recorded, with sunset clause); new ADR-031 `docs/specs/adr/031-shared-storage-migration-substrate.md` (Proposed)
+
+**Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §D4 (Wave 4).
+**Contract:** [`chv-volume-backend-v1`](../contracts/chv-volume-backend-v1.md) §3 (owner/classes), §5 (capabilities), §9 (errors); proposed [`chv-cluster-storage-profile-v1`](../contracts/chv-cluster-storage-profile-v1.md).
+
+## 1. Purpose
+
+Qualify NFS as a first-class **interim** shared-storage substrate for
+live-migration disks on a 3–5 host cluster, reusing `LocalFileBackend`
+(`crates/chv-stord-backends/src/local.rs`). This spec defines the class, mount
+validation, the single-writer lease that makes multi-host opens safe, the
+raw-only constraint, capacity/health, and the offline local→NFS copy tool.
+
+NFS exists because ADR-028's end state (Volvisor) has no shared-filesystem
+provider and is not implemented in this tree. It is a time-boxed bridge with a
+sunset (§13).
+
+## 2. Scope
+
+- New class `nfs` under `storage_owner = legacy-stord`.
+- Operator-provided mount at an identical absolute path on every host.
+- Mount/export identity validation; UID/GID and root-squash posture.
+- Per-volume single-writer lease with epoch and fencing.
+- Raw lifecycle (create/open/attach/detach/close/grow/destroy); qcow2 refusal.
+- Sparse allocation, capacity accounting, overcommit policy.
+- Mount-option guidance (`hard`, bounded `timeo`), O_DIRECT for migratable
+  disks, locking posture, and NFS version.
+- Export health/capacity; preflight refusal on degraded exports.
+- Offline local→NFS copy with checksums and rollback.
+
+## 3. Non-goals
+
+- Provider-managed mounts, auto-mount, systemd units, or fstab edits; the
+  operator owns the mount (brief §11 q2).
+- Volvisor integration or moving `storage_owner` off `legacy-stord`.
+- qcow2 on `nfs` for migratable volumes (hard refusal, §5.5).
+- iSCSI/Ceph enablement; their `destroy()` gaps are not a shortcut.
+- Online local→shared conversion of a running VM.
+- pNFS, NFSv4.2 features, Kerberos (`sec=krb5*`), RDMA, multipath.
+- Defining the backup target; the [backup spec](backup-restore-spec.md)
+  consumes a mount, it does not define one.
+- Distributed locking beyond §5.6.
+
+## 4. Terminology
+
+| Term | Meaning |
+|---|---|
+| Export | Server-side NFS export (`server:/path`). |
+| Export identity | `(server, export_path, fsid)` observed on a host. |
+| Mount path | Absolute local mountpoint; identical on all hosts. |
+| Locator | `nfs:<export_id>/<relative-volume-path>`. |
+| Lease | Per-volume record granting one host exclusive write authority. |
+| Epoch | Monotonic integer in the lease; increments per acquisition. |
+| Fencing | Refusing an open/attach whose epoch is older than the current lease epoch. |
+| Migratable volume | Volume attached to a VM eligible for shared-storage live migration. |
+
+## 5. Architecture
+
+### 5.1 Class and owner
+
+`nfs` is a new **legacy-stord** class; `storage_owner` remains `legacy-stord`.
+The class table in [volume contract](../contracts/chv-volume-backend-v1.md) §3.3
+gains `nfs` for that owner (the contract change ships with this spec, not
+silently). No owner is inferred from class.
+
+`LocalFileBackend` accepts `local`/`local-file`/`localdisk`
+(`local.rs:257-265`). `nfs` routes through the same directory mechanics behind
+an `NfsFileBackend` wrapper (or an `nfs` mode) adding mount validation, lease
+acquisition, raw-only enforcement, and export-aware health. Path resolution,
+sparse creation, copy, snapshot, and dirty tracking are reused, not
+reimplemented.
+
+### 5.2 Locator and path mapping
+
+```text
+BackendLocator { backend_class: "nfs",
+                 locator: "volumes/<volume_id>.raw",   // relative to export root
+                 options: { size_bytes, migratable, … } }
+```
+
+`storage_pool_ref` names the export (`export_id`); the locator is the path
+**relative to the export root**, so the absolute path is
+`mount_path(export_id) + "/" + locator` and is identical on every host by
+construction. An absolute locator is accepted only under the validated mount
+path, and `..`/unsafe components are rejected; a differing relative part is
+`NFS_PATH_MISMATCH`, not a copy.
+
+### 5.3 Mount validation (per host)
+
+Runs at stord startup and on every `ValidateExport`/health cycle; fail-closed. A
+failure marks the export `Degraded` and blocks attach of its volumes.
+
+| Check | Method | Refusal |
+|---|---|---|
+| Is a mountpoint | `statx` device differs from parent, or `/proc/self/mountinfo` match | `NFS_NOT_A_MOUNTPOINT` |
+| `fstype ∈ {nfs, nfs4}` | `mountinfo` field 9 | `NFS_WRONG_FSTYPE` |
+| Read-write | `mountinfo` `rw` + create/delete probe in `.chv/probe` | `NFS_READ_ONLY` |
+| Reachable | `statfs` within timeout; `ESTALE`/`EIO` fail | `NFS_EXPORT_UNREACHABLE` |
+| Same export identity | `statfs` `f_fsid` + source + configured `(server, path)` match the CP record | `NFS_EXPORT_IDENTITY_MISMATCH` |
+| Same mount path | CP record vs local, normalized | `NFS_PATH_MISMATCH` |
+| Free space | `statfs` free > `export.min_free_bytes` | `NFS_LOW_SPACE` (degrades) |
+
+The identity check prevents "same export" with one host on a different dataset.
+An `fsid` change after a rebuild is a **new export** (§9.6), never silently
+accepted.
+
+### 5.4 UID/GID and root squash
+
+- The `chv` user MUST have the same numeric UID/GID on every host; validated by
+  comparing `st_uid`/`st_gid` of `.chv/probe`. Mismatch is `NFS_UID_MISMATCH`
+  and blocks attach on that host.
+- Preferred server posture: `root_squash` on; files `0600`, directories `0700`,
+  owned by `chv`. `no_root_squash` only on a dedicated storage network with a
+  recorded exception, and it is a security-review finding.
+- If numeric UIDs cannot be aligned, the supported alternative is `all_squash`
+  with a documented `anonuid`/`anongid` matching `chv` on every host. Mixed
+  postures (some hosts squash, some do not) are refused.
+- `chv` MUST NOT be UID 0.
+
+### 5.5 Raw-only constraint (hard)
+
+`build_vm_create_payload` sets `image_type` from the extension (`Qcow2` for
+`.qcow2`, else `Raw`) and never sets `_disable_image_lock`
+(`crates/chv-agent-runtime-ch/src/process.rs:1888-1903`). Cloud Hypervisor
+therefore holds an exclusive image lock on qcow2; a destination host cannot open
+the same qcow2 while the source holds it, so shared-storage migration fails at
+`vm.create`/`receive-migration` with no safe recovery.
+
+1. Migratable `nfs` volumes MUST be raw. `migratable = true` + qcow2 is refused
+   **before** VM creation or journaling with `NFS_WRONG_IMAGE_TYPE`.
+2. `migratable = false` NFS volumes MAY be qcow2 (brief §11 q11) but are never
+   live-migratable; the migration preflight refuses them.
+3. The class MUST NOT trust the extension alone: it records the format and
+   checks the QCOW magic on open (`detect_kind`, `local.rs:86-97`); a
+   magic/extension disagreement is refused.
+4. **O_DIRECT is mandatory for migratable raw disks.** The persisted
+   `vm.create` disk object MUST carry `direct=true`; preflight inspects the
+   persisted configuration and refuses otherwise with
+   `NFS_BUFFERED_IO_NOT_MIGRATABLE`. Buffered I/O on a shared export gives the
+   two hosts incoherent page caches; there is no NFS mount option that fixes
+   it. `cache=none` is a QEMU/CH disk concept, not an NFS mount option, and
+   MUST NOT appear in mount guidance.
+
+### 5.6 Single-writer lease
+
+The authoritative states, permission matrix, and enforcement path are **D-CL1**;
+this section is the storage implementation view.
+
+**Authority.** The CP database (`volume_lease`, unique on `volume_id` among
+non-terminal rows) serializes acquisition and allocates epochs. Agents never
+invent an epoch. The export record is a **fence witness**, not the arbiter:
+`<mount_path>/.chv/leases/<volume_id>.lease` with `volume_id`, `node_id`,
+`epoch`, `operation_id`, `acquired_at`, `expires_at`, `state`
+(`free|held|handoff_prepared|handoff_active|fenced|suspect`, where absence of a
+record is `free`). Diagnostic
+`boot_id`/`pid` MAY be recorded but are not authority.
+
+**Acquire:** agent → CP grant transaction → witness write (temp + `fsync` +
+`rename`, so readers never see a partial record) → epoch comparison. Absent
+record → epoch 1. A live non-terminal holder → `NFS_LEASE_HELD`. A witness epoch
+**higher** than the grant → `NFS_LEASE_FENCED` and the CP stops granting until
+reconciled. **Atomic rename is not compare-and-swap** and `O_CREAT|O_EXCL` is
+only first-creation detection; NFS locks (`flock`/POSIX) are corroboration,
+never authority. The spec MUST NOT claim a filesystem CAS.
+
+**Expiry and steal:** renewal every 10 s, TTL 30 s. **Expiry alone never
+authorizes a second writer** — the old host may still be alive. Steal happens
+only via an explicit operator command or ADR-034 after a *confirmed* fence,
+with the operator/fence evidence recorded; an operator override is `suspect`.
+
+**Renew/release:** release is best-effort at detach and mandatory before
+`destroy`; a failed release leaves the volume leased (safe direction). Detach
+releases **after** the VMM handle closes. Records are kept for audit.
+
+**Fencing a running writer:** `stord` checks the epoch before returning a write
+handle and before permitting a boot, but it is **not** synchronously interposed
+on a running guest's writes. The enforceable runtime fence is the agent: after
+`t_self_pause = 30 s` of failed renewal it MUST pause every VM holding the
+volume, stop it if pause is not confirmed within 10 s, and report
+`write_unfenced` if neither succeeds (D-CL1). `O_DIRECT` is cache coherence,
+not write authority.
+
+**Standby create (migration receiver):** under a CP-issued `handoff_prepared`
+ticket at `E+1`, the destination MAY `vm.create` the volume **standby
+(created, not booted)** and open it for `receive_migration` while the source
+holds `E`; no guest vCPU runs. Cloud Hypervisor resumes the receiver when the
+transfer completes, coincident with the source pausing; the destination then
+activates `E+1`. A standby create without a ticket is refused, confers no
+guest-execution authority, and MUST be revoked (destination VM destroyed) if
+cutover fails. The lease governs write authority and guest execution, not open
+exclusivity.
+
+**Crash recovery:** a holder crash leaves the lease non-terminal, not stealable
+automatically; the operator/HA path above applies. An NFS server restart may
+invalidate locks; the CP row and witness, not the lock, are truth. Split-brain
+is bounded by the CP grant + epoch + confirmed steal. An unreadable lease file
+is `NFS_LEASE_UNAVAILABLE` and blocks start; the class MUST NOT "assume
+ownership".
+
+**CP unavailability:** no new grant is issued while the CP is down. A running
+holder keeps writing until its renewal path fails, then pauses/stops per the
+enforcement rule. This is deliberately availability-negative and
+safety-positive.
+
+### 5.7 Offline local→NFS copy tool
+
+`chvctl volume copy --to nfs:<export_id>/…` (Proposed); downtime is explicit.
+
+1. **Preflight:** VM stopped (refuse otherwise); source healthy; target export
+   validated; free ≥ allocated source bytes + 10 %; destination absent or
+   `--force` (audited).
+2. **Reserve:** sparse-create the destination and acquire lease epoch 1 under a
+   `copy` holder.
+3. **Copy:** `copy_file_range`/`sendfile` with periodic `fsync`; preserve
+   sparseness where supported, else full allocation (reported).
+4. **Verify:** SHA-256 of allocated extents + `st_size`; mismatch aborts.
+5. **Swap:** update locator + `storage_pool_ref` in one CP transaction; release
+   the destination lease with a new epoch; source file untouched.
+6. **Cleanup:** the source is not deleted automatically; the operator deletes
+   after the VM boots from the target.
+
+Abort before step 5 deletes the destination and releases the lease; after step
+5 rollback is a reverse locator swap (source still present). The tool prints the
+measured duration and does not claim zero downtime.
+
+## 6. State machines
+
+### 6.1 Volume lease
+
+```text
+   Absent ──create(epoch 1)──► Held(node A, E) ──release──► Released(E+1)
+                                 │   ▲ renew                  │
+                     holder dead/expired │                     │ retain 7 d
+                                 ▼       │                     ▼
+                          Contended ──CAS win──► Held(node B, E+1)
+                                 │ CAS loss
+                                 ▼
+                          NFS_LEASE_HELD/CONTENTION
+```
+
+`Fenced(E<n)` is not a stored state but a refusal outcome for a caller with a
+stale epoch. `Unavailable` (unreadable record) blocks all transitions.
+
+### 6.2 Export health
+
+```text
+ Unknown ─► Validating ─► Healthy ─► Degraded ─► Healthy
+                             │           │
+                             │           ├─► Full (ENOSPC)
+                             │           └─► IdentityMismatch (terminal until
+                             ▼                operator re-registers)
+                          Unreachable
+```
+
+Only `Healthy` permits attach and placement. `Unknown` is the state after a CP
+or stord restart until validation completes; it is never treated as healthy.
+
+## 7. API and proto surface
+
+stord `StorageService` additions (numbering in the storage-profile contract):
+
+| RPC (Proposed) | Behavior |
+|---|---|
+| `ValidateExport(export_id)` | §5.3 + identity, options, capacity, findings. |
+| `AcquireVolumeLease` / `RenewVolumeLease` / `ReleaseVolumeLease` | §5.6; returns/uses `lease_epoch`; release idempotent. |
+| `GetExportHealth(export_id)` | capacity, latency probe, last error, degraded reason. |
+| `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
+
+stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;
+the agent records the epoch in observed state. CP side: admin `exports` CRUD
+(`export_id, server, export_path, mount_path, nfs_version, options, uid, gid,
+overcommit_ratio, enabled`); node inventory carries observed exports (identity
+hash, free bytes, health) so placement can refuse a node that cannot see the
+export. Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
+`NFS_LEASE_HELD`, `NFS_EXPORT_IDENTITY_MISMATCH`, `NFS_PATH_MISMATCH`, and
+`NFS_LOW_SPACE` ([live-migration spec](live-migration-cluster-spec.md) §5.4).
+
+## 8. Data model
+
+- `exports(export_id PK, server, export_path, mount_path, nfs_version, options,
+  uid, gid, overcommit_ratio, enabled, created_at)`.
+- Volume row: `storage_class = 'nfs'`, `storage_owner = 'legacy-stord'`,
+  `storage_pool_ref = export_id`, locator `nfs:<export_id>/<relative>`.
+- `volume_lease_observed(volume_id, export_id, epoch, holder_node_id, state,
+  expires_at, observed_at)` — the CP's projection; the lease file is
+  authoritative.
+- `node_export_observed(node_id, export_id, identity_hash, free_bytes, health,
+  observed_at)`.
+- Lease semantics: one row per volume, epoch monotonic and never reused,
+  `state ∈ held|released|fenced|unknown`; `unknown` is not free.
+
+## 9. Failure modes and recovery
+
+### 9.1 Stale handle (`ESTALE`)
+
+Server export re-created, file deleted underneath, or a restart with a new fsid.
+I/O returns `EIO`/`ESTALE`; the VM sees an I/O error. Recovery: stop the VM,
+re-validate, remount, re-acquire lease, restart. The class MUST NOT auto-remount
+under a running VM. A stale handle during migration fails pre-cutover and rolls
+back.
+
+### 9.2 Server unreachable
+
+A short outage (< `nfs.hang_timeout`, 30 s) may block I/O; the export goes
+`Degraded`, new attaches are refused, and the CP MUST NOT mark volumes deleted
+or migrate them. A long outage fails VM I/O; the operator decides stop/restart.
+
+### 9.3 Lease contention
+
+Exactly one acquire wins because the CP serializes grants in one transaction;
+the loser gets `NFS_LEASE_HELD` and MUST NOT loop. The VM start/attach fails and
+the operator retries after inspecting which host holds the lease. A filesystem
+race cannot produce two winners because the filesystem is not the arbiter
+(D-CL1).
+
+### 9.4 Split-brain (two writers)
+
+Possible only if the lease is bypassed (manual open) or export identity differs.
+The recorded `holder_node_id` refuses an attach by another live node. Resolution:
+stop the losing VM and use an audited, operator-only `force-release` after
+confirming the old holder dead — never automatic. A write canary/checksum is not
+a substitute for the lease.
+
+### 9.5 ENOSPC
+
+Writes fail, the export goes `Full`, a critical alert fires, and new placement,
+grow, and snapshot are refused. Overcommit >1.0 is the main cause; v1 does not
+pretend reservation exists.
+
+### 9.6 `fsid` change and option drift
+
+A rebuilt export with the same `server:/path` but a new `fsid` is detected by
+§5.3; all its volumes become `Unknown` (never silently reused), and the operator
+must re-register the export (new `export_id`) or restore the old dataset. Mount
+option drift (e.g., `nfsvers=3` after a remount) is a refusal unless the export
+is registered as v3.
+
+## 10. Security
+
+NFS is reachable only on the storage/management network; the class does not
+manage firewall rules, and exports MUST NOT face tenant/public networks. v1 uses
+NFSv4.1 with `AUTH_SYS`; `sec=krb5*` is **not supported** and must not be
+claimed. Because AUTH_SYS trusts asserted UIDs, §5.4 is a security control, not
+cosmetics. Default `root_squash`; file/dir modes as §5.4; the class refuses a
+file owned by another UID. The lease file is owner-only; the CP records the last
+epoch and flags a regression. No credentials or keys are stored on the export.
+Memory migration is a separate plaintext stream requiring an isolated network
+([live-migration spec](live-migration-cluster-spec.md) §10).
+
+## 11. Observability
+
+| Metric (Proposed) | Type | Labels |
+|---|---|---|
+| `chv_nfs_export_up` | gauge | `export_id`, `node_id` |
+| `chv_nfs_free_bytes` | gauge | `export_id`, `node_id` |
+| `chv_nfs_lease_acquire_seconds` | histogram | `export_id` |
+| `chv_nfs_lease_conflicts_total` | counter | `export_id`, `reason` |
+| `chv_nfs_estale_total` | counter | `export_id`, `volume_id` |
+| `chv_nfs_io_errors_total` | counter | `export_id`, `errno_class` |
+| `chv_nfs_validate_failures_total` | counter | `export_id`, `check` |
+
+Logs: validation results at startup and on change; every lease
+acquire/renew/release/fence with `volume_id`, `epoch`, `holder`; every refusal
+with its typed code. Alerts: export down > 60 s; free space < floor; any
+`ESTALE`; any lease fence; capacity reading stale > 5 min.
+
+## 12. Performance and SLO
+
+- Mount validation p99 < 2 s; lease acquire p99 < 200 ms (post-expiry < 1 s);
+  attach p99 < 2 s; capacity freshness ≤ 60 s, degraded after 5 min.
+- Migratable disks MUST be opened by Cloud Hypervisor with `direct=true`
+  (O_DIRECT); buffered I/O makes two hosts' page caches incoherent. The NFS
+  mount itself MUST be `hard` with a bounded `timeo`/`retrans`; `soft` is
+  forbidden for volume exports because it can return `EIO` to a running guest.
+  Guest `fsync`/`fdatasync` map to NFS `COMMIT`; success means the server
+  acknowledged, not media durability unless the export is on stable storage.
+- **NFSv4.1 minimum.** v3 is an opt-in documented fallback
+  (`nfs.allow_v3 = false` by default) and a qualification finding. `nolock` is
+  not supported for volume mounts: the lease provides exclusion and `nolock`
+  breaks the advisory `flock` corroboration.
+- Shared-mode migration copies no disk; NFS contributes only cutover metadata
+  latency (lease check + `fsync`), budgeted ≤ 50 ms p99.
+
+## 13. Rollback and sunset
+
+Disabling `storage.nfs.enabled` stops new placement; existing volumes stay
+readable/openable (still leased) so VMs can be shut down and copied off. Nothing
+is unmounted or deleted. Volumes are never converted in place; rollback means an
+offline copy back to `local`/`lvm` (§5.7) or restore from backup.
+
+**Sunset:** when Volvisor advertises an equivalent shared-filesystem provider and
+P7 flips ownership, `nfs` volumes migrate to it and this class retires. Until
+then it is labeled **interim** in the support matrix and MUST NOT be presented
+as the target storage architecture.
+
+## 14. Qualification
+
+1. 3-node lane: create a raw volume, attach on A, migrate to B and C, checksum
+   before/after; qcow2+migratable refused.
+2. Lease: kill -9 the holder; a successor acquires a new epoch; the old holder
+   is fenced; concurrent acquisition yields one winner.
+3. Mount validation: not-a-mountpoint, wrong fstype, read-only, wrong fsid,
+   wrong path, UID mismatch — each refuses with its code.
+4. Failure injection: NFS disconnect 60 s (I/O and migration), ENOSPC, `ESTALE`,
+   server reboot.
+5. Offline copy: local→NFS→boot, checksum, rollback before and after swap.
+6. Evidence under `docs/evidence/cluster-1.0/`
+   ([qualification spec](cluster-qualification-spec.md)).
+
+## 15. Open questions
+
+1. NFSv4.1 minimum vs v4.0 vs v3 fallback: this spec proposes v4.1 with opt-in
+   v3; confirm against common NAS appliances.
+2. Lease TTL/renew (30 s/10 s) vs a longer TTL on slow servers.
+3. Lease in stord or a per-export sidecar so a stord restart cannot lose
+   in-memory epochs? (Records are durable; only caches are in memory.)
+4. ~~Is `O_EXCL` + rename sufficient on the target NAS?~~ **Resolved (D-CL1):**
+   no. Rename is not CAS; the CP database serializes acquisition and the export
+   record is a fence witness. The question is closed and MUST NOT be reopened
+   as an implementation option.
+5. `all_squash`/`anonuid` vs aligned numeric UIDs as the default.
+6. Allow overcommit >1.0 with alerting, or refuse entirely?
+7. Should the copy tool support resumable multi-TB copies?
+8. Does `nfs` stay a class name after the sunset, or is it renamed to avoid a
+   permanent interim artifact?
