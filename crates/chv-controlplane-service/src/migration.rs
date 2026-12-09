@@ -9,7 +9,7 @@ use chv_common::migration_auth::{
 };
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
-    StorePool,
+    PlacementError, PlacementRefusal, PlacementRepository, StorePool,
 };
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -2436,26 +2436,35 @@ async fn complete_migration_atomically(
     // transaction, so `vms.node_id` and its generation never lag the
     // desired-state target. The generation bump is the fencing signal a
     // concurrent placement caller compares against.
-    let moved = sqlx::query(
-        "UPDATE vms \
-         SET node_id = ?, placement_generation = placement_generation + 1, \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
-         WHERE vm_id = ? AND placement_generation = ?",
+    match PlacementRepository::commit_placement_on(
+        &mut tx,
+        &state.vm_id,
+        &state.dest_node_id,
+        state.expected_placement_generation,
     )
-    .bind(&state.dest_node_id)
-    .bind(&state.vm_id)
-    .bind(state.expected_placement_generation as i64)
-    .execute(&mut *tx)
     .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to update durable VM placement: {e}"),
-    })?;
-    if moved.rows_affected() != 1 {
-        // The transaction rolls back, including the desired-target update.
-        return Err(ChvError::Conflict {
-            resource: "vm".into(),
-            id: state.vm_id.clone(),
-        });
+    {
+        Ok(_) => {}
+        Err(PlacementError::Refused(PlacementRefusal::StaleGeneration { expected, current })) => {
+            // The transaction rolls back, including the desired-target update.
+            return Err(ChvError::StaleGeneration {
+                resource: "vm".into(),
+                id: state.vm_id.clone(),
+                expected: expected.to_string(),
+                got: current.to_string(),
+            });
+        }
+        Err(PlacementError::Refused(refusal)) => {
+            return Err(ChvError::Conflict {
+                resource: "vm".into(),
+                id: format!("{} ({refusal})", state.vm_id),
+            });
+        }
+        Err(PlacementError::Store(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!("failed to update durable VM placement: {error}"),
+            });
+        }
     }
 
     tx.commit().await.map_err(|e| ChvError::Internal {
@@ -3427,8 +3436,8 @@ mod tests {
             .await
             .expect_err("a stale completion must be refused");
         assert!(
-            matches!(error, ChvError::Conflict { .. }),
-            "expected Conflict, got {error:?}"
+            matches!(error, ChvError::StaleGeneration { .. }),
+            "expected StaleGeneration, got {error:?}"
         );
 
         let (node_id, generation): (String, i64) = sqlx::query_as(
