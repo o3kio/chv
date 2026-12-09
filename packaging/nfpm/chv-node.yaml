@@ -8,8 +8,11 @@ maintainer: Kubedo <engineering@kubedo.io>
 description: CHV node services (agent, storage, network)
 homepage: https://github.com/o3kio/chv
 license: Apache-2.0
-depends:
-  - chv-controlplane
+# ADR-029 P2.1 / cluster-1.0 E00: a node host must not install a control
+# plane it does not use. `chv-node` therefore has no hard dependency on
+# `chv-controlplane`; a single-host install gets both packages, while a
+# node-only host installs `chv-node` alone.
+#
 # wireguard-tools: hard dependency on deb (in Debian/Ubuntu main), soft
 # `recommends` on rpm — it is EPEL-only on EL distributions and a hard
 # requirement would break installs on systems without EPEL enabled. The
@@ -18,11 +21,8 @@ depends:
 overrides:
   deb:
     depends:
-      - chv-controlplane
       - wireguard-tools
   rpm:
-    depends:
-      - chv-controlplane
     recommends:
       - wireguard-tools
 contents:

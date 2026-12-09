@@ -1,7 +1,195 @@
 use rand::RngExt;
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------
+// Cluster feature gates (cluster-1.0, E00)
+// ---------------------------------------------------------------------------
+//
+// Every cluster capability is OFF unless the operator explicitly enables it.
+// A disabled feature is not a silent no-op: callers use `FeatureGate::require`
+// (or the daemon route guards) to return a typed `FEATURE_DISABLED` refusal
+// (HTTP 501 / gRPC `UNIMPLEMENTED`). Defaults are asserted in unit tests so a
+// future change cannot turn one on by accident and alter single-host
+// behaviour.
+
+/// One on/off feature gate, expressed as a TOML table with an `enabled` key.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct FeatureGate {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl FeatureGate {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Fail closed unless this feature was explicitly enabled.
+    pub fn require(&self, feature: &'static str) -> Result<(), ConfigError> {
+        if self.enabled {
+            Ok(())
+        } else {
+            Err(ConfigError::FeatureDisabled { feature })
+        }
+    }
+}
+
+/// `[storage]` feature gates. `[storage.nfs] enabled = true` opts into the
+/// interim NFS storage class (ADR-031/E07).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct StorageFeatures {
+    #[serde(default)]
+    pub nfs: FeatureGate,
+}
+
+/// `[network]` feature gates. `[network.vlan] enabled = true` opts into
+/// access-mode VLAN networks (ADR-032/E03).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct NetworkFeatures {
+    #[serde(default)]
+    pub vlan: FeatureGate,
+}
+
+/// `[migration]` feature gates for node-local consumers. The control plane
+/// embeds the same `live` gate in `ControlPlaneMigrationConfig`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct MigrationFeatures {
+    #[serde(default)]
+    pub live: FeatureGate,
+}
+
+/// The declared deployment shape (ADR-029 §7).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeploymentTopology {
+    /// One host; Unix-socket agent transport only.
+    #[default]
+    SingleHost,
+    /// Authenticated network transport between a control plane and nodes.
+    MultiHost,
+}
+
+/// `[deployment]` declaration. The value is a declaration, not a switch:
+/// startup validates it against the actual listener configuration.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct DeploymentConfig {
+    #[serde(default)]
+    pub topology: DeploymentTopology,
+}
+
+impl DeploymentConfig {
+    /// Validate the control-plane half of the declaration. Multi-host needs a
+    /// management (non-loopback) gRPC bind; E01 supplies the mTLS listener.
+    pub fn validate_control_plane(&self, grpc_bind: SocketAddr) -> Result<(), ConfigError> {
+        match self.topology {
+            DeploymentTopology::SingleHost => Ok(()),
+            DeploymentTopology::MultiHost => {
+                if grpc_bind.ip().is_loopback() {
+                    return Err(ConfigError::TopologyMismatch(
+                        "deployment.topology = multi-host requires a non-loopback \
+                         control-plane grpc_bind (ADR-029 §7)"
+                            .to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Validate the node half of the declaration. A single-host node refuses
+    /// an `[agent.grpc]` listener; a multi-host node requires one.
+    pub fn validate_agent(&self, grpc: Option<&AgentGrpcConfig>) -> Result<(), ConfigError> {
+        match (self.topology, grpc) {
+            (DeploymentTopology::SingleHost, None) => Ok(()),
+            (DeploymentTopology::SingleHost, Some(_)) => Err(ConfigError::TopologyMismatch(
+                "deployment.topology = single-host refuses [agent.grpc]; \
+                 declare multi-host or remove the listener"
+                    .to_string(),
+            )),
+            (DeploymentTopology::MultiHost, None) => Err(ConfigError::TopologyMismatch(
+                "deployment.topology = multi-host requires [agent.grpc] with \
+                 bind and advertise_addr"
+                    .to_string(),
+            )),
+            (DeploymentTopology::MultiHost, Some(grpc)) => grpc.validate(),
+        }
+    }
+}
+
+/// Default agent gRPC port (ADR-029 §2): distinct from console 8444, CP gRPC
+/// 8443, and the stord migration receiver.
+pub const DEFAULT_AGENT_GRPC_PORT: u16 = 9443;
+
+/// `[agent]` section. Only the `grpc` listener declaration exists today.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AgentListenerSection {
+    #[serde(default)]
+    pub grpc: Option<AgentGrpcConfig>,
+}
+
+/// `[agent.grpc]`: the node listener declaration. E00 validates the
+/// declaration; E01 implements the mTLS listener that consumes it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AgentGrpcConfig {
+    pub bind: SocketAddr,
+    /// Unicast address the control plane dials. Never inferred from a hostname
+    /// convention or the first non-loopback interface (ADR-029 §4).
+    pub advertise_addr: IpAddr,
+    #[serde(default = "default_agent_grpc_port")]
+    pub port: u16,
+    /// Wildcard binds are refused unless this is explicitly set (ADR-029 §2.2).
+    #[serde(default)]
+    pub allow_wildcard_bind: bool,
+}
+
+fn default_agent_grpc_port() -> u16 {
+    DEFAULT_AGENT_GRPC_PORT
+}
+
+impl AgentGrpcConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.port == 0 {
+            return Err(ConfigError::TopologyMismatch(
+                "[agent.grpc] port must be non-zero".to_string(),
+            ));
+        }
+        if self.bind.ip().is_unspecified() && !self.allow_wildcard_bind {
+            return Err(ConfigError::TopologyMismatch(
+                "[agent.grpc] wildcard bind requires allow_wildcard_bind = true (ADR-029 §2.2)"
+                    .to_string(),
+            ));
+        }
+        if !is_valid_unicast_advertise(self.advertise_addr) {
+            return Err(ConfigError::TopologyMismatch(format!(
+                "[agent.grpc] advertise_addr {} is loopback, unspecified, link-local, or \
+                 multicast; it must be a unicast management address (ADR-029 §4)",
+                self.advertise_addr
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_unicast_advertise(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                // `is_unicast_link_local` is the RFC 4291 fe80::/10 check.
+                && !v6.is_unicast_link_local()
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Multi-node configuration: Overlay and eBPF
@@ -472,6 +660,14 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("invalid config: {0}")]
     Invalid(String),
+    /// A cluster capability was requested while its feature gate is off.
+    /// Mapped to `FEATURE_DISABLED` (HTTP 501 / gRPC `UNIMPLEMENTED`).
+    #[error("feature disabled: {feature}")]
+    FeatureDisabled { feature: &'static str },
+    /// The declared `deployment.topology` does not match the actual listeners.
+    /// Mapped to `TOPOLOGY_MISMATCH` (startup failure; runtime 409).
+    #[error("topology mismatch: {0}")]
+    TopologyMismatch(String),
 }
 
 /// Resolve the dedicated migration-signing secret from exactly one source:
@@ -555,6 +751,10 @@ pub struct StordConfig {
     /// and issues #232, #401.
     #[serde(default)]
     pub migration: StordMigrationConfig,
+    /// Storage feature gates (`[storage.nfs] enabled = true`). E07 consumes
+    /// this to expose the interim NFS class; default off.
+    #[serde(default)]
+    pub storage: StorageFeatures,
 }
 
 /// Storage migration configuration.
@@ -731,6 +931,7 @@ impl Default for StordConfig {
             ceph: None,
             lvm_volume_group: None,
             migration: StordMigrationConfig::default(),
+            storage: StorageFeatures::default(),
         }
     }
 }
@@ -759,6 +960,10 @@ pub struct NwdConfig {
     /// Stretched-L2 fabric (ADR-021) settings.
     #[serde(default)]
     pub fabric: FabricNwdConfig,
+    /// Network feature gates (`[network.vlan] enabled = true`). E03 consumes
+    /// this to permit access-mode VLAN realization; default off.
+    #[serde(default)]
+    pub network: NetworkFeatures,
 }
 
 impl Default for NwdConfig {
@@ -771,6 +976,7 @@ impl Default for NwdConfig {
             overlay: OverlayConfig::default(),
             ebpf: EbpfConfig::default(),
             fabric: FabricNwdConfig::default(),
+            network: NetworkFeatures::default(),
         }
     }
 }
@@ -894,6 +1100,31 @@ pub struct AgentConfig {
     /// before `TriggerDiskMigration`. Never enable in production.
     #[serde(default)]
     pub allow_insecure_migration_dispatch: bool,
+    /// Declared deployment shape (ADR-029 §7). Defaults to single-host.
+    #[serde(default)]
+    pub deployment: DeploymentConfig,
+    /// `[agent.grpc]`: node TCP listener declaration. Refused unless
+    /// `deployment.topology = multi-host`; E01 implements the listener.
+    #[serde(default)]
+    pub agent: AgentListenerSection,
+    /// `[cluster] enabled = true`: the cluster-1.0 program master gate.
+    #[serde(default)]
+    pub cluster: FeatureGate,
+    /// `[migration.live]` node-side gate (E09).
+    #[serde(default)]
+    pub migration: MigrationFeatures,
+    /// Storage feature gates (`[storage.nfs]`).
+    #[serde(default)]
+    pub storage: StorageFeatures,
+    /// Network feature gates (`[network.vlan]`).
+    #[serde(default)]
+    pub network: NetworkFeatures,
+    /// `[ha] enabled = true`: HA-lite (E12).
+    #[serde(default)]
+    pub ha: FeatureGate,
+    /// `[backup] enabled = true`: backup/restore v1 (E11).
+    #[serde(default)]
+    pub backup: FeatureGate,
 }
 
 /// Node-level guest-liveness (boot) watchdog settings, from the agent
@@ -1007,6 +1238,14 @@ impl Default for AgentConfig {
             security: SecurityConfig::default(),
             watchdog: BootWatchdogAgentConfig::default(),
             allow_insecure_migration_dispatch: false,
+            deployment: DeploymentConfig::default(),
+            agent: AgentListenerSection::default(),
+            cluster: FeatureGate::default(),
+            migration: MigrationFeatures::default(),
+            storage: StorageFeatures::default(),
+            network: NetworkFeatures::default(),
+            ha: FeatureGate::default(),
+            backup: FeatureGate::default(),
         }
     }
 }
@@ -1043,6 +1282,7 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     }
     materialize_agent_jwt_secret(&mut cfg);
     cfg.validate_secrets()?;
+    cfg.deployment.validate_agent(cfg.agent.grpc.as_ref())?;
     Ok(cfg)
 }
 
@@ -2104,6 +2344,9 @@ pub struct ControlPlaneMigrationConfig {
     /// errors before contacting the agent).
     #[serde(default)]
     pub allow_insecure_unauthenticated: bool,
+    /// `[migration.live] enabled = true` opts into live migration (E09).
+    #[serde(default)]
+    pub live: FeatureGate,
 }
 
 fn default_migration_token_ttl_seconds() -> u64 {
@@ -2117,6 +2360,7 @@ impl Default for ControlPlaneMigrationConfig {
             signing_secret_file: None,
             token_ttl_seconds: default_migration_token_ttl_seconds(),
             allow_insecure_unauthenticated: false,
+            live: FeatureGate::default(),
         }
     }
 }
@@ -2188,6 +2432,24 @@ pub struct ControlPlaneConfig {
     /// ingestion stays disabled (the guest route requires TLS).
     #[serde(default)]
     pub http_tls: Option<HttpTlsConfig>,
+    /// Declared deployment shape (ADR-029 §7). Defaults to single-host.
+    #[serde(default)]
+    pub deployment: DeploymentConfig,
+    /// `[cluster] enabled = true`: the cluster-1.0 program master gate.
+    #[serde(default)]
+    pub cluster: FeatureGate,
+    /// Storage feature gates (`[storage.nfs]`).
+    #[serde(default)]
+    pub storage: StorageFeatures,
+    /// Network feature gates (`[network.vlan]`).
+    #[serde(default)]
+    pub network: NetworkFeatures,
+    /// `[ha] enabled = true`: HA-lite (E12).
+    #[serde(default)]
+    pub ha: FeatureGate,
+    /// `[backup] enabled = true`: backup/restore v1 (E11).
+    #[serde(default)]
+    pub backup: FeatureGate,
 }
 
 /// TLS configuration for the manager's HTTP listener (BFF + guest
@@ -2265,6 +2527,12 @@ impl Default for ControlPlaneConfig {
             overlay: OverlayConfig::default(),
             webui: WebUiConfig::default(),
             audit: AuditConfig::default(),
+            deployment: DeploymentConfig::default(),
+            cluster: FeatureGate::default(),
+            storage: StorageFeatures::default(),
+            network: NetworkFeatures::default(),
+            ha: FeatureGate::default(),
+            backup: FeatureGate::default(),
         }
     }
 }
@@ -2312,6 +2580,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     }
     cfg.audit.validate().map_err(ConfigError::Invalid)?;
     cfg.validate_secrets()?;
+    cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
     Ok(cfg)
 }
 
@@ -3564,5 +3833,281 @@ agent_auth_allowed_peer_uids = [1000, 1001]
         assert!(!cfg.security.production);
         assert!(cfg.security.allow_insecure_agent_auth);
         assert_eq!(cfg.security.agent_auth_allowed_peer_uids, vec![1000, 1001]);
+    }
+
+    // -----------------------------------------------------------------------
+    // cluster-1.0 E00: feature gates and topology declaration
+    // -----------------------------------------------------------------------
+
+    fn minimal_cp_toml(extra: &str) -> String {
+        format!(
+            r#"
+grpc_bind = "127.0.0.1:8443"
+http_bind = "127.0.0.1:8080"
+log_level = "info"
+runtime_dir = "/run/chv/controlplane"
+{extra}
+"#
+        )
+    }
+
+    fn minimal_agent_toml(extra: &str) -> String {
+        format!(
+            r#"
+socket_path = "/run/chv/agent/api.sock"
+runtime_dir = "/var/lib/chv/agent"
+log_level = "info"
+control_plane_addr = "https://10.0.0.1:8443"
+stord_socket = "/run/chv/stord/api.sock"
+nwd_socket = "/run/chv/nwd/api.sock"
+chv_binary_path = "/usr/bin/cloud-hypervisor"
+stord_binary_path = "/usr/bin/chv-stord"
+nwd_binary_path = "/usr/bin/chv-nwd"
+cache_path = "/var/lib/chv/cache/agent-cache.json"
+node_id = "node-a"
+authority_mode = "core-native"
+jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
+{extra}
+"#
+        )
+    }
+
+    #[test]
+    fn cluster_feature_gates_default_off() {
+        let cp = ControlPlaneConfig::default();
+        assert!(!cp.cluster.enabled);
+        assert!(!cp.migration.live.enabled);
+        assert!(!cp.storage.nfs.enabled);
+        assert!(!cp.network.vlan.enabled);
+        assert!(!cp.ha.enabled);
+        assert!(!cp.backup.enabled);
+        assert_eq!(cp.deployment.topology, DeploymentTopology::SingleHost);
+
+        let agent = AgentConfig::default();
+        assert!(!agent.cluster.enabled);
+        assert!(!agent.migration.live.enabled);
+        assert!(!agent.storage.nfs.enabled);
+        assert!(!agent.network.vlan.enabled);
+        assert!(!agent.ha.enabled);
+        assert!(!agent.backup.enabled);
+        assert_eq!(agent.deployment.topology, DeploymentTopology::SingleHost);
+        assert!(agent.agent.grpc.is_none());
+
+        let stord = StordConfig::default();
+        assert!(!stord.storage.nfs.enabled);
+        let nwd = NwdConfig::default();
+        assert!(!nwd.network.vlan.enabled);
+    }
+
+    #[test]
+    fn cluster_feature_gates_parse_when_enabled() {
+        let cfg: ControlPlaneConfig = toml::from_str(&minimal_cp_toml(
+            r#"
+[cluster]
+enabled = true
+[storage.nfs]
+enabled = true
+[network.vlan]
+enabled = true
+[ha]
+enabled = true
+[backup]
+enabled = true
+[migration.live]
+enabled = true
+[deployment]
+topology = "multi-host"
+"#,
+        ))
+        .expect("parse control-plane config");
+
+        assert!(cfg.cluster.enabled);
+        assert!(cfg.storage.nfs.enabled);
+        assert!(cfg.network.vlan.enabled);
+        assert!(cfg.ha.enabled);
+        assert!(cfg.backup.enabled);
+        assert!(cfg.migration.live.enabled);
+        assert_eq!(cfg.deployment.topology, DeploymentTopology::MultiHost);
+    }
+
+    #[test]
+    fn agent_cluster_feature_gates_parse_when_enabled() {
+        let cfg: AgentConfig = toml::from_str(&minimal_agent_toml(
+            r#"
+[cluster]
+enabled = true
+[migration.live]
+enabled = true
+[storage.nfs]
+enabled = true
+[network.vlan]
+enabled = true
+[ha]
+enabled = true
+[backup]
+enabled = true
+[deployment]
+topology = "multi-host"
+[agent.grpc]
+bind = "0.0.0.0:9443"
+advertise_addr = "10.0.0.11"
+allow_wildcard_bind = true
+"#,
+        ))
+        .expect("parse agent config");
+
+        assert!(cfg.cluster.enabled);
+        assert!(cfg.migration.live.enabled);
+        assert!(cfg.storage.nfs.enabled);
+        assert!(cfg.network.vlan.enabled);
+        assert!(cfg.ha.enabled);
+        assert!(cfg.backup.enabled);
+        assert_eq!(cfg.deployment.topology, DeploymentTopology::MultiHost);
+        assert_eq!(cfg.agent.grpc.expect("grpc block").port, 9443);
+    }
+
+    #[test]
+    fn unknown_topology_is_a_parse_error() {
+        let err = toml::from_str::<ControlPlaneConfig>(&minimal_cp_toml(
+            "[deployment]\ntopology = \"galaxy\"\n",
+        ))
+        .expect_err("unknown topology must be refused");
+        assert!(err.to_string().contains("unknown variant"), "{err}");
+    }
+
+    #[test]
+    fn feature_gate_refuses_when_disabled() {
+        let gate = FeatureGate::default();
+        match gate.require("cluster") {
+            Err(ConfigError::FeatureDisabled { feature }) => assert_eq!(feature, "cluster"),
+            other => panic!("expected FeatureDisabled, got {other:?}"),
+        }
+        assert!(FeatureGate { enabled: true }.require("cluster").is_ok());
+    }
+
+    #[test]
+    fn multi_host_control_plane_requires_non_loopback_bind() {
+        let deployment = DeploymentConfig {
+            topology: DeploymentTopology::MultiHost,
+        };
+        assert!(matches!(
+            deployment.validate_control_plane("127.0.0.1:8443".parse().unwrap()),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+        assert!(matches!(
+            deployment.validate_control_plane("[::1]:8443".parse().unwrap()),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+        assert!(deployment
+            .validate_control_plane("10.0.0.1:8443".parse().unwrap())
+            .is_ok());
+    }
+
+    #[test]
+    fn single_host_refuses_agent_grpc_and_multi_host_requires_it() {
+        let single = DeploymentConfig::default();
+        let grpc = AgentGrpcConfig {
+            bind: "10.0.0.11:9443".parse().unwrap(),
+            advertise_addr: "10.0.0.11".parse().unwrap(),
+            port: DEFAULT_AGENT_GRPC_PORT,
+            allow_wildcard_bind: false,
+        };
+        assert!(matches!(
+            single.validate_agent(Some(&grpc)),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+
+        let multi = DeploymentConfig {
+            topology: DeploymentTopology::MultiHost,
+        };
+        assert!(matches!(
+            multi.validate_agent(None),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+        assert!(multi.validate_agent(Some(&grpc)).is_ok());
+    }
+
+    #[test]
+    fn agent_grpc_rejects_wildcard_and_bad_advertise_addresses() {
+        let multi = DeploymentConfig {
+            topology: DeploymentTopology::MultiHost,
+        };
+        let wildcard_without_opt_in = AgentGrpcConfig {
+            bind: "0.0.0.0:9443".parse().unwrap(),
+            advertise_addr: "10.0.0.11".parse().unwrap(),
+            port: 9443,
+            allow_wildcard_bind: false,
+        };
+        assert!(matches!(
+            multi.validate_agent(Some(&wildcard_without_opt_in)),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let grpc = AgentGrpcConfig {
+                bind: "10.0.0.11:9443".parse().unwrap(),
+                advertise_addr: bad.parse().unwrap(),
+                port: 9443,
+                allow_wildcard_bind: false,
+            };
+            assert!(
+                matches!(
+                    multi.validate_agent(Some(&grpc)),
+                    Err(ConfigError::TopologyMismatch(_))
+                ),
+                "advertise_addr {bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn control_plane_loader_refuses_topology_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("controlplane.toml");
+        std::fs::write(
+            &path,
+            minimal_cp_toml(
+                r#"
+jwt_secret = "legacy-master-0123456789abcdef0123456789abcdef"
+[security]
+production = false
+allow_insecure_agent_auth = true
+[deployment]
+topology = "multi-host"
+"#,
+            ),
+        )
+        .expect("write config");
+
+        let err = load_controlplane_config(Some(&path)).expect_err("must refuse");
+        assert!(
+            matches!(err, ConfigError::TopologyMismatch(_)),
+            "expected TopologyMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn agent_loader_refuses_multi_host_without_grpc_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            minimal_agent_toml("[deployment]\ntopology = \"multi-host\"\n"),
+        )
+        .expect("write config");
+
+        let err = load_agent_config(Some(&path)).expect_err("must refuse");
+        assert!(
+            matches!(err, ConfigError::TopologyMismatch(_)),
+            "expected TopologyMismatch, got {err:?}"
+        );
     }
 }

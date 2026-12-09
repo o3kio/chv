@@ -45,6 +45,7 @@
 #                                 pre-created chvbr0 is a dev convenience)
 #   INSTALL_CHV_WIPE            - Set to "1" to wipe the previous deployment first,
 #                                 including existing VMs and the control-plane database
+#   INSTALL_CHV_ROLE            - Install role (see --role below). Default: all-in-one
 
 set -euo pipefail
 
@@ -62,13 +63,56 @@ INSTALL_CHV_SKIP_CLOUD_HV="${INSTALL_CHV_SKIP_CLOUD_HV:-0}"
 INSTALL_CHV_NO_SEED="${INSTALL_CHV_NO_SEED:-0}"
 INSTALL_CHV_NO_BRIDGE="${INSTALL_CHV_NO_BRIDGE:-0}"
 INSTALL_CHV_WIPE="${INSTALL_CHV_WIPE:-0}"
+INSTALL_CHV_ROLE="${INSTALL_CHV_ROLE:-all-in-one}"
 
 # Parse CLI flags
-for arg in "$@"; do
-    case "$arg" in
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --wipe|--fresh) INSTALL_CHV_WIPE="1" ;;
+        --role)
+            if [ "$#" -lt 2 ]; then
+                echo "install.sh: --role requires a value (all-in-one|control-plane|node)" >&2
+                exit 2
+            fi
+            INSTALL_CHV_ROLE="$2"
+            shift
+            ;;
+        --role=*) INSTALL_CHV_ROLE="${1#--role=}" ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "install.sh: unknown argument: $1" >&2
+            echo "usage: install.sh [--wipe|--fresh] [--role=all-in-one|control-plane|node]" >&2
+            exit 2
+            ;;
     esac
+    shift
 done
+
+# ADR-029 P2.1 / cluster-1.0 E00: the packaging split makes a node-only host
+# possible, but a node without an authenticated transport has nothing to enroll
+# with, and a control plane without node listeners can manage no node. Both
+# roles therefore fail closed here until E01 (mTLS transport) and E02 (enroll +
+# role-aware install) land. Refusing is deliberate: silently installing the
+# all-in-one shape under a different name is the bug this flag exists to
+# prevent.
+case "$INSTALL_CHV_ROLE" in
+    all-in-one) ;;
+    control-plane|controlplane|node)
+        echo "install.sh: --role=${INSTALL_CHV_ROLE} is not available yet." >&2
+        echo "  Node/control-plane role installs require the authenticated transport" >&2
+        echo "  (cluster-1.0 E01) and remote enrollment (E02). Until then every" >&2
+        echo "  install is the single-host all-in-one shape." >&2
+        exit 2
+        ;;
+    *)
+        echo "install.sh: invalid --role value: ${INSTALL_CHV_ROLE}" >&2
+        echo "usage: install.sh [--wipe|--fresh] [--role=all-in-one|control-plane|node]" >&2
+        exit 2
+        ;;
+esac
 
 # Network defaults
 INSTALL_CHV_BRIDGE_IFACE="${INSTALL_CHV_BRIDGE_IFACE:-ens19}"
