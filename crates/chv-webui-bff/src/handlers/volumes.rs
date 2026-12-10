@@ -1045,13 +1045,21 @@ pub async fn delete_volume(
     // DP5: an attached volume rejects at accept, naming the
     // detach-first path — no force flag in v1 (force-on-delete is
     // data-loss-plus-live-disk in one key). Refinement: an attachment
-    // to a VM whose own desired_status is 'Deleting' does NOT count as
-    // attached (the `networks.rs` liveness predicate, byte-exactly) —
-    // VM delete tombstones the VM rows and never clears volume VDS
-    // `attached_vm_id`, so without this a volume whose VM was deleted
-    // could never be deleted. A dangling attached_vm_id (no VDS row
-    // for the VM) is treated as attached — fail-closed on the removal
-    // path.
+    // to a VM whose own desired_status is 'Deleting' can count as
+    // detached — VM delete tombstones the VM rows and never clears
+    // volume VDS `attached_vm_id`, so without this a volume whose VM
+    // was deleted could never be deleted. But desired_status is only
+    // the *intent*: the delete is journaled while the guest may still
+    // be executing, so it is not evidence the disk is free. The
+    // observed runtime status decides. It lives in
+    // `vm_observed_state.runtime_status` (`vms` has no runtime
+    // status). Only an observed non-executing state (`Stopped`,
+    // `Failed`, or `Deleted`, which the VM-delete completion writes
+    // after it clears `attached_vm_id`) frees the volume; absent,
+    // unknown, `Running`, `Paused`, `Created`, and any other value
+    // remain attached — fail closed on the removal path. This applies
+    // to every storage class: unlinking a local or LVM disk under a
+    // live guest loses data exactly like unlinking an nfs disk does.
     if let Some(attached_vm_id) = attached_vm_id {
         let vm_status: Option<String> =
             sqlx::query_scalar("SELECT desired_status FROM vm_desired_state WHERE vm_id = ?")
@@ -1067,6 +1075,38 @@ pub async fn delete_volume(
                 "volume {} is attached to VM {}: detach it via POST /v1/volumes/mutate with \
                  action 'detach' and vm_id first (there is no force delete)",
                 volume_id, attached_vm_id
+            )));
+        }
+
+        let observed_status: Option<String> =
+            sqlx::query_scalar("SELECT runtime_status FROM vm_observed_state WHERE vm_id = ?")
+                .bind(&attached_vm_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to read attaching VM observed state: {}", e))
+                })?;
+        let observed_non_executing = observed_status.as_deref().is_some_and(|status| {
+            matches!(
+                status.to_ascii_lowercase().as_str(),
+                "stopped" | "failed" | "deleted"
+            )
+        });
+        if !observed_non_executing {
+            tracing::warn!(
+                %volume_id,
+                %attached_vm_id,
+                observed = ?observed_status,
+                "delete_volume: rejecting delete of a volume attached to a deleting VM that is still observed executing"
+            );
+            return Err(BffError::BadRequest(format!(
+                "volume {} is attached to VM {}: the VM is marked for deletion, but its observed \
+                 runtime status is {} — a VM delete is not proof the guest stopped. Wait for the \
+                 VM to reach Stopped/Failed (or detach the volume) before deleting it; there is \
+                 no force delete",
+                volume_id,
+                attached_vm_id,
+                observed_status.as_deref().unwrap_or("unknown")
             )));
         }
     }
@@ -1121,6 +1161,76 @@ pub async fn delete_volume(
              first (PATCH or DELETE /v1/backups/schedules/{})",
             volume_id, schedule_id, schedule_id
         )));
+    }
+
+    // cluster-1.0 E07 (D-CL1; contract §4 rule 10): a destroy requires a
+    // released or expired lease. The `volume_lease` live row
+    // (`released_unix_ms IS NULL`) is the cluster-wide authority for "someone
+    // may still have this volume open" — neither the local cache nor the DP5
+    // attachment can see a session on another host. Read it inside this
+    // `BEGIN IMMEDIATE` transaction so a concurrent acquire/release serializes
+    // against the tombstone, and refuse before writing the tombstone or the
+    // operation (a rejected delete journals nothing). An unexpired `held`
+    // lease is `NFS_LEASE_HELD`; `fenced`/`suspect` and a handoff in flight
+    // refuse regardless of expiry (operator reconciliation / finish-or-abort
+    // the migration); an expired `held` row clears per rule 10 and the
+    // reliance is logged. The control-plane dispatch re-checks this row and
+    // the agent fails closed if it cannot release its own cached claim, so
+    // this accept gate is the first of three checks, not the only one.
+    let lease_row: Option<(String, i64, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT owner_node_id, epoch, state, expires_unix_ms
+        FROM volume_lease
+        WHERE volume_id = ? AND released_unix_ms IS NULL
+        "#,
+    )
+    .bind(&volume_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read the live volume lease: {}", e)))?;
+    if let Some((owner_node_id, epoch, state, expires_unix_ms)) = lease_row {
+        let epoch = u64::try_from(epoch).map_err(|_| {
+            BffError::Internal(format!(
+                "volume {} has an invalid live lease epoch {}",
+                volume_id, epoch
+            ))
+        })?;
+        let state = state
+            .parse::<chv_controlplane_store::LeaseState>()
+            .map_err(|error| {
+                BffError::Conflict(format!(
+                    "NFS_LEASE_SUSPECT: volume {} has an unreadable live lease state ({}); \
+                     operator reconciliation is required before the volume can be destroyed",
+                    volume_id, error
+                ))
+            })?;
+        let lease = chv_controlplane_store::DestroyLeaseRow {
+            owner_node_id,
+            epoch,
+            state,
+            expires_unix_ms,
+        };
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        match chv_controlplane_store::destroy_lease_gate(&volume_id, Some(lease), now_unix_ms) {
+            Ok(chv_controlplane_store::DestroyLeaseClearance::Expired) => {
+                tracing::warn!(
+                    %volume_id,
+                    "delete_volume: the live volume lease has expired; proceeding with the destroy per contract rule 10"
+                );
+            }
+            Ok(_) => {}
+            Err(refusal) => {
+                tracing::warn!(
+                    %volume_id,
+                    code = refusal.code,
+                    "delete_volume: refusing a destroy under a live volume lease"
+                );
+                return Err(BffError::Conflict(refusal.message));
+            }
+        }
     }
 
     // cluster-1.0 E02: a volume whose node was removed cannot be reclaimed by

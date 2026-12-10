@@ -257,6 +257,146 @@ impl Lease {
     }
 }
 
+/// The live-lease facts the destroy gate (contract §4 rule 10) needs.
+///
+/// Both callers read the row in *their own* transaction: the control plane
+/// through [`VolumeLeaseRepository::get`], the BFF through an in-transaction
+/// SQL read (the accept gate must share the tombstone's transaction). Neither
+/// may act on a stale pre-transaction snapshot, so the decision itself is a
+/// pure function over this reduced row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyLeaseRow {
+    pub owner_node_id: String,
+    pub epoch: u64,
+    pub state: LeaseState,
+    pub expires_unix_ms: i64,
+}
+
+impl From<&Lease> for DestroyLeaseRow {
+    fn from(lease: &Lease) -> Self {
+        Self {
+            owner_node_id: lease.owner_node_id.as_str().to_string(),
+            epoch: lease.epoch,
+            state: lease.state,
+            expires_unix_ms: lease.expires_unix_ms,
+        }
+    }
+}
+
+/// The outcome of the destroy gate when it does **not** refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyLeaseClearance {
+    /// No live row: never leased, or already released. History rows are not
+    /// authority.
+    Absent,
+    /// A live row whose `expires_unix_ms` has passed. Contract §4 rule 10
+    /// allows an expired lease, and D-CL1 says expiry alone never transfers
+    /// authority — so the destroy proceeds and the caller logs the reliance.
+    Expired,
+}
+
+/// A contract-coded destroy refusal caused by a live `volume_lease` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyLeaseRefusal {
+    /// Stable contract code (`NFS_LEASE_HELD`, `NFS_LEASE_FENCED`,
+    /// `NFS_LEASE_SUSPECT`). Never synthesized.
+    pub code: &'static str,
+    /// Operator-facing text naming the holder, epoch, state, and remediation.
+    pub message: String,
+}
+
+impl DestroyLeaseRefusal {
+    fn held(volume_id: &str, row: &DestroyLeaseRow) -> Self {
+        Self {
+            code: "NFS_LEASE_HELD",
+            message: format!(
+                "NFS_LEASE_HELD: volume {volume_id} is still leased by node {} at epoch {} \
+                 (state {}); stop/detach the VM on node {} — the volume stays leased until the \
+                 holder releases it",
+                row.owner_node_id,
+                row.epoch,
+                row.state.as_str(),
+                row.owner_node_id
+            ),
+        }
+    }
+
+    fn handoff(volume_id: &str, row: &DestroyLeaseRow) -> Self {
+        Self {
+            code: "NFS_LEASE_HELD",
+            message: format!(
+                "NFS_LEASE_HELD: volume {volume_id} has a live {} lease held by node {} at epoch \
+                 {}; a migration handoff is in flight (or a stale ticket remains) — finish or abort \
+                 it and let the holder release the volume before destroying it",
+                row.state.as_str(),
+                row.owner_node_id,
+                row.epoch
+            ),
+        }
+    }
+
+    fn fenced(volume_id: &str, row: &DestroyLeaseRow) -> Self {
+        Self {
+            code: "NFS_LEASE_FENCED",
+            message: format!(
+                "NFS_LEASE_FENCED: volume {volume_id} has a fenced lease held by node {} at epoch \
+                 {}; operator reconciliation is required before the volume can be destroyed",
+                row.owner_node_id, row.epoch
+            ),
+        }
+    }
+
+    fn suspect(volume_id: &str, row: &DestroyLeaseRow) -> Self {
+        Self {
+            code: "NFS_LEASE_SUSPECT",
+            message: format!(
+                "NFS_LEASE_SUSPECT: volume {volume_id} has a suspect lease held by node {} at \
+                 epoch {}; operator reconciliation is required before the volume can be destroyed",
+                row.owner_node_id, row.epoch
+            ),
+        }
+    }
+}
+
+/// Contract §4 rule 10 destroy precondition (D-CL1) over one live row.
+///
+/// * `fenced`/`suspect` refuse regardless of expiry: expiry never clears a
+///   row that needs operator reconciliation (D-CL1 "Expiry, renewal, and
+///   runtime enforcement").
+/// * `handoff_prepared`/`handoff_active` refuse regardless of expiry: a
+///   migration is in flight and the destination (or the still-owning source)
+///   may hold the file open. A destination ticket that was already aborted
+///   still leaves the source's `held` authority on the same row, so refusing
+///   here covers both the in-flight and the stale-ticket cases.
+/// * `held` refuses while unexpired — including when the holder is the node
+///   the destroy would run on. The holder releases authority when its session
+///   closes (best-effort at detach, mandatory before destroy); a release that
+///   did not happen must not be papered over at accept time. The agent's
+///   volume-delete path additionally releases its own cached claim and aborts
+///   the destroy if that release is unconfirmed, but that is a second check
+///   for the expiry window, not permission to ignore a live claim.
+/// * expired `held` clears, per rule 10. The caller logs the reliance.
+pub fn destroy_lease_gate(
+    volume_id: &str,
+    row: Option<DestroyLeaseRow>,
+    now_unix_ms: i64,
+) -> Result<DestroyLeaseClearance, DestroyLeaseRefusal> {
+    let Some(row) = row else {
+        return Ok(DestroyLeaseClearance::Absent);
+    };
+    match row.state {
+        LeaseState::Fenced => Err(DestroyLeaseRefusal::fenced(volume_id, &row)),
+        LeaseState::Suspect => Err(DestroyLeaseRefusal::suspect(volume_id, &row)),
+        LeaseState::HandoffPrepared | LeaseState::HandoffActive => {
+            Err(DestroyLeaseRefusal::handoff(volume_id, &row))
+        }
+        LeaseState::Held if row.expires_unix_ms <= now_unix_ms => {
+            Ok(DestroyLeaseClearance::Expired)
+        }
+        LeaseState::Held => Err(DestroyLeaseRefusal::held(volume_id, &row)),
+    }
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct LeaseRow {
     volume_id: String,

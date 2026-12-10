@@ -119,7 +119,8 @@ pub use placement::{
 };
 pub use users::UserRepository;
 pub use volume_lease::{
-    Lease, LeasePurpose, LeaseState, UnknownLeasePurpose, UnknownLeaseState, VolumeLeaseError,
+    destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRefusal, DestroyLeaseRow, Lease,
+    LeasePurpose, LeaseState, UnknownLeasePurpose, UnknownLeaseState, VolumeLeaseError,
     VolumeLeaseRepository, VOLUME_LEASE_TTL_MS,
 };
 pub use vtep::{FabricPeerRecord, VtepEntry, VtepRepository};
