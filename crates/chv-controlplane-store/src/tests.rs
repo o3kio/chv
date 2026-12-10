@@ -737,6 +737,7 @@ async fn test_revoke_node_identities_revokes_both_and_is_idempotent() {
             "host compromise",
             Some("admin"),
             Some("2026-01-01T00:00:00Z"),
+            None,
         )
         .await
         .expect("dual revocation");
@@ -748,7 +749,7 @@ async fn test_revoke_node_identities_revokes_both_and_is_idempotent() {
     assert_eq!(repo.list_for_node(node_id.as_str()).await.unwrap().len(), 2);
 
     let second = repo
-        .revoke_node_identities(node_id.as_str(), "again", None, None)
+        .revoke_node_identities(node_id.as_str(), "again", None, None, None)
         .await
         .unwrap();
     assert!(second.newly_revoked.is_empty());
@@ -770,7 +771,7 @@ async fn test_revoke_node_identities_skips_null_server_serial() {
         .unwrap();
 
     let outcome = repo
-        .revoke_node_identities(node_id.as_str(), "stolen", None, None)
+        .revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
         .await
         .unwrap();
     assert_eq!(outcome.newly_revoked, vec!["client-a"]);
@@ -785,7 +786,7 @@ async fn test_revoke_node_identities_not_found_for_missing_or_tombstoned_node() 
     let repo = CertificateRevocationRepository::new(test_db.pool.clone());
 
     assert!(matches!(
-        repo.revoke_node_identities("node-never-existed", "stolen", None, None)
+        repo.revoke_node_identities("node-never-existed", "stolen", None, None, None)
             .await,
         Err(StoreError::NotFound { entity: "node", .. })
     ));
@@ -808,7 +809,7 @@ async fn test_revoke_node_identities_not_found_for_missing_or_tombstoned_node() 
     .unwrap();
 
     assert!(matches!(
-        repo.revoke_node_identities(node_id.as_str(), "stolen", None, None)
+        repo.revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
             .await,
         Err(StoreError::NotFound { entity: "node", .. })
     ));

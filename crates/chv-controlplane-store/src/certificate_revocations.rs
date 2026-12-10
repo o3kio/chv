@@ -192,6 +192,8 @@ impl CertificateRevocationRepository {
     /// one transaction and inserts each non-empty serial into
     /// `node_certificate_revocations` with `ON CONFLICT DO NOTHING`. A NULL
     /// node-server serial (pre-E01.3a-2 row) is skipped, not an error.
+    /// `expires_at` is optional pruning metadata copied onto each inserted row;
+    /// it never weakens the denial.
     ///
     /// Idempotent: a second call inserts nothing and reports every serial as
     /// already revoked. A missing or tombstoned node is
@@ -202,6 +204,7 @@ impl CertificateRevocationRepository {
         reason: &str,
         revoked_by: Option<&str>,
         revoked_at: Option<&str>,
+        expires_at: Option<&str>,
     ) -> Result<RevokedNodeIdentities, StoreError> {
         if node_id.trim().is_empty() {
             return Err(StoreError::InvalidConfiguration {
@@ -242,7 +245,7 @@ impl CertificateRevocationRepository {
                 .bind(reason)
                 .bind(revoked_at)
                 .bind(revoked_by)
-                .bind(None::<&str>)
+                .bind(expires_at)
                 .execute(&mut *tx)
                 .await?;
             if result.rows_affected() == 1 {

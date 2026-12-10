@@ -461,6 +461,33 @@ FROM nodes
 WHERE node_id = ? AND removed_at IS NULL
 "#;
 
+/// The live row's denylist state, computed in one statement.
+///
+/// Both recorded identities are checked against `node_certificate_revocations`
+/// in SQL so a dispatch/placement caller never needs a per-serial round trip
+/// (and cannot accidentally check only one of the two node identities).
+const SELECT_NODE_IDENTITY_REVOCATION_SQL: &str = r#"
+SELECT
+    n.node_id,
+    n.certificate_serial,
+    n.server_certificate_serial,
+    CASE WHEN EXISTS (
+        SELECT 1
+        FROM node_certificate_revocations r
+        WHERE (
+            n.certificate_serial IS NOT NULL
+            AND TRIM(n.certificate_serial) <> ''
+            AND r.certificate_serial = n.certificate_serial
+        ) OR (
+            n.server_certificate_serial IS NOT NULL
+            AND TRIM(n.server_certificate_serial) <> ''
+            AND r.certificate_serial = n.server_certificate_serial
+        )
+    ) THEN 1 ELSE 0 END AS identity_revoked
+FROM nodes n
+WHERE n.node_id = ? AND n.removed_at IS NULL
+"#;
+
 const TOMBSTONE_NODE_SQL: &str = r#"
 UPDATE nodes SET
     removed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
@@ -717,6 +744,32 @@ impl NodeRepository {
         node_id: &NodeId,
     ) -> Result<NodeTransportRecord, StoreError> {
         sqlx::query_as::<_, NodeTransportRecord>(SELECT_NODE_TRANSPORT_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            })
+    }
+
+    /// Whether the live node row's **current** node-client or node-server
+    /// serial appears in `node_certificate_revocations` (ADR-029 §3).
+    ///
+    /// This is the durable state dispatch and placement must consult: the
+    /// denylist protects the mTLS handshake, but a contained node whose
+    /// current serial is revoked must also be refused before the control plane
+    /// tries to dial it, and must not be a placement target. Both serials are
+    /// compared in the query itself, so there is no per-serial N+1.
+    ///
+    /// A missing or tombstoned row is [`StoreError::NotFound`]; an existing row
+    /// with neither serial recorded is `identity_revoked = false` (there is
+    /// nothing to match in the denylist).
+    pub async fn get_identity_revocation_state(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeIdentityRevocationState, StoreError> {
+        sqlx::query_as::<_, NodeIdentityRevocationState>(SELECT_NODE_IDENTITY_REVOCATION_SQL)
             .bind(node_id.as_str())
             .fetch_optional(&self.pool)
             .await?
@@ -1481,6 +1534,20 @@ pub struct NodeCertificateSerials {
     pub node_id: String,
     pub certificate_serial: Option<String>,
     pub server_certificate_serial: Option<String>,
+}
+
+/// A live node row's current denylist state (ADR-029 §3).
+///
+/// `identity_revoked` is true when either current serial — node-client
+/// (`certificate_serial`) or node-server (`server_certificate_serial`) — has a
+/// row in `node_certificate_revocations`. The serials are carried for
+/// operator diagnostics; dispatch errors deliberately do not echo them.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct NodeIdentityRevocationState {
+    pub node_id: String,
+    pub certificate_serial: Option<String>,
+    pub server_certificate_serial: Option<String>,
+    pub identity_revoked: bool,
 }
 
 #[derive(Clone)]

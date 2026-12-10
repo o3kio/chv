@@ -41,6 +41,25 @@ pub async fn resolve_node_endpoint(
         .map_err(map_store_error)?;
     let endpoint_generation = record.agent_endpoint_generation;
 
+    // A contained node whose **current** identity is denylisted must never be
+    // dialled, even if the TLS handshake would be refused later anyway. The
+    // denylist is the authoritative state; refusing here makes the failure
+    // operator-actionable and keeps placement/dispatch from treating a
+    // revoked node as healthy.
+    let identity = repo
+        .get_identity_revocation_state(&id)
+        .await
+        .map_err(map_store_error)?;
+    if identity.identity_revoked {
+        return Err(ChvError::AccessDenied {
+            resource: "node".to_string(),
+            reason: format!(
+                "NODE_IDENTITY_REVOKED: node {node_id} has a revoked current certificate \
+                 identity; re-enrollment with a fresh bootstrap token is required (ADR-029 §3)"
+            ),
+        });
+    }
+
     // An unknown persisted value fails closed: treating it as Unix would
     // dispatch a remote node to a local socket (ADR-029 §5, I4).
     let persisted = record

@@ -240,10 +240,25 @@ openssl s_client -connect 192.168.122.11:9443 \
 | node CA | out of scope for v1 | re-enrollment |
 | control-plane CAs | out of scope for v1 | re-enrollment |
 
-Revoking a node's identities (`revoke_node_identities`) denylists both serials.
-The node's next rotation fails, its dispatch fails with the denylist reason, and
-its listener certificate stops being renewed. Removal is `E02` and additionally
-tombstones the row.
+Revoking a node's identities (`revoke_node_identities`) denylists both the
+node-client and node-server serials in one transaction. The BFF default
+(`chvctl node revoke-certificate <id>`, no `certificate_serial`) uses that dual
+form; an explicit `certificate_serial` keeps single-serial semantics for
+retiring a stale leaf. After a dual revocation:
+
+- every steady-state RPC from either presented leaf is refused;
+- `resolve_node_endpoint` refuses before dialling with
+  `NODE_IDENTITY_REVOKED:` and no serial in the message, so every CP→agent path
+  fails closed (not only the handshake);
+- placement excludes the node entirely, and node list/detail reports
+  `identity_revoked: true` with `schedulable: false`;
+- automatic rotation fails, so the old listener identity is not renewed.
+
+Recovery is re-enrollment with a fresh one-time bootstrap token. Enrollment is
+the one path that admits a revoked certificate (the interceptor's `Skip`
+policy): the token authorises it, the peer identity must still match the
+asserted node id, and the old denylist rows remain. Removal is `E02` and
+additionally tombstones the row.
 
 The rotation contract is covered by:
 

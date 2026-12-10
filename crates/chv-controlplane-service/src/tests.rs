@@ -492,6 +492,265 @@ async fn revoke_certificate_serial_shape_is_validated() {
     );
 }
 
+/// Default revocation contains the node: both current identities are denylisted
+/// in one call, one audit event names both newly denied serials, and a retry is
+/// idempotent (no second event).
+#[tokio::test]
+async fn revoke_certificate_default_denylists_both_identities_and_audits_once() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-dual-revoke",
+        Some("0c1d2e3f"),
+        Some("0d2e3f40"),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let post = |body: serde_json::Value| {
+        axum::http::Request::post("/v1/nodes/revoke-certificate")
+            .header("authorization", format!("Bearer {}", test_admin_token()))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let body = serde_json::json!({
+        "node_id": "node-dual-revoke",
+        "reason": "host compromise"
+    });
+
+    let response = app.clone().oneshot(post(body.clone())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["certificate_serial"], "0c1d2e3f");
+    assert_eq!(
+        parsed["revoked_serials"],
+        serde_json::json!(["0c1d2e3f", "0d2e3f40"]),
+        "the default must target both current node identities"
+    );
+    assert_eq!(
+        parsed["newly_revoked_serials"],
+        serde_json::json!(["0c1d2e3f", "0d2e3f40"])
+    );
+    assert_eq!(parsed["legacy_client_only"], false);
+    assert_eq!(parsed["already_revoked"], false);
+
+    let repo = chv_controlplane_store::CertificateRevocationRepository::new(pool.clone());
+    let rows = repo.list_for_node("node-dual-revoke").await.unwrap();
+    assert_eq!(rows.len(), 2, "both serials must be denied");
+    assert!(repo.is_revoked("0c1d2e3f").await.unwrap());
+    assert!(repo.is_revoked("0d2e3f40").await.unwrap());
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type = 'Audit' AND resource_kind = 'node' \
+           AND resource_id = 'node-dual-revoke'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "one request emits one audit event");
+    let message: String = sqlx::query_scalar(
+        "SELECT message FROM events \
+         WHERE event_type = 'Audit' AND resource_id = 'node-dual-revoke'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(message.contains("0c1d2e3f"), "{message}");
+    assert!(message.contains("0d2e3f40"), "{message}");
+
+    // Retry: still success, no new denial, no second audit event.
+    let retry = app.oneshot(post(body)).await.unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(retry.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["already_revoked"], true);
+    assert_eq!(parsed["newly_revoked_serials"], serde_json::json!([]));
+    assert_eq!(
+        parsed["revoked_serials"],
+        serde_json::json!(["0c1d2e3f", "0d2e3f40"]),
+        "a retry still reports the identities this request targets"
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type = 'Audit' AND resource_id = 'node-dual-revoke'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "a retry must not inflate the journal");
+}
+
+/// An explicit serial keeps single-serial semantics: it can retire a stale
+/// leaf without denylisting the node's other current identity.
+#[tokio::test]
+async fn revoke_certificate_explicit_serial_keeps_the_other_identity_live() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-explicit-revoke",
+        Some("0e3f4051"),
+        Some("0f405162"),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::post("/v1/nodes/revoke-certificate")
+                .header("authorization", format!("Bearer {}", test_admin_token()))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "node_id": "node-explicit-revoke",
+                        "certificate_serial": "0e3f4051",
+                        "reason": "stale leaf"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["revoked_serials"], serde_json::json!(["0e3f4051"]));
+    assert_eq!(
+        parsed["newly_revoked_serials"],
+        serde_json::json!(["0e3f4051"])
+    );
+    assert_eq!(parsed["legacy_client_only"], false);
+
+    let repo = chv_controlplane_store::CertificateRevocationRepository::new(pool);
+    assert!(repo.is_revoked("0e3f4051").await.unwrap());
+    assert!(
+        !repo.is_revoked("0f405162").await.unwrap(),
+        "an explicit serial must not take down the other current identity"
+    );
+}
+
+/// The node list is the operator's signal: a denylisted current serial is
+/// flagged and forced unschedulable, while a healthy peer stays schedulable.
+#[tokio::test]
+async fn node_list_flags_a_revoked_identity_as_unschedulable() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-revoked-list",
+        "TenantReady",
+        Some(0),
+        Some(0),
+        Some("0c1d2e3f"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE nodes SET server_certificate_serial = '0d2e3f40' \
+         WHERE node_id = 'node-revoked-list'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Revoke the *server* serial only: the list must check both identities.
+    sqlx::query(
+        "INSERT INTO node_certificate_revocations \
+         (certificate_serial, node_id, reason) VALUES ('0d2e3f40', 'node-revoked-list', 'test')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_e02_node(
+        &pool,
+        "node-live-list",
+        "TenantReady",
+        Some(0),
+        Some(0),
+        Some("0e3f4051"),
+    )
+    .await;
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::post("/v1/nodes")
+                .header("authorization", format!("Bearer {}", test_admin_token()))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"page": 1, "page_size": 50, "filters": {}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let items = parsed["items"].as_array().expect("items array");
+
+    let revoked = items
+        .iter()
+        .find(|item| item["node_id"] == "node-revoked-list")
+        .expect("revoked node in list");
+    assert_eq!(revoked["identity_revoked"], true);
+    assert_eq!(revoked["schedulable"], false);
+    assert_eq!(revoked["placement"]["schedulable"], false);
+
+    let live = items
+        .iter()
+        .find(|item| item["node_id"] == "node-live-list")
+        .expect("healthy node in list");
+    assert_eq!(live["identity_revoked"], false);
+    assert_eq!(
+        live["schedulable"], true,
+        "the revocation flag must not make a healthy peer unschedulable"
+    );
+}
+
 /// Regression (CI webui container smoke, G3 round 1): the guest-agent
 /// browser pair must merge into the full admin router in BOTH arms.
 /// The disabled pair originally carried all five paths in one router
@@ -3032,7 +3291,7 @@ async fn rotation_is_refused_after_revoke_node_identities() {
     .await;
 
     let revoked = revocation_repo
-        .revoke_node_identities(node_id.as_str(), "compromised", Some("ops"), None)
+        .revoke_node_identities(node_id.as_str(), "compromised", Some("ops"), None, None)
         .await
         .expect("revoke both identities");
     assert_eq!(revoked.newly_revoked, vec!["client-old", "server-old"]);
