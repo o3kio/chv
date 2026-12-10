@@ -337,6 +337,11 @@ pub struct MockCloudHypervisorAdapter {
     /// Fires when a `create_vm` call parks (the stored permit makes
     /// `notified()` deterministic regardless of await ordering).
     pub create_parked: Arc<tokio::sync::Notify>,
+    /// When true, `create_vm` fails deterministically (a generic `Internal`
+    /// effect failure) WITHOUT recording the VM. Used to pin that a create
+    /// path unwinds the volumes it already opened+attached when the runtime
+    /// never takes ownership. Per-instance state; never a shared static.
+    pub fail_create: Arc<Mutex<bool>>,
     /// Injected `vm_counters` return value (PR-2 sample-path tests):
     /// `None` ⇒ the all-default counters (nothing measured, no epoch —
     /// the honest "VM just started / identity unknown" shape).
@@ -403,6 +408,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if std::mem::take(&mut *self.park_create.lock().unwrap()) {
             self.create_parked.notify_one();
             std::future::pending::<()>().await;
+        }
+        if *self.fail_create.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced create failure (fail_create knob)".to_string(),
+            });
         }
         self.vms
             .lock()

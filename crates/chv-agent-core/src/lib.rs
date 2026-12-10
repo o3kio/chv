@@ -29,6 +29,7 @@ pub mod telemetry;
 pub mod vm_runtime;
 pub mod volume_lease_client;
 pub mod volume_lease_renewal;
+pub mod volume_unwind;
 
 pub use agent_server::{AgentAuth, AgentServer};
 pub use cache::NodeCache;

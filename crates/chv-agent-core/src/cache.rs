@@ -609,6 +609,28 @@ impl NodeCache {
         }
     }
 
+    /// Drop the given volumes/NICs from a VM's cached attachment record,
+    /// leaving the VM's other state alone. A create path that unwinds the
+    /// resources it prepared calls this so the cache never claims an
+    /// attachment that was closed, while a re-attach (which never observed a
+    /// new attachment) leaves the record in place for the next tick.
+    pub fn observe_vm_detachment(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nic_ids: &[String],
+    ) {
+        if let Some(state) = self.vm_attachments.get_mut(vm_id) {
+            state
+                .volume_ids
+                .retain(|volume_id| !volume_ids.contains(volume_id));
+            state.nics.retain(|nic| !nic_ids.contains(&nic.nic_id));
+            if state.volume_ids.is_empty() && state.nics.is_empty() {
+                self.vm_attachments.remove(vm_id);
+            }
+        }
+    }
+
     pub fn remove_vm_state(&mut self, vm_id: &str) {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);

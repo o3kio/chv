@@ -7,6 +7,7 @@ use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
     VolumeLeaseManager, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
 };
+use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -327,6 +328,14 @@ impl AgentServer {
                 tracing::warn!(error = %e, "failed to persist cache");
             }
         }
+    }
+
+    /// Persist whatever the shared create/unwind helper just changed. The
+    /// helper mutates the cache while holding its own guard; this re-locks
+    /// only to hand the same cache to `persist_cache`.
+    async fn persist_cache_after_unwind(&self) {
+        let cache = self.cache.lock().await;
+        self.persist_cache(&cache).await;
     }
 
     async fn open_and_attach_volume(
@@ -1464,6 +1473,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
+        let mut prepared = PreparedVolumes::new();
+        let mut stord_client: Option<crate::daemon_clients::StordClient> = None;
         if !vm_spec.disks.is_empty() {
             let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
                 .await
@@ -1499,7 +1510,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 // E07.3: acquire the CP grant BEFORE stord is contacted. A
                 // refusal or an unreachable CP returns here, so no open (and
                 // no volume create) happens for a class-`nfs` disk.
-                let lease = self
+                let lease = match self
                     .lease_for_open(
                         &disk.volume_id,
                         backend_class,
@@ -1507,7 +1518,31 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         op_id,
                         disk.read_only,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(lease) => lease,
+                    Err(status) => {
+                        // A later disk's refusal must not strand the volumes
+                        // already opened for this VM.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(status);
+                    }
+                };
+                prepared.record_grant(
+                    &disk.volume_id,
+                    lease.as_ref().map(|grant| grant.lease_epoch),
+                );
                 let open_result = if options.is_empty() {
                     stord
                         .open_volume(
@@ -1536,46 +1571,51 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let (_, handle, export_path) = match open_result {
                     Ok(opened) => opened,
                     Err(e) => {
-                        // The CP grant committed but the open failed, so no
-                        // attachment exists to justify keeping authority.
-                        self.release_volume_lease(&disk.volume_id, REASON_VM_DELETE)
+                        // The shared unwind releases the committed grant(s)
+                        // and any earlier disk's session; no session exists
+                        // for this one, so there is nothing to close.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
                             .await;
+                        self.persist_cache_after_unwind().await;
                         return Err(Status::internal(format!("open_volume failed: {}", e)));
                     }
                 };
+                prepared.record_open(&disk.volume_id, &handle);
                 if let Err(e) = stord
                     .attach_volume_to_vm(&disk.volume_id, &vm.vm_id, &handle, Some(op_id))
                     .await
                 {
-                    // The open succeeded; close the session best-effort so a
-                    // failed attach cannot strand an `open` row that blocks
-                    // destroy and is spared by the detached sweep (#711).
-                    let closed = match stord
-                        .close_volume(&disk.volume_id, &handle, Some(op_id))
-                        .await
-                    {
-                        Ok(()) => true,
-                        Err(close_err) => {
-                            warn!(
-                                volume_id = %disk.volume_id,
-                                vm_id = %vm.vm_id,
-                                error = %close_err,
-                                "close after failed attach also failed; session may leak"
-                            );
-                            false
-                        }
-                    };
-                    // The grant ends only with the closed session; a failed
-                    // close keeps the lease so another node cannot write.
-                    if closed {
-                        self.release_volume_lease(&disk.volume_id, REASON_VM_DELETE)
-                            .await;
-                    }
+                    // The shared unwind closes every session this path
+                    // opened and releases authority only after a confirmed
+                    // close; a failed close keeps the lease so another node
+                    // cannot write (#711 review).
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(&mut stord),
+                            nwd: None,
+                            cache: &self.cache,
+                            leases: self.volume_leases.as_ref(),
+                            vm_id: &vm.vm_id,
+                            operation_id: op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    self.persist_cache_after_unwind().await;
                     return Err(Status::internal(format!(
                         "attach_volume_to_vm failed: {}",
                         e
                     )));
                 }
+                prepared.record_attached(&disk.volume_id);
                 disks.push(chv_hypervisor_api::VmDiskConfig {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
@@ -1588,14 +1628,34 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cache.volume_handles.insert(disk.volume_id.clone(), handle);
                     self.persist_cache(&cache).await;
                 }
+                prepared.record_cache_handle(&disk.volume_id);
             }
+            stord_client = Some(stord);
         }
 
         let mut nics = Vec::new();
+        let mut nwd_client: Option<crate::daemon_clients::NwdClient> = None;
         if !vm_spec.nics.is_empty() {
-            let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
-                .await
-                .map_err(|e| Status::unavailable(format!("nwd unavailable: {}", e)))?;
+            let mut nwd = match crate::daemon_clients::NwdClient::connect(&self.nwd_socket).await {
+                Ok(nwd) => nwd,
+                Err(e) => {
+                    // The disks are already open+attached; a missing nwd is a
+                    // NIC-phase failure and must not strand them.
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: stord_client.as_mut(),
+                            nwd: None,
+                            cache: &self.cache,
+                            leases: self.volume_leases.as_ref(),
+                            vm_id: &vm.vm_id,
+                            operation_id: op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    self.persist_cache_after_unwind().await;
+                    return Err(Status::unavailable(format!("nwd unavailable: {}", e)));
+                }
+            };
             for nic in &vm_spec.nics {
                 let nic_cidr = if nic.cidr.is_empty() {
                     "10.0.0.0/24".to_string()
@@ -1617,7 +1677,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     warn!(network_id = %nic.network_id, error = %e, "failed to ensure network topology in create_vm");
                 }
                 let nic_id = format!("{}-{}", vm.vm_id, nic.network_id);
-                let (_ns, tap_handle) = nwd
+                let nic_result = nwd
                     .attach_vm_nic(
                         &nic_id,
                         &vm.vm_id,
@@ -1626,8 +1686,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         &nic.ip_address,
                         Some(op_id),
                     )
-                    .await
-                    .map_err(|e| Status::internal(format!("attach_vm_nic failed: {}", e)))?;
+                    .await;
+                let (_ns, tap_handle) = match nic_result {
+                    Ok(attached) => attached,
+                    Err(e) => {
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: stord_client.as_mut(),
+                                nwd: Some(&mut nwd),
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(Status::internal(format!("attach_vm_nic failed: {}", e)));
+                    }
+                };
+                prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
                 nics.push(chv_hypervisor_api::VmNicConfig {
                     network_id: nic.network_id.clone(),
                     mac_address: nic.mac_address.clone(),
@@ -1637,6 +1715,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     gateway: nic.gateway.clone(),
                 });
             }
+            nwd_client = Some(nwd);
         }
 
         {
@@ -1658,6 +1737,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             cache.observe_vm_attachment(&vm.vm_id, &volume_ids, &nics);
             self.persist_cache(&cache).await;
         }
+        prepared.record_attachment_observed();
 
         let vm_dir = vm_runtime_dir(&self.runtime_dir, &vm.vm_id);
         // G5 vsock device (legacy direct-RPC path): same node-authority
@@ -1670,18 +1750,37 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Some(_) => {
                 let runtime_dir = self.runtime_dir.clone();
                 let vm_dir_for_vsock = vm_dir.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
-                    })
-                    .await
-                    .map_err(|e| {
-                        Status::internal(format!("vsock device preparation task failed: {e}"))
-                    })?
-                    .map_err(|e| {
+                let prepared_device = tokio::task::spawn_blocking(move || {
+                    chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("vsock device preparation task failed: {e}")))
+                .and_then(|device| {
+                    device.map_err(|e| {
                         Status::internal(format!("vsock device preparation failed: {e}"))
-                    })?,
-                )
+                    })
+                });
+                match prepared_device {
+                    Ok(device) => Some(device),
+                    Err(status) => {
+                        // The volumes/NICs are attached but the VM never
+                        // takes them; give them back through the same
+                        // unwind the create failure uses.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: stord_client.as_mut(),
+                                nwd: nwd_client.as_mut(),
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(status);
+                    }
+                }
             }
             None => None,
         };
@@ -1698,10 +1797,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
         };
-        self.vm_runtime
+        if let Err(e) = self
+            .vm_runtime
             .create_vm(&vm.vm_id, &meta.desired_state_version, &config, Some(op_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            // The runtime never took the VM: release the volumes/NICs and
+            // their leases instead of leaving an open session behind.
+            prepared
+                .unwind(UnwindContext {
+                    stord: stord_client.as_mut(),
+                    nwd: nwd_client.as_mut(),
+                    cache: &self.cache,
+                    leases: self.volume_leases.as_ref(),
+                    vm_id: &vm.vm_id,
+                    operation_id: op_id,
+                    reason: REASON_VM_DELETE,
+                })
+                .await;
+            self.persist_cache_after_unwind().await;
+            return Err(Status::internal(e.to_string()));
+        }
+        prepared.commit();
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -5230,6 +5347,13 @@ mod tests {
         /// Durable session rows `list_volume_sessions` reports. Empty by
         /// default; a test seeds an orphan to pin the volume-delete sweep.
         sessions: Arc<std::sync::Mutex<Vec<chv_stord_api::chv_stord_api::VolumeSession>>>,
+        /// Unwind coverage: detaches the agent issued, as
+        /// `(volume_id, vm_id)`.
+        detaches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// When set, `open_volume` for this volume id answers RPC-OK with an
+        /// in-band error, modelling a backend open failure after the CP grant
+        /// committed.
+        fail_open: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     #[derive(Default)]
@@ -5261,6 +5385,28 @@ mod tests {
             // the locator for the same reason. #513 PR 1 adds the options
             // map (index-aligned with `opens`) so the create handler's
             // sized open can be pinned.
+            if self
+                .opens
+                .fail_open
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|volume_id| volume_id == inner.volume_id)
+            {
+                return Ok(Response::new(
+                    chv_stord_api::chv_stord_api::OpenVolumeResponse {
+                        result: Some(chv_stord_api::chv_stord_api::Result {
+                            status: "error".to_string(),
+                            error_code: "open_failed".to_string(),
+                            human_summary: "simulated backend open failure".to_string(),
+                        }),
+                        volume_id: inner.volume_id,
+                        attachment_handle: String::new(),
+                        export_kind: String::new(),
+                        export_path: String::new(),
+                    },
+                ));
+            }
             self.opens
                 .open_leases
                 .lock()
@@ -5444,6 +5590,11 @@ mod tests {
             // the destroy — recorded in the event log to pin the
             // interleaving.
             let inner = req.into_inner();
+            self.opens
+                .detaches
+                .lock()
+                .unwrap()
+                .push((inner.volume_id.clone(), inner.vm_id.clone()));
             self.opens
                 .events
                 .lock()
@@ -5702,6 +5853,9 @@ mod tests {
 
     struct MockCleanupNwd {
         tracker: CleanupTracker,
+        /// When true, `attach_vm_nic` answers an in-band error; a create
+        /// test uses this to drive the shared unwind after the disk phase.
+        fail_attach: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[tonic::async_trait]
@@ -5739,9 +5893,37 @@ mod tests {
 
         async fn attach_vm_nic(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::AttachVmNicRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::AttachVmNicRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::AttachVmNicResponse>, Status> {
-            Err(Status::unimplemented(""))
+            if self.fail_attach.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Response::new(
+                    chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
+                        result: Some(chv_nwd_api::chv_nwd_api::Result {
+                            status: "error".to_string(),
+                            error_code: "attach_failed".to_string(),
+                            human_summary: "simulated NIC attach failure".to_string(),
+                        }),
+                        namespace_handle: String::new(),
+                        tap_handle: String::new(),
+                    },
+                ));
+            }
+            let network_id = req
+                .into_inner()
+                .nic
+                .map(|nic| nic.network_id)
+                .unwrap_or_default();
+            Ok(Response::new(
+                chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
+                    result: Some(chv_nwd_api::chv_nwd_api::Result {
+                        status: "ok".to_string(),
+                        error_code: "".to_string(),
+                        human_summary: "".to_string(),
+                    }),
+                    namespace_handle: format!("ns-{network_id}"),
+                    tap_handle: format!("tap-{network_id}"),
+                },
+            ))
         }
 
         async fn detach_vm_nic(
@@ -5873,7 +6055,10 @@ mod tests {
                 tonic::transport::Server::builder()
                     .add_service(
                         chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
-                            MockCleanupNwd { tracker },
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
                         ),
                     )
                     .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -7962,6 +8147,255 @@ mod tests {
         );
         assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
         assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// Finding 2 (legacy create): when a later disk's open fails, the disk
+    /// already opened+attached is detached, closed and its lease released;
+    /// the failed disk's committed grant is released too (no session exists
+    /// for it).
+    #[tokio::test]
+    async fn create_vm_unwinds_the_first_disk_when_a_later_open_fails() {
+        let authority = MockLeaseAuthority::granting(5);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        opens.fail_open.lock().unwrap().replace("vol-b".to_string());
+
+        let spec_json = r#"{"name":"vm-unwind","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-a","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}},{"volume_id":"vol-b","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-unwind".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_err(), "the failed open must fail the create");
+
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-a".to_string(), "vm-unwind".to_string())],
+            "the already-attached first disk must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-a".to_string(), "handle-1".to_string())],
+            "its session must be closed before the failure propagates"
+        );
+        let mut releases = authority.releases.lock().unwrap().clone();
+        releases.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            releases,
+            [
+                ("vol-a".to_string(), 5, "vm_delete".to_string()),
+                ("vol-b".to_string(), 5, "vm_delete".to_string()),
+            ],
+            "the closed disk's lease and the failed disk's grant are both released"
+        );
+        assert!(
+            server.vm_runtime.list().await.is_empty(),
+            "no VM may be recorded from half-prepared resources"
+        );
+    }
+
+    /// Finding 2 (legacy create): a NIC attach failure unwinds the disks the
+    /// path already opened instead of leaking their sessions.
+    #[tokio::test]
+    async fn create_vm_unwinds_opened_disks_when_a_nic_attach_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            stord_socket,
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let spec_json = r#"{"name":"vm-nic","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nic"}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-nic".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_err(), "the NIC failure must fail the create");
+
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-nic".to_string(), "vm-nic".to_string())],
+            "the attached disk must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-nic".to_string(), "handle-1".to_string())],
+            "its session must be closed"
+        );
+        assert!(
+            server.vm_runtime.list().await.is_empty(),
+            "no VM may be recorded"
+        );
+    }
+
+    /// Finding 2 (legacy create): a runtime create failure after a successful
+    /// prepare detaches the NIC, closes the disk, releases its lease and
+    /// drops the cached handle.
+    #[tokio::test]
+    async fn create_vm_unwinds_prepared_resources_when_the_runtime_create_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(5);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                stord_socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        *adapter.fail_create.lock().unwrap() = true;
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(adapter),
+            stord_socket,
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-rt","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-rt","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-rt".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(
+            resp.is_err(),
+            "the runtime create failure must fail the call"
+        );
+
+        assert_eq!(
+            tracker.detached_nics.lock().unwrap().as_slice(),
+            ["vm-rt-net-1".to_string()],
+            "the attached NIC must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-rt".to_string(), "handle-1".to_string())],
+            "the disk session must be closed"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-rt".to_string(), 5, "vm_delete".to_string())],
+            "the lease is released after the confirmed close"
+        );
+        let cache = cache.lock().await;
+        assert!(cache.volume_handles.is_empty());
+        assert!(cache.vm_attachment_state("vm-rt").is_none());
     }
 
     #[tokio::test]
