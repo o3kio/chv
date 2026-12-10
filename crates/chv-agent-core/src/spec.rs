@@ -106,48 +106,29 @@ impl NfsVolumeSpec {
     /// `{mount_path}/{volume_id}.img`.
     ///
     /// E07.2a refuses a relative `nfs` locator (it would silently resolve
-    /// against stord's local runtime dir, ADR-031 §2). The volume id is
-    /// validated here so the agent never constructs
-    /// `/mnt/chv-shared/../../etc/x.img` in the first place, even though
-    /// stord's containment check would also refuse it.
+    /// against stord's local runtime dir, ADR-031 §2). Delegates to the
+    /// shared `chv_hypervisor_api::resources::nfs_volume_locator` so the
+    /// agent never constructs `/mnt/chv-shared/../../etc/x.img` in the
+    /// first place, even though stord's containment check would also
+    /// refuse it.
     pub fn volume_locator(&self, volume_id: &str) -> Result<PathBuf, String> {
-        if !chv_common::is_safe_id(volume_id) {
-            return Err(format!(
-                "class nfs: volume_id '{volume_id}' is not a safe id \
-                 (must be a single path component)"
-            ));
-        }
-        Ok(PathBuf::from(&self.mount_path).join(format!("{volume_id}.img")))
+        chv_hypervisor_api::resources::nfs_volume_locator(&self.mount_path, volume_id)
     }
 
     /// Locator options for an `nfs` open or destroy: the export identity
     /// the backend's `NfsLocatorSpec` requires.
     ///
-    /// This is the single option-map producer for the class; [`DiskSpec`]
-    /// delegates here so the create, open, reconcile, and destroy paths
-    /// cannot drift.
+    /// Delegates to `chv_hypervisor_api::resources::nfs_locator_options`,
+    /// the one producer shared with the Core-managed runtime, so the
+    /// create, open, reconcile, destroy, and Core paths cannot drift.
+    /// [`DiskSpec`] delegates here for the same reason.
     pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
-        if self.mount_path.trim().is_empty() {
-            return Err("nfs.mount_path must not be empty".to_string());
-        }
-        if self.fsid.trim().is_empty() {
-            return Err("nfs.fsid must not be empty".to_string());
-        }
-        if self.image_type != "raw" && self.image_type != "qcow2" {
-            return Err(format!(
-                "nfs.image_type must be raw or qcow2, got '{}'",
-                self.image_type
-            ));
-        }
-        let mut options = HashMap::new();
-        options.insert("nfs_mount_path".to_string(), self.mount_path.clone());
-        options.insert("nfs_fsid".to_string(), self.fsid.clone());
-        options.insert("image_type".to_string(), self.image_type.clone());
-        options.insert(
-            "migratable".to_string(),
-            if self.migratable { "true" } else { "false" }.to_string(),
-        );
-        Ok(options)
+        chv_hypervisor_api::resources::nfs_locator_options(
+            &self.mount_path,
+            &self.fsid,
+            &self.image_type,
+            self.migratable,
+        )
     }
 }
 

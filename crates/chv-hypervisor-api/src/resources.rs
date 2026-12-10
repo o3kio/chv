@@ -93,6 +93,80 @@ pub fn lvm_locator(volume_group: &str, volume_id: &str) -> String {
     format!("/dev/mapper/{volume_group}-{volume_id}")
 }
 
+/// Locator option key for the interim `nfs` class's validated mount root
+/// (E07.2a; `crates/chv-stord-backends` `NfsLocatorSpec`).
+pub const NFS_MOUNT_PATH_OPTION: &str = "nfs_mount_path";
+
+/// Locator option key for the export's `f_fsid` (E07.2a).
+pub const NFS_FSID_OPTION: &str = "nfs_fsid";
+
+/// Locator option key for the volume's image format (`raw`/`qcow2`).
+pub const NFS_IMAGE_TYPE_OPTION: &str = "image_type";
+
+/// Locator option key for whether the volume may be live-migrated.
+pub const NFS_MIGRATABLE_OPTION: &str = "migratable";
+
+/// The one producer of the class-`nfs` locator option map (ADR-031,
+/// E07.2a).
+///
+/// `chv-stord-backends::local::NfsLocatorSpec` requires exactly these
+/// four options on create/open/destroy. The map is built here — in the
+/// low shared crate both `chv-agent-core` (the legacy `DiskSpec` open
+/// sites) and `chv-agent-runtime-ch` (the Core-managed open) depend on —
+/// so the two authorities cannot drift on a key name or a validation
+/// rule. `chv-agent-core::spec::NfsVolumeSpec::locator_options` delegates
+/// here and its historical output is byte-identical.
+///
+/// Validation mirrors the `nfs` contract: a non-empty mount path and
+/// fsid, and an image type of `raw` or `qcow2`. `migratable` is
+/// serialized as the exact `true`/`false` token the backend parses.
+pub fn nfs_locator_options(
+    mount_path: &str,
+    fsid: &str,
+    image_type: &str,
+    migratable: bool,
+) -> Result<HashMap<String, String>, String> {
+    if mount_path.trim().is_empty() {
+        return Err("nfs.mount_path must not be empty".to_string());
+    }
+    if fsid.trim().is_empty() {
+        return Err("nfs.fsid must not be empty".to_string());
+    }
+    if image_type != "raw" && image_type != "qcow2" {
+        return Err(format!(
+            "nfs.image_type must be raw or qcow2, got '{image_type}'"
+        ));
+    }
+    let mut options = HashMap::new();
+    options.insert(NFS_MOUNT_PATH_OPTION.to_string(), mount_path.to_string());
+    options.insert(NFS_FSID_OPTION.to_string(), fsid.to_string());
+    options.insert(NFS_IMAGE_TYPE_OPTION.to_string(), image_type.to_string());
+    options.insert(
+        NFS_MIGRATABLE_OPTION.to_string(),
+        if migratable { "true" } else { "false" }.to_string(),
+    );
+    Ok(options)
+}
+
+/// The one producer of the class-`nfs` absolute volume locator:
+/// `{mount_path}/{volume_id}.img` (ADR-031 §2).
+///
+/// E07.2a refuses a relative `nfs` locator (it would silently resolve
+/// against stord's local runtime dir). The volume id is validated here so
+/// the agent never constructs `/mnt/chv-shared/../../etc/x.img` in the
+/// first place, even though stord's containment check would also refuse
+/// it. `chv-agent-core::spec::NfsVolumeSpec::volume_locator` delegates
+/// here.
+pub fn nfs_volume_locator(mount_path: &str, volume_id: &str) -> Result<PathBuf, String> {
+    if !chv_common::is_safe_id(volume_id) {
+        return Err(format!(
+            "class nfs: volume_id '{volume_id}' is not a safe id \
+             (must be a single path component)"
+        ));
+    }
+    Ok(PathBuf::from(mount_path).join(format!("{volume_id}.img")))
+}
+
 /// Normalize a storage-class token for comparison (#379 DP4, per DP3's
 /// vocabulary): the local aliases (`local-file`/`localdisk`, which
 /// pre-#379 inventory probes and the stord boundary emit) fold to the
@@ -305,11 +379,17 @@ pub trait HostResourceController: Send + Sync + 'static {
     /// volume ends up unattached. On the happy path the eventual
     /// [`Self::detach_volume_from_vm`] MUST be followed by
     /// [`Self::close_volume`].
+    ///
+    /// `read_only` is the Core definition's `storage.read_only` intent. It is
+    /// required so a controller can refuse a class that has no shared-reader
+    /// mode (`nfs`) *before* acquiring write authority; the implementations
+    /// must pass it to any lease grant unchanged.
     async fn open_volume(
         &self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        read_only: bool,
         options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError>; // (volume_id, attachment_handle, export_path)
@@ -600,6 +680,60 @@ mod tests {
             !bare_admitted,
             "a bare volume id must NOT pass the standard device_allowlist"
         );
+    }
+
+    /// E07: the class-`nfs` option map has one producer shared by the
+    /// legacy spec and the Core runtime; it emits exactly the four keys
+    /// the stord locator contract requires and refuses the malformed
+    /// inputs the legacy producer refused.
+    #[test]
+    fn nfs_locator_options_emit_the_exact_backend_contract() {
+        let options = nfs_locator_options("/mnt/chv-shared", "0x5f3a1c2b0000000a", "raw", true)
+            .expect("valid nfs identity");
+        assert_eq!(options.len(), 4);
+        assert_eq!(
+            options.get(NFS_MOUNT_PATH_OPTION).map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get(NFS_FSID_OPTION).map(String::as_str),
+            Some("0x5f3a1c2b0000000a")
+        );
+        assert_eq!(
+            options.get(NFS_IMAGE_TYPE_OPTION).map(String::as_str),
+            Some("raw")
+        );
+        assert_eq!(
+            options.get(NFS_MIGRATABLE_OPTION).map(String::as_str),
+            Some("true")
+        );
+
+        let buffered = nfs_locator_options("/mnt/chv-shared", "fsid", "qcow2", false)
+            .expect("qcow2 is legal for a non-migratable nfs volume");
+        assert_eq!(
+            buffered.get(NFS_MIGRATABLE_OPTION).map(String::as_str),
+            Some("false")
+        );
+
+        assert!(nfs_locator_options("", "fsid", "raw", false).is_err());
+        assert!(nfs_locator_options("/mnt/chv-shared", " ", "raw", false).is_err());
+        assert!(nfs_locator_options("/mnt/chv-shared", "fsid", "vmdk", false).is_err());
+    }
+
+    /// E07: the `nfs` locator is the mount root plus `{volume_id}.img`,
+    /// and an unsafe volume id is refused before any path is built.
+    #[test]
+    fn nfs_volume_locator_joins_the_validated_mount_and_refuses_unsafe_ids() {
+        assert_eq!(
+            nfs_volume_locator("/mnt/chv-shared", "vol-1").unwrap(),
+            PathBuf::from("/mnt/chv-shared/vol-1.img")
+        );
+        for unsafe_id in ["../vol", "a/b", "", ".."] {
+            assert!(
+                nfs_volume_locator("/mnt/chv-shared", unsafe_id).is_err(),
+                "{unsafe_id:?} must be refused"
+            );
+        }
     }
 
     /// #379 DP4: the accept-time capability predicate — definite
