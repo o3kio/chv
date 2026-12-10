@@ -174,22 +174,27 @@ with the operator/fence evidence recorded; an operator override is `suspect`.
 
 **Renew/release:** release is best-effort at detach and mandatory before
 `destroy`; a failed release leaves the volume leased (safe direction). Detach
-releases **after** the VMM handle closes. The agent refcounts authorized opens
-per `(volume, epoch)`: every open increments the count, and only a release
+releases **after** the VMM handle closes. The agent keeps two separate pieces of
+local state per `(volume, epoch)`: the number of confirmed **live opens** and a
+**pending-release** flag. Every open increments `live_opens`; only a release
 whose open close was confirmed decrements it. A same-epoch re-entry (reconcile
-re-attach/recovery onto stord's one session per volume+path) adds a reference
+re-attach/recovery onto stord's one session per volume+path) adds a live open
 without creating new authority, so an older same-epoch close can never release
-a grant a newer local open still uses; the CP row, then the witness, is
-released only when the last reference closes. Records are kept for audit. A
-release the CP refuses keeps its reference and hint until the retry; a
-same-epoch re-entry in between adds to the count, so the retried release still
-cannot tear down the newer open. A grant acquired for an open that fails before
+a grant a newer local open still uses. When the last live open closes, the
+agent drops `live_opens` to zero and releases the CP row, then the witness, then
+removes the hint epoch-conditionally; records are kept for audit. A release the
+CP refuses does **not** stay in `live_opens`: it sets `release_pending` and
+retains the hint, so the next last close, a strictly newer grant, or the
+renewal supervisor for an orphaned pending release retries the idempotent,
+epoch-checked release. A same-epoch re-entry while `release_pending` is set
+raises `live_opens` but does not clear `release_pending`; the next last close
+must attempt the release again. A grant acquired for an open that fails before
 the VM owns the volume (a later disk or NIC step, a vsock failure, or the
 hypervisor create itself) is released only after that session is confirmed
 closed; a failed close keeps both the lease and the cached hint so a later
 cleanup or re-attach can retry.
 
-**Lease-hint persistence:** a newly committed grant (refcount 0→1) whose hint
+**Lease-hint persistence:** a newly committed grant (`live_opens` 0→1) whose hint
 cannot be persisted is rolled back and the open refused, so an agent restart
 cannot lose the epoch. A same-epoch re-entry never creates authority: if its
 refreshed hint cannot be persisted, the agent restores the previous hint and
@@ -198,7 +203,7 @@ fails only that re-open, leaving the live grant, hint and first open intact.
 **Cancelled prepare:** a create/recover/re-attach future dropped before commit
 schedules the recorded unwind on the current Tokio runtime using owned
 reconnect data. It preserves the same order (detach, close, release only after
-a confirmed close) and the same refcount rule. With no runtime available
+a confirmed close) and the same live-open/pending-release rule. With no runtime available
 (shutdown) it logs at `warn` and leaves the durable hint (and any session) for
 startup/reconcile; an unwind already in progress is not restarted by `Drop`.
 
@@ -390,9 +395,13 @@ grant whose hint cannot be persisted is rolled back and the open refused, so a
 restart cannot lose the epoch; a same-epoch re-entry instead restores the
 previous hint and fails only that re-open. A failed reconcile re-attach follows
 the same rule and leaves the pre-existing cached handle for the next tick.
-Open accounting is refcounted per `(volume, epoch)`: only the last confirmed
-close releases the CP row and then the witness, so an older same-epoch close
-cannot release a grant another local open still uses.
+Open accounting separates confirmed live opens from unresolved release
+authority per `(volume, epoch)`: only the last confirmed close releases the CP
+row and then the witness, so an older same-epoch close cannot release a grant
+another local open still uses. When that release fails, `live_opens` is already
+zero and a `release_pending` marker keeps the hint; the next last close, a
+strictly newer grant, or the renewal supervisor retries it instead of renewing
+a dead lease.
 
 If a prepare future is cancelled (a dropped request future or client
 disconnect) before commit, the guard schedules the same cleanup on the current

@@ -29,7 +29,7 @@ No multi-export support or production qualification is claimed.
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind, same-epoch refcounting, all-disk preflight, cancellation-safe cleanup, Core vsock teardown) |
+| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind, live-open/pending-release accounting, all-disk preflight, cancellation-safe cleanup, Core vsock teardown) |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` |
@@ -480,24 +480,35 @@ the epoch to release. A same-epoch re-entry creates no new authority: it
 compares the refreshed hint with the persisted one, and if the new hint cannot
 be written it restores the previous in-memory hint and fails only that re-open.
 It never releases the shared CP row, removes the hint or changes the first
-open's refcount.
+open's live-open count.
 
-**Release after the handle closes.** The CP row is released first (it is the
-arbiter), then the stord export witness. The manager refcounts authorized opens
-per `(volume, epoch)`: every open increments the count, and only the release of
-the last confirmed close decrements it to zero and releases the CP row (then
-the witness). A same-epoch re-entry adds a reference without creating new
-authority, so an older same-epoch close cannot tear down a grant a newer local
-open still relies on; an open at a new epoch while one is active is still
-refused. A missing CP claim is success. A stale/fenced CP release, an
-unreachable CP, or a witness failure is logged at `warn`; the cached hint is
-kept on a CP refusal so the next retry uses the same epoch. Authority loss
-never blocks a stop/delete. A grant acquired for an open that then fails (stord
-refuses the open or the attach, and the best-effort close succeeds) is released
-on the same terms; if the close itself fails the lease is kept, because the
-session may still hold the export. Reasons in this slice: `vm_stop` (standalone
-detach), `vm_delete` (VM delete/cleanup and Core
-`close_volume`/detached-session close), `volume_delete` (standalone destroy).
+**Release after the handle closes.** The manager separates two pieces of local
+state per `(volume, epoch)`: confirmed **live opens** and a **pending-release**
+flag. Every authorized open increments `live_opens`; only a release whose open
+close was confirmed decrements it. While any live open remains, nothing is
+released. When the last live open closes the count reaches zero and the agent
+releases the CP row first (it is the arbiter), then the stord export witness,
+then removes the hint epoch-conditionally. A same-epoch re-entry adds a live
+open without creating new authority, so an older same-epoch close cannot tear
+down a grant a newer local open still relies on; an open at a new epoch while
+one is active is still refused.
+
+A CP release failure does **not** stay in `live_opens`: the last close leaves
+it at zero, sets `release_pending`, and keeps the cached hint and epoch. The
+next last close, a strictly newer grant (best-effort cleanup of the old epoch),
+or the renewal supervisor for an orphaned pending release retries the
+idempotent, epoch-checked release. A same-epoch re-entry while
+`release_pending` is set raises `live_opens` but **does not clear**
+`release_pending`, so its close must attempt the release again. A missing CP
+claim is success. A stale/fenced CP release, an unreachable CP, or a witness
+failure is logged at `warn`. Authority loss never blocks a stop/delete. A grant
+acquired for an open that then fails (stord refuses the open or the attach, and
+the best-effort close succeeds) is released on the same terms; if the close
+itself fails the lease is kept, because the session may still hold the export.
+Reasons in this slice: `vm_stop` (standalone detach), `vm_delete` (VM
+delete/cleanup and Core `close_volume`/detached-session close), `volume_delete`
+(standalone destroy), plus `pending_release_retry` and
+`pending_release_superseded` for unresolved authority.
 
 **Prepared-create unwind (legacy and reconcile).** The legacy
 `agent_server::create_vm` path, reconcile create/recover/recreate
@@ -533,7 +544,7 @@ close succeeds.
 **Cancellation.** Dropping an uncommitted `PreparedVolumes` guard (a client
 disconnect or a dropped request future) schedules the same cleanup on the
 current Tokio runtime, reconnecting stord/nwd from owned socket paths and using
-the same detach → close → release order and per-epoch refcount rule. With no
+the same detach → close → release order and per-epoch live-open rule. With no
 runtime available it logs at `warn` and leaves the durable hint (and any
 session) for startup/reconcile. An explicit unwind already in progress is not
 restarted by `Drop`.
@@ -546,7 +557,7 @@ re-open, never releasing the live grant. A second open of the same volume at a
 *new* epoch while another open is in flight is refused with the agent-local
 `LeaseRefused` code `NFS_LEASE_CONCURRENT_OPEN` after rolling its grant back. A
 re-entry at the same committed epoch is the same idempotent stord session
-(reconcile re-attach/recovery) and increments the local refcount without
+(reconcile re-attach/recovery) and increments the local live-open count without
 creating authority. Open exclusivity remains derived from the CP row and the
 epoch, never from a lock.
 Attach/detach/destroy lease *gating* remains out of scope; renewal and local
@@ -566,8 +577,10 @@ self-pause are covered in the next section.
 | a prepare future is dropped before commit | the guard schedules the same detach/close/release cleanup; no runtime leaves the durable hint and session for startup/reconcile | unchanged |
 | lease hint cannot be persisted on the first open | grant rolled back if possible, open refused `NFS_LEASE_HINT_UNPERSISTED`; a failed rollback keeps the in-memory hint | no-op (no hint) |
 | lease hint cannot be persisted on a same-epoch re-entry | previous hint restored, only that re-open refused; the live grant and first open are untouched | no-op (no hint) |
-| a second open is requested while one is active | same epoch: re-entry, refcount +1; new epoch: refused `NFS_LEASE_CONCURRENT_OPEN`, grant rolled back | unchanged |
-| a same-epoch open closes | decrements the refcount; only the last confirmed close releases CP → witness | no-op (no hint) |
+| a second open is requested while one is active | same epoch: re-entry, `live_opens` +1; new epoch: refused `NFS_LEASE_CONCURRENT_OPEN`, grant rolled back | unchanged |
+| a same-epoch open closes | decrements `live_opens`; only the last confirmed close releases CP → witness | no-op (no hint) |
+| the last confirmed close's CP release fails | `live_opens = 0`, `release_pending = true`, hint/epoch retained; next last close, newer grant or renewal supervisor retries | no-op (no hint) |
+| a same-epoch re-open arrives with a pending release | `live_opens` +1, `release_pending` stays; the next last close retries release | no-op (no hint) |
 | handle closes / volume detaches | CP release → witness release | no-op (no hint) |
 | no live CP claim at release | success | no-op |
 | stale/fenced release | `warn`, hint kept, caller continues | no-op |
@@ -610,7 +623,10 @@ Proved by:
 | `chv-agent-core::volume_lease_client::tests::release_of_an_older_epoch_cannot_remove_the_newer_grant` | per-volume serialization + epoch-conditional hint removal |
 | `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_keeps_authority_until_the_second_close` | an older same-epoch close decrements only; the CP row/witness survive until the last confirmed close |
 | `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_hint_persist_failure_keeps_the_first_open` | an unpersistable re-entry hint restores the previous hint, fails only that re-open, and never releases the live grant |
-| `chv-agent-core::volume_lease_client::tests::failed_release_keeps_accounting_so_a_retry_cannot_tear_down_a_new_open` | a failed CP release keeps its reference; a later same-epoch open adds one, so the retried release only decrements and cannot release the new open's grant |
+| `chv-agent-core::volume_lease_client::tests::failed_release_then_same_epoch_reopen_releases_on_the_new_close` | a failed release is pending, not a live open; a same-epoch re-open then its close performs exactly one CP release and removes the hint and witness (no manual retry) |
+| `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_during_a_pending_release_keeps_the_pending_release` | re-entry raises `live_opens` but leaves `release_pending` set; intermediate closes only decrement and the last close retries the release |
+| `chv-agent-core::volume_lease_client::tests::pending_release_then_a_different_epoch_grant_transitions_to_the_new_epoch` | a pending release is retried best-effort, the old witness is cleaned up, and a strictly newer grant still installs cleanly |
+| `chv-agent-core::volume_lease_client::tests::failed_acquire_for_a_fresh_volume_reclaims_the_transition_lock` | a refused fresh grant leaves no per-volume transition-lock entry |
 | `chv-agent-core::volume_lease_client::tests::per_volume_lock_entries_are_reclaimed_after_the_last_release` | the per-volume transition lock entry is reclaimed after the last release |
 | `chv-agent-core::volume_lease_client::tests::a_per_volume_lock_with_a_waiter_is_not_reclaimed` | reclamation never removes a lock another task still references |
 | `chv-agent-core::reconcile::tests::prepare_vm_preflights_every_disk_before_opening_any` | a later disk's invalid export identity is refused before the first disk is opened; no handle/lease exists |
@@ -641,6 +657,18 @@ other non-authority-ending error) is *unknown*: the worker records the first
 failure instant and keeps renewing. `NFS_LEASE_STALE`, `NFS_LEASE_FENCED`, and
 `NFS_LEASE_SUSPECT` are definitive authority loss.
 
+**Orphaned pending release.** Before renewing a cached hint, the worker asks
+the manager whether the volume has a confirmed live open. If the accounting
+says `live_opens == 0` — a confirmed close whose CP release failed, or a grant
+whose hint-persist rollback also failed — it retries the idempotent,
+epoch-checked `release` instead of renewing. Renewing that hint would keep a
+dead lease alive and block another node. A failed retry is logged and retried
+on the next tick; it is never downgraded to renewal. A hint with no in-process
+accounting (for example one restored after a restart) is not released without a
+confirmed close: it keeps being renewed, the safe direction, until reconcile
+re-attaches or releases it. This does not change the renewal cadence, and the
+self-pause path still never releases authority.
+
 **Exact pause conditions.** The worker pauses every VM the cache records as
 attached to the volume (`NodeCache::vm_attachments`) through the local Cloud
 Hypervisor pause path when either:
@@ -663,7 +691,9 @@ the renewal error. `reason` is `authority_lost` or `renewal_failed`.
 
 - **No release on self-pause.** The node may still have the disk open, so the
   cached hint and CP row are kept; the lease is never handed to another node
-  by the enforcement path.
+  by the enforcement path. The separate orphaned-pending-release retry only
+  runs when `live_opens == 0` (a confirmed close already happened) and is not
+  part of the self-pause decision.
 - **No retry after definitive loss.** That `(volume, epoch)` is skipped until
   the normal release path removes the hint or a new grant allocates a new
   epoch; a new epoch starts a fresh enforcement episode.
@@ -699,6 +729,7 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::volume_without_an_attached_vm_pauses_nothing` | no attachment → no pause, lease kept |
 | `chv-agent-core::volume_lease_renewal::tests::non_nfs_volumes_are_never_renewed` | non-`nfs` hints make zero CP calls |
 | `chv-agent-core::volume_lease_renewal::tests::one_volumes_failure_does_not_stop_the_others` | a lost volume does not prevent the next volume renewing |
+| `chv-agent-core::volume_lease_renewal::tests::renewal_releases_an_orphaned_pending_release_instead_of_renewing` | a hint with `live_opens == 0` and a pending release is released (not renewed), the hint is cleared and the witness released |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_pauses_a_running_vm_once` | the adapter-backed pauser pauses an observed `Running` VM exactly once |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyNotRunning` and never paused |
 
