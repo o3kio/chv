@@ -2423,6 +2423,11 @@ mod tests {
                 size_bytes: None,
                 seed_from: None,
                 backend_class: Some("nfs".to_string()),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                direct: Some(true),
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "vm-1-net-0".to_string(),

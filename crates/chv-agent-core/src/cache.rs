@@ -996,6 +996,11 @@ mod tests {
                 size_bytes: None,
                 seed_from: None,
                 backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),
@@ -1116,6 +1121,11 @@ mod tests {
             size_bytes: Some(10_737_418_240),
             seed_from: Some("/var/lib/chv/images/ubuntu.img".to_string()),
             backend_class: Some("lvm".to_string()),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
         }];
         def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
             attachment_id: "vm-a-net-0".to_string(),

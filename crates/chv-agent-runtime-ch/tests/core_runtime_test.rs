@@ -33,6 +33,11 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             size_bytes: None,
             seed_from: None,
             backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
         })
         .collect();
     let networks = (0..nnics)
@@ -1697,6 +1702,11 @@ async fn update_attach_detach_are_unsupported() {
                     size_bytes: None,
                     seed_from: None,
                     backend_class: None,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: None,
+                    migratable: None,
+                    direct: None,
                 },
             },
         ),

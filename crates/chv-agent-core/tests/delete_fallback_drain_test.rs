@@ -41,6 +41,11 @@ fn definition(vm_id: &str) -> VmDefinition {
                 size_bytes: None,
                 seed_from: None,
                 backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
             },
             StorageAttachmentRef {
                 attachment_id: format!("{vm_id}-vol-1"),
@@ -49,6 +54,11 @@ fn definition(vm_id: &str) -> VmDefinition {
                 size_bytes: None,
                 seed_from: None,
                 backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
             },
         ],
         networks: vec![NetworkAttachmentRef {

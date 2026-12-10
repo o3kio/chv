@@ -376,6 +376,30 @@ pub struct StorageAttachmentRef {
     /// same recorded posture as `firewall_policy_json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_class: Option<String>,
+    /// Validated `nfs` export identity (ADR-031, E07): the agent-observed
+    /// mount root, the export's `f_fsid`, the volume image type
+    /// (`raw`/`qcow2`), and whether the volume may be live-migrated.
+    /// All four travel together or not at all — see [`Self::validate`].
+    ///
+    /// These are `Option` + `#[serde(default)]` for the same journal
+    /// compatibility reason as `backend_class`: this struct denies unknown
+    /// fields and deserializes through `RawStorageAttachmentRef`, so every
+    /// pre-E07 definition (no key) must keep parsing, and an
+    /// identity-bearing definition must round-trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_mount_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_fsid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migratable: Option<bool>,
+    /// O_DIRECT intent carried from the CP's `vm.create` disk `direct`
+    /// flag (ADR-031 §3, E07.2d). The CP sets `true` iff the volume is a
+    /// migratable `nfs` volume; absent means the historical buffered
+    /// open. The executor never infers it from the class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
 }
 
 impl StorageAttachmentRef {
@@ -395,6 +419,36 @@ impl StorageAttachmentRef {
         }
         if let Some(backend_class) = &self.backend_class {
             require_non_empty("storage.backend_class", backend_class)?;
+        }
+        // The `nfs` export identity is a four-field invariant: a partial
+        // identity would let the executor open with a mount path but no
+        // fsid (or vice versa), so it is carried all-or-nothing. This is
+        // the only genuinely class-independent rule; the class-specific
+        // refusals (`nfs` requires an identity, qcow2 + migratable) stay
+        // at the open seam, exactly as on the legacy path.
+        let identity_present = [
+            self.nfs_mount_path.is_some(),
+            self.nfs_fsid.is_some(),
+            self.image_type.is_some(),
+            self.migratable.is_some(),
+        ];
+        let identity_count = identity_present.iter().filter(|present| **present).count();
+        if identity_count != 0 && identity_count != identity_present.len() {
+            return Err(ChvError::InvalidArgument {
+                field: "storage.nfs_mount_path".to_string(),
+                reason: "the nfs export identity (nfs_mount_path, nfs_fsid, \
+                         image_type, migratable) must be carried all-or-nothing"
+                    .to_string(),
+            });
+        }
+        if let Some(nfs_mount_path) = &self.nfs_mount_path {
+            require_non_empty("storage.nfs_mount_path", nfs_mount_path)?;
+        }
+        if let Some(nfs_fsid) = &self.nfs_fsid {
+            require_non_empty("storage.nfs_fsid", nfs_fsid)?;
+        }
+        if let Some(image_type) = &self.image_type {
+            require_non_empty("storage.image_type", image_type)?;
         }
         Ok(())
     }
@@ -417,6 +471,18 @@ struct RawStorageAttachmentRef {
     /// `deny_unknown_fields`.
     #[serde(default)]
     backend_class: Option<String>,
+    /// Mirrored from [`StorageAttachmentRef`] for the same `try_from`
+    /// compatibility reason; see the field docs there.
+    #[serde(default)]
+    nfs_mount_path: Option<String>,
+    #[serde(default)]
+    nfs_fsid: Option<String>,
+    #[serde(default)]
+    image_type: Option<String>,
+    #[serde(default)]
+    migratable: Option<bool>,
+    #[serde(default)]
+    direct: Option<bool>,
 }
 
 impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
@@ -430,6 +496,11 @@ impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
             size_bytes: raw.size_bytes,
             seed_from: raw.seed_from,
             backend_class: raw.backend_class,
+            nfs_mount_path: raw.nfs_mount_path,
+            nfs_fsid: raw.nfs_fsid,
+            image_type: raw.image_type,
+            migratable: raw.migratable,
+            direct: raw.direct,
         };
         value.validate()?;
         Ok(value)
@@ -1110,6 +1181,11 @@ mod tests {
                 size_bytes: None,
                 seed_from: None,
                 backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
@@ -1168,6 +1244,11 @@ mod tests {
             size_bytes: None,
             seed_from: None,
             backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
         };
         let encoded = serde_json::to_string(&none_class).unwrap();
         assert!(
@@ -1189,6 +1270,103 @@ mod tests {
     }
 
     #[test]
+    fn storage_attachment_nfs_identity_and_direct_are_serde_additive() {
+        // E07 journal compatibility: a Core definition written before the
+        // `nfs` identity existed must still deserialize (the `try_from`
+        // path goes through `RawStorageAttachmentRef` under
+        // `deny_unknown_fields`), and must yield no identity.
+        let pre = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "size_bytes": 10737418240,
+            "backend_class": "nfs"
+        }"#;
+        let decoded: StorageAttachmentRef = serde_json::from_str(pre).unwrap();
+        assert_eq!(decoded.nfs_mount_path, None);
+        assert_eq!(decoded.nfs_fsid, None);
+        assert_eq!(decoded.image_type, None);
+        assert_eq!(decoded.migratable, None);
+        assert_eq!(decoded.direct, None);
+
+        // A definition carrying the full identity + O_DIRECT intent
+        // round-trips through the raw struct with every value intact.
+        let with_identity = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "backend_class": "nfs",
+            "nfs_mount_path": "/mnt/chv-shared",
+            "nfs_fsid": "0x5f3a1c2b0000000a",
+            "image_type": "raw",
+            "migratable": true,
+            "direct": true
+        }"#;
+        let decoded: StorageAttachmentRef = serde_json::from_str(with_identity).unwrap();
+        assert_eq!(decoded.nfs_mount_path.as_deref(), Some("/mnt/chv-shared"));
+        assert_eq!(decoded.nfs_fsid.as_deref(), Some("0x5f3a1c2b0000000a"));
+        assert_eq!(decoded.image_type.as_deref(), Some("raw"));
+        assert_eq!(decoded.migratable, Some(true));
+        assert_eq!(decoded.direct, Some(true));
+
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        let reparsed: StorageAttachmentRef = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(reparsed, decoded);
+
+        // Absent identity/intent omits every key, so a re-serialized
+        // pre-E07 definition stays byte-shaped like the original.
+        let none = StorageAttachmentRef {
+            attachment_id: "disk-0".to_string(),
+            storage_ref: "volume-1".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+        };
+        let encoded = serde_json::to_string(&none).unwrap();
+        for key in [
+            "nfs_mount_path",
+            "nfs_fsid",
+            "image_type",
+            "migratable",
+            "direct",
+        ] {
+            assert!(
+                !encoded.contains(key),
+                "a None {key} must omit the key, got: {encoded}"
+            );
+        }
+
+        // A partial export identity is a malformed definition, not a
+        // silent half-open: all four fields travel together.
+        let partial = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "backend_class": "nfs",
+            "nfs_mount_path": "/mnt/chv-shared"
+        }"#;
+        assert!(serde_json::from_str::<StorageAttachmentRef>(partial).is_err());
+        // Empty identity strings are malformed too.
+        let empty_fsid = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "backend_class": "nfs",
+            "nfs_mount_path": "/mnt/chv-shared",
+            "nfs_fsid": "",
+            "image_type": "raw",
+            "migratable": false
+        }"#;
+        assert!(serde_json::from_str::<StorageAttachmentRef>(empty_fsid).is_err());
+    }
+
+    #[test]
     fn vm_definition_round_trips_provisioning_and_tuning_fields() {
         // Journals written before these fields existed deserialize with them
         // absent (covered by the fixtures above); this pins the carried
@@ -1207,6 +1385,11 @@ mod tests {
                 size_bytes: Some(10_737_418_240),
                 seed_from: Some("/var/lib/chv/images/ubuntu.img".to_string()),
                 backend_class: Some("lvm".to_string()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),
