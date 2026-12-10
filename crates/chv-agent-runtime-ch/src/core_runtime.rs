@@ -98,6 +98,49 @@ pub(crate) fn is_safe_resource_id(value: &str) -> bool {
         && value != ".."
 }
 
+/// The validated `nfs` export identity carried by a Core storage
+/// attachment (E07): mount root, export `f_fsid`, image type, and the
+/// migration intent.
+struct NfsAttachmentIdentity<'a> {
+    mount_path: &'a str,
+    fsid: &'a str,
+    image_type: &'a str,
+    migratable: bool,
+}
+
+/// Resolve the class-`nfs` identity from a Core attachment, refusing a
+/// partial one with the same field vocabulary the authority validator
+/// uses. The authority already enforces all-or-nothing, so this only
+/// fires for a row journaled outside that gate — never for a valid
+/// definition.
+fn nfs_attachment_identity(
+    storage: &StorageAttachmentRef,
+) -> Result<NfsAttachmentIdentity<'_>, ChvError> {
+    let missing = |field: &'static str| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason: "class nfs requires the export identity (nfs_mount_path, nfs_fsid, \
+                 image_type, migratable)"
+            .to_string(),
+    };
+    Ok(NfsAttachmentIdentity {
+        mount_path: storage
+            .nfs_mount_path
+            .as_deref()
+            .ok_or_else(|| missing("storage.nfs_mount_path"))?,
+        fsid: storage
+            .nfs_fsid
+            .as_deref()
+            .ok_or_else(|| missing("storage.nfs_fsid"))?,
+        image_type: storage
+            .image_type
+            .as_deref()
+            .ok_or_else(|| missing("storage.image_type"))?,
+        migratable: storage
+            .migratable
+            .ok_or_else(|| missing("storage.migratable"))?,
+    })
+}
+
 /// Belt-and-braces canonicalization: require the VM runtime dir to be a strict
 /// descendant of `{runtime_dir}/vms`, even against symlinks/`..` in the
 /// containing tree. A VM dir that is not a strict descendant is refused as an
@@ -468,15 +511,50 @@ impl CloudHypervisorCoreRuntime {
             .backend_class
             .as_deref()
             .unwrap_or(&self.default_backend_class);
+        // The `nfs` export identity is carried by the Core definition
+        // (E07). Refuse a class-`nfs` attachment that lacks it rather than
+        // shaping a locator/option map from absent fields: the authority
+        // validator already rejects a partial identity, this is the
+        // belt-and-braces arm for a row journaled outside that gate.
+        let nfs_identity = if backend_class == "nfs" {
+            Some(nfs_attachment_identity(storage)?)
+        } else {
+            // The legacy `DiskSpec::locator_options` refuses an export
+            // identity on any other class rather than silently ignoring
+            // it; keep that rule on the Core path too.
+            let carries_identity = storage.nfs_mount_path.is_some()
+                || storage.nfs_fsid.is_some()
+                || storage.image_type.is_some()
+                || storage.migratable.is_some();
+            if carries_identity {
+                return Err(ChvError::InvalidArgument {
+                    field: "storage.backend_class".to_string(),
+                    reason: format!(
+                        "backend class '{backend_class}' must not carry the nfs export identity"
+                    ),
+                });
+            }
+            None
+        };
         // #379 DP5: class-dependent locator shaping — an LVM-class open
         // carries a /dev/mapper/{vg}-{vid} dm-path token the standard
         // device_allowlist admits (the LVM backend ignores the locator
-        // and derives /dev/{vg}/{vid} itself); every other class keeps
-        // the historical {volume_id}.img under the VM dir. Same
-        // convention as the legacy open sites (reconcile.rs A1/A2,
-        // agent_server.rs A4/A10).
+        // and derives /dev/{vg}/{vid} itself); an `nfs` open carries the
+        // absolute `{mount_path}/{volume_id}.img` locator under its
+        // validated export; every other class keeps the historical
+        // {volume_id}.img under the VM dir. Same convention as the legacy
+        // open sites (reconcile.rs A1/A2, agent_server.rs A4/A10), from the
+        // same shared locator helper.
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(&self.lvm_volume_group, volume_id)
+        } else if let Some(identity) = &nfs_identity {
+            chv_hypervisor_api::resources::nfs_volume_locator(identity.mount_path, volume_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             vm_dir
                 .join(format!("{volume_id}.img"))
@@ -498,12 +576,30 @@ impl CloudHypervisorCoreRuntime {
         {
             open_options.insert("seed_from".to_string(), seed_from.to_string());
         }
+        // E07: an `nfs` open carries the same four locator options the
+        // legacy create/reconcile/destroy sites produce, from the one
+        // shared producer — never a second copy of the key strings.
+        if let Some(identity) = &nfs_identity {
+            open_options.extend(
+                chv_hypervisor_api::resources::nfs_locator_options(
+                    identity.mount_path,
+                    identity.fsid,
+                    identity.image_type,
+                    identity.migratable,
+                )
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?,
+            );
+        }
         let (_volume_id, handle, _export_path) = self
             .resources
             .open_volume(
                 volume_id,
                 backend_class,
                 &locator,
+                storage.read_only,
                 open_options,
                 Some(op_id),
             )
@@ -526,13 +622,12 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(export_path),
             read_only: storage.read_only,
             id: Some(storage.attachment_id.clone()),
-            // E07.2d: this Core-definition path has no `DiskSpec` (the
-            // engine carries `StorageAttachmentRef`, which has no nfs
-            // identity and therefore can never shape a migratable nfs
-            // disk), so there is no spec flag to carry yet: buffered,
-            // as before. Threading `direct` here needs the Core
-            // definition contract, not this slice.
-            direct: false,
+            // E07.2d: the Core definition carries the CP's O_DIRECT intent
+            // (`storage.direct`), so a migratable `nfs` disk is created
+            // buffered only when the CP did not ask for `direct=true`.
+            // Absent stays absent on the wire and is false here, exactly
+            // like the legacy `DiskSpec::direct_io()` accessor.
+            direct: storage.direct.unwrap_or(false),
         });
         Ok(())
     }

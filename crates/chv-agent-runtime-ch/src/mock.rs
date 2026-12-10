@@ -56,6 +56,10 @@ pub struct MockHostResourceController {
     /// class-dependent locator shaping (the LVM dm-path token vs the
     /// historical `{volume_id}.img` under the VM dir).
     pub open_locators: Arc<Mutex<Vec<(String, String)>>>,
+    /// `read_only` argument of each `open_volume` call as `(volume_id,
+    /// read_only)`, in call order, so tests can pin that the Core
+    /// definition's read-only intent reached the resource seam (E07).
+    pub open_read_only: Arc<Mutex<Vec<(String, bool)>>>,
     /// Live stord sessions the controller can resolve (#711). Empty by
     /// default; tests add sessions explicitly to model a restart where the
     /// cache handle died but stord's durable session row survived.
@@ -74,6 +78,7 @@ impl MockHostResourceController {
             fail_next: Arc::new(Mutex::new(Some(fail_on.to_string()))),
             open_options: Arc::new(Mutex::new(Vec::new())),
             open_locators: Arc::new(Mutex::new(Vec::new())),
+            open_read_only: Arc::new(Mutex::new(Vec::new())),
             volume_sessions: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -143,6 +148,7 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        read_only: bool,
         options: HashMap<String, String>,
         _operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
@@ -157,6 +163,10 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .push((volume_id.to_string(), locator.to_string()));
+        self.open_read_only
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), read_only));
         Ok((
             volume_id.to_string(),
             format!("handle-{volume_id}"),

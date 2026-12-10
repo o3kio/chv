@@ -95,24 +95,23 @@ impl HostResourceController for AgentResourceController {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        read_only: bool,
         options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         let lease = match &self.volume_leases {
             Some(manager) => {
-                // The `HostResourceController` trait carries no read-only
-                // input (Core's `StorageAttachmentRef.read_only` is not
-                // threaded here), so this seam cannot refuse a read-only
-                // `nfs` disk itself. The CP refuses that pair at dispatch
-                // and stord refuses an `nfs` open without a grant; this
-                // slice does not invent a trait parameter.
+                // The `read_only` intent rides the trait so this seam can
+                // refuse a read-only `nfs` disk before the CP is contacted:
+                // v1 has no shared-reader authority, and acquiring here
+                // would take (and fence) the writer's write lease.
                 manager
                     .grant_for_open(
                         volume_id,
                         backend_class,
                         locator,
                         operation_id.unwrap_or(""),
-                        false,
+                        read_only,
                     )
                     .await?
             }
@@ -583,6 +582,7 @@ mod tests {
                 "vol-1",
                 "nfs",
                 "/mnt/chv-shared/vol-1.img",
+                false,
                 HashMap::new(),
                 Some("op-open"),
             )
@@ -788,7 +788,85 @@ mod tests {
         }
     }
 
+    /// Authority that counts acquisition attempts and refuses them. A
+    /// read-only `nfs` Core open must be refused before this is reached.
+    #[derive(Clone, Default)]
+    struct CountingAuthority {
+        acquires: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for CountingAuthority {
+        async fn acquire(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _operation_id: &str,
+            _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            self.acquires
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ChvError::Internal {
+                reason: format!(
+                    "read-only nfs volume {volume_id} must be refused before acquisition"
+                ),
+            })
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected renew in a read-only refusal test".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(None)
+        }
+    }
+
     struct NoopWitness;
+
+    /// Witness releaser that counts calls, so a refusal test can assert the
+    /// Core seam never reached the export witness either.
+    struct CountingWitness {
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::LeaseWitnessReleaser for CountingWitness {
+        async fn release(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _holder_node_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     #[tonic::async_trait]
     impl crate::volume_lease_client::LeaseWitnessReleaser for NoopWitness {
@@ -836,6 +914,7 @@ mod tests {
                 "vol-1",
                 "nfs",
                 "/mnt/chv-shared/vol-1.img",
+                false,
                 HashMap::new(),
                 Some("op-open"),
             )
@@ -865,6 +944,72 @@ mod tests {
                 .get("vol-1")
                 .map(|hint| hint.epoch),
             Some(7)
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_read_only_open_through_the_core_seam_is_refused_before_any_grant_or_stord_call() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both sockets are deliberately absent: reaching the CP or stord
+        // would surface a different error, so the exact typed refusal
+        // proves neither was contacted.
+        let acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let authority = CountingAuthority {
+            acquires: acquires.clone(),
+        };
+        let witness = CountingWitness {
+            releases: witness_releases.clone(),
+        };
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority),
+            Arc::new(witness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+
+        let error = controller
+            .open_volume(
+                "vol-ro",
+                "nfs",
+                "/mnt/chv-shared/vol-ro.img",
+                true,
+                HashMap::new(),
+                Some("op-ro"),
+            )
+            .await
+            .expect_err("a read-only nfs open has no v1 shared-reader mode");
+        match error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "read_only");
+                assert!(
+                    reason.contains("NFS_READ_ONLY_UNSUPPORTED:"),
+                    "the exact refusal code must survive the Core seam: {reason}"
+                );
+                assert!(reason.contains("vol-ro"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(
+            acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no CP grant may be acquired for a read-only nfs disk"
+        );
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no export-witness call may happen for a refused read-only open"
+        );
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "no lease hint may be persisted for a refused read-only open"
         );
     }
 }

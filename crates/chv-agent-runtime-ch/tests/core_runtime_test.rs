@@ -2333,3 +2333,195 @@ async fn create_rejects_path_unsafe_storage_ref() {
         "no vms tree may be created for a path-unsafe storage_ref"
     );
 }
+
+/// E07: a Core-managed `nfs` open must shape the same absolute locator and
+/// the same four locator options the legacy create/reconcile paths send, and
+/// must carry the CP's O_DIRECT intent into the hypervisor disk config.
+#[tokio::test]
+async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
+    let h = harness(None);
+    let vm_id = "vm-nfs";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-nfs".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        direct: Some(true),
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-nfs",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a migratable nfs create must open through the Core runtime");
+
+    // Exact locator at the resource boundary.
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[(
+            "vol-nfs".to_string(),
+            "/mnt/chv-shared/vol-nfs.img".to_string()
+        )],
+        "the nfs locator must be the validated mount root plus the volume file"
+    );
+
+    // Exact option map (the four backend-contract keys, nothing else), and
+    // the class the open dispatched with.
+    let opens = h.controller.open_options.lock().expect("options lock");
+    assert_eq!(opens.len(), 1, "exactly one volume open");
+    let (volume_id, backend_class, options) = &opens[0];
+    assert_eq!(volume_id, "vol-nfs");
+    assert_eq!(backend_class, "nfs");
+    assert_eq!(options.len(), 4, "no extra keys: {options:?}");
+    assert_eq!(
+        options.get("nfs_mount_path").map(String::as_str),
+        Some("/mnt/chv-shared")
+    );
+    assert_eq!(
+        options.get("nfs_fsid").map(String::as_str),
+        Some("0x5f3a1c2b0000000a")
+    );
+    assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+    assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+
+    // The Core definition's read-only intent reached the resource seam.
+    let read_only = h.controller.open_read_only.lock().expect("read_only lock");
+    assert_eq!(read_only.as_slice(), &[("vol-nfs".to_string(), false)]);
+
+    // The adapter receives direct=true and read_only=false for the disk.
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(config.disks.len(), 1);
+    assert!(
+        config.disks[0].direct,
+        "a migratable nfs disk must be created with O_DIRECT"
+    );
+    assert!(!config.disks[0].read_only);
+}
+
+/// E07 regression: a non-`nfs` Core open keeps the historical VM-dir
+/// locator, its size/seed hints only, buffered I/O, and the read-only
+/// intent from the definition — no export options leak into other classes.
+#[tokio::test]
+async fn create_vm_non_nfs_open_keeps_the_historical_locator_and_options() {
+    let h = harness(None);
+    let vm_id = "vm-local";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-local".to_string(),
+        read_only: false,
+        size_bytes: Some(10_737_418_240),
+        seed_from: Some("/var/lib/chv/images/ubuntu.img".to_string()),
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-local",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a local create must keep working unchanged");
+
+    let expected_locator = vm_dir_path(&h, vm_id)
+        .join("vol-local.img")
+        .to_string_lossy()
+        .into_owned();
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[("vol-local".to_string(), expected_locator)],
+        "a non-nfs open keeps the VM-directory locator"
+    );
+
+    let opens = h.controller.open_options.lock().expect("options lock");
+    let (_, backend_class, options) = &opens[0];
+    assert_eq!(backend_class, "local");
+    assert_eq!(options.len(), 2, "size + seed only: {options:?}");
+    assert_eq!(
+        options.get("size_bytes").map(String::as_str),
+        Some("10737418240")
+    );
+    assert_eq!(
+        options.get("seed_from").map(String::as_str),
+        Some("/var/lib/chv/images/ubuntu.img")
+    );
+    for key in ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"] {
+        assert!(
+            !options.contains_key(key),
+            "non-nfs open must not carry {key}: {options:?}"
+        );
+    }
+
+    let read_only = h.controller.open_read_only.lock().expect("read_only lock");
+    assert_eq!(read_only.as_slice(), &[("vol-local".to_string(), false)]);
+
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert!(!config.disks[0].direct, "absent direct stays buffered");
+    assert!(!config.disks[0].read_only);
+}
+
+/// E07 parity with the legacy `DiskSpec::locator_options` rule: an export
+/// identity on a non-`nfs` class is a malformed definition, never silently
+/// ignored (and no volume is opened).
+#[tokio::test]
+async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() {
+    let h = harness(None);
+    let vm_id = "vm-mismatch";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-local".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        direct: None,
+    }];
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-mismatch",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "an identity on a non-nfs class must be InvalidRequest, got {result:?}"
+    );
+    assert!(
+        !calls(&h.controller)
+            .iter()
+            .any(|call| call.starts_with("open:")),
+        "no volume open may run for a mismatched identity: {:?}",
+        calls(&h.controller)
+    );
+}
