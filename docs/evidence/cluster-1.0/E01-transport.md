@@ -74,6 +74,19 @@ was re-enrolled once; the four later nodes start at `1`.
 **3-node lane:** the `chv-c`/`chv-d`/`chv-e` rows are the 3-node lane; the
 remaining rows extend the identical scenario to five nodes.
 
+**Implemented behaviour (this branch).** Enrollment binds the inventory's
+asserted `node_id` to the mTLS peer before it consumes the one-time token: a
+bootstrap credential for another node id is `PermissionDenied`, writes nothing,
+and leaves the token usable. Both ingest paths reject an explicit `unix`
+advertisement under `deployment.topology = multi-host` before writing the node
+or inventory row, and every endpoint-validation failure uses the
+`NODE_ENDPOINT_INVALID: ` prefix. These are contract tests, not lab re-runs:
+
+- `cargo test -p chv-controlplane-service enroll_node_binds_asserted_node_id`
+- `cargo test -p chv-controlplane-service multi_host_inventory_rejects_a_unix_advertisement_before_writes`
+  and `single_host_inventory_still_accepts_a_unix_advertisement`
+- `cargo test -p chv-controlplane-service reported_endpoint_tests`
+
 ## 2. Certificate rotation
 
 Both node identities rotate in one `RotateNodeCertificate` call. To exercise it
@@ -130,6 +143,37 @@ Regression tests:
 
 ## 3. Revocation and refused reconnect
 
+Revocation is enforced at four layers. The lab transcript below exercised the
+RPC boundary; the dispatch, placement, and list behavior are covered by the
+targeted tests named at the end of this section.
+
+- **Denylist at the RPC boundary.** `node_certificate_revocations` is consulted
+  for every steady-state node RPC from the serial of the *presented leaf*. A
+  denied serial is refused per request (`peer certificate is revoked`), so an
+  already-established TLS channel does not bypass it. Enrollment is the
+  deliberate exception: it keeps the peer-identity binding but skips the
+  denylist so a contained node can present a fresh one-time token. Enrollment
+  therefore makes no claim that the old leaf serial is acceptable — the token
+  is the authentication factor, and the presented identity is bound to the
+  asserted inventory node id (see [`multi-host-pki.md`](../../runbooks/multi-host-pki.md) §5).
+- **Default BFF revocation is dual.** `POST /v1/nodes/revoke-certificate`
+  without `certificate_serial` denylists the node's current node-client and
+  node-server serials in one transaction. An explicit `certificate_serial`
+  keeps single-serial semantics, so an operator can retire a stale/previous
+  leaf without taking down the current identity. One audit event is emitted
+  per request naming every newly denied serial; a retry emits none.
+- **Dispatch refuses before dialling.** `resolve_node_endpoint` reads the live
+  row's current client/server serials against the denylist and returns
+  `NODE_IDENTITY_REVOKED:` (re-enrollment with a fresh bootstrap token is
+  required) instead of dialling a contained node. Every production CP→agent
+  path resolves through this function.
+- **Placement and inventory.** A node whose current serial is denylisted is
+  excluded from placement candidates entirely, and the node list/detail
+  response carries `identity_revoked: true` with `schedulable: false`.
+
+Lab transcript from the earlier commit (it revoked the client serial
+explicitly; the current default would also denylist the server serial):
+
 `chvctl node revoke-certificate chv-f --reason "E01 lane revocation evidence"`
 denylisted `0a0597b6` (`node_certificate_revocations`, revoked_by `admin`). The
 agent was restarted against its still-valid TLS session:
@@ -143,10 +187,27 @@ chv_controlplane_service::peer_identity: rejecting request: peer certificate
 audit: interceptor denial audit row recorded ... status=401 reason="revoked"
 ```
 
-Every RPC was refused for the life of the test: the denylist is enforced per
-request, so an already-established TLS channel does not bypass it. Re-enrolling
-with a fresh bootstrap token produced a new serial (`57a7ba41`) and the node
-returned to `TenantReady`; the old denylist row remains.
+Every steady-state RPC was refused for the life of the test. Re-enrolling with a
+fresh bootstrap token produced a new serial (`57a7ba41`) and the node returned
+to `TenantReady`; the old denylist row remains. This path is exactly the
+`Skip` exemption described above: the enrollment call is admitted on its token,
+not on the revoked leaf.
+
+Contract tests for the code in this branch (not lab re-runs):
+
+- `cargo test -p chv-controlplane-store test_revoke_node_identities_revokes_both_and_is_idempotent`
+  — one call denylists both serials and a retry reports `already_revoked`.
+- `cargo test -p chv-controlplane-store revoked_identity_is_not_a_placement_target`
+  — a revoked current client or server serial removes the node from candidates.
+- `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
+  covers the `NODE_IDENTITY_REVOKED` dispatch refusal for either current serial.
+- The BFF router is exercised from the control-plane crate:
+  `cargo test -p chv-controlplane-service revoke_certificate_default_denylists_both_identities_and_audits_once`
+  (dual default, one audit event, idempotent retry),
+  `revoke_certificate_explicit_serial_keeps_the_other_identity_live`
+  (single-serial semantics), and
+  `node_list_flags_a_revoked_identity_as_unschedulable`
+  (`identity_revoked` and forced `schedulable: false`).
 
 ## 4. Endpoint-generation eviction
 

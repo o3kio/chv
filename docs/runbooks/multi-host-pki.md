@@ -127,7 +127,7 @@ ca_cert_path     = "/etc/chv/pki/node-ca.crt"         # issues node identities
 ca_key_path      = "/etc/chv/pki/node-ca.key"
 
 [agent_transport]
-mode = "tcp"            # "auto" follows each node's advertisement
+mode = "tcp"            # "auto" follows the persisted transport; a non-TCP row is refused
 [agent_transport.tls]
 client_cert_path = "/etc/chv/pki/cp-client.crt"
 client_key_path  = "/etc/chv/pki/cp-client.key"
@@ -283,6 +283,18 @@ The rotation contract is covered by:
   proves `resolve_node_endpoint` returns the bumped key.
 - `cargo test -p chv-controlplane-store test_stale_rotation_does_not_bump_agent_endpoint_generation`
   — a stale compare-and-swap consumes no generation.
+- `cargo test -p chv-controlplane-store test_revoke_node_identities_revokes_both_and_is_idempotent`
+  — one call denylists both current serials; a retry reports `already_revoked`.
+  `revoked_identity_is_not_a_placement_target` pins placement exclusion.
+- `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
+  — dispatch refuses either revoked current serial with
+  `NODE_IDENTITY_REVOKED:` before dialling.
+- The BFF router tests live in the control-plane crate:
+  `revoke_certificate_default_denylists_both_identities_and_audits_once`,
+  `revoke_certificate_explicit_serial_keeps_the_other_identity_live`, and
+  `node_list_flags_a_revoked_identity_as_unschedulable` pin the dual default,
+  single-serial override, one audit event, idempotent retry, and
+  `identity_revoked`/`schedulable: false`.
 
 ## 7. Failure modes
 
