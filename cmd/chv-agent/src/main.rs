@@ -592,8 +592,18 @@ async fn resolve_server_identity_paths(
 /// certificate nobody holds, so the node must rotate once at startup (§5 of
 /// E01.3a). Both cache paths must be present *and* the files must exist;
 /// anything else triggers exactly one adoption attempt.
-fn needs_server_identity_adoption(grpc_enabled: bool, cache: &NodeCache) -> bool {
-    if !grpc_enabled {
+fn needs_server_identity_adoption(grpc: Option<&AgentGrpcConfig>, cache: &NodeCache) -> bool {
+    let Some(grpc) = grpc else {
+        return false;
+    };
+    // An operator-supplied pair *is* the identity the listener serves, so the
+    // control-plane-issued server material is unused either way. Adopting it
+    // would not make the store's recorded serial match what is served, and
+    // against a pre-E01.3a control plane the rotation returns no server
+    // identity — which would fail startup even though the listener has
+    // everything it needs. A half-configured pair is not adoption's problem
+    // either: listener resolution reports it as the configuration error it is.
+    if grpc.cert_path.is_some() || grpc.key_path.is_some() {
         return false;
     }
     let (Some(cert), Some(key)) = (
@@ -1337,7 +1347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let adoption_needed = {
         let cache = cache.lock().await;
         cache.enrollment_complete
-            && needs_server_identity_adoption(config.agent.grpc.is_some(), &cache)
+            && needs_server_identity_adoption(config.agent.grpc.as_ref(), &cache)
     };
     if adoption_needed {
         info!("node-server identity is missing; adopting it with one certificate rotation");
@@ -3283,29 +3293,59 @@ mod tests {
         std::fs::write(&cert, b"cert").unwrap();
         std::fs::write(&key, b"key").unwrap();
 
+        let grpc = grpc_test_config();
         let mut cache = NodeCache::new("node-1");
         assert!(
-            !needs_server_identity_adoption(false, &cache),
+            !needs_server_identity_adoption(None, &cache),
             "a node without a TCP listener needs no server identity"
         );
         assert!(
-            needs_server_identity_adoption(true, &cache),
+            needs_server_identity_adoption(Some(&grpc), &cache),
             "both paths missing must trigger adoption"
         );
         cache.server_certificate_path = Some(cert.to_string_lossy().to_string());
         assert!(
-            needs_server_identity_adoption(true, &cache),
+            needs_server_identity_adoption(Some(&grpc), &cache),
             "a missing private-key path must trigger adoption"
         );
         cache.server_private_key_path = Some(key.to_string_lossy().to_string());
         assert!(
-            !needs_server_identity_adoption(true, &cache),
+            !needs_server_identity_adoption(Some(&grpc), &cache),
             "both files present must not trigger adoption"
         );
         std::fs::remove_file(&key).unwrap();
         assert!(
-            needs_server_identity_adoption(true, &cache),
+            needs_server_identity_adoption(Some(&grpc), &cache),
             "a recorded path whose file is gone must trigger adoption"
+        );
+    }
+
+    #[test]
+    fn needs_server_identity_adoption_defers_to_an_explicit_config_pair() {
+        // An operator-supplied pair is served as-is; the control-plane-issued
+        // server identity is unused, so a rotation would neither make the
+        // store's serial match nor help against an older control plane that
+        // returns no server PEMs (which would otherwise fail startup).
+        let cache = NodeCache::new("node-1");
+        assert!(
+            needs_server_identity_adoption(Some(&grpc_test_config()), &cache),
+            "an enrolled node with no server identity needs adoption"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut explicit = grpc_test_config();
+        explicit.cert_path = Some(dir.path().join("server.crt"));
+        explicit.key_path = Some(dir.path().join("server.key"));
+        assert!(
+            !needs_server_identity_adoption(Some(&explicit), &cache),
+            "an explicit complete pair needs no adoption"
+        );
+
+        let mut half = grpc_test_config();
+        half.cert_path = Some(dir.path().join("server.crt"));
+        assert!(
+            !needs_server_identity_adoption(Some(&half), &cache),
+            "a half-configured pair is a listener configuration error, not an adoption trigger"
         );
     }
 }
