@@ -958,7 +958,12 @@ impl proto::inventory_service_server::InventoryService for InventoryServer {
 /// Thin gRPC adapter for the volume lease authority. There is no operator
 /// audit wrapper here on purpose: lease acquisition/renewal is the agent's
 /// high-frequency authority path, and the store row is the durable evidence.
-/// Peer identity is mandatory for acquire/renew/release/activate.
+/// Peer identity is mandatory for acquire/renew/release.
+///
+/// There is deliberately **no** activate method: granting the destination
+/// write authority after a handoff is a control-plane-internal step, never an
+/// agent RPC. The destination must not be able to assert that its source
+/// stopped.
 pub struct VolumeLeaseServer {
     service: Arc<dyn VolumeLeaseService>,
 }
@@ -1016,23 +1021,6 @@ impl proto::volume_lease_service_server::VolumeLeaseService for VolumeLeaseServe
         let resp = self
             .service
             .release_volume_lease(request.into_inner())
-            .instrument(_span)
-            .await
-            .map_err(tonic::Status::from)?;
-        Ok(Response::new(resp))
-    }
-
-    async fn activate_volume_lease(
-        &self,
-        request: Request<proto::ActivateVolumeLeaseRequest>,
-    ) -> Result<Response<proto::ActivateVolumeLeaseResponse>, Status> {
-        let op_id = extract_op_id(&request).unwrap_or_default();
-        let asserted = request.get_ref().destination_node_id.clone();
-        enforce_peer_node_id(&request, &asserted, "activate_volume_lease")?;
-        let _span = tracing::info_span!("activate_volume_lease", %op_id);
-        let resp = self
-            .service
-            .activate_volume_lease(request.into_inner())
             .instrument(_span)
             .await
             .map_err(tonic::Status::from)?;

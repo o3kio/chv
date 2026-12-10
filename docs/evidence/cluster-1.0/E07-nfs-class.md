@@ -160,6 +160,16 @@ surface is the additive `VolumeLeaseService` in
 `proto/controlplane/control-plane-node.proto`, served on the mTLS node channel
 with `make_intercept` and mandatory peer-identity pinning.
 
+**Agent surface and trust boundary.** Agents may call `AcquireVolumeLease`
+(write / `handoff_prepare`), `RenewVolumeLease`, `ReleaseVolumeLease`, and
+`GetVolumeLease` only. There is deliberately **no** `ActivateVolumeLease` RPC.
+Promoting a prepared destination is a control-plane-internal store operation
+reserved for the E09 orchestrator, which calls it after verifying from its own
+observed state that the source VM is paused/stopped (or after a recorded
+BMC/PDU fence). The destination agent cannot assert that its source stopped;
+accepting that boolean from a peer would hand `E+1` write authority to a
+destination while the source still writes — a split-brain.
+
 **Epochs.** Allocation is `max(epoch, handoff_epoch) + 1` over **all** rows for
 the volume, released rows and aborted tickets included. A released epoch is
 never reissued; an aborted handoff ticket's epoch is never reissued either
@@ -176,7 +186,7 @@ never reissued; an aborted handoff ticket's epoch is never reissued either
 | `handoff_prepared` | `Acquire(HandoffPrepare)` | same destination | idempotent replay |
 | `handoff_prepared` | `Acquire(Write)` | any other node | refused `NFS_LEASE_HELD` |
 | `handoff_prepared` | `Release(ticket, handoff_epoch)` | destination | ticket marked aborted; source keeps `held(E)`; replay is success |
-| `handoff_prepared` | `Activate` | destination + ticket epoch + `source_confirmed_stopped` | `handoff_active`, owner = destination, epoch = ticket epoch, ticket cleared |
+| `handoff_prepared` | `Activate` (store, CP-internal) | E09 orchestrator, destination + ticket epoch + its own source-stopped verification | `handoff_active`, owner = destination, epoch = ticket epoch, ticket cleared. No agent RPC exposes this. |
 | `held`/`handoff_prepared`/`handoff_active` | `Renew` | owner + current epoch | TTL extended; no epoch change |
 | any live | `Release(owner epoch)` | owner + current epoch | row marked released; history retained; replay is success |
 | `fenced`/`suspect` | any transition | — | refused; no v1 operator override |
@@ -191,20 +201,21 @@ healthy lease.
 | Code | Condition | `ChvError` class | gRPC |
 |---|---|---|---|
 | `NFS_LEASE_HELD` | another node holds the live claim (or a different destination holds the one ticket) | `Conflict` | `ALREADY_EXISTS` |
-| `NFS_LEASE_STALE` | renew/release/activate epoch does not match the current authority | `StaleGeneration` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_STALE` | renew/release (and CP-internal activation) epoch does not match the current authority | `StaleGeneration` | `FAILED_PRECONDITION` |
 | `NFS_LEASE_FENCED` | the live claim is fenced, or renewal finds no live claim (authority lost) | `StaleGeneration` | `FAILED_PRECONDITION` |
 | `NFS_LEASE_SUSPECT` | the live claim is suspect (operator override) | `FailedPrecondition` | `FAILED_PRECONDITION` |
-| `NFS_LEASE_NOT_PREPARED` | activation without a live `handoff_prepared` ticket | `FailedPrecondition` | `FAILED_PRECONDITION` |
-| `NFS_LEASE_NOT_DESTINATION` | activation by a node that does not hold the ticket | `FailedPrecondition` | `FAILED_PRECONDITION` |
-| `NFS_LEASE_SOURCE_RUNNING` | activation without `source_confirmed_stopped = true` | `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_NOT_PREPARED` | CP-internal activation without a live `handoff_prepared` ticket | `FailedPrecondition` | n/a — CP-internal, no agent RPC |
+| `NFS_LEASE_NOT_DESTINATION` | CP-internal activation by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal, no agent RPC |
+| `NFS_LEASE_SOURCE_RUNNING` | CP-internal activation without the orchestrator's positive source-stopped verification | `FailedPrecondition` | n/a — CP-internal, no agent RPC |
 | `NFS_LEASE_INVALID` | empty operation id, handoff destination == source, malformed purpose | `InvalidArgument` | `INVALID_ARGUMENT` |
 
-`NFS_LEASE_SUSPECT`, `NFS_LEASE_NOT_PREPARED`, `NFS_LEASE_NOT_DESTINATION`,
-and `NFS_LEASE_SOURCE_RUNNING` are CP-side extensions not yet listed in
-`chv-cluster-storage-profile-v1` §5; the contract table must be extended before
-these are claimed as contract codes. The four contract codes (`HELD`, `STALE`,
-`FENCED`, and the documented mapping of `HELD` to `Conflict`) are implemented
-exactly.
+All of these codes are now listed in
+`chv-cluster-storage-profile-v1` §5. `NFS_LEASE_NOT_PREPARED`,
+`NFS_LEASE_NOT_DESTINATION`, and `NFS_LEASE_SOURCE_RUNNING` are CP-internal
+activation refusals: the store emits them, but no agent-facing RPC can reach
+them because activation is not exposed. They are documented so the E09
+orchestrator and its logs use the same vocabulary, not as agent-observable
+statuses.
 
 ### Tests that prove the rules
 
@@ -214,7 +225,7 @@ exactly.
 | `chv-controlplane-store::volume_lease::tests::same_owner_acquire_renews_the_same_epoch_and_extends_expiry` | same-owner acquire renews without bumping |
 | `chv-controlplane-store::volume_lease::tests::two_nodes_race_and_exactly_one_wins` | two concurrent acquires on one SQLite pool: exactly one `held`, loser `NFS_LEASE_HELD`, one live row |
 | `chv-controlplane-store::volume_lease::tests::expiry_alone_never_transfers_authority` | second node still refused long after `expires_at` |
-| `chv-controlplane-store::volume_lease::tests::handoff_prepare_grants_a_non_writable_ticket_and_activation_switches_the_writer` | ticket at `E+1` no write authority; third node refused; activation needs evidence/destination/epoch; destination becomes writer |
+| `chv-controlplane-store::volume_lease::tests::handoff_prepare_grants_a_non_writable_ticket_and_activation_switches_the_writer` | ticket at `E+1` no write authority; third node refused; the **CP-internal** activation primitive needs evidence/destination/epoch; destination becomes writer |
 | `chv-controlplane-store::volume_lease::tests::destination_ticket_release_aborts_the_handoff_and_the_source_keeps_its_epoch` | ticket release keeps source `held(E)`; replay idempotent; re-prepared ticket skips the aborted epoch |
 | `chv-controlplane-store::volume_lease::tests::release_then_acquire_after_a_prepared_handoff_skips_the_aborted_ticket_epoch` | an aborted ticket epoch is never reissued |
 | `chv-controlplane-store::volume_lease::tests::stale_epoch_is_refused_for_renew_release_and_activate` | stale epoch → `NFS_LEASE_STALE` / `StaleGeneration` |
@@ -226,7 +237,7 @@ exactly.
 | `chv-controlplane-service::volume_lease::tests::volume_lease_held_conflict_maps_to_already_exists_and_names_the_holder` | `NFS_LEASE_HELD` → `ALREADY_EXISTS`, holder/epoch in the message |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_stale_epoch_maps_to_failed_precondition` | `NFS_LEASE_STALE` → `FAILED_PRECONDITION` |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_fenced_and_suspect_map_to_failed_precondition` | `FENCED`/`SUSPECT` refusals map correctly |
-| `chv-controlplane-service::volume_lease::tests::volume_lease_activation_requires_source_confirmation_then_switches_the_writer` | activation evidence gate and successful cutover over the wire |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_handoff_prepare_returns_a_non_writable_ticket` | the agent-facing ticket is `handoff_prepared` at `E+1`, and its holder cannot write or renew |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_release_is_idempotent_at_the_service_boundary` | service release replay |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_rpc_requires_a_peer_identity` | unauthenticated acquire fails closed |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_invalid_purpose_and_missing_parents_do_not_leak_internals` | invalid input/not-found never expose store internals |
@@ -237,6 +248,10 @@ exactly.
   no `NFS_LEASE_FENCED` on a higher witness epoch, no split-brain refusal.
 - **Agent wiring**: no agent `AcquireVolumeLease`/`ReleaseVolumeLease` call
   site, no witness write, no epoch recorded in observed state.
+- **Activation RPC**: intentionally none. `VolumeLeaseRepository::activate` is
+  CP-internal; the E09 orchestrator must verify the source stopped before
+  calling it. Adding an agent-facing activation RPC would be a split-brain
+  regression, not a feature.
 - **Runtime enforcement**: no pause/stop after `t_self_pause = 30 s` of failed
   renewal, no `write_unfenced` report.
 - **Attach/detach and destroy gating**: no `OpenVolume`/attach lease check, no
@@ -256,7 +271,7 @@ exactly.
 | `NFS_FACTS_STALE` | no report, older than the inventory bound, future-skewed, or class unadvertised | implemented at create/delete/VM dispatch |
 | `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs | implemented as a typed reason at the stord export fence; currently carried by `BackendUnavailable`, not `Conflict` |
 | `NFS_LEASE_HELD` | another node holds a live lease | CP grant/epoch authority implemented; witness/agent enforcement pending |
-| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | CP renew/release/activate epoch check implemented; agent witness comparison pending |
+| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | CP renew/release epoch check implemented (and CP-internal activation checks its ticket epoch); agent witness comparison pending |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` | migratable disk not opened with `direct=true` | **not implemented**: `direct=true` is emitted and the incoherent pair is refused, but no preflight reads persisted config yet |
 | `NFS_LEASE_FENCED` | caller presents a stale epoch | CP refusal of a fenced claim implemented; export witness / higher-witness-epoch detection pending (stord) |

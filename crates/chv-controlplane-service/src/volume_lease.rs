@@ -11,6 +11,11 @@
 //! * agent acquire/write-witness/release call sites and the runtime
 //!   pause/stop path after failed renewal;
 //! * attach/detach and destroy gating.
+//!
+//! Activation of a prepared handoff is intentionally absent from this agent
+//! RPC surface: it is a control-plane-internal store operation for the E09
+//! orchestrator once it has verified the source stopped. A destination must
+//! never be able to self-declare that its source is down.
 
 use crate::error::{ControlPlaneServiceError, LeaseRefusalClass};
 use async_trait::async_trait;
@@ -37,11 +42,6 @@ pub trait VolumeLeaseService: Send + Sync {
         &self,
         request: proto::ReleaseVolumeLeaseRequest,
     ) -> Result<proto::ReleaseVolumeLeaseResponse, ControlPlaneServiceError>;
-
-    async fn activate_volume_lease(
-        &self,
-        request: proto::ActivateVolumeLeaseRequest,
-    ) -> Result<proto::ActivateVolumeLeaseResponse, ControlPlaneServiceError>;
 
     async fn get_volume_lease(
         &self,
@@ -328,34 +328,6 @@ impl VolumeLeaseService for VolumeLeaseServiceImplementation {
         Ok(proto::ReleaseVolumeLeaseResponse { released: true })
     }
 
-    async fn activate_volume_lease(
-        &self,
-        request: proto::ActivateVolumeLeaseRequest,
-    ) -> Result<proto::ActivateVolumeLeaseResponse, ControlPlaneServiceError> {
-        let volume_id = Self::volume_id(&request.volume_id)?;
-        let destination_node = Self::node_id(&request.destination_node_id)?;
-        let lease = self
-            .lease_repo
-            .activate(
-                &volume_id,
-                &destination_node,
-                request.epoch,
-                request.source_confirmed_stopped,
-                now_unix_ms(),
-            )
-            .await?;
-        tracing::info!(
-            volume_id = %lease.volume_id,
-            epoch = lease.epoch,
-            holder = %lease.owner_node_id,
-            state = lease.state.as_str(),
-            "volume lease activated"
-        );
-        Ok(proto::ActivateVolumeLeaseResponse {
-            lease: Some(lease_to_proto(&lease)),
-        })
-    }
-
     async fn get_volume_lease(
         &self,
         request: proto::GetVolumeLeaseRequest,
@@ -575,8 +547,11 @@ mod tests {
         }
     }
 
+    // Activation is intentionally absent from this surface: the E09
+    // orchestrator drives the store's `activate` after it verifies the source
+    // stopped. This test only proves the agent-facing ticket is not authority.
     #[tokio::test]
-    async fn volume_lease_activation_requires_source_confirmation_then_switches_the_writer() {
+    async fn volume_lease_handoff_prepare_returns_a_non_writable_ticket() {
         let (_db, service) = fixture().await;
         service
             .acquire_volume_lease(acquire_request(
@@ -586,24 +561,6 @@ mod tests {
             ))
             .await
             .expect("source acquire");
-        let not_prepared = service
-            .activate_volume_lease(proto::ActivateVolumeLeaseRequest {
-                meta: meta(),
-                destination_node_id: "node-b".into(),
-                volume_id: "vol-1".into(),
-                epoch: 1,
-                source_confirmed_stopped: true,
-            })
-            .await
-            .expect_err("activation without a ticket");
-        let status = tonic::Status::from(not_prepared);
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert!(
-            status.message().contains("NFS_LEASE_NOT_PREPARED"),
-            "{}",
-            status.message()
-        );
-
         let prepared = service
             .acquire_volume_lease(acquire_request(
                 "node-b",
@@ -626,61 +583,26 @@ mod tests {
         );
         assert_eq!(prepared.handoff_epoch, Some(2));
 
-        let wrong_destination = service
-            .activate_volume_lease(proto::ActivateVolumeLeaseRequest {
+        // The ticket holder cannot write or renew write authority.
+        let write = service
+            .acquire_volume_lease(acquire_request(
+                "node-b",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect_err("a ticket is not a write lease");
+        assert_eq!(tonic::Status::from(write).code(), Code::AlreadyExists);
+        let renew = service
+            .renew_volume_lease(proto::RenewVolumeLeaseRequest {
                 meta: meta(),
-                destination_node_id: "node-a".into(),
+                node_id: "node-b".into(),
                 volume_id: "vol-1".into(),
                 epoch: 2,
-                source_confirmed_stopped: true,
             })
             .await
-            .expect_err("the source cannot activate its own handoff");
-        let status = tonic::Status::from(wrong_destination);
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert!(
-            status.message().contains("NFS_LEASE_NOT_DESTINATION"),
-            "{}",
-            status.message()
-        );
-
-        let refused = service
-            .activate_volume_lease(proto::ActivateVolumeLeaseRequest {
-                meta: meta(),
-                destination_node_id: "node-b".into(),
-                volume_id: "vol-1".into(),
-                epoch: 2,
-                source_confirmed_stopped: false,
-            })
-            .await
-            .expect_err("activation without evidence");
-        let status = tonic::Status::from(refused);
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert!(
-            status.message().contains("NFS_LEASE_SOURCE_RUNNING"),
-            "{}",
-            status.message()
-        );
-
-        let activated = service
-            .activate_volume_lease(proto::ActivateVolumeLeaseRequest {
-                meta: meta(),
-                destination_node_id: "node-b".into(),
-                volume_id: "vol-1".into(),
-                epoch: 2,
-                source_confirmed_stopped: true,
-            })
-            .await
-            .expect("activate")
-            .lease
-            .expect("lease");
-        assert_eq!(
-            activated.state,
-            proto::VolumeLeaseState::HandoffActive as i32
-        );
-        assert_eq!(activated.owner_node_id, "node-b");
-        assert_eq!(activated.epoch, 2);
-        assert!(activated.handoff_destination_node_id.is_none());
+            .expect_err("a ticket cannot renew");
+        assert_eq!(tonic::Status::from(renew).code(), Code::FailedPrecondition);
     }
 
     #[tokio::test]

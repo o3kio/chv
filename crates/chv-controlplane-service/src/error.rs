@@ -5,7 +5,9 @@ pub enum LeaseRefusalClass {
     /// `NFS_LEASE_HELD`: another node holds a live claim (gRPC ALREADY_EXISTS).
     Conflict,
     /// `NFS_LEASE_STALE`/`NFS_LEASE_FENCED`/`NFS_LEASE_SUSPECT` and the
-    /// activation preconditions (gRPC FAILED_PRECONDITION).
+    /// CP-internal activation preconditions (gRPC FAILED_PRECONDITION).
+    /// Activation has no agent-facing RPC; those arms exist so the store error
+    /// type maps exhaustively if the orchestrator ever surfaces it here.
     FailedPrecondition,
 }
 

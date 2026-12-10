@@ -939,6 +939,13 @@ message ResolveInspectRequiredOperationRequest {
 // epochs. `GetVolumeLease` returns the live claim; an absent claim is reported
 // as an absent message (the volume is `free`), never invented as healthy.
 //
+// Activating a prepared handoff is deliberately NOT an agent-facing RPC. A
+// destination self-declaring that the source stopped would be a split-brain
+// grant, so activation stays a control-plane-internal store operation for the
+// E09 orchestrator after it verifies the source paused/stopped (or records a
+// BMC/PDU fence). Agents may only Acquire (write / handoff_prepare), Renew,
+// Release, and Get.
+//
 // All RPCs are additive to `chv.controlplane.node.v1`; no existing message or
 // field changes.
 
@@ -970,7 +977,8 @@ message VolumeLease {
   int64 renewed_unix_ms = 8;
   int64 expires_unix_ms = 9;
   // Set only while state == HANDOFF_PREPARED. The destination has no write
-  // and no guest-execution authority until ActivateVolumeLease succeeds.
+  // and no guest-execution authority until the CP-internal activation step
+  // (E09 orchestrator) succeeds.
   optional string handoff_destination_node_id = 10;
   optional uint64 handoff_epoch = 11;
 }
@@ -1013,22 +1021,6 @@ message ReleaseVolumeLeaseResponse {
   bool released = 1;
 }
 
-message ActivateVolumeLeaseRequest {
-  RequestMeta meta = 1;
-  // Must be the ticket holder (the destination).
-  string destination_node_id = 2;
-  string volume_id = 3;
-  // Must equal the prepared handoff epoch.
-  uint64 epoch = 4;
-  // Positive evidence that the source is stopped. Activation is refused
-  // without it; there is no silent cutover.
-  bool source_confirmed_stopped = 5;
-}
-
-message ActivateVolumeLeaseResponse {
-  VolumeLease lease = 1;
-}
-
 message GetVolumeLeaseRequest {
   RequestMeta meta = 1;
   string volume_id = 2;
@@ -1043,6 +1035,5 @@ service VolumeLeaseService {
   rpc AcquireVolumeLease(AcquireVolumeLeaseRequest) returns (AcquireVolumeLeaseResponse);
   rpc RenewVolumeLease(RenewVolumeLeaseRequest) returns (RenewVolumeLeaseResponse);
   rpc ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (ReleaseVolumeLeaseResponse);
-  rpc ActivateVolumeLease(ActivateVolumeLeaseRequest) returns (ActivateVolumeLeaseResponse);
   rpc GetVolumeLease(GetVolumeLeaseRequest) returns (GetVolumeLeaseResponse);
 }

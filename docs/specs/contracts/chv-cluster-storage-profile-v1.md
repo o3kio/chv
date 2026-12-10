@@ -186,30 +186,43 @@ degrades to `unknown`.
 
 ## 5. Error codes and mapping
 
-| Contract code | Condition | `ChvError` | Retry |
-|---|---|---|---|
-| `NFS_EXPORT_UNMOUNTED` | Path is not a mountpoint, or the export is gone | `BackendUnavailable` | Bounded; class disabled |
-| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source` or `fsid` differs from the cluster's recorded export | `Conflict` | No |
-| `NFS_PATH_MISMATCH` | The local mount path differs from the CP record after normalization | `FailedPrecondition` | No |
-| `NFS_LEASE_HELD` | Another node holds a live lease with a current epoch | `Conflict` | No |
-| `NFS_LEASE_STALE` | Lease exists but its epoch is behind the CP grant | `StaleGeneration` | No; re-request grant |
-| `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder | `StaleGeneration` | No |
-| `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true`, or raw required by policy | `InvalidArgument` | No |
-| `NFS_BUFFERED_IO_NOT_MIGRATABLE` | A migratable disk is not opened with `direct=true` | `InvalidArgument` | No |
-| `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | No |
-| `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | No |
-| `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | Bounded; blocks start |
-| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure | `FailedPrecondition` | No; operator required |
-| `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | No |
-| `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | No |
-| `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | No |
-| `NFS_EXPORT_UNREACHABLE` | Bounded probe fails (`ESTALE`/`EIO`/timeout) | `BackendUnavailable` | Bounded |
-| `NFS_LOW_SPACE` | Free space below the export watermark | `ResourceExhausted` (degraded, not a hard refuse on existing volumes) | After cleanup |
+| Contract code | Condition | `ChvError` | gRPC | Retry |
+|---|---|---|---|---|
+| `NFS_EXPORT_UNMOUNTED` | Path is not a mountpoint, or the export is gone | `BackendUnavailable` | `UNAVAILABLE` | Bounded; class disabled |
+| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source` or `fsid` differs from the cluster's recorded export | `Conflict` | `ALREADY_EXISTS` | No |
+| `NFS_PATH_MISMATCH` | The local mount path differs from the CP record after normalization | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_LEASE_HELD` | Another node holds a live lease with a current epoch | `Conflict` | `ALREADY_EXISTS` | No |
+| `NFS_LEASE_STALE` | Lease exists but its epoch is behind the CP grant | `StaleGeneration` | `FAILED_PRECONDITION` | No; re-request grant |
+| `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder, or the claim is fenced | `StaleGeneration` | `FAILED_PRECONDITION` | No |
+| `NFS_LEASE_SUSPECT` | The live claim is suspect and needs operator reconciliation | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
+| `NFS_LEASE_INVALID` | Handoff destination equals the source, or the lease request is malformed (empty operation id, unknown purpose) | `InvalidArgument` | `INVALID_ARGUMENT` | No |
+| `NFS_LEASE_NOT_PREPARED` | CP-internal handoff activation was requested without a live prepared ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
+| `NFS_LEASE_NOT_DESTINATION` | CP-internal handoff activation was requested by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
+| `NFS_LEASE_SOURCE_RUNNING` | CP-internal handoff activation was requested without the orchestrator's positive verification that the source stopped | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No; retry only after source-stop verification |
+| `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true`, or raw required by policy | `InvalidArgument` | `INVALID_ARGUMENT` | No |
+| `NFS_BUFFERED_IO_NOT_MIGRATABLE` | A migratable disk is not opened with `direct=true` | `InvalidArgument` | `INVALID_ARGUMENT` | No |
+| `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | No |
+| `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | `PERMISSION_DENIED` | No |
+| `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | `UNAVAILABLE` | Bounded; blocks start |
+| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
+| `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_EXPORT_UNREACHABLE` | Bounded probe fails (`ESTALE`/`EIO`/timeout) | `BackendUnavailable` | `UNAVAILABLE` | Bounded |
+| `NFS_LOW_SPACE` | Free space below the export watermark | `ResourceExhausted` (degraded, not a hard refuse on existing volumes) | `RESOURCE_EXHAUSTED` | After cleanup |
 
 Rules: `NFS_EXPORT_UNMOUNTED` disables the class in inventory until
 validation passes again; it never falls back to a local path. Every refusal is
 terminal for the operation and is journaled as such. `ENOSPC` observed
 mid-write is `NFS_CAPACITY_EXHAUSTED` plus a degraded health observation.
+
+The three activation codes (`NFS_LEASE_NOT_PREPARED`,
+`NFS_LEASE_NOT_DESTINATION`, `NFS_LEASE_SOURCE_RUNNING`) are control-plane
+internal: the store's `activate` primitive emits them, but there is no
+agent-facing RPC for activation, so no agent ever receives them over the wire.
+They are listed so the E09 orchestrator and its logs share one vocabulary.
+`NFS_LEASE_SUSPECT` and `NFS_LEASE_INVALID` are reachable from the
+agent-facing acquire/renew/release surface and map as shown.
 
 ## 6. Idempotency and retries
 

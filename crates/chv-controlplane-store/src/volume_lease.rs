@@ -857,6 +857,15 @@ impl VolumeLeaseRepository {
     /// Promote the prepared destination to the writer. Only from
     /// `handoff_prepared`, only the ticket holder, only at `handoff_epoch`,
     /// and only with positive evidence that the source stopped.
+    ///
+    /// **Control-plane-internal only.** This is the cutover primitive the E09
+    /// orchestrator will call after it has verified from its own observed state
+    /// that the source VM is paused/stopped, or after a recorded BMC/PDU fence.
+    /// `source_confirmed_stopped` is the control plane's own assertion about
+    /// the source, *never* a value supplied by the destination agent. No gRPC
+    /// surface may expose this method or accept that boolean from a peer: a
+    /// destination self-declaring its source stopped would be a split-brain
+    /// grant. The agent-facing lease RPCs are acquire/renew/release/get only.
     pub async fn activate(
         &self,
         volume_id: &ResourceId,
@@ -951,6 +960,9 @@ impl VolumeLeaseRepository {
 
 #[cfg(test)]
 mod tests {
+    //! Store-level lease rules. Activation tests here exercise the
+    //! control-plane-internal cutover primitive directly; they do not imply an
+    //! agent RPC. The public proto service has no activate method by design.
     use super::*;
     use crate::test_util::TestDb;
 
