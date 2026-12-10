@@ -92,6 +92,18 @@ pub fn validate_tls(
                     .into(),
             ));
         }
+        // The node CA is not optional on a multi-host control plane: it is the
+        // only issuer of node identities (ADR-029 §3), and the server
+        // certificate's CA-separation check is meaningless without it. A
+        // control plane that cannot issue node certificates cannot enroll a
+        // node at all, so fail at startup instead of at the first enrollment.
+        if tls.ca_cert_path.is_none() || tls.ca_key_path.is_none() {
+            return Err(ControlPlaneServiceError::Internal(
+                "multi-host node CA required: set ca_cert_path + ca_key_path so the control \
+                 plane can issue node-client and node-server identities (ADR-029 §3)"
+                    .into(),
+            ));
+        }
         return Ok(());
     }
 
@@ -851,22 +863,27 @@ pub async fn build_service(
             // ADR-029 §3.3: the single-host installer certificate
             // (`DNS:localhost,IP:127.0.0.1`, signed by the node CA) cannot
             // identify a control plane that agents reach across a network.
-            // The node CA is `[tls].ca_cert_path`; it is read again later by
-            // the certificate issuer, which is intentional.
-            let node_ca_pem = match &config.tls.ca_cert_path {
-                Some(path) => Some(tokio::fs::read(path).await.map_err(|e| {
-                    ControlPlaneServiceError::Internal(format!(
-                        "failed to read node CA certificate for the multi-host control-plane \
-                         TLS gate: {e}"
-                    ))
-                })?),
-                None => None,
-            };
+            // `validate_tls` required `ca_cert_path` for multi-host, so the
+            // CA-separation check always runs; the node CA is read again
+            // later by the certificate issuer, which is intentional.
+            let node_ca_path = config.tls.ca_cert_path.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "multi-host control-plane TLS: ca_cert_path (the node CA) is required to \
+                     verify that the server certificate is not node-CA-signed (ADR-029 §3)"
+                        .to_string(),
+                )
+            })?;
+            let node_ca_pem = tokio::fs::read(node_ca_path).await.map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read node CA certificate for the multi-host control-plane \
+                     TLS gate: {e}"
+                ))
+            })?;
             let facts =
                 chv_controlplane_service::tls_identity::validate_multi_host_server_certificate(
                     &cert_pem,
                     config.grpc_bind,
-                    node_ca_pem.as_deref(),
+                    Some(&node_ca_pem),
                 )
                 .map_err(ControlPlaneServiceError::Internal)?;
             tracing::info!(
@@ -1552,6 +1569,30 @@ mod tests {
         let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::MultiHost));
         assert!(msg.contains("multi-host mTLS required"), "got: {msg}");
         assert!(msg.contains("client_ca_path"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_tls_multi_host_requires_the_node_ca() {
+        // Without an issuer CA (and its key) the control plane cannot mint the
+        // node-client/node-server identities enrollment returns, and the
+        // server certificate's CA-separation check has nothing to compare
+        // against. Fail at startup, not at the first enrollment.
+        for missing in ["cert", "key"] {
+            let tls = match missing {
+                "cert" => ControlPlaneTlsConfig {
+                    ca_cert_path: None,
+                    ..multi_host_tls()
+                },
+                _ => ControlPlaneTlsConfig {
+                    ca_key_path: None,
+                    ..multi_host_tls()
+                },
+            };
+            let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::MultiHost));
+            assert!(msg.contains("multi-host node CA required"), "got: {msg}");
+            assert!(msg.contains("ca_cert_path"), "got: {msg}");
+            assert!(msg.contains("ca_key_path"), "got: {msg}");
+        }
     }
 
     #[test]
