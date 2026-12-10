@@ -346,6 +346,11 @@ Proved by:
   site, no grant threaded into `OpenVolume`, no epoch recorded in observed
   state. (`chv-agent-core` passes `lease: None` today, so an `nfs` open from
   the current agent is refused `NFS_LEASE_FENCED`.)
+- **Standby create under a `handoff_prepared` ticket**: `OpenVolume` requires a
+  write grant, and the witness has no non-writable ticket state, so a
+  migration-receiver standby open is refused today (fail closed). The E09/agent
+  slice must define how the destination ticket is presented without claiming
+  `held` write authority.
 - **Activation RPC**: intentionally none. `VolumeLeaseRepository::activate` is
   CP-internal; the E09 orchestrator must verify the source stopped before
   calling it. Adding an agent-facing activation RPC would be a split-brain
