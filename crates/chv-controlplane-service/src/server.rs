@@ -1041,6 +1041,23 @@ impl proto::volume_lease_service_server::VolumeLeaseService for VolumeLeaseServe
             .map_err(tonic::Status::from)?;
         Ok(Response::new(resp))
     }
+
+    async fn report_volume_lease_violation(
+        &self,
+        request: Request<proto::ReportVolumeLeaseViolationRequest>,
+    ) -> Result<Response<proto::ReportVolumeLeaseViolationResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let asserted = request.get_ref().node_id.clone();
+        enforce_peer_node_id(&request, &asserted, "report_volume_lease_violation")?;
+        let _span = tracing::info_span!("report_volume_lease_violation", %op_id);
+        let resp = self
+            .service
+            .report_volume_lease_violation(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
+        Ok(Response::new(resp))
+    }
 }
 
 pub struct TelemetryServer {

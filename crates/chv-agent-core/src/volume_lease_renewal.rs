@@ -586,6 +586,17 @@ mod tests {
         async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
             unreachable!("renewal tests never get")
         }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            unreachable!("renewal tests never report a violation")
+        }
     }
 
     #[derive(Default)]
@@ -756,6 +767,7 @@ mod tests {
             expires_unix_ms: expires,
             handoff_destination_node_id: None,
             handoff_epoch: None,
+            violation_reason: None,
         }
     }
 

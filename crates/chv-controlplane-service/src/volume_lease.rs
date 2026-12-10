@@ -47,6 +47,11 @@ pub trait VolumeLeaseService: Send + Sync {
         &self,
         request: proto::GetVolumeLeaseRequest,
     ) -> Result<proto::GetVolumeLeaseResponse, ControlPlaneServiceError>;
+
+    async fn report_volume_lease_violation(
+        &self,
+        request: proto::ReportVolumeLeaseViolationRequest,
+    ) -> Result<proto::ReportVolumeLeaseViolationResponse, ControlPlaneServiceError>;
 }
 
 #[derive(Clone)]
@@ -126,6 +131,7 @@ fn lease_to_proto(lease: &Lease) -> proto::VolumeLease {
         } else {
             None
         },
+        violation_reason: lease.violation_reason.clone(),
     }
 }
 
@@ -339,6 +345,54 @@ impl VolumeLeaseService for VolumeLeaseServiceImplementation {
             lease: lease.map(|lease| lease_to_proto(&lease)),
         })
     }
+
+    async fn report_volume_lease_violation(
+        &self,
+        request: proto::ReportVolumeLeaseViolationRequest,
+    ) -> Result<proto::ReportVolumeLeaseViolationResponse, ControlPlaneServiceError> {
+        let volume_id = Self::volume_id(&request.volume_id)?;
+        let node_id = Self::node_id(&request.node_id)?;
+        if request.kind.trim().is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "volume lease violation kind must not be empty".into(),
+            ));
+        }
+        let recorded = self
+            .lease_repo
+            .report_write_unfenced(
+                &volume_id,
+                &node_id,
+                request.epoch,
+                &request.kind,
+                &request.reason,
+                now_unix_ms(),
+            )
+            .await?;
+        if recorded {
+            // The volume is now fail-closed. This is the durable operator
+            // signal: the holder could neither pause nor stop its writer.
+            tracing::error!(
+                marker = "NFS_WRITE_UNFENCED",
+                volume_id = %volume_id,
+                node_id = %node_id,
+                epoch = request.epoch,
+                kind = %request.kind,
+                reason = %request.reason,
+                "volume lease violation recorded; volume closed as suspect and every new grant is refused"
+            );
+        } else {
+            // Idempotent replay: the same violation is already durable. Do
+            // not emit a second error-level event.
+            tracing::warn!(
+                volume_id = %volume_id,
+                node_id = %node_id,
+                epoch = request.epoch,
+                kind = %request.kind,
+                "volume lease violation replay; volume is already suspect"
+            );
+        }
+        Ok(proto::ReportVolumeLeaseViolationResponse { recorded })
+    }
 }
 
 #[cfg(test)]
@@ -391,6 +445,23 @@ mod tests {
             volume_id: volume_id.into(),
             operation_id: "op-acquire".into(),
             purpose: purpose as i32,
+        }
+    }
+
+    fn report_request(
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+        kind: &str,
+        reason: &str,
+    ) -> proto::ReportVolumeLeaseViolationRequest {
+        proto::ReportVolumeLeaseViolationRequest {
+            meta: meta(),
+            node_id: node_id.into(),
+            volume_id: volume_id.into(),
+            epoch,
+            kind: kind.into(),
+            reason: reason.into(),
         }
     }
 
@@ -684,5 +755,176 @@ mod tests {
         let status = tonic::Status::from(missing);
         assert_eq!(status.code(), Code::NotFound);
         assert!(!status.message().contains("SELECT"), "{}", status.message());
+    }
+
+    #[tokio::test]
+    async fn write_unfenced_report_closes_the_volume_and_get_surfaces_the_reason() {
+        let (_db, service) = fixture().await;
+        service
+            .acquire_volume_lease(acquire_request(
+                "node-a",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect("acquire");
+
+        let response = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                "write_unfenced",
+                "pause and stop both unconfirmed",
+            ))
+            .await
+            .expect("report");
+        assert!(response.recorded);
+
+        let fetched = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("live suspect row");
+        assert_eq!(fetched.state, proto::VolumeLeaseState::Suspect as i32);
+        assert_eq!(
+            fetched.violation_reason.as_deref(),
+            Some("write_unfenced: pause and stop both unconfirmed")
+        );
+
+        // Replay is idempotent at the service boundary too.
+        let replay = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                "write_unfenced",
+                "pause and stop both unconfirmed",
+            ))
+            .await
+            .expect("replay");
+        assert!(!replay.recorded);
+
+        // The closed volume refuses a new grant with the contract code.
+        let refused = service
+            .acquire_volume_lease(acquire_request(
+                "node-b",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect_err("suspect must refuse a grant");
+        let status = tonic::Status::from(refused);
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(
+            status.message().contains("NFS_LEASE_SUSPECT"),
+            "{}",
+            status.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_unfenced_report_rejects_an_empty_kind() {
+        let (_db, service) = fixture().await;
+        service
+            .acquire_volume_lease(acquire_request(
+                "node-a",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect("acquire");
+
+        let error = service
+            .report_volume_lease_violation(report_request("node-a", "vol-1", 1, "   ", "detail"))
+            .await
+            .expect_err("empty kind must be rejected");
+        assert_eq!(tonic::Status::from(error).code(), Code::InvalidArgument);
+
+        // The volume was not closed by the malformed request.
+        let lease = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("live row");
+        assert_eq!(lease.state, proto::VolumeLeaseState::Held as i32);
+        assert!(lease.violation_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn write_unfenced_report_binds_the_asserted_node_to_the_peer_identity() {
+        use crate::peer_identity::PeerNodeId;
+        use chv_controlplane_types::domain::NodeId;
+        use proto::volume_lease_service_server::VolumeLeaseService as _;
+
+        let (_db, service) = fixture().await;
+        service
+            .acquire_volume_lease(acquire_request(
+                "node-a",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect("acquire");
+        let server = crate::server::VolumeLeaseServer::new(std::sync::Arc::new(service.clone()));
+
+        // The peer is node-b but the request asserts node-a: reject before the
+        // store is reached, and leave the row untouched.
+        let mut forged = tonic::Request::new(report_request(
+            "node-a",
+            "vol-1",
+            1,
+            "write_unfenced",
+            "forged",
+        ));
+        forged
+            .extensions_mut()
+            .insert(PeerNodeId(NodeId::new("node-b").expect("valid node id")));
+        let status = server
+            .report_volume_lease_violation(forged)
+            .await
+            .expect_err("a mismatched peer must be refused");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(
+            status.message().contains("does not match"),
+            "{}",
+            status.message()
+        );
+        let untouched = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("live row");
+        assert_eq!(untouched.state, proto::VolumeLeaseState::Held as i32);
+
+        // The matching peer identity is accepted and records the violation.
+        let mut allowed = tonic::Request::new(report_request(
+            "node-a",
+            "vol-1",
+            1,
+            "write_unfenced",
+            "pause and stop both unconfirmed",
+        ));
+        allowed
+            .extensions_mut()
+            .insert(PeerNodeId(NodeId::new("node-a").expect("valid node id")));
+        let response = server
+            .report_volume_lease_violation(allowed)
+            .await
+            .expect("matching peer")
+            .into_inner();
+        assert!(response.recorded);
     }
 }

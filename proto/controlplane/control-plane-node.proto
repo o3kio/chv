@@ -944,7 +944,15 @@ message ResolveInspectRequiredOperationRequest {
 // grant, so activation stays a control-plane-internal store operation for the
 // E09 orchestrator after it verifies the source paused/stopped (or records a
 // BMC/PDU fence). Agents may only Acquire (write / handoff_prepare), Renew,
-// Release, and Get.
+// Release, Get, and ReportVolumeLeaseViolation.
+//
+// `ReportVolumeLeaseViolation` is the fail-closed arm of D-CL1 rule 3: when
+// the holder can neither pause nor stop its VMs after a failed renewal it
+// reports `write_unfenced`, and the control plane durably closes the volume
+// as `suspect` (`violation_reason` records the kind and reason). A `suspect`
+// volume refuses every new grant, renewal, release, and handoff activation
+// until an operator reconciles it. There is no v1 operator reconciliation
+// tool; refusing is the safe direction.
 //
 // All RPCs are additive to `chv.controlplane.node.v1`; no existing message or
 // field changes.
@@ -981,6 +989,10 @@ message VolumeLease {
   // (E09 orchestrator) succeeds.
   optional string handoff_destination_node_id = 10;
   optional uint64 handoff_epoch = 11;
+  // Set only when the volume was closed by a reported violation (for example
+  // `write_unfenced`). The row is `suspect`; this is the durable operator
+  // explanation, never a grant.
+  optional string violation_reason = 12;
 }
 
 message AcquireVolumeLeaseRequest {
@@ -1031,9 +1043,30 @@ message GetVolumeLeaseResponse {
   VolumeLease lease = 1;
 }
 
+// Fail-closed report from the current holder (D-CL1 rule 3). Only the node
+// that owns the live row at `epoch` may report; a wrong node/epoch is
+// `NFS_LEASE_STALE`, and no live row is `NFS_LEASE_FENCED`. Reporting
+// `write_unfenced` closes the volume as `suspect` without releasing it.
+message ReportVolumeLeaseViolationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 epoch = 4;
+  // e.g. "write_unfenced"
+  string kind = 5;
+  string reason = 6;
+}
+
+message ReportVolumeLeaseViolationResponse {
+  // True when this call durably closed the volume; false when the same
+  // violation was already recorded (idempotent replay).
+  bool recorded = 1;
+}
+
 service VolumeLeaseService {
   rpc AcquireVolumeLease(AcquireVolumeLeaseRequest) returns (AcquireVolumeLeaseResponse);
   rpc RenewVolumeLease(RenewVolumeLeaseRequest) returns (RenewVolumeLeaseResponse);
   rpc ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (ReleaseVolumeLeaseResponse);
   rpc GetVolumeLease(GetVolumeLeaseRequest) returns (GetVolumeLeaseResponse);
+  rpc ReportVolumeLeaseViolation(ReportVolumeLeaseViolationRequest) returns (ReportVolumeLeaseViolationResponse);
 }

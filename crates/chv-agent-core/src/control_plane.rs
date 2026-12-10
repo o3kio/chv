@@ -224,6 +224,21 @@ impl ControlPlaneClient {
             .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
     }
 
+    /// Report that this node can no longer fence its writer (D-CL1 rule 3).
+    /// The control plane closes the volume as `suspect`; the boolean is
+    /// `true` when this call recorded it and `false` on an idempotent replay.
+    pub async fn report_volume_lease_violation(
+        &mut self,
+        request: proto::ReportVolumeLeaseViolationRequest,
+    ) -> Result<proto::ReportVolumeLeaseViolationResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .report_volume_lease_violation(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
     /// Report the result of first-enrollment bootstrap.
     ///
     /// This RPC is served by the enrollment service but is deliberately

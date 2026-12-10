@@ -68,8 +68,12 @@ pub const REASON_PENDING_RELEASE_RETRY: &str = "pending_release_retry";
 /// A strictly newer CP grant superseded an unresolved pending release.
 pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded";
 
+/// D-CL1 rule 3 violation kind: the holder could neither pause nor stop the
+/// VMs writing the volume. The control plane closes the volume as `suspect`.
+pub const VIOLATION_WRITE_UNFENCED: &str = "write_unfenced";
+
 /// Per-call deadline for the agent's volume-lease RPCs (acquire/renew/release/
-/// get), including the lazy reconnect that precedes them.
+/// get/report_violation), including the lazy reconnect that precedes them.
 ///
 /// The renewal supervisor aborts a whole tick at 5 s, so a 4 s lease call
 /// leaves headroom for the local pause path. A blackholed connection or a hung
@@ -107,6 +111,18 @@ pub trait VolumeLeaseAuthority: Send + Sync {
     ) -> Result<(), ChvError>;
 
     async fn get(&self, volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError>;
+
+    /// Report a fail-closed violation (D-CL1 rule 3). Returns `true` when the
+    /// control plane durably closed the volume and `false` on an idempotent
+    /// replay of the same violation.
+    async fn report_volume_lease_violation(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+        kind: &str,
+        reason: &str,
+    ) -> Result<bool, ChvError>;
 }
 
 /// stord-side witness release. Kept separate from the CP authority so a test
@@ -366,6 +382,40 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
         .await;
         match result {
             Ok(response) => Ok(response.lease),
+            Err(error) => {
+                self.drop_transport(&mut guard, &error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn report_volume_lease_violation(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+        kind: &str,
+        reason: &str,
+    ) -> Result<bool, ChvError> {
+        let request = proto::ReportVolumeLeaseViolationRequest {
+            meta: request_meta(""),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            epoch,
+            kind: kind.to_string(),
+            reason: reason.to_string(),
+        };
+        let mut guard = self.client.lock().await;
+        let result = run_lease_rpc("report_violation", volume_id, async {
+            Self::ensure_connected(&mut guard, &self.connection).await?;
+            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+                reason: "volume lease client lost its control-plane connection".to_string(),
+            })?;
+            client.report_volume_lease_violation(request).await
+        })
+        .await;
+        match result {
+            Ok(response) => Ok(response.recorded),
             Err(error) => {
                 self.drop_transport(&mut guard, &error);
                 Err(error)
@@ -1294,6 +1344,68 @@ impl VolumeLeaseManager {
         Ok(lease)
     }
 
+    /// D-CL1 rule 3: report that this node could neither pause nor stop the
+    /// VMs writing `volume_id` at `epoch`.
+    ///
+    /// The control plane closes the volume as `suspect`, which refuses every
+    /// new grant/renew/release until an operator reconciles it. This method
+    /// deliberately swallows a delivery failure after logging at `warn`: the
+    /// caller's local pause/stop path must never be blocked, retried, or
+    /// panicked by an unreachable CP. It returns `true` only when the CP (or
+    /// an idempotent replay) confirmed the report is durable.
+    pub async fn report_write_unfenced(&self, volume_id: &str, epoch: u64, reason: &str) -> bool {
+        if self.node_id.trim().is_empty() {
+            tracing::warn!(
+                marker = "NFS_WRITE_UNFENCED",
+                volume_id,
+                epoch,
+                "cannot report write_unfenced: this node has no id"
+            );
+            return false;
+        }
+        match self
+            .authority
+            .report_volume_lease_violation(
+                &self.node_id,
+                volume_id,
+                epoch,
+                VIOLATION_WRITE_UNFENCED,
+                reason,
+            )
+            .await
+        {
+            Ok(recorded) => {
+                if recorded {
+                    tracing::info!(
+                        marker = "NFS_WRITE_UNFENCED",
+                        volume_id,
+                        epoch,
+                        node_id = %self.node_id,
+                        "reported write_unfenced; the control plane closed the volume as suspect"
+                    );
+                } else {
+                    tracing::debug!(
+                        volume_id,
+                        epoch,
+                        "write_unfenced replay: volume was already closed for this violation"
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    marker = "NFS_WRITE_UNFENCED",
+                    volume_id,
+                    epoch,
+                    node_id = %self.node_id,
+                    error = %error,
+                    "failed to report write_unfenced; local pause/stop enforcement must continue"
+                );
+                false
+            }
+        }
+    }
+
     /// Snapshot of the cached lease hints, used by the renewal loop so no
     /// cache lock is held across a CP RPC.
     pub async fn cached_leases(&self) -> Vec<(String, LeaseRecordHint)> {
@@ -1447,6 +1559,28 @@ mod tests {
             .expect("the timed-out RPC must release the client mutex");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn report_violation_rpc_is_bounded_and_names_the_volume_and_operation() {
+        let error = run_lease_rpc::<_, bool>(
+            "report_violation",
+            "vol-unfenced",
+            std::future::pending::<Result<bool, ChvError>>(),
+        )
+        .await
+        .expect_err("a never-completing violation report must time out");
+        match error {
+            ChvError::ControlPlaneUnavailable { reason } => {
+                assert!(reason.contains("report_violation"), "{reason}");
+                assert!(reason.contains("vol-unfenced"), "{reason}");
+                assert!(reason.contains("timed out"), "{reason}");
+            }
+            other => panic!("expected ControlPlaneUnavailable, got {other:?}"),
+        }
+    }
+
+    /// `(node_id, volume_id, epoch, kind, reason)` observed by the mock.
+    type ReportedViolation = (String, String, u64, String, String);
+
     #[derive(Default)]
     struct MockAuthority {
         acquire_result: StdMutex<Option<Result<proto::VolumeLease, ChvError>>>,
@@ -1464,6 +1598,11 @@ mod tests {
         /// Set by the same-epoch interleaving test: the CP acquire parks at
         /// `reached` (inside the per-volume transition) and resumes at `go`.
         acquire_gates: StdMutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+        /// `(node_id, volume_id, epoch, kind, reason)` sent by
+        /// `report_write_unfenced`.
+        report_calls: StdMutex<Vec<ReportedViolation>>,
+        /// Overrides the report result (defaults to `Ok(true)`).
+        report_result: StdMutex<Option<Result<bool, ChvError>>>,
     }
 
     impl MockAuthority {
@@ -1487,6 +1626,7 @@ mod tests {
             expires_unix_ms: 1_700_000_030_000,
             handoff_destination_node_id: None,
             handoff_epoch: None,
+            violation_reason: None,
         }
     }
 
@@ -1562,6 +1702,27 @@ mod tests {
         async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
             Ok(self.get_result.lock().unwrap().take().flatten())
         }
+
+        async fn report_volume_lease_violation(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+            kind: &str,
+            reason: &str,
+        ) -> Result<bool, ChvError> {
+            self.report_calls.lock().unwrap().push((
+                node_id.to_string(),
+                volume_id.to_string(),
+                epoch,
+                kind.to_string(),
+                reason.to_string(),
+            ));
+            match self.report_result.lock().unwrap().take() {
+                Some(result) => result,
+                None => Ok(true),
+            }
+        }
     }
 
     /// `(volume_id, holder_node, locator, epoch, reason)`.
@@ -1612,6 +1773,52 @@ mod tests {
 
     fn nfs_locator() -> &'static str {
         "/mnt/chv-shared/vol-1.img"
+    }
+
+    #[tokio::test]
+    async fn report_write_unfenced_sends_the_kind_and_swallows_a_delivery_failure() {
+        let authority = Arc::new(MockAuthority::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache,
+            None,
+        );
+
+        assert!(
+            manager
+                .report_write_unfenced("vol-unfenced", 3, "pause and stop both unconfirmed",)
+                .await,
+            "a delivered report returns true"
+        );
+        {
+            let calls = authority.report_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0],
+                (
+                    "node-1".to_string(),
+                    "vol-unfenced".to_string(),
+                    3,
+                    VIOLATION_WRITE_UNFENCED.to_string(),
+                    "pause and stop both unconfirmed".to_string(),
+                )
+            );
+        }
+
+        // An unreachable CP must not block or panic the local pause/stop
+        // path; the report is lost and reported as such.
+        *authority.report_result.lock().unwrap() = Some(Err(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        }));
+        assert!(
+            !manager
+                .report_write_unfenced("vol-unfenced", 3, "stop also failed")
+                .await,
+            "a failed delivery returns false after logging"
+        );
+        assert_eq!(authority.report_calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

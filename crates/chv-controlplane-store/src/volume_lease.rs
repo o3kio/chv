@@ -242,6 +242,11 @@ pub struct Lease {
     /// Set when a destination released (aborted) its ticket. Internal: the
     /// service does not expose it.
     pub handoff_released_unix_ms: Option<i64>,
+    /// Durable explanation of a fail-closed violation (for example
+    /// `write_unfenced: pause and stop both unconfirmed`). Only present on a
+    /// `suspect` row closed by [`VolumeLeaseRepository::report_write_unfenced`];
+    /// it is evidence, never authority.
+    pub violation_reason: Option<String>,
 }
 
 impl Lease {
@@ -411,6 +416,7 @@ struct LeaseRow {
     handoff_destination_node_id: Option<String>,
     handoff_epoch: Option<i64>,
     handoff_released_unix_ms: Option<i64>,
+    violation_reason: Option<String>,
 }
 
 impl LeaseRow {
@@ -463,6 +469,7 @@ impl LeaseRow {
             handoff_destination_node_id,
             handoff_epoch,
             handoff_released_unix_ms: self.handoff_released_unix_ms,
+            violation_reason: self.violation_reason,
         })
     }
 }
@@ -480,7 +487,8 @@ SELECT
     expires_unix_ms,
     handoff_destination_node_id,
     handoff_epoch,
-    handoff_released_unix_ms
+    handoff_released_unix_ms,
+    violation_reason
 FROM volume_lease
 WHERE volume_id = ? AND released_unix_ms IS NULL
 "#;
@@ -545,6 +553,15 @@ SET
     handoff_release_reason = ?
 WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_prepared'
     AND handoff_destination_node_id = ? AND handoff_epoch = ?
+"#;
+
+const REPORT_WRITE_UNFENCED_SQL: &str = r#"
+UPDATE volume_lease
+SET
+    state = 'suspect',
+    violation_reason = ?
+WHERE volume_id = ? AND released_unix_ms IS NULL
+    AND owner_node_id = ? AND epoch = ?
 "#;
 
 const ACTIVATE_HANDOFF_SQL: &str = r#"
@@ -992,6 +1009,81 @@ impl VolumeLeaseRepository {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Durably fail a volume closed after its holder reports that it could
+    /// neither pause nor stop the VMs writing it (D-CL1 rule 3).
+    ///
+    /// Only the live row's owner at `epoch` may report. The row moves to the
+    /// existing `suspect` state (already defined as "authority is not
+    /// trustworthy; refuse everything until operator reconciliation") and the
+    /// durable `violation_reason` records `<kind>: <reason>`. Owner, epoch,
+    /// and expiry are deliberately kept so the evidence survives; nothing is
+    /// released or handed over.
+    ///
+    /// * No live row -> [`VolumeLeaseError::Fenced`] (same as a stale renew).
+    /// * Live row owned by another node or at another epoch ->
+    ///   [`VolumeLeaseError::Stale`]; another holder's row is never mutated.
+    /// * Already `suspect` with the same violation -> `Ok(false)`; a replay
+    ///   writes nothing and does not emit a second operator signal.
+    /// * Otherwise -> `Ok(true)` after the durable update.
+    ///
+    /// `now_unix_ms` is part of the service boundary's clock contract but is
+    /// intentionally not written: this transition is a closure, not a
+    /// renewal, and it must not extend the lease.
+    pub async fn report_write_unfenced(
+        &self,
+        volume_id: &ResourceId,
+        node_id: &NodeId,
+        epoch: u64,
+        kind: &str,
+        reason: &str,
+        _now_unix_ms: i64,
+    ) -> Result<bool, VolumeLeaseError> {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(VolumeLeaseError::Invalid {
+                reason: "violation kind must not be empty".into(),
+            });
+        }
+        let violation_reason = format!("{kind}: {}", reason.trim());
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let Some(lease) = load_live(&mut tx, volume_id.as_str()).await? else {
+            return Err(VolumeLeaseError::Fenced {
+                volume_id: volume_id.to_string(),
+                holder: node_id.to_string(),
+                epoch,
+            });
+        };
+        if lease.owner_node_id != *node_id || lease.epoch != epoch {
+            return Err(VolumeLeaseError::Stale {
+                volume_id: volume_id.to_string(),
+                expected: epoch,
+                current: lease.epoch,
+            });
+        }
+        if lease.state == LeaseState::Suspect
+            && lease.violation_reason.as_deref() == Some(violation_reason.as_str())
+        {
+            return Ok(false);
+        }
+        let updated = sqlx::query(REPORT_WRITE_UNFENCED_SQL)
+            .bind(&violation_reason)
+            .bind(volume_id.as_str())
+            .bind(node_id.as_str())
+            .bind(i64::try_from(epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                reason: "epoch does not fit the store".into(),
+            })?)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(VolumeLeaseError::Corrupt {
+                reason: "live lease disappeared inside its own violation report".into(),
+            });
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Promote the prepared destination to the writer. Only from
@@ -1741,6 +1833,288 @@ mod tests {
                 assert!(matches!(release, VolumeLeaseError::Suspect { .. }));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_unfenced_report_closes_the_volume_and_refuses_every_transition() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-a").await;
+        seed_node(&db.pool, "node-b").await;
+        seed_volume(&db.pool, "vol-1").await;
+        seed_volume(&db.pool, "vol-2").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+
+        let acquired = repo
+            .acquire(
+                &volume("vol-1"),
+                &node("node-a"),
+                "op-a",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("acquire");
+        assert_eq!(acquired.epoch, 1);
+
+        let recorded = repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-a"),
+                1,
+                "write_unfenced",
+                "pause and stop both unconfirmed",
+                1_100,
+            )
+            .await
+            .expect("report");
+        assert!(recorded, "the first report durably closes the volume");
+
+        let closed = repo
+            .get(&volume("vol-1"))
+            .await
+            .expect("get")
+            .expect("live suspect row");
+        assert_eq!(closed.state, LeaseState::Suspect);
+        assert_eq!(closed.owner_node_id, node("node-a"));
+        assert_eq!(closed.epoch, 1);
+        assert_eq!(
+            closed.expires_unix_ms,
+            1_000 + VOLUME_LEASE_TTL_MS,
+            "closing a volume is not a renewal"
+        );
+        assert_eq!(
+            closed.violation_reason.as_deref(),
+            Some("write_unfenced: pause and stop both unconfirmed"),
+            "the durable reason is exposed to Get"
+        );
+        assert_eq!(
+            history_count(&db.pool, "vol-1").await,
+            1,
+            "the report must not create a second row"
+        );
+
+        // Replay of the same violation is idempotent and writes nothing.
+        let replay = repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-a"),
+                1,
+                "write_unfenced",
+                "pause and stop both unconfirmed",
+                1_200,
+            )
+            .await
+            .expect("replay");
+        assert!(!replay, "a replay must not re-record the violation");
+
+        // A different violation on the already-suspect row is new evidence.
+        let second = repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-a"),
+                1,
+                "write_unfenced",
+                "stop also failed",
+                1_300,
+            )
+            .await
+            .expect("second violation");
+        assert!(second);
+
+        // Another node can never mutate this holder's row.
+        let wrong_node = repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-b"),
+                1,
+                "write_unfenced",
+                "not mine",
+                1_400,
+            )
+            .await
+            .expect_err("another node must not report for this holder");
+        assert!(matches!(
+            wrong_node,
+            VolumeLeaseError::Stale {
+                expected: 1,
+                current: 1,
+                ..
+            }
+        ));
+        let wrong_epoch = repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-a"),
+                9,
+                "write_unfenced",
+                "wrong epoch",
+                1_400,
+            )
+            .await
+            .expect_err("a stale epoch must not close the current row");
+        assert!(matches!(
+            wrong_epoch,
+            VolumeLeaseError::Stale {
+                expected: 9,
+                current: 1,
+                ..
+            }
+        ));
+        let no_row = repo
+            .report_write_unfenced(
+                &volume("vol-never-leased"),
+                &node("node-a"),
+                1,
+                "write_unfenced",
+                "nothing live",
+                1_400,
+            )
+            .await
+            .expect_err("no live row is fenced, not silently created");
+        assert!(matches!(no_row, VolumeLeaseError::Fenced { .. }));
+
+        // Fail closed: no new grant, renewal, or release from any node.
+        let acquire = repo
+            .acquire(
+                &volume("vol-1"),
+                &node("node-b"),
+                "op-b",
+                LeasePurpose::Write,
+                1_500,
+            )
+            .await
+            .expect_err("suspect must refuse a new grant");
+        assert!(matches!(
+            acquire,
+            VolumeLeaseError::Suspect { ref holder, epoch: 1, .. } if holder == "node-a"
+        ));
+        let renew = repo
+            .renew(&volume("vol-1"), &node("node-a"), 1, 1_500)
+            .await
+            .expect_err("suspect must refuse renewal");
+        assert!(matches!(renew, VolumeLeaseError::Suspect { .. }));
+        let release = repo
+            .release(&volume("vol-1"), &node("node-a"), 1, 1_500, "detach")
+            .await
+            .expect_err("suspect must refuse release");
+        assert!(matches!(release, VolumeLeaseError::Suspect { .. }));
+
+        // An unrelated, non-suspect volume still acquires normally.
+        let fresh = repo
+            .acquire(
+                &volume("vol-2"),
+                &node("node-b"),
+                "op-fresh",
+                LeasePurpose::Write,
+                1_500,
+            )
+            .await
+            .expect("a non-suspect volume is unaffected");
+        assert_eq!(fresh.epoch, 1);
+        assert_eq!(fresh.state, LeaseState::Held);
+        assert!(fresh.violation_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it() {
+        use crate::ControlPlaneStoreConfig;
+
+        // Stage every migration except 0080 so the database stops at 0079.
+        let source_dir = crate::migrations_path(None).into_owned();
+        let staging = tempfile::tempdir().expect("staging dir");
+        for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+            let entry = entry.expect("migration entry");
+            if entry.file_name().to_string_lossy() == "0080_volume_lease_violation.sql" {
+                continue;
+            }
+            std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+                .expect("copy migration");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite://{}", dir.path().join("lease.db").display());
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+            .expect("sqlite options")
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .expect("pool");
+
+        let old_config = ControlPlaneStoreConfig {
+            database_url: url,
+            migrations_dir: staging.path().to_path_buf(),
+            max_connections: 8,
+            acquire_timeout_secs: 5,
+        };
+        crate::migrator(Some(&old_config))
+            .await
+            .expect("build 0079 migrator")
+            .run(&pool)
+            .await
+            .expect("apply migrations through 0079");
+
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("max applied version");
+        assert_eq!(applied, 79, "the fixture must stop at 0079");
+
+        crate::migrator(None)
+            .await
+            .expect("build full migrator")
+            .run(&pool)
+            .await
+            .expect("apply 0080 to a 0079 database");
+
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('volume_lease')")
+                .fetch_all(&pool)
+                .await
+                .expect("table info");
+        assert!(
+            columns.iter().any(|column| column == "violation_reason"),
+            "0080 must add violation_reason"
+        );
+
+        seed_node(&pool, "node-a").await;
+        seed_volume(&pool, "vol-1").await;
+        let repo = VolumeLeaseRepository::new(pool.clone());
+        repo.acquire(
+            &volume("vol-1"),
+            &node("node-a"),
+            "op-a",
+            LeasePurpose::Write,
+            1_000,
+        )
+        .await
+        .expect("acquire after 0080");
+        assert!(repo
+            .report_write_unfenced(
+                &volume("vol-1"),
+                &node("node-a"),
+                1,
+                "write_unfenced",
+                "pause and stop both unconfirmed",
+                1_100,
+            )
+            .await
+            .expect("report after 0080"));
+        let lease = repo
+            .get(&volume("vol-1"))
+            .await
+            .expect("get after 0080")
+            .expect("live row");
+        assert_eq!(lease.state, LeaseState::Suspect);
+        assert_eq!(
+            lease.violation_reason.as_deref(),
+            Some("write_unfenced: pause and stop both unconfirmed")
+        );
     }
 
     #[tokio::test]
