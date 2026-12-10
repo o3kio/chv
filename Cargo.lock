@@ -1104,6 +1104,7 @@ dependencies = [
  "control-plane-node-api",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

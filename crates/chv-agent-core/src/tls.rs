@@ -69,6 +69,39 @@ pub fn first_certificate_der_from_pem(pem: &[u8], role: &str) -> Result<Vec<u8>,
     Ok(parsed.contents)
 }
 
+/// Serial of the first certificate in `pem`, in the same textual form the
+/// control plane records in `nodes.certificate_serial`.
+///
+/// Enrollment metadata needs the issued serial without trusting the control
+/// plane's response fields: the certificate itself is the durable source. CHV
+/// serials are printable ASCII bytes in the DER INTEGER (an 8-character hex
+/// string); any other encoding is canonicalized to lowercase hex so the value
+/// is still stable and comparable.
+pub fn certificate_serial_from_pem(pem: &[u8], role: &str) -> Result<String, String> {
+    let der = first_certificate_der_from_pem(pem, role)?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&der)
+        .map_err(|e| format!("{role} is not a valid X.509 certificate: {e}"))?;
+    serial_text(certificate.raw_serial())
+        .ok_or_else(|| format!("{role} has an empty or unusable certificate serial"))
+}
+
+fn serial_text(raw: &[u8]) -> Option<String> {
+    // Strip exactly one DER sign-padding byte. Any other leading zero was
+    // already removed by the issuer's DER encoder before the certificate was
+    // minted.
+    let unsigned = match raw {
+        [0x00, rest @ ..] if !rest.is_empty() => rest,
+        _ => raw,
+    };
+    if unsigned.is_empty() || unsigned.iter().all(|byte| *byte == 0) {
+        return None;
+    }
+    Some(match std::str::from_utf8(unsigned) {
+        Ok(text) if text.bytes().all(|byte| byte.is_ascii_graphic()) => text.to_string(),
+        _ => unsigned.iter().map(|byte| format!("{byte:02x}")).collect(),
+    })
+}
+
 /// Refuse a control-plane server CA that is the same certificate as the node
 /// CA (ADR-029 §3). A node that trusts the node CA as its control plane can be
 /// impersonated by any node certificate holder.
@@ -189,6 +222,41 @@ mod tests {
             !control_plane.contains("\"localhost\""),
             "control-plane client must not hardcode a TLS server name"
         );
+    }
+
+    #[test]
+    fn certificate_serial_matches_the_control_plane_canonicalization() {
+        // The control plane records the issued serial bytes as printable ASCII
+        // (`SerialNumber::from(serial.as_bytes())`) and parses the presented
+        // certificate the same way. The agent's enrollment metadata must use
+        // the identical text so the two sides agree byte for byte.
+        let key = rcgen::KeyPair::generate().expect("keypair");
+        let mut params = rcgen::CertificateParams::default();
+        params.serial_number = Some(rcgen::SerialNumber::from(b"0a3f7b2c".to_vec()));
+        let pem = params.self_signed(&key).expect("self-signed cert").pem();
+        assert_eq!(
+            certificate_serial_from_pem(pem.as_bytes(), "test certificate").unwrap(),
+            "0a3f7b2c"
+        );
+    }
+
+    #[test]
+    fn certificate_serial_canonicalizes_non_ascii_serials_as_hex() {
+        let key = rcgen::KeyPair::generate().expect("keypair");
+        let mut params = rcgen::CertificateParams::default();
+        params.serial_number = Some(rcgen::SerialNumber::from(vec![0x01, 0xff]));
+        let pem = params.self_signed(&key).expect("self-signed cert").pem();
+        assert_eq!(
+            certificate_serial_from_pem(pem.as_bytes(), "test certificate").unwrap(),
+            "01ff"
+        );
+    }
+
+    #[test]
+    fn certificate_serial_rejects_material_that_is_not_a_certificate() {
+        let error = certificate_serial_from_pem(b"not a certificate", "issued certificate")
+            .expect_err("non-PEM bytes must fail");
+        assert!(error.contains("issued certificate"), "{error}");
     }
 
     #[test]

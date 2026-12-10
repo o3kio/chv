@@ -12,6 +12,7 @@
 //! as the last-known-good fallback for startup recovery.
 
 use chv_agent_core::agent_server::TcpListenerConfig;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,21 @@ const CLIENT_PRIVATE_KEY: &str = "client.key";
 const CA_CERTIFICATE: &str = "ca.crt";
 const SERVER_CERTIFICATE: &str = "server.crt";
 const SERVER_PRIVATE_KEY: &str = "server.key";
+
+/// Durable enrollment metadata written *inside* an enrollment generation.
+///
+/// The pointer commit is the only commit point, so a crash between the commit
+/// and the cache save must still leave a self-describing identity. This file
+/// is that description: the next startup can rebuild the cache from it without
+/// the one-time bootstrap token (which the control plane consumed).
+pub const ENROLLMENT_METADATA: &str = "enrollment.json";
+
+/// Durable "enrollment in progress" marker. It is written before a generation
+/// is published and removed only after the cache that records the enrollment
+/// is durably saved. The leading dot keeps it out of the generation namespace
+/// (`is_generation_name` rejects it), so it can never be selected as identity
+/// material.
+pub const ENROLLMENT_MARKER: &str = ".enrollment-in-progress";
 
 /// Directory that holds identity generations and the selection pointers.
 pub fn identity_dir(runtime_dir: &Path) -> PathBuf {
@@ -146,6 +162,54 @@ pub struct GenerationMaterial<'a> {
     pub ca_certificate: &'a [u8],
     pub server_certificate: Option<&'a [u8]>,
     pub server_private_key: Option<&'a [u8]>,
+    /// Enrollment metadata, written as [`ENROLLMENT_METADATA`] inside the
+    /// generation. `None` for rotations, which are not an enrollment.
+    pub enrollment: Option<&'a EnrollmentMetadata>,
+}
+
+/// Enrollment metadata persisted in a published generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentMetadata {
+    pub schema: u32,
+    /// The intent this generation fulfils. A marker whose id does not match
+    /// never finalizes an enrollment.
+    pub enrollment_id: String,
+    pub node_id: String,
+    pub client_serial: Option<String>,
+    pub server_serial: Option<String>,
+    pub issued_unix_ms: i64,
+}
+
+impl EnrollmentMetadata {
+    pub const SCHEMA: u32 = 1;
+}
+
+/// The durable intent written before an enrollment generation is published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentIntent {
+    pub schema: u32,
+    pub enrollment_id: String,
+    pub node_id: String,
+    pub client_serial: Option<String>,
+    pub started_unix_ms: i64,
+}
+
+impl EnrollmentIntent {
+    pub const SCHEMA: u32 = 1;
+
+    pub fn new(
+        node_id: impl Into<String>,
+        client_serial: Option<String>,
+        started_unix_ms: i64,
+    ) -> Self {
+        Self {
+            schema: Self::SCHEMA,
+            enrollment_id: Uuid::new_v4().to_string(),
+            node_id: node_id.into(),
+            client_serial,
+            started_unix_ms,
+        }
+    }
 }
 
 /// The configured trust anchor and identity used to validate a staged server
@@ -160,14 +224,17 @@ pub struct ServerValidation<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StageHooks {
     pub fail_write_at: Option<usize>,
+    /// Fail after the staging directory became a generation directory but
+    /// before the pointer commit, exercising the durable-abort path.
+    pub fail_after_generation_rename: bool,
+    /// Fail the `previous` pointer write (before the current pointer commit).
+    pub fail_previous_pointer: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct PublishedGeneration {
     pub generation: String,
     pub paths: IdentityPaths,
-    /// Generation that was current before this commit, if any.
-    pub previous: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +394,202 @@ async fn remove_pointer(identity_dir: &Path, name: &str) -> Result<(), IdentityE
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(IdentityError::io("remove identity pointer", &path, error)),
     }
+}
+
+/// Remove a directory and fsync the identity directory, so a removal that was
+/// reported as complete cannot be undone by the next power loss.
+async fn remove_dir_all_durable(identity_dir: &Path, path: &Path) -> Result<(), IdentityError> {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => fsync_dir(identity_dir).await,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(IdentityError::io("remove identity directory", path, error)),
+    }
+}
+
+/// Move a generation out of the selectable namespace and delete it.
+///
+/// The rename is atomic and fsynced *before* the recursive delete, so a power
+/// loss in the middle of the delete leaves a `.discard-*` directory that
+/// [`resolve_identity`] ignores (`is_generation_name` rejects leading dots).
+/// A generation whose publication was reported as aborted therefore cannot
+/// become the active identity after a crash.
+async fn discard_generation_durable(identity_dir: &Path, path: &Path) -> Result<(), IdentityError> {
+    if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let discard = identity_dir.join(format!(".discard-{}", Uuid::new_v4().simple()));
+    tokio::fs::rename(path, &discard)
+        .await
+        .map_err(|e| IdentityError::io("quarantine identity generation", path, e))?;
+    fsync_dir(identity_dir).await?;
+    remove_dir_all_durable(identity_dir, &discard).await
+}
+
+/// Durably record that an enrollment is about to be published.
+///
+/// The marker is written *before* the generation and cleared only after the
+/// cache that records the enrollment is durably saved. A crash anywhere in
+/// between leaves enough state for startup to finish the enrollment instead of
+/// consuming a second (unavailable) bootstrap token.
+pub async fn begin_enrollment(
+    runtime_dir: &Path,
+    intent: &EnrollmentIntent,
+) -> Result<(), IdentityError> {
+    let identity_dir = identity_dir(runtime_dir);
+    ensure_identity_dir(&identity_dir).await?;
+    let path = identity_dir.join(ENROLLMENT_MARKER);
+    let contents = serde_json::to_vec(intent).map_err(|e| {
+        IdentityError::invalid(&path, format!("cannot serialize enrollment intent: {e}"))
+    })?;
+    let write = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .await?;
+        file.write_all(&contents).await?;
+        file.sync_all().await?;
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    write.map_err(|e| IdentityError::io("write enrollment marker", &path, e))?;
+    fsync_dir(&identity_dir).await
+}
+
+/// Read the durable enrollment intent, if one was recorded.
+///
+/// `None` means "no marker" or "unreadable marker"; startup treats both as
+/// "nothing to finalize" and falls back to normal enrollment.
+pub async fn enrollment_intent(runtime_dir: &Path) -> Option<EnrollmentIntent> {
+    let path = identity_dir(runtime_dir).join(ENROLLMENT_MARKER);
+    match tokio::fs::read(&path).await {
+        Ok(contents) => match serde_json::from_slice(&contents) {
+            Ok(intent) => Some(intent),
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    %error,
+                    "enrollment marker is unreadable; ignoring it"
+                );
+                None
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot read enrollment marker");
+            None
+        }
+    }
+}
+
+/// Clear the enrollment marker durably (only after the cache was saved).
+pub async fn clear_enrollment_marker(runtime_dir: &Path) -> Result<(), IdentityError> {
+    let identity_dir = identity_dir(runtime_dir);
+    remove_pointer(&identity_dir, ENROLLMENT_MARKER).await
+}
+
+/// Read the enrollment metadata carried by one generation, if it has any.
+pub async fn read_generation_metadata(
+    runtime_dir: &Path,
+    generation: &str,
+) -> Option<EnrollmentMetadata> {
+    if !is_generation_name(generation) {
+        return None;
+    }
+    let path = identity_dir(runtime_dir)
+        .join(generation)
+        .join(ENROLLMENT_METADATA);
+    match tokio::fs::read(&path).await {
+        Ok(contents) => match serde_json::from_slice(&contents) {
+            Ok(metadata) => Some(metadata),
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    %error,
+                    "identity generation enrollment metadata is unreadable"
+                );
+                None
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot read generation metadata");
+            None
+        }
+    }
+}
+
+/// Delete generations that are neither `current`, `previous`, nor named in
+/// `keep`, plus staging/discard leftovers from an interrupted publish.
+///
+/// Called only after the cache durably records the committed generation, so a
+/// stale generation can never be the only copy of the live identity. The
+/// pointers are re-read here rather than trusted from the caller: the
+/// generation named by `previous` is the last-known-good fallback and must
+/// survive even if the caller's `keep` list omitted it.
+pub async fn prune_generations(runtime_dir: &Path, keep: &[&str]) -> Result<(), IdentityError> {
+    let identity_dir = identity_dir(runtime_dir);
+    let mut keep: Vec<String> = keep
+        .iter()
+        .filter(|name| is_generation_name(name))
+        .map(|name| (*name).to_string())
+        .collect();
+    for pointer in [CURRENT_POINTER, PREVIOUS_POINTER] {
+        if let Some(generation) = read_pointer(&identity_dir, pointer).await {
+            if !keep.contains(&generation) {
+                keep.push(generation);
+            }
+        }
+    }
+
+    for generation in list_generations(&identity_dir).await {
+        if keep.contains(&generation) {
+            continue;
+        }
+        if let Err(error) =
+            discard_generation_durable(&identity_dir, &identity_dir.join(&generation)).await
+        {
+            warn!(
+                generation,
+                error = %error,
+                "cannot prune an older identity generation; it stays selectable only if a \
+                 pointer names it"
+            );
+        }
+    }
+
+    // Staging and discard directories are never selectable. Remove leftovers
+    // from a publish that crashed before its own cleanup.
+    let mut entries = match tokio::fs::read_dir(&identity_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(IdentityError::io(
+                "list identity directory",
+                &identity_dir,
+                error,
+            ))
+        }
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(".staging-") || name.starts_with(".discard-")) {
+            continue;
+        }
+        if let Err(error) = remove_dir_all_durable(&identity_dir, &entry.path()).await {
+            warn!(
+                path = %entry.path().display(),
+                error = %error,
+                "cannot remove an interrupted identity staging/discard directory"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// List managed generations, newest first. Names are lexically sortable by the
@@ -507,35 +770,52 @@ pub async fn publish_generation(
             hooks,
         )
         .await?;
-        let (Some(server_certificate), Some(server_private_key)) =
-            (material.server_certificate, material.server_private_key)
-        else {
-            return Ok(false);
+        let wrote_server = match (material.server_certificate, material.server_private_key) {
+            (Some(server_certificate), Some(server_private_key)) => {
+                write_staged_file(
+                    &staging.join(SERVER_CERTIFICATE),
+                    server_certificate,
+                    0o644,
+                    3,
+                    hooks,
+                )
+                .await?;
+                write_staged_file(
+                    &staging.join(SERVER_PRIVATE_KEY),
+                    server_private_key,
+                    0o600,
+                    4,
+                    hooks,
+                )
+                .await?;
+                true
+            }
+            _ => false,
         };
-        write_staged_file(
-            &staging.join(SERVER_CERTIFICATE),
-            server_certificate,
-            0o644,
-            3,
-            hooks,
-        )
-        .await?;
-        write_staged_file(
-            &staging.join(SERVER_PRIVATE_KEY),
-            server_private_key,
-            0o600,
-            4,
-            hooks,
-        )
-        .await?;
-        Ok(true)
+        if let Some(enrollment) = material.enrollment {
+            let metadata = serde_json::to_vec(enrollment).map_err(|error| {
+                IdentityError::invalid(
+                    staging.join(ENROLLMENT_METADATA),
+                    format!("cannot serialize enrollment metadata: {error}"),
+                )
+            })?;
+            write_staged_file(
+                &staging.join(ENROLLMENT_METADATA),
+                &metadata,
+                0o644,
+                5,
+                hooks,
+            )
+            .await?;
+        }
+        Ok(wrote_server)
     }
     .await;
 
     let wrote_server = match staged {
         Ok(wrote_server) => wrote_server,
         Err(error) => {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
+            let _ = remove_dir_all_durable(&identity_dir, &staging).await;
             return Err(error);
         }
     };
@@ -543,7 +823,7 @@ pub async fn publish_generation(
     // Every file and the staging directory must be durable before validation,
     // so a crash after the pointer commit can never expose partial bytes.
     if let Err(error) = fsync_dir(&staging).await {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = remove_dir_all_durable(&identity_dir, &staging).await;
         return Err(error);
     }
 
@@ -570,14 +850,14 @@ pub async fn publish_generation(
     }
     .await;
     if let Err(error) = validation {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = remove_dir_all_durable(&identity_dir, &staging).await;
         return Err(error);
     }
 
     let generation = generation_name(chv_common::now_unix_ms());
     let generation_dir = identity_dir.join(&generation);
     if let Err(error) = tokio::fs::rename(&staging, &generation_dir).await {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = remove_dir_all_durable(&identity_dir, &staging).await;
         return Err(IdentityError::io(
             "publish identity generation",
             &generation_dir,
@@ -585,8 +865,19 @@ pub async fn publish_generation(
         ));
     }
     if let Err(error) = fsync_dir(&identity_dir).await {
-        let _ = tokio::fs::remove_dir_all(&generation_dir).await;
+        let _ = remove_dir_all_durable(&identity_dir, &generation_dir).await;
         return Err(error);
+    }
+
+    // Test-only crash point: the generation exists on disk, but no pointer
+    // names it and the caller never saw success.
+    if hooks.fail_after_generation_rename {
+        let _ = discard_generation_durable(&identity_dir, &generation_dir).await;
+        return Err(IdentityError::io(
+            "publish identity generation",
+            &generation_dir,
+            io::Error::other("injected publish failure after the generation rename"),
+        ));
     }
 
     let current = read_pointer(&identity_dir, CURRENT_POINTER).await;
@@ -595,72 +886,33 @@ pub async fn publish_generation(
         .filter(|current| *current != generation)
         .map(str::to_string);
 
+    // Test-only crash point: abort before either pointer commit.
+    if hooks.fail_previous_pointer {
+        let _ = discard_generation_durable(&identity_dir, &generation_dir).await;
+        return Err(IdentityError::io(
+            "publish identity pointer",
+            identity_dir.join(CURRENT_POINTER),
+            io::Error::other("injected publish failure before the pointer commit"),
+        ));
+    }
+
     // Record the last-known-good pointer before changing `current`. A failure
     // here aborts the rotation with `current` untouched.
     if let Some(previous) = previous.as_deref() {
         if let Err(error) = write_pointer(&identity_dir, PREVIOUS_POINTER, previous).await {
-            let _ = tokio::fs::remove_dir_all(&generation_dir).await;
+            let _ = discard_generation_durable(&identity_dir, &generation_dir).await;
             return Err(error);
         }
     }
 
     // The commit point.
     if let Err(error) = write_pointer(&identity_dir, CURRENT_POINTER, &generation).await {
-        let _ = tokio::fs::remove_dir_all(&generation_dir).await;
+        let _ = discard_generation_durable(&identity_dir, &generation_dir).await;
         return Err(error);
     }
 
     let paths = IdentityPaths::for_generation(&identity_dir, &generation);
-    Ok(PublishedGeneration {
-        generation,
-        paths,
-        previous,
-    })
-}
-
-/// Roll `identity/current` back to a previously committed generation after a
-/// cache-save failure and hide the uncommitted generation so the newest-valid
-/// fallback cannot select it. With no previous generation the pointer is
-/// removed, restoring the pre-rotation (legacy cache-path) state.
-pub async fn rollback_current_pointer(
-    runtime_dir: &Path,
-    previous: Option<&str>,
-    discard_generation: Option<&str>,
-) -> Result<(), IdentityError> {
-    let identity_dir = identity_dir(runtime_dir);
-    let mut quarantined: Option<(PathBuf, PathBuf)> = None;
-    if let Some(discard) = discard_generation.filter(|name| is_generation_name(name)) {
-        let from = identity_dir.join(discard);
-        if tokio::fs::try_exists(&from).await.unwrap_or(false) {
-            let to = identity_dir.join(format!(".discard-{}", Uuid::new_v4().simple()));
-            tokio::fs::rename(&from, &to)
-                .await
-                .map_err(|e| IdentityError::io("quarantine uncommitted generation", &from, e))?;
-            fsync_dir(&identity_dir).await?;
-            quarantined = Some((from, to));
-        }
-    }
-
-    let pointer_result = match previous.filter(|previous| is_generation_name(previous)) {
-        Some(previous) => write_pointer(&identity_dir, CURRENT_POINTER, previous).await,
-        None => remove_pointer(&identity_dir, CURRENT_POINTER).await,
-    };
-    match pointer_result {
-        Ok(()) => {
-            if let Some((_, discarded)) = quarantined {
-                let _ = tokio::fs::remove_dir_all(discarded).await;
-            }
-            Ok(())
-        }
-        Err(error) => {
-            // Put the uncommitted generation back: the pointer still names it,
-            // so the process/cache and the next startup stay consistent.
-            if let Some((original, discarded)) = quarantined {
-                let _ = tokio::fs::rename(discarded, original).await;
-            }
-            Err(error)
-        }
-    }
+    Ok(PublishedGeneration { generation, paths })
 }
 
 /// Resolve the newest usable identity: `current`, then `previous`, then every
