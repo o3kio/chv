@@ -144,6 +144,9 @@ impl StordClient {
                 options,
             }),
             policy: None,
+            // E07.3: the export lease grant is not wired through this call
+            // site yet; class `nfs` opens are refused without it (later task).
+            lease: None,
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
@@ -1697,6 +1700,14 @@ mod tests {
                 error_code: "OK".to_string(),
                 human_summary: String::new(),
             }))
+        }
+        // E07.3: the agent does not call ReleaseVolumeLease yet; its
+        // witness release wiring is a later task.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
         }
         // #522 PR 1: the daemon-client suite's mock does not drive the
         // destroy primitive (its coverage is the connect/open paths).

@@ -5194,6 +5194,14 @@ mod tests {
             }))
         }
 
+        // E07.3: the agent does not call ReleaseVolumeLease yet; its
+        // witness release wiring is a later task.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn destroy_volume(
             &self,
             req: Request<chv_stord_api::chv_stord_api::DestroyVolumeRequest>,
@@ -5396,6 +5404,14 @@ mod tests {
             }))
         }
 
+        // E07.3: the agent does not call ReleaseVolumeLease yet; its
+        // witness release wiring is a later task.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
         // #522 PR 1: not driven by the cleanup tests (VM delete stops
         // at close, by design — the reclaim primitive is the
         // delete-volume carrier's, not the VM-delete path's).

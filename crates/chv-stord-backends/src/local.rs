@@ -164,6 +164,30 @@ impl NfsLocatorSpec {
     }
 }
 
+/// Resolved export-witness location for a validated class `nfs` locator
+/// (E07.3). The witness lives at `<mount_path>/.chv/leases`; `fsid` is the
+/// normalized `f_fsid` the locator contract already validated, so callers
+/// never re-parse paths or re-derive export identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NfsLeaseLocation {
+    pub mount_path: PathBuf,
+    pub directory: PathBuf,
+    pub fsid: String,
+}
+
+/// Return the export witness directory (`<mount_path>/.chv/leases`) and the
+/// normalized export fsid for a locator that passes the full `nfs` contract
+/// (`NfsLocatorSpec::parse`). This is the only way stord derives the
+/// witness location: the locator contract is not duplicated.
+pub fn nfs_lease_directory(locator: &BackendLocator) -> Result<NfsLeaseLocation, ChvError> {
+    let spec = NfsLocatorSpec::parse(locator)?;
+    Ok(NfsLeaseLocation {
+        directory: spec.mount_path.join(".chv").join("leases"),
+        mount_path: spec.mount_path,
+        fsid: spec.expected_fsid,
+    })
+}
+
 fn required_nfs_option<'a>(locator: &'a BackendLocator, key: &str) -> Result<&'a str, ChvError> {
     match locator.options.get(key).map(|value| value.trim()) {
         Some(value) if !value.is_empty() => Ok(value),
@@ -2945,6 +2969,29 @@ mod tests {
             let field = invalid_argument_field(NfsLocatorSpec::parse(&empty).unwrap_err());
             assert_eq!(field, key, "empty {key} must name that option");
         }
+    }
+
+    #[test]
+    fn nfs_lease_directory_reuses_the_validated_locator_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        let location = nfs_lease_directory(&locator).unwrap();
+        assert_eq!(location.mount_path, dir.path());
+        assert_eq!(
+            location.directory,
+            location.mount_path.join(".chv").join("leases")
+        );
+        assert_eq!(location.fsid, NFS_TEST_FSID);
+
+        // The same contract that gates open/destroy gates the witness: a
+        // locator escaping the mount or missing the export identity is
+        // refused before any witness path is derived.
+        let mut missing_fsid = locator.clone();
+        missing_fsid.options.remove("nfs_fsid");
+        assert!(nfs_lease_directory(&missing_fsid).is_err());
+        let escaping = nfs_locator(dir.path(), &dir.path().join("..").join("escape.img"));
+        assert!(nfs_lease_directory(&escaping).is_err());
     }
 
     #[test]
