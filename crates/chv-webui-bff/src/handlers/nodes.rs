@@ -756,9 +756,9 @@ pub async fn revoke_node_certificate(
     // guaranteed a serial existed) and the primary row is the compatibility
     // shape for old clients. Read it after commit so reason/actor/timestamp
     // reflect the first authoritative revocation, not a retry.
-    let primary_serial = revoked_serials
-        .first()
-        .expect("a recorded serial implies at least one target");
+    let primary_serial = revoked_serials.first().ok_or_else(|| {
+        BffError::Internal("revocation committed without a recorded serial".into())
+    })?;
     let primary = repo
         .get(primary_serial)
         .await?
