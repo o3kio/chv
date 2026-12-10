@@ -252,7 +252,7 @@ remains [UNSUPPORTED/ABSENT], and no multi-host claim may be made.
 | CA | `/etc/chv/certs/ca.crt` + `ca.key`, held by the control plane | `docs/examples/controlplane.toml` `[tls]`; [m4.1](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.1-harness.md) |
 | Node certificates | Issued by the control plane at enrollment; subject `CN = <node_id>`; serial recorded in the nodes table | `crates/chv-controlplane-service/src/enrollment.rs`; `peer_identity.rs` |
 | Enrollment client cert | Pre-placed by the operator/installer at `/run/chv/agent/agent.crt` (+ key); used only for the EnrollNode handshake | `scripts/install.sh:1004-1019` (issued), `:1508-1513` (installed); m4.1 harness invariants |
-| Steady-state agent TLS | `/run/chv/agent/agent.crt`, `agent.key` (control-plane-issued material replaces the enrollment cert) | `docs/examples/agent.toml` |
+| Steady-state agent TLS | Managed generation under `/var/lib/chv/agent/identity/<generation>/` (`client.crt`/`client.key`/`ca.crt`, node-server pair); the cache points at it and `identity/current` is the commit pointer. The old flat `runtime_dir/agent.crt` is a read-only legacy fallback | `docs/examples/agent.toml`; [multi-host PKI](runbooks/multi-host-pki.md) §4 |
 | Bootstrap token | One-time; minted/rotated over loopback `/internal/bootstrap-token` | `scripts/install.sh:1283-1284` (mint), `:1447-1449` (API seed); m4.1 asserts single consumption |
 | Peer identity enforcement | stord↔stord migration peers authenticate by certificate identity; negative cases fail closed with zero bytes leaving the source | [m4.6](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md) |
 

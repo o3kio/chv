@@ -80,12 +80,37 @@ bootstrap credential for another node id is `PermissionDenied`, writes nothing,
 and leaves the token usable. Both ingest paths reject an explicit `unix`
 advertisement under `deployment.topology = multi-host` before writing the node
 or inventory row, and every endpoint-validation failure uses the
-`NODE_ENDPOINT_INVALID: ` prefix. These are contract tests, not lab re-runs:
+`NODE_ENDPOINT_INVALID: ` prefix.
+
+Enrollment now publishes the issued client/server/CA set as a complete
+validated generation through the same staging → validate → rename → pointer
+commit path as rotation, with `enrollment.json` (node id, issued client/server
+serials, enrollment id, timestamp) inside the generation. A fresh enrollment
+supersedes any older generation atomically; the old generation only survives as
+`identity/previous`. A durable `identity/.enrollment-in-progress` marker is
+written before publishing and cleared only after the cache records the
+enrollment, so a crash between the pointer commit and the cache save finalizes
+the committed generation at startup instead of re-enrolling with a consumed
+token. A markerless pre-existing generation never finalizes: deleting only the
+cache still forces re-enrollment. The residual window is between receiving the
+issued response and writing the marker; nothing local records that enrollment
+was in flight, so recovery is a fresh bootstrap token.
+
+These are contract tests, not lab re-runs:
 
 - `cargo test -p chv-controlplane-service enroll_node_binds_asserted_node_id`
 - `cargo test -p chv-controlplane-service multi_host_inventory_rejects_a_unix_advertisement_before_writes`
   and `single_host_inventory_still_accepts_a_unix_advertisement`
 - `cargo test -p chv-controlplane-service reported_endpoint_tests`
+- `cargo test -p chv-agent re_enrollment_publishes_a_generation_that_outranks_the_old_identity`
+  (old generation + cache → cache cleared + fresh issued identity → two restarts
+  resolve the new client/server serials) and
+  `cache_only_delete_without_a_marker_does_not_finalize_an_old_generation`.
+- `cargo test -p chv-agent crash_after_the_response_before_the_marker_leaves_a_normal_enrollment`,
+  `crash_after_marker_before_generation_commit_does_not_finalize`,
+  `cache_save_failure_is_reported_and_finalized_at_startup`, and
+  `cache_saved_before_marker_clear_finalizes_idempotently` — the four crash
+  windows around the marker/generation/cache boundaries.
 
 ## 2. Certificate rotation
 
@@ -133,13 +158,27 @@ previous generation as last-known-good, and only then atomically replaces
 `identity/current`. That pointer replace is the single commit point. A failure
 at any of the five writes (or validation, rename, or pointer write) leaves the
 live generation and the cached paths byte-identical; a partial generation is
-never selected. The cache is rewritten only after the pointer commit; if that
-save fails the agent rolls `current` back to the previous generation, restores
-the in-memory cache, and reports the rotation as failed. On startup the agent
-resolves `current` → `previous` → newest valid generation → a valid legacy flat
-cache identity, and rewrites the cache when the resolved generation differs, so
-a crash after the pointer commit but before the cache save recovers the new
-generation, and a damaged current generation falls back to the last known good.
+never selected. The cache is rewritten only after the pointer commit. The
+committed pointer is authoritative: if the cache save fails, the agent keeps
+serving the new generation and the next startup repairs the cache from
+`identity/current` (with a warning), rather than rolling the pointer back and
+making the running listener disagree with the durable identity. On startup the
+agent resolves `current` → `previous` → newest valid generation → a valid legacy
+flat cache identity, rewrites the cache when the resolved paths differ (including
+a `generation: None` fallback), and never infers enrollment from those files. A
+crash after the pointer commit but before the cache save therefore recovers the
+new generation, and a damaged current generation falls back to the last known
+good. Older generations are pruned only after the cache is durable; pruning
+keeps `current` and `previous` and fsyncs the identity directory after removals.
+
+A rotation whose response was lost after the control plane committed leaves the
+agent serving the previous certificate while the store records the new serial.
+The control plane now also accepts proof from the **immediately previous**
+issued serial (`nodes.previous_certificate_serial`, one predecessor only) while
+the compare-and-swap still runs against the current serial. A proof by the
+previous serial keeps that serial recorded as the predecessor, so repeated lost
+responses do not wedge the node; re-enrollment clears it and a revoked
+presented serial is refused.
 Only after the commit does the live TCP serve loop clone the bound socket and
 present the new node-server serial; a malformed replacement is logged and the
 previous identity keeps serving (the committed generation then applies on the
@@ -157,12 +196,16 @@ re-capture.
 Regression tests:
 
 - `cargo test -p chv-agent rotation_write_failure_at_every_file_leaves_files_cache_and_restart_identity_untouched`
-  (fault injected at each of the five staged writes; files, cache, and a
-  simulated restart's listener identity unchanged),
+  (fault injected at each staged write; files, cache, and a simulated restart's
+  listener identity unchanged),
   `crash_after_pointer_commit_before_cache_save_recovers_the_new_generation`,
-  `cache_save_failure_rolls_the_pointer_back_to_the_previous_identity`,
+  `cache_save_failure_after_pointer_commit_keeps_the_new_generation` (the new
+  generation stays authoritative and startup agrees),
+  `publish_failure_before_commit_keeps_the_old_identity_and_the_next_rotation_succeeds`,
   `damaged_current_generation_falls_back_to_the_previous_one`,
   `rotation_publishes_a_complete_generation_and_never_overwrites_live_files`,
+  `recover_identity_layout_persists_a_generation_none_fallback`,
+  `prune_keeps_current_and_previous_and_removes_staging_and_discard`,
   and `explicit_listener_identity_override_is_refused_before_binding`.
 
 - `cargo test -p chv-agent-core agent_server::tests::tcp_listener_reload_presents_the_rotated_serial_without_restart`
@@ -170,8 +213,16 @@ Regression tests:
   keeps serving).
 - `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
   and `test_stale_rotation_does_not_bump_agent_endpoint_generation`;
-  `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
-  proves the next `resolve_node_endpoint` call returns the bumped pool key.
+  `test_rotation_by_the_previous_serial_keeps_that_fallback_bounded`,
+  `test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor`,
+  `test_rotation_refuses_a_revoked_previous_serial`, and
+  `test_re_enrollment_clears_the_previous_serial_fallback` pin the bounded
+  predecessor; `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
+  proves the next `resolve_node_endpoint` call returns the bumped pool key, and
+  `test_rotate_certificate_accepts_the_immediately_previous_serial` /
+  `test_repeated_previous_serial_proof_does_not_wedge_rotation` /
+  `test_rotate_certificate_rejects_an_older_than_previous_serial` pin the
+  service-side proof window.
 
 ## 3. Revocation and refused reconnect
 

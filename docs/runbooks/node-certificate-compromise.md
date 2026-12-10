@@ -198,21 +198,36 @@ fresh credential **without** suspecting compromise.
 - **Normal rotation requires no operator action.** `chv-agent` checks the
   certificate age and calls `RotateNodeCertificate` when due. The control plane
   requires proof of possession: the presented mTLS leaf serial must equal the
-  node's recorded `nodes.certificate_serial`. A stale or foreign certificate is
-  rejected with `PermissionDenied` and no key material is minted.
+  node's recorded `nodes.certificate_serial` **or the immediately previous
+  issued serial** (`nodes.previous_certificate_serial`). The compare-and-swap
+  still runs against the current serial; the previous serial only admits the
+  proof, so a rotation whose response was lost can be retried with the
+  certificate the agent is still serving. Anything older, or a revoked serial,
+  is rejected with `PermissionDenied` and no key material is minted.
 - **A revoked serial never recovers by rotation.** Revocation deliberately burns
   that serial. Re-enrollment is the only path back to service.
 
 ### 3.2 Recovering an interrupted rotation
 
 If rotation was interrupted (agent restarted mid-flight, or the control plane
-lost the response), the agent retries on the next cycle. The serial in
-`nodes.certificate_serial` is authoritative. If the agent repeatedly fails with
-`presented certificate serial does not match`, the local cache and the control
-plane disagree:
+lost the response), the agent retries on the next cycle. Because the control
+plane accepts proof from the immediately previous serial, a lost response
+recovers automatically: the agent presents the certificate it still serves, the
+control plane matches it to `nodes.previous_certificate_serial`, and the CAS
+advances from the current serial. The predecessor stays recorded after such a
+successful rotation, so repeated lost responses cannot wedge the node.
 
-1. Compare `nodes.certificate_serial` with the **canonical textual serial**, not
-   the `openssl` HEX rendering:
+The committed `identity/current` generation is authoritative. If the agent
+committed a rotation but could not save its cache, it keeps serving the new
+generation, logs a warning, and the next startup rewrites the cache from the
+pointer. Do not "fix" this by deleting the generation or editing the cache.
+
+If the agent still fails with `presented certificate serial does not match`:
+
+1. Compare `nodes.certificate_serial` (and
+   `nodes.previous_certificate_serial`) with the **canonical textual serial** of
+   the certificate the agent actually serves after a restart — not the
+   `openssl` HEX rendering:
    - Canonical value: the 8-character lowercase hex string in
      `nodes.certificate_serial` (e.g. `0a3f7b2c`).
    - For that same certificate, `openssl x509 -noout -serial -in
@@ -220,11 +235,19 @@ plane disagree:
      HEX encoding of the ASCII bytes `0a3f7b2c`, not the canonical value.
      Do not paste the openssl value into `--certificate-serial`; it is a
      different encoding and will be rejected. Read the DB value directly.
-2. If the node holds the current serial but the stored one is stale, the
-   previous rotation committed late — wait one agent cycle and retry.
-3. If the node cannot present the recorded serial, it must re-enroll
-   ([step 4](#4-re-enroll-a-compromised-node)). Do **not** delete or edit the
-   serial in the database to force a rotation.
+   - Confirm the path the agent serves: read `certificate_path` in
+     `/var/lib/chv/cache/agent-cache.json` (it points inside
+     `identity/<generation>/`) and check that generation's `current` pointer —
+     not a stale flat `agent.crt` left from an older layout.
+2. If the node holds a serial older than the single recorded predecessor, it
+   must re-enroll ([step 4](#4-re-enroll-a-compromised-node)). Do **not** delete
+   or edit the serial in the database to force a rotation. A response lost
+   *across* the upgrade that introduced `previous_certificate_serial` has no
+   recorded predecessor (the column starts `NULL` for existing rows), so it
+   recovers through this re-enrollment path, not by retrying the old serial.
+3. Never roll `identity/current` back by hand. The pointer is the commit point;
+   a manual rollback makes the running listener, the cache, and the control
+   plane disagree.
 
 ---
 
@@ -261,26 +284,49 @@ production does not accept unauthenticated TLS clients.
 
    ```bash
    sudo install -m 640 -o root -g chv /dev/stdin /etc/chv/bootstrap.token <<< "$TOKEN"
+   # Remove the whole managed identity directory, not just the cache: the
+   # generation pointer is authoritative and a valid generation carries its own
+   # enrollment metadata. Leaving it behind can make the node finalize the old
+   # identity instead of enrolling the newly issued one.
+   sudo rm -rf /var/lib/chv/identity
    sudo rm -f /var/lib/chv/cache/agent-cache.json
    sudo systemctl restart chv-agent
    ```
 
    The agent consumes the token, receives a **new certificate with a new
-   serial**, and records it. The old serial stays in the denylist; no operator
+   serial**, publishes it as a fresh generation (atomically superseding any
+   older one), and records it. The old serial stays in the denylist; no operator
    action removes it.
 
-4. **Verify the new identity**:
+   If only the cache was deleted and a valid generation remains, the agent
+   deliberately does **not** finalize from that markerless generation: it
+   re-attempts enrollment and fails on the consumed token. That is why the
+   identity directory is removed as well.
+
+4. **Verify the new identity** — including what the agent actually serves after
+   a restart:
 
    ```bash
-   # New serial is recorded:
+   # New serial is recorded (a rotation also records one predecessor):
    sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
-     "SELECT node_id, certificate_serial FROM nodes WHERE node_id = '<NODE_ID>';"
+     "SELECT node_id, certificate_serial, previous_certificate_serial
+        FROM nodes WHERE node_id = '<NODE_ID>';"
 
    # New serial is NOT in the denylist:
    sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
      "SELECT COUNT(*) FROM node_certificate_revocations
        WHERE certificate_serial = '<NEW_SERIAL>';"
+
+   # The served generation's paths, then the serial of the certificate the
+   # agent actually serves (compare its canonical text with the DB value):
+   cache=/var/lib/chv/cache/agent-cache.json
+   python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["certificate_path"]); print(c["server_certificate_path"])' "$cache"
+   openssl x509 -noout -serial -in "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["certificate_path"])' "$cache")"
    ```
+
+   Remember the `openssl` HEX-vs-canonical encoding note in §3.2. Re-read the
+   cache after the restart (not before it) so you confirm the generation the
+   agent will actually serve.
 
 5. **Confirm normal reporting resumes** (`chv-agent` logs show successful
    inventory/telemetry; the node is `Unknown`→`Ready` in the UI).
@@ -356,7 +402,7 @@ the row. If you believe a row is wrong, capture evidence first, then re-enroll.
 | Database restored / disaster recovery | Restored DB may predate recent revocations | After **any** restore, diff `node_certificate_revocations` against incident records (and audit events) and re-revoke missing serials before returning the control plane to service. The snapshot gauge and shrink metric are the alarms; a silent drop is not proof of safety. |
 | Node rejected immediately after revoke | Expected | Re-enroll (step 4). |
 | Node rejected but no denylist row | Another cause (expired cert, CN/SAN mismatch, missing serial) | Check control-plane logs for `peer mTLS certificate required` vs `peer certificate is revoked`. |
-| Rotation returns `presented certificate serial does not match` | Agent holds a stale/foreign certificate | See §3.2; re-enroll if it cannot present the recorded serial. |
+| Rotation returns `presented certificate serial does not match` | Agent holds a serial older than the single recorded predecessor | See §3.2; re-enroll if it cannot present the current or immediately previous serial. |
 | Rotation returns `peer certificate is revoked` | Expected for a burned serial | Re-enroll. |
 
 ### Migration / rollback of the feature itself

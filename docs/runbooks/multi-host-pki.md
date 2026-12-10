@@ -190,15 +190,22 @@ The agent refuses to start when:
 | a TCP bind is a wildcard without `allow_wildcard_bind` | accidental exposure (ADR-029 §2.2) |
 
 The node-server certificate used by the listener is always the **managed
-enrolled node-server identity**. Enrollment records the node-server certificate
-and key in the agent cache. Startup adoption and every rotation write a complete
-generation under `{runtime_dir}/identity/<generation>/` (`client.crt`,
-`client.key`, `ca.crt`, `server.crt`, `server.key`); `identity/current` names the
-committed generation. `[agent.grpc].cert_path` / `key_path` are **refused at
-startup**: an operator-supplied pair cannot be rotated or revoked by the control
-plane, so the listener could keep serving a certificate the control plane
-believes it retired. Remove those keys; the enrolled identity is used
-automatically. Automatic rotation therefore applies only to managed identities.
+enrolled node-server identity**. Enrollment publishes the complete
+node-client/node-server/CA set as a managed generation under
+`{runtime_dir}/identity/<generation>/` (`client.crt`, `client.key`, `ca.crt`,
+`server.crt`, `server.key`, plus `enrollment.json`) and commits it with the same
+`identity/current` pointer replace that rotation uses. Startup adoption and
+every rotation write the same layout. A fresh enrollment therefore supersedes
+any older generation atomically: the previous generation is demoted to
+`identity/previous`, never left able to outrank the newly issued identity. The
+pre-generation flat files (`agent.crt`, `agent.key`, `ca.crt`,
+`agent-server.crt`, `agent-server.key`) are **read-only legacy fallback**
+material; the agent no longer writes them. `[agent.grpc].cert_path` /
+`key_path` are **refused at startup**: an operator-supplied pair cannot be
+rotated or revoked by the control plane, so the listener could keep serving a
+certificate the control plane believes it retired. Remove those keys; the
+enrolled identity is used automatically. Automatic rotation therefore applies
+only to managed identities.
 
 Rotation is atomic and generation-based. The agent writes the complete candidate
 set into a private staging directory (`0700`, files `0644`/`0600`), fsyncs every
@@ -213,23 +220,50 @@ replace is the single commit point:
   an incomplete staging directory is never selected;
 - the previous generation is retained as last-known-good and recorded in
   `identity/previous` before the commit, never overwritten by a later rotation;
-- the cache is rewritten only after the pointer commit. If that save fails, the
-  agent rolls `current` back to the previous generation, restores the in-memory
-  cache, and reports the rotation as failed. If the rollback itself fails, both
-  generations are still complete; the durable `current` pointer decides which
-  one the next startup loads, and startup rewrites the cache from it;
+- the cache is rewritten only after the pointer commit. The committed pointer is
+  authoritative: if the cache save fails, the agent keeps serving the newly
+  committed generation (rolling the pointer back would make the running
+  listener disagree with the durable identity), logs a warning, and the next
+  startup repairs the cache from `identity/current`;
 - on startup the agent resolves `current` → `previous` → newest valid
-  generation → a valid legacy flat cache identity, revalidating the material, and
-  rewrites the cache when the resolved generation differs. A corrupted pointer or
-  a partially deleted generation therefore falls back instead of bricking the
-  node (the enrollment-written flat files are the final last-known-good
-  fallback).
+  generation → a valid legacy flat cache identity, revalidating the material,
+  rewrites the cache when the resolved paths differ (including a
+  `generation: None` legacy/cached fallback), and never infers
+  `enrollment_complete` from those files. A corrupted pointer or a partially
+  deleted generation therefore falls back instead of bricking the node (the
+  enrollment-written flat files are the final last-known-good fallback).
+- older generations are pruned only after the cache durably records the new
+  current generation. Pruning keeps `current` and `previous` (and therefore
+  never deletes the last-known-good fallback), removes staging/discard
+  leftovers, and fsyncs the identity directory after every removal so a
+  reported deletion survives a power loss.
 
 After a successful commit the already-bound listener reloads the validated
 `TcpListenerConfig` in-process on the next tick (no rebind). If the reload
 channel is gone or the committed pair does not parse, the agent logs the failure
 and keeps serving the previous identity; the committed generation still applies
 on the next restart.
+
+Enrollment uses the same commit machinery plus a durable intent marker
+(`identity/.enrollment-in-progress`, written before the generation is staged)
+and a self-describing `enrollment.json` inside the generation (node id, issued
+client/server serials, enrollment id, timestamp). The marker is cleared only
+after the cache that records the enrollment is durably saved. On startup a
+marker plus a valid `current` generation whose `enrollment.json` matches the
+marker finalizes the cache without re-enrolling — the one-time bootstrap token
+has already been consumed by the control plane, so re-enrolling would fail. A
+marker with no matching generation, or no marker at all, takes the normal
+enrollment path. The agent deliberately does **not** finalize from a
+pre-existing generation without a marker: an operator who deletes only the cache
+must re-enroll, not silently adopt an old identity.
+
+There is one residual window that cannot be closed with local durable state: if
+the process dies after the control plane has issued (and consumed the token for)
+the identity but before the local marker is written, nothing on the node records
+that an enrollment was in flight. The next startup sees no marker and attempts a
+new enrollment, which fails because the token is single-use. Recovery is a fresh
+bootstrap token (the same path as any failed enrollment). The window is
+bounded to the time between receiving the response and writing the marker.
 
 ## 5. Enrollment sequence
 
@@ -277,14 +311,28 @@ openssl s_client -connect 192.168.122.11:9443 \
 
 | Credential | Mechanism | Operator action |
 |---|---|---|
-| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation leaves the previous generation live and the cache unchanged |
+| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation before the commit leaves the previous generation live and the cache unchanged; a cache-save failure after the commit keeps the new generation authoritative and is repaired at startup |
 | control-plane server certificate | manual | replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
 | control-plane CAs | out of scope for v1 | re-enrollment |
 
+**Rotation proof after a lost response.** Rotation still commits with a
+compare-and-swap on the node's **current** client serial, and only the current
+serial can win that CAS. Because a rotation whose response was lost leaves the
+agent serving the previously issued certificate while the store already records
+the newly minted serial, the control plane also accepts proof of possession from
+the **immediately previous** issued serial (one predecessor, never a longer
+history or a containment table). When the proof uses that predecessor it stays
+recorded as the predecessor after the successful rotation, so repeated lost
+responses do not wedge the node. Re-enrollment clears the predecessor: an
+identity from an older enrollment can never satisfy rotation proof. A
+denylisted presented serial — current or previous — is refused.
+
 Revoking a node's identities (`revoke_node_identities`) denylists both the
-node-client and node-server serials in one transaction. The BFF default
+node-client and node-server serials, plus the bounded previous serials when a
+rotation recorded them (they are valid rotation proof, so leaving them live
+would let a stolen predecessor rotate), in one transaction. The BFF default
 (`chvctl node revoke-certificate <id>`, no `certificate_serial`) uses that dual
 form; an explicit `certificate_serial` keeps single-serial semantics for
 retiring a stale leaf. After a dual revocation:
@@ -356,6 +404,8 @@ The rotation contract is covered by:
   — a stale compare-and-swap consumes no generation.
 - `cargo test -p chv-controlplane-store test_revoke_node_identities_revokes_both_and_is_idempotent`
   — one call denylists both current serials; a retry reports `already_revoked`.
+  `test_revoke_node_identities_includes_the_bounded_previous_serials` proves the
+  predecessor serials are denylisted too (they are valid rotation proof).
   `revoked_identity_is_not_a_placement_target` pins placement exclusion.
 - `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
   — dispatch refuses either revoked current serial with
@@ -376,16 +426,42 @@ The rotation contract is covered by:
   `agent_refuses_an_unparseable_client_ca_as_fatal`) — the agent refuses the
   node CA as `client_ca_path`, including a re-encoded PEM of the same DER.
 - `cargo test -p chv-agent rotation_write_failure_at_every_file_leaves_files_cache_and_restart_identity_untouched`
-  injects a failure at each of the five staged writes and proves the live
+  injects a failure at each of the staged writes and proves the live
   files, the cache, and a simulated restart's listener identity are unchanged;
+  `cache_save_failure_after_pointer_commit_keeps_the_new_generation` pins the
+  committed pointer as authoritative (the new generation survives a failed cache
+  save and the next startup agrees with the control plane's serial);
   `crash_after_pointer_commit_before_cache_save_recovers_the_new_generation`
-  and `cache_save_failure_rolls_the_pointer_back_to_the_previous_identity`
-  pin the pointer as the commit point (crash recovery and rollback);
-  `damaged_current_generation_falls_back_to_the_previous_one` proves a partial
-  generation or corrupted pointer never wins;
+  covers the same window as a crash;
+  `publish_failure_before_commit_keeps_the_old_identity_and_the_next_rotation_succeeds`
+  proves a pre-commit failure leaves the old identity serving and the next
+  rotation (`previous` serial in the control-plane representation) still
+  succeeds; `damaged_current_generation_falls_back_to_the_previous_one` proves a
+  partial generation or corrupted pointer never wins;
   `rotation_publishes_a_complete_generation_and_never_overwrites_live_files`
   pins the generation layout; `explicit_listener_identity_override_is_refused_before_binding`
   pins the removed `[agent.grpc].cert_path`/`key_path` override.
+- `cargo test -p chv-agent re_enrollment_publishes_a_generation_that_outranks_the_old_identity`
+  and `cache_only_delete_without_a_marker_does_not_finalize_an_old_generation`
+  pin enrollment as an atomic generation that supersedes the old one (two
+  restarts resolve the newly issued client/server serials) while a cache-only
+  delete still re-enrolls. `crash_after_the_response_before_the_marker_leaves_a_normal_enrollment`,
+  `crash_after_marker_before_generation_commit_does_not_finalize`,
+  `cache_save_failure_is_reported_and_finalized_at_startup`, and
+  `cache_saved_before_marker_clear_finalizes_idempotently` cover the four
+  enrollment crash windows. `recover_identity_layout_persists_a_generation_none_fallback`
+  proves resolved fallback paths are persisted without inferring enrollment;
+  `prune_keeps_current_and_previous_and_removes_staging_and_discard` pins the
+  bounded retention and durable leftover removal.
+- `cargo test -p chv-controlplane-store test_rotation_by_the_previous_serial_keeps_that_fallback_bounded`,
+  `test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor`,
+  `test_rotation_refuses_a_revoked_previous_serial`, and
+  `test_re_enrollment_clears_the_previous_serial_fallback` pin the bounded
+  previous-serial proof. `cargo test -p chv-controlplane-service test_rotate_certificate_accepts_the_immediately_previous_serial`,
+  `test_repeated_previous_serial_proof_does_not_wedge_rotation`, and
+  `test_rotate_certificate_rejects_an_older_than_previous_serial` prove the
+  service accepts the immediate predecessor, does not wedge on repeated lost
+  responses, and refuses anything older.
 - The BFF router tests live in the control-plane crate:
   `revoke_certificate_default_denylists_both_identities_and_audits_once`,
   `revoke_certificate_explicit_serial_keeps_the_other_identity_live`, and
