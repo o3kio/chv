@@ -5593,8 +5593,10 @@ mod tests {
             }))
         }
 
-        // E07.3: the agent does not call ReleaseVolumeLease yet; its
-        // witness release wiring is a later task.
+        // No cleanup test installs a volume lease manager, so the agent's
+        // explicit release path never reaches this mock. A call here would
+        // mean the VM-delete cleanup started releasing authority it never
+        // acquired.
         async fn release_volume_lease(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,

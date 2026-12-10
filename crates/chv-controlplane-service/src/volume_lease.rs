@@ -5,12 +5,12 @@
 //! this layer validates wire input, supplies the clock, maps typed refusals to
 //! the contract's gRPC codes, and logs the authority decision.
 //!
-//! Enforcement that is *not* here and remains pending:
-//! * stord export-side witness comparison (`NFS_LEASE_FENCED` on a higher
-//!   witness epoch);
-//! * agent acquire/write-witness/release call sites and the runtime
-//!   pause/stop path after failed renewal;
-//! * attach/detach and destroy gating.
+//! Enforcement in the other layers is landed, not pending here:
+//! * stord compares and writes the export-side witness and refuses a grant
+//!   behind a higher witness epoch (`NFS_LEASE_FENCED`);
+//! * the agent acquires before every class-`nfs` open, releases after a
+//!   confirmed close, and pauses attached VMs after a failed renewal;
+//! * attach/detach and destroy lease gating is still out of scope for v1.
 //!
 //! Activation of a prepared handoff is intentionally absent from this agent
 //! RPC surface: it is a control-plane-internal store operation for the E09

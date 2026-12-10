@@ -3150,8 +3150,10 @@ mod tests {
                 human_summary: "".to_string(),
             }))
         }
-        // E07.3: the agent does not call ReleaseVolumeLease yet; its
-        // witness release wiring is a later task.
+        // E07.3: the agent's explicit release path does call this RPC with
+        // the cached epoch. This mock leaves it unimplemented so a test that
+        // asserts a witness release must install a recording witness; a
+        // release against this mock surfaces as the logged witness failure.
         async fn release_volume_lease(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
