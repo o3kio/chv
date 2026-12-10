@@ -31,6 +31,31 @@ fn class_is_served_by_local_backend(class: &str) -> bool {
     matches!(class, "local" | "local-file" | "localdisk" | "nfs")
 }
 
+/// E07.5: map a volume-create/open error that says the filesystem is full to a
+/// structured capacity refusal instead of a generic backend/I/O failure.
+///
+/// The interim `nfs` class carries the contract's machine-readable
+/// `NFS_CAPACITY_EXHAUSTED` prefix (storage-profile contract §5); every other
+/// class gets a generic capacity reason. A non-`ENOSPC` error returns `None` so
+/// the caller keeps its existing class-specific mapping.
+fn capacity_exhausted_error(
+    class: &str,
+    context: &str,
+    error: &std::io::Error,
+) -> Option<ChvError> {
+    let disk_full = error.kind() == std::io::ErrorKind::StorageFull
+        || error.raw_os_error() == Some(libc::ENOSPC);
+    if !disk_full {
+        return None;
+    }
+    let reason = if class == "nfs" {
+        format!("NFS_CAPACITY_EXHAUSTED: {context}: {error}")
+    } else {
+        format!("CAPACITY_EXHAUSTED: {context}: {error}")
+    };
+    Some(ChvError::ResourceExhausted { reason })
+}
+
 struct DirtyTracker {
     block_size: u64,
     volume_size: u64,
@@ -722,6 +747,7 @@ impl StorageBackend for LocalFileBackend {
 
             let path_clone = path.clone();
             let volume_id_owned = volume_id.to_string();
+            let class = locator.backend_class.clone();
 
             // Resolve seed path outside spawn_blocking (needs &self)
             let seed_path = seed_from
@@ -730,9 +756,12 @@ impl StorageBackend for LocalFileBackend {
 
             tokio::task::spawn_blocking(move || {
                 if let Some(parent) = path_clone.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| ChvError::BackendUnavailable {
-                        backend: "local".to_string(),
-                        reason: format!("failed to create parent directory: {}", e),
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        capacity_exhausted_error(&class, "failed to create parent directory", &e)
+                            .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                backend: "local".to_string(),
+                                reason: format!("failed to create parent directory: {}", e),
+                            })
                     })?;
                 }
 
@@ -745,10 +774,11 @@ impl StorageBackend for LocalFileBackend {
                             });
                         }
                         std::fs::copy(&seed_path, &path_clone).map_err(|e| {
-                            ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to seed volume from image: {}", e),
-                            }
+                            capacity_exhausted_error(&class, "failed to seed volume from image", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to seed volume from image: {}", e),
+                                })
                         })?;
 
                         if LocalFileBackend::detect_kind(&path_clone) == "qcow2" {
@@ -769,11 +799,19 @@ impl StorageBackend for LocalFileBackend {
                                 reason: format!("failed to open seeded volume: {}", e),
                             })?;
                         if file.metadata().map(|m| m.len()).unwrap_or(0) < size_bytes {
-                            file.set_len(size_bytes)
-                                .map_err(|e| ChvError::BackendUnavailable {
-                                    backend: "local".to_string(),
-                                    reason: format!("failed to expand seeded volume: {}", e),
-                                })?;
+                            file.set_len(size_bytes).map_err(|e| {
+                                capacity_exhausted_error(
+                                    &class,
+                                    "failed to expand seeded volume",
+                                    &e,
+                                )
+                                .unwrap_or_else(|| {
+                                    ChvError::BackendUnavailable {
+                                        backend: "local".to_string(),
+                                        reason: format!("failed to expand seeded volume: {}", e),
+                                    }
+                                })
+                            })?;
                         }
                         info!(
                             volume_id = %volume_id_owned,
@@ -791,16 +829,19 @@ impl StorageBackend for LocalFileBackend {
                             "path does not exist yet; creating sparse raw volume"
                         );
                         let file = std::fs::File::create(&path_clone).map_err(|e| {
-                            ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to create volume file: {}", e),
-                            }
+                            capacity_exhausted_error(&class, "failed to create volume file", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to create volume file: {}", e),
+                                })
                         })?;
-                        file.set_len(size_bytes)
-                            .map_err(|e| ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to set volume file size: {}", e),
-                            })?;
+                        file.set_len(size_bytes).map_err(|e| {
+                            capacity_exhausted_error(&class, "failed to set volume file size", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to set volume file size: {}", e),
+                                })
+                        })?;
                     }
                 }
                 Ok::<(), ChvError>(())
@@ -1589,15 +1630,24 @@ impl StorageBackend for LocalFileBackend {
                     });
                 }
                 Err(e) => {
-                    return Err(ChvError::Io {
+                    return Err(capacity_exhausted_error(
+                        "",
+                        "failed to create receiving volume",
+                        &e,
+                    )
+                    .unwrap_or_else(|| ChvError::Io {
                         path: dest_clone.display().to_string(),
                         source: e,
-                    });
+                    }));
                 }
             };
-            file.set_len(size_bytes).map_err(|e| ChvError::Io {
-                path: dest_clone.display().to_string(),
-                source: e,
+            file.set_len(size_bytes).map_err(|e| {
+                capacity_exhausted_error("", "failed to size receiving volume", &e).unwrap_or_else(
+                    || ChvError::Io {
+                        path: dest_clone.display().to_string(),
+                        source: e,
+                    },
+                )
             })?;
             Ok(())
         })
@@ -1620,6 +1670,44 @@ impl StorageBackend for LocalFileBackend {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// E07.5: the capacity mapping is one helper for every class. `ENOSPC` is
+    /// the same errno whether it arrives as `ErrorKind::StorageFull` or a raw
+    /// OS error; `nfs` gets the contract's prefix, other classes a generic
+    /// reason, and every other error stays with the caller's mapping.
+    #[test]
+    fn capacity_exhausted_error_maps_enospc_per_class() {
+        for enospc in [
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ] {
+            let nfs = capacity_exhausted_error("nfs", "failed to create volume file", &enospc)
+                .expect("ENOSPC on nfs must map to a capacity refusal");
+            assert!(matches!(nfs, ChvError::ResourceExhausted { .. }));
+            let message = nfs.to_string();
+            assert!(
+                message.contains("NFS_CAPACITY_EXHAUSTED:"),
+                "nfs must carry the contract prefix: {message}"
+            );
+            assert!(message.contains("failed to create volume file"));
+
+            let local = capacity_exhausted_error("local", "failed to create volume file", &enospc)
+                .expect("ENOSPC on any class must map to a capacity refusal");
+            assert!(matches!(local, ChvError::ResourceExhausted { .. }));
+            let message = local.to_string();
+            assert!(message.contains("CAPACITY_EXHAUSTED:"));
+            assert!(
+                !message.contains("NFS_CAPACITY_EXHAUSTED"),
+                "a non-nfs class must not claim the nfs code: {message}"
+            );
+        }
+
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(
+            capacity_exhausted_error("nfs", "failed to create volume file", &denied).is_none(),
+            "non-ENOSPC errors keep their existing mapping"
+        );
+    }
 
     #[tokio::test]
     async fn local_backend_open_resolves_path() {

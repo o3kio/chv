@@ -224,6 +224,33 @@ async fn mark_stale_generation(
 /// authority), so a verbatim retry can never succeed.
 const UNSUPPORTED_BY_AGENT_ERROR_CODE: &str = "UNSUPPORTED_BY_AGENT";
 
+/// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
+/// *fresh* `available_bytes`. The freshness bound is already enforced by the
+/// dispatch gate before this runs, so this is the binding capacity check
+/// (storage-profile contract §3.3), not a watermark: the export's
+/// `min_free_bytes` margin belongs to the offline copy tool, not to create.
+///
+/// Returns `None` when the export has room (or exactly enough). The refusal is
+/// `ResourceExhausted` with the contract's `NFS_CAPACITY_EXHAUSTED` prefix and
+/// names the volume, the request, and the fresh availability so the operator
+/// can act without inspecting the node.
+fn nfs_capacity_refusal(
+    volume_id: &str,
+    requested_bytes: i64,
+    available_bytes: i64,
+) -> Option<ChvError> {
+    if available_bytes >= requested_bytes {
+        return None;
+    }
+    Some(ChvError::ResourceExhausted {
+        reason: format!(
+            "NFS_CAPACITY_EXHAUSTED: volume {volume_id} requests {requested_bytes} bytes but the \
+             fresh export reports {available_bytes} bytes available; free space on the export or \
+             request a smaller volume"
+        ),
+    })
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -1181,11 +1208,17 @@ impl Orchestrator {
     /// mount problem stays on the retry curve instead of terminalising
     /// (ADR-031 §8 maps `NFS_FACTS_STALE` to Unavailable). Store failures
     /// remain `Internal` in both arms.
+    ///
+    /// `requested_capacity_bytes` is set only by the create arm (E07.5): after
+    /// the freshness/eligibility gate passes, the same facts record answers the
+    /// binding capacity check, so create never re-reads the row. Delete passes
+    /// `None` — a reclaim must not be refused because the export is full.
     async fn nfs_dispatch_spec(
         &self,
         node_id: &str,
         row: &AcceptedOperationRow,
         surface: &str,
+        requested_capacity_bytes: Option<i64>,
         refuse: impl Fn(String) -> ChvError,
     ) -> Result<Option<AgentNfsSpec>, ChvError> {
         if row.volume_storage_class.as_deref() != Some("nfs") {
@@ -1214,6 +1247,13 @@ impl Orchestrator {
                     "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
                 ))
             })?;
+        if let Some(requested_bytes) = requested_capacity_bytes {
+            if let Some(refusal) =
+                nfs_capacity_refusal(&row.resource_id, requested_bytes, record.available_bytes)
+            {
+                return Err(refusal);
+            }
+        }
         Ok(Some(AgentNfsSpec {
             mount_path: record.mount_path,
             fsid: record.fsid,
@@ -1578,12 +1618,16 @@ impl Orchestrator {
                 // class is never lowered to local and the volume is never
                 // created on an unmounted path.
                 let nfs_spec = self
-                    .nfs_dispatch_spec(node_id, row, "volume create dispatch", |reason| {
-                        ChvError::InvalidArgument {
+                    .nfs_dispatch_spec(
+                        node_id,
+                        row,
+                        "volume create dispatch",
+                        Some(capacity),
+                        |reason| ChvError::InvalidArgument {
                             field: "nfs".to_string(),
                             reason,
-                        }
-                    })
+                        },
+                    )
                     .await?;
                 client
                     .create_volume(
@@ -1623,7 +1667,7 @@ impl Orchestrator {
             // transient mount problem instead of terminalising.
             "DeleteVolume" => {
                 let nfs_spec = self
-                    .nfs_dispatch_spec(node_id, row, "volume delete dispatch", |reason| {
+                    .nfs_dispatch_spec(node_id, row, "volume delete dispatch", None, |reason| {
                         ChvError::BackendUnavailable {
                             backend: "nfs".to_string(),
                             reason,
@@ -3171,7 +3215,7 @@ fn now_unix_ms() -> i64 {
 mod tests {
     use super::*;
     use chv_controlplane_store::test_util::create_test_pool;
-    use chv_controlplane_store::{NfsMountInput, NfsMountStatus};
+    use chv_controlplane_store::{NfsMountInput, NfsMountStatus, NFS_MOUNT_STALE_AFTER_MS};
     use control_plane_node_api::control_plane_node_api as proto;
 
     /// SQL used by `tick()` to claim Accepted operations and resolve `node_id`
@@ -3239,6 +3283,44 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert node inventory");
+    }
+
+    /// Seed the node's `nfs` facts advertised in inventory, with the given
+    /// export capacity/availability and validation timestamp (E07.5 tests
+    /// vary freshness and free space on the same record).
+    async fn seed_nfs_facts(
+        pool: &StorePool,
+        node_id: &str,
+        capacity_bytes: i64,
+        available_bytes: i64,
+        validated_unix_ms: i64,
+    ) {
+        sqlx::query("UPDATE node_inventory SET storage_classes = '[\"nfs\"]' WHERE node_id = ?")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("advertise nfs inventory");
+        NfsMountRepository::new(pool.clone())
+            .upsert(&NfsMountInput {
+                node_id: NodeId::new(node_id).expect("valid node id"),
+                mount_path: "/mnt/chv-shared".into(),
+                export_source: "10.0.0.5:/export/chv".into(),
+                fsid: "00000000000000ab".into(),
+                fstype: "nfs4".into(),
+                version: "4.1".into(),
+                options: Some("rw,vers=4.1,hard".into()),
+                writable: true,
+                sparse_capable: true,
+                uid: None,
+                gid: None,
+                capacity_bytes,
+                available_bytes,
+                validated_unix_ms,
+                status: NfsMountStatus::Ok,
+                detail: None,
+            })
+            .await
+            .expect("seed nfs facts");
     }
 
     #[tokio::test]
@@ -5588,6 +5670,214 @@ mod tests {
             agent.create_calls.lock().unwrap().is_empty(),
             "no RPC may reach the agent when the node has no NFS facts"
         );
+    }
+
+    /// E07.5: the create arm's binding capacity check runs on the SAME fresh
+    /// facts record the eligibility gate just read. An export with room
+    /// dispatches; a request above `available_bytes` is refused with
+    /// `NFS_CAPACITY_EXHAUSTED` before any RPC reaches the agent.
+    #[tokio::test]
+    async fn create_volume_nfs_dispatch_refuses_below_fresh_available_capacity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-nfs-cap").await;
+        seed_node_tenant_ready(&pool, "node-cr-nfs-cap").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs-roomy', 'node-cr-nfs-cap', 'Roomy', 1024, 'nfs', 'raw', 1), \
+                    ('vol-cr-nfs-tight', 'node-cr-nfs-cap', 'Tight', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volumes");
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-roomy",
+            "Volume",
+            "vol-cr-nfs-roomy",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-tight",
+            "Volume",
+            "vol-cr-nfs-tight",
+            "CreateVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        // Fresh facts with 2048 bytes available: the 1024-byte volume fits,
+        // the 4096-byte one does not. Capacity above availability is a normal
+        // thin-provisioned export, not a malformed record.
+        seed_nfs_facts(
+            &pool,
+            "node-cr-nfs-cap",
+            10_000,
+            2048,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-cap", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let calls = agent.create_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the volume that fits the fresh export may dispatch: {calls:?}"
+        );
+        assert_eq!(
+            calls[0].volume.as_ref().unwrap().volume_id,
+            "vol-cr-nfs-roomy"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-nfs-tight").await;
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("NFS_CAPACITY_EXHAUSTED"),
+            "the refusal must carry the greppable code: {message}"
+        );
+        for expected in ["vol-cr-nfs-tight", "4096", "2048"] {
+            assert!(
+                message.contains(expected),
+                "the refusal must name {expected:?}: {message}"
+            );
+        }
+    }
+
+    /// E07.5: the capacity check is *after* the freshness gate, not a
+    /// replacement for it. Stale facts still refuse with `NFS_FACTS_STALE`
+    /// even when their (stale) `available_bytes` would also fail the size
+    /// check — capacity never masks a stale/missing report.
+    #[tokio::test]
+    async fn create_volume_nfs_stale_facts_refuse_before_capacity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-nfs-stale").await;
+        seed_node_tenant_ready(&pool, "node-cr-nfs-stale").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs-stale', 'node-cr-nfs-stale', 'Stale', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-stale",
+            "Volume",
+            "vol-cr-nfs-stale",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_nfs_facts(
+            &pool,
+            "node-cr-nfs-stale",
+            10_000,
+            1,
+            chv_common::now_unix_ms() - NFS_MOUNT_STALE_AFTER_MS - 1_000,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-stale", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-nfs-stale").await;
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("NFS_FACTS_STALE"),
+            "stale facts keep their freshness refusal: {message}"
+        );
+        assert!(
+            !message.contains("NFS_CAPACITY_EXHAUSTED"),
+            "capacity must not mask stale facts: {message}"
+        );
+        assert!(
+            agent.create_calls.lock().unwrap().is_empty(),
+            "no RPC may reach the agent on stale facts"
+        );
+    }
+
+    #[test]
+    fn nfs_capacity_refusal_is_inclusive_at_the_available_boundary() {
+        assert!(
+            nfs_capacity_refusal("vol-1", 1024, 2048).is_none(),
+            "room below the request passes"
+        );
+        assert!(
+            nfs_capacity_refusal("vol-1", 2048, 2048).is_none(),
+            "exactly the available bytes passes"
+        );
+        let refusal =
+            nfs_capacity_refusal("vol-1", 4096, 2048).expect("a short export must refuse");
+        assert!(matches!(refusal, ChvError::ResourceExhausted { .. }));
+        let message = refusal.to_string();
+        assert!(message.contains("NFS_CAPACITY_EXHAUSTED:"));
+        for expected in ["vol-1", "4096", "2048"] {
+            assert!(
+                message.contains(expected),
+                "missing {expected:?}: {message}"
+            );
+        }
     }
 
     /// #513 DP7 (the CP half of the core-managed posture): an agent
