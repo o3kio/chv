@@ -399,9 +399,11 @@ After a containment revocation:
 - a restart does not clear the state. Startup recovers `identity/current` (or
   `previous`/the newest valid generation, rewriting the cache) and loads the
   same revoked identity; only re-enrollment with a fresh bootstrap token issues
-  new material. A partial generation is never selected; a complete pointerless
-  generation is selectable only for enrollment finalization when its
-  `enrollment.json` matches the durable marker.
+  new material. A partial generation is never selected. Normal recovery falls
+  back from `current`/`previous` to the newest complete generation and rewrites
+  the cache; enrollment finalization is the only path that consults the
+  durable marker, and it additionally requires the candidate's
+  `enrollment.json` to match that marker before repointing `current`.
 
 **Presented-leaf check, not serial-equality pinning.** The control plane does
 not require the presented node-server serial to equal the recorded
