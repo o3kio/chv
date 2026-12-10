@@ -657,6 +657,27 @@ other non-authority-ending error) is *unknown*: the worker records the first
 failure instant and keeps renewing. `NFS_LEASE_STALE`, `NFS_LEASE_FENCED`, and
 `NFS_LEASE_SUSPECT` are definitive authority loss.
 
+**Cancellation-safe tick state and bounded RPCs.** Each tick snapshots a
+volume's renewal state and writes it back only after that volume's tick
+completes. The supervisor aborts a tick that exceeds `LEASE_TICK_TIMEOUT`
+(5 s); an abort while renewing or pausing now leaves the stored
+`first_failure_unix_ms`, `lost`, and `self_paused` exactly as they were. The
+30 s `t_self_pause` is therefore measured across aborted ticks: a hung tick
+cannot reset the failure episode or postpone self-pause indefinitely. An
+interrupted self-pause remains unhandled and is retried on the next tick; a
+completed pause is marked handled and not repeated. The other volumes in the
+loop still renew after a failed volume.
+
+The agent's control-plane `connect()` is bounded by
+`CONTROL_PLANE_CONNECT_TIMEOUT` (5 s) and the volume-lease `acquire`/`renew`/
+`release`/`get` calls are bounded by a 4 s per-call deadline
+(`LEASE_RPC_TIMEOUT`, including the lazy reconnect for the lease surface). The
+deadline is shorter than the 5 s tick budget so a blackholed connection or a
+hung RPC becomes a typed, retryable `ControlPlaneUnavailable` naming the
+operation and volume instead of consuming the tick. Cancelling the call drops
+its client mutex guard, so the next tick can retry. This scoping deliberately
+does not add blanket timeouts to unrelated long-running RPCs.
+
 **Orphaned pending release.** Before renewing a cached hint, the worker asks
 the manager whether the volume has a confirmed live open. If the accounting
 says `live_opens == 0` — a confirmed close whose CP release failed, or a grant
@@ -714,8 +735,11 @@ starts the worker once with `AdapterLeasePauser` over the same
 other than an observed `Running` VM — paused/stopped/created, or `NotFound` —
 as `AlreadyNotRunning`, and calls `pause_vm` at most once per episode. Each
 tick runs in a child task: a panic is logged and the supervisor continues, and
-a tick that exceeds 5 s is aborted and retried on the next cadence. Tests
-drive `VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps.
+a tick that exceeds 5 s is aborted and retried on the next cadence. Aborting a
+tick preserves its per-volume state (see above), so the failure episode and
+any unhandled self-pause survive. Tests drive
+`VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps; the
+supervisor test injects a clock and uses paused Tokio time.
 
 Proved by:
 
@@ -732,6 +756,11 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::renewal_releases_an_orphaned_pending_release_instead_of_renewing` | a hint with `live_opens == 0` and a pending release is released (not renewed), the hint is cleared and the witness released |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_pauses_a_running_vm_once` | the adapter-backed pauser pauses an observed `Running` VM exactly once |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyNotRunning` and never paused |
+| `chv-agent-core::volume_lease_renewal::tests::aborted_renewal_tick_keeps_the_first_failure_episode` | aborting a hung tick preserves `first_failure_unix_ms` instead of resetting the episode |
+| `chv-agent-core::volume_lease_renewal::tests::aborted_self_pause_stays_unhandled_and_is_retried` | an interrupted self-pause stays unhandled and is retried; a completed pause is marked handled |
+| `chv-agent-core::volume_lease_renewal::tests::supervisor_pauses_once_at_the_threshold_across_an_aborted_tick` | with paused time, a hung tick does not postpone the `>= 30 s` pause; it happens once and is not repeated |
+| `chv-agent-core::volume_lease_client::tests::lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume` | a never-completing lease call times out as `ControlPlaneUnavailable` naming the operation and volume |
+| `chv-agent-core::volume_lease_client::tests::timed_out_lease_rpc_releases_its_client_lock_and_is_retryable` | cancelling a timed-out lease call releases the client mutex for the next tick |
 
 ### Not yet implemented (must not be claimed)
 

@@ -194,6 +194,20 @@ hypervisor create itself) is released only after that session is confirmed
 closed; a failed close keeps both the lease and the cached hint so a later
 cleanup or re-attach can retry.
 
+**Cancellation-safe renewal and bounded CP calls:** each renewal tick
+snapshots its per-volume failure state and writes it back only after that
+volume's tick completes. A tick aborted at the supervisor's 5 s deadline
+therefore leaves `first_failure_unix_ms`, `lost`, and `self_paused` exactly as
+they were, so the 30 s `t_self_pause` is measured across aborted ticks and a
+hung tick cannot reset the episode; an interrupted self-pause stays unhandled
+and is retried, while a completed one is recorded once. The agent's
+control-plane connect is bounded (5 s) and every volume-lease
+`acquire`/`renew`/`release`/`get` call is bounded to 4 s (including the lazy
+reconnect for the lease surface). Elapse is a retryable
+`ControlPlaneUnavailable` naming the operation and volume; the timed-out call
+releases its client mutex so the next tick can retry. These bounds are not
+applied wholesale to unrelated long-running RPCs.
+
 **Lease-hint persistence:** a newly committed grant (`live_opens` 0→1) whose hint
 cannot be persisted is rolled back and the open refused, so an agent restart
 cannot lose the epoch. A same-epoch re-entry never creates authority: if its
