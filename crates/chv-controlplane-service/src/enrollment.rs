@@ -263,6 +263,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 hostname: inventory.hostname.clone(),
                 display_name: inventory.hostname.clone(),
                 certificate_serial: Some(cert.serial.clone()),
+                // E01.3a-2: `IssuedCertificate` cannot mint a node-server
+                // identity yet, so record none here (the upsert preserves any
+                // existing server serial). Never duplicate the client serial.
+                server_certificate_serial: None,
                 agent_version: Some(versions.chv_agent_version.clone()),
                 control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 agent_transport: endpoint.transport,
@@ -533,12 +537,17 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         // concurrent rotation won the race, do not hand out this key material.
         match stored_serial.as_deref() {
             Some(expected) => {
+                // E01.3a-2: once the issuer mints the node-server identity,
+                // pass its serial here (Some) so both identities rotate in one
+                // statement. Until then `None` preserves any recorded server
+                // serial; it never duplicates the client serial.
                 let rotated = self
                     .node_repo
-                    .rotate_certificate_serial(
+                    .rotate_certificate_serials(
                         &node_id,
                         expected,
                         &cert.serial,
+                        None,
                         audit.map(AdoptedAudit::insert),
                     )
                     .await?;
@@ -880,6 +889,7 @@ mod audit_coupling_tests {
                 hostname: "node-a".into(),
                 display_name: "node-a".into(),
                 certificate_serial: Some("old-serial".into()),
+                server_certificate_serial: None,
                 agent_version: None,
                 control_plane_version: None,
                 agent_transport: None,

@@ -59,6 +59,16 @@ pub struct RevokeCertificateOutcome {
     pub already_revoked: bool,
 }
 
+/// Result of revoking both node identities in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedNodeIdentities {
+    pub node_id: String,
+    /// Serials inserted by this call, in node-client then node-server order.
+    pub newly_revoked: Vec<String>,
+    /// Serials already present in the denylist before this call.
+    pub already_revoked: Vec<String>,
+}
+
 const INSERT_REVOCATION_SQL: &str = r#"
 INSERT INTO node_certificate_revocations (
     certificate_serial,
@@ -88,6 +98,13 @@ SELECT
     revoked_by,
     expires_at
 FROM node_certificate_revocations
+"#;
+
+/// Both identities for a live node, in node-client/node-server order.
+const SELECT_NODE_CERTIFICATE_SERIALS_SQL: &str = r#"
+SELECT certificate_serial, server_certificate_serial
+FROM nodes
+WHERE node_id = ? AND removed_at IS NULL
 "#;
 
 #[derive(Clone)]
@@ -165,6 +182,80 @@ impl CertificateRevocationRepository {
 
         Ok(RevokeCertificateOutcome {
             revocation,
+            already_revoked,
+        })
+    }
+
+    /// Revoke both node identities (node-client and node-server) atomically.
+    ///
+    /// Reads both serials from a **live** node (`removed_at IS NULL`) inside
+    /// one transaction and inserts each non-empty serial into
+    /// `node_certificate_revocations` with `ON CONFLICT DO NOTHING`. A NULL
+    /// node-server serial (pre-E01.3a-2 row) is skipped, not an error.
+    ///
+    /// Idempotent: a second call inserts nothing and reports every serial as
+    /// already revoked. A missing or tombstoned node is
+    /// [`StoreError::NotFound`] and commits nothing.
+    pub async fn revoke_node_identities(
+        &self,
+        node_id: &str,
+        reason: &str,
+        revoked_by: Option<&str>,
+        revoked_at: Option<&str>,
+    ) -> Result<RevokedNodeIdentities, StoreError> {
+        if node_id.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "node_id must not be empty".into(),
+            });
+        }
+        if reason.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "revocation reason must not be empty".into(),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let serials = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            SELECT_NODE_CERTIFICATE_SERIALS_SQL,
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((client_serial, server_serial)) = serials else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        };
+
+        let mut newly_revoked = Vec::new();
+        let mut already_revoked = Vec::new();
+        for serial in [client_serial, server_serial].into_iter().flatten() {
+            let serial = serial.trim();
+            if serial.is_empty() {
+                continue;
+            }
+            let result = sqlx::query(INSERT_REVOCATION_SQL)
+                .bind(serial)
+                .bind(node_id)
+                .bind(reason)
+                .bind(revoked_at)
+                .bind(revoked_by)
+                .bind(None::<&str>)
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() == 1 {
+                newly_revoked.push(serial.to_string());
+            } else {
+                already_revoked.push(serial.to_string());
+            }
+        }
+        tx.commit().await?;
+
+        Ok(RevokedNodeIdentities {
+            node_id: node_id.to_string(),
+            newly_revoked,
             already_revoked,
         })
     }

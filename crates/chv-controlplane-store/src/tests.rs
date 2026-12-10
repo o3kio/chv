@@ -89,6 +89,7 @@ async fn test_bootstrap_result_repeatable_upsert() {
         hostname: "test-host".into(),
         display_name: "test-host".into(),
         certificate_serial: None,
+        server_certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
         agent_transport: None,
@@ -180,6 +181,7 @@ async fn seed_node_for_serial_test(repo: &NodeRepository, node_id: &NodeId, seri
         hostname: "host".into(),
         display_name: node_id.to_string(),
         certificate_serial: serial.map(str::to_string),
+        server_certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
         agent_transport: None,
@@ -231,7 +233,7 @@ async fn test_rotate_certificate_serial_is_compare_and_swap() {
 
     assert!(
         !repo
-            .rotate_certificate_serial(&node_id, "stale", "serial-b", None)
+            .rotate_certificate_serials(&node_id, "stale", "serial-b", None, None)
             .await
             .unwrap(),
         "stale expected serial must not update"
@@ -245,7 +247,7 @@ async fn test_rotate_certificate_serial_is_compare_and_swap() {
     );
 
     assert!(
-        repo.rotate_certificate_serial(&node_id, "serial-a", "serial-b", None)
+        repo.rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, None)
             .await
             .unwrap(),
         "matching expected serial must update"
@@ -295,7 +297,7 @@ async fn test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swa
 
     assert!(
         !repo
-            .rotate_certificate_serial(&node_id, "stale", "serial-b", Some(&audit))
+            .rotate_certificate_serials(&node_id, "stale", "serial-b", None, Some(&audit))
             .await
             .unwrap(),
         "a lost compare-and-swap reports false"
@@ -322,7 +324,7 @@ async fn test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swa
     );
 
     assert!(
-        repo.rotate_certificate_serial(&node_id, "serial-a", "serial-b", Some(&audit))
+        repo.rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, Some(&audit))
             .await
             .unwrap(),
         "a matching compare-and-swap commits"
@@ -442,7 +444,7 @@ async fn test_rotate_certificate_serial_refuses_revoked_serial() {
 
     assert!(
         !node_repo
-            .rotate_certificate_serial(&node_id, "serial-a", "serial-b", None)
+            .rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, None)
             .await
             .unwrap(),
         "a revoked serial must never be exchangeable for fresh key material"
@@ -456,6 +458,291 @@ async fn test_rotate_certificate_serial_refuses_revoked_serial() {
         Some("serial-a"),
         "the revoked serial remains recorded so operators can see what was burned"
     );
+}
+
+// ---------------------------------------------------------------------------
+// cluster-1.0 E01.3a: dual node certificate identities (ADR-029 §3)
+// ---------------------------------------------------------------------------
+
+fn dual_serial_upsert_input(
+    node_id: &NodeId,
+    client: Option<&str>,
+    server: Option<&str>,
+) -> NodeUpsertInput {
+    NodeUpsertInput {
+        node_id: node_id.clone(),
+        hostname: "host".into(),
+        display_name: node_id.to_string(),
+        certificate_serial: client.map(str::to_string),
+        server_certificate_serial: server.map(str::to_string),
+        agent_version: None,
+        control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
+        enrolled_unix_ms: 1_000,
+        last_seen_unix_ms: 1_000,
+    }
+}
+
+#[tokio::test]
+async fn test_pre_existing_node_has_null_server_certificate_serial() {
+    let test_db = TestDb::new().await;
+    // A row written without the additive column keeps the legacy shape.
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, certificate_serial) \
+         VALUES ('node-legacy', 'host', 'host', '0a3f7b2c')",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let serials = repo
+        .get_certificate_serials(&NodeId::new("node-legacy").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(serials.node_id, "node-legacy");
+    assert_eq!(serials.certificate_serial.as_deref(), Some("0a3f7b2c"));
+    assert_eq!(
+        serials.server_certificate_serial, None,
+        "no node-server identity is invented for a pre-existing row"
+    );
+}
+
+#[tokio::test]
+async fn test_upsert_persists_both_serials_and_none_preserves_server() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-upsert").unwrap();
+
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+
+    // An inventory/re-enrollment upsert carries no server serial; it must not
+    // wipe the identity the issuer already recorded.
+    repo.upsert_node(&dual_serial_upsert_input(&node_id, Some("client-b"), None))
+        .await
+        .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a"),
+        "None preserves the previously issued node-server serial"
+    );
+}
+
+#[tokio::test]
+async fn test_rotate_certificate_serials_updates_both_identities() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-rotate").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-b")
+    );
+}
+
+#[tokio::test]
+async fn test_stale_rotation_leaves_both_serials_unchanged() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-stale").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials(
+                &node_id,
+                "client-stale",
+                "client-b",
+                Some("server-b"),
+                None
+            )
+            .await
+            .unwrap(),
+        "a stale expected client serial must lose the compare-and-swap"
+    );
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+}
+
+#[tokio::test]
+async fn test_tombstoned_node_cannot_rotate_serials() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-tombstoned").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-dual-tombstoned'",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    assert!(!repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    let row: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT certificate_serial, server_certificate_serial FROM nodes \
+         WHERE node_id = 'node-dual-tombstoned'",
+    )
+    .fetch_one(&test_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("client-a"));
+    assert_eq!(row.1.as_deref(), Some("server-a"));
+    assert!(
+        matches!(
+            repo.get_certificate_serials(&node_id).await,
+            Err(StoreError::NotFound { entity: "node", .. })
+        ),
+        "a tombstoned node has no live certificate identities"
+    );
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_revokes_both_and_is_idempotent() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+
+    let first = repo
+        .revoke_node_identities(
+            node_id.as_str(),
+            "host compromise",
+            Some("admin"),
+            Some("2026-01-01T00:00:00Z"),
+        )
+        .await
+        .expect("dual revocation");
+    assert_eq!(first.node_id, "node-dual-revoke");
+    assert_eq!(first.newly_revoked, vec!["client-a", "server-a"]);
+    assert!(first.already_revoked.is_empty());
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
+    assert_eq!(repo.list_for_node(node_id.as_str()).await.unwrap().len(), 2);
+
+    let second = repo
+        .revoke_node_identities(node_id.as_str(), "again", None, None)
+        .await
+        .unwrap();
+    assert!(second.newly_revoked.is_empty());
+    assert_eq!(second.already_revoked, vec!["client-a", "server-a"]);
+    let rows = repo.list_for_node(node_id.as_str()).await.unwrap();
+    assert_eq!(rows.len(), 2, "idempotent revoke inserts no duplicates");
+    assert!(rows.iter().all(|row| row.reason == "host compromise"));
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_skips_null_server_serial() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-client-only-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(&node_id, Some("client-a"), None))
+        .await
+        .unwrap();
+
+    let outcome = repo
+        .revoke_node_identities(node_id.as_str(), "stolen", None, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.newly_revoked, vec!["client-a"]);
+    assert!(outcome.already_revoked.is_empty());
+    assert_eq!(repo.list_for_node(node_id.as_str()).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_not_found_for_missing_or_tombstoned_node() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+
+    assert!(matches!(
+        repo.revoke_node_identities("node-never-existed", "stolen", None, None)
+            .await,
+        Err(StoreError::NotFound { entity: "node", .. })
+    ));
+
+    let node_id = NodeId::new("node-tombstoned-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+         WHERE node_id = 'node-tombstoned-revoke'",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        repo.revoke_node_identities(node_id.as_str(), "stolen", None, None)
+            .await,
+        Err(StoreError::NotFound { entity: "node", .. })
+    ));
+    assert!(!repo.is_revoked("client-a").await.unwrap());
+    assert!(!repo.is_revoked("server-a").await.unwrap());
 }
 
 #[tokio::test]
@@ -3918,6 +4205,7 @@ async fn tombstone_node_is_durable_idempotent_and_refuses_resurrection() {
             hostname: "host".into(),
             display_name: "host".into(),
             certificate_serial: Some("ffffffff".into()),
+            server_certificate_serial: None,
             agent_version: None,
             control_plane_version: None,
             agent_transport: None,
@@ -4550,6 +4838,7 @@ fn node_transport_upsert_input(
         hostname: "node-host".into(),
         display_name: node_id.to_string(),
         certificate_serial: None,
+        server_certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
         agent_transport: transport,

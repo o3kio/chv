@@ -87,6 +87,7 @@ async fn build_enrollment_server_with_revocation(
             hostname: "host-a".into(),
             display_name: "node-a".into(),
             certificate_serial: Some("old-serial".into()),
+            server_certificate_serial: None,
             agent_version: Some("0.1.0".into()),
             control_plane_version: Some("0.1.0".into()),
             agent_transport: None,

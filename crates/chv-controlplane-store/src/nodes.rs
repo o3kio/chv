@@ -24,7 +24,8 @@ INSERT INTO nodes (
     agent_transport,
     agent_grpc_address,
     agent_grpc_port,
-    agent_advertise_addr
+    agent_advertise_addr,
+    server_certificate_serial
 )
 VALUES (
     $1,
@@ -39,12 +40,20 @@ VALUES (
     COALESCE($9, 'unix'),
     $10,
     $11,
-    $12
+    $12,
+    $14
 )
 ON CONFLICT (node_id) DO UPDATE SET
     hostname = EXCLUDED.hostname,
     display_name = EXCLUDED.display_name,
     certificate_serial = EXCLUDED.certificate_serial,
+    -- The node-server serial is learned later than the node-client serial.
+    -- An upsert that does not carry it (inventory/re-enrollment paths) must
+    -- never wipe an already-issued server identity (ADR-029 §3).
+    server_certificate_serial = COALESCE(
+        EXCLUDED.server_certificate_serial,
+        nodes.server_certificate_serial
+    ),
     agent_version = EXCLUDED.agent_version,
     control_plane_version = EXCLUDED.control_plane_version,
     enrolled_at = COALESCE(EXCLUDED.enrolled_at, nodes.enrolled_at),
@@ -225,12 +234,21 @@ UPDATE nodes SET
 WHERE node_id = $1
 "#;
 
-/// Compare-and-swap certificate rotation: only update when the caller still
-/// holds the serial that is currently recorded for the node. This is the
-/// store-level half of certificate-rotation proof-of-possession (#661): the
-/// service checks the presented peer certificate serial before minting a new
-/// cert, and this conditional write closes the remaining race between that
-/// check and the commit.
+/// Compare-and-swap certificate rotation, atomically updating both node
+/// identities (ADR-029 §3).
+///
+/// Only update when the caller still holds the node-client serial that is
+/// currently recorded for the node. This is the store-level half of
+/// certificate-rotation proof-of-possession (#661): the service checks the
+/// presented peer certificate serial before minting a new cert, and this
+/// conditional write closes the remaining race between that check and the
+/// commit.
+///
+/// `$4` is the new node-server serial. It is nullable at this slice: the
+/// certificate issuer cannot mint a node-server identity yet (E01.3a-2), so the
+/// caller passes `None` and `COALESCE` preserves any existing server serial
+/// rather than wiping it. When `Some`, both columns change in the same
+/// statement.
 ///
 /// A serial present in `node_certificate_revocations` never matches, even
 /// when it is still the recorded active serial: revoking a stolen certificate
@@ -240,8 +258,10 @@ WHERE node_id = $1
 const ROTATE_NODE_CERTIFICATE_SQL: &str = r#"
 UPDATE nodes SET
     certificate_serial = $3,
+    server_certificate_serial = COALESCE($4, server_certificate_serial),
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE node_id = $1 AND certificate_serial = $2
+  AND removed_at IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM node_certificate_revocations
       WHERE certificate_serial = $2
@@ -591,6 +611,7 @@ impl NodeRepository {
             .bind(endpoint.port)
             .bind(endpoint.advertise_addr)
             .bind(endpoint.reported)
+            .bind(&input.server_certificate_serial)
             .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
@@ -1038,34 +1059,79 @@ impl NodeRepository {
         }
     }
 
-    /// Atomically rotate a node's certificate serial from `expected` to `new`.
+    /// Read both certificate serials recorded for a live node (ADR-029 §3).
+    ///
+    /// A missing or tombstoned node row is [`StoreError::NotFound`]. Either
+    /// serial may be `None` on a legacy row; the node-server serial is `None`
+    /// until E01.3a-2 issues that identity.
+    pub async fn get_certificate_serials(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeCertificateSerials, StoreError> {
+        let row = sqlx::query_as::<_, NodeCertificateSerials>(
+            "SELECT node_id, certificate_serial, server_certificate_serial \
+             FROM nodes WHERE node_id = ? AND removed_at IS NULL",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.ok_or_else(|| StoreError::NotFound {
+            entity: "node",
+            id: node_id.to_string(),
+        })
+    }
+
+    /// Atomically rotate a node's certificate serials.
     ///
     /// Returns `Ok(true)` when the conditional update matched (exactly one
-    /// row changed), `Ok(false)` when the stored serial no longer equals
-    /// `expected` (a concurrent rotation won the race) or the node row no
-    /// longer exists. Callers MUST treat `Ok(false)` as "do not hand out the
-    /// newly issued certificate" — see `EnrollmentServiceImplementation`.
+    /// row changed), `Ok(false)` when the stored node-client serial no longer
+    /// equals `expected_client_serial` (a concurrent rotation won the race) or
+    /// the node row no longer exists/is tombstoned. Callers MUST treat
+    /// `Ok(false)` as "do not hand out the newly issued certificate" — see
+    /// `EnrollmentServiceImplementation`.
+    ///
+    /// `new_server_serial` is `Some` when E01.3a-2 has issued a node-server
+    /// identity; both columns then change in one statement. `None` preserves
+    /// any existing server serial (the client-only path used before the issuer
+    /// can mint the second certificate).
     ///
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
     /// present, the rotation and the outbox enqueue share one transaction —
     /// but only when the compare-and-swap matched: a lost race commits
     /// neither the rotation nor its evidence (the adapter then records the
     /// failed request on the direct path).
-    pub async fn rotate_certificate_serial(
+    pub async fn rotate_certificate_serials(
         &self,
         node_id: &NodeId,
-        expected: &str,
-        new: &str,
+        expected_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<bool, StoreError> {
         match audit {
             None => {
                 let mut conn = self.pool.acquire().await?;
-                Self::rotate_certificate_serial_on(&mut conn, node_id, expected, new).await
+                Self::rotate_certificate_serials_on(
+                    &mut conn,
+                    node_id,
+                    expected_client_serial,
+                    new_client_serial,
+                    new_server_serial,
+                )
+                .await
             }
             Some(audit) => {
                 let mut tx = self.pool.begin().await?;
-                if !Self::rotate_certificate_serial_on(&mut tx, node_id, expected, new).await? {
+                if !Self::rotate_certificate_serials_on(
+                    &mut tx,
+                    node_id,
+                    expected_client_serial,
+                    new_client_serial,
+                    new_server_serial,
+                )
+                .await?
+                {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -1076,16 +1142,18 @@ impl NodeRepository {
         }
     }
 
-    async fn rotate_certificate_serial_on(
+    async fn rotate_certificate_serials_on(
         conn: &mut sqlx::SqliteConnection,
         node_id: &NodeId,
-        expected: &str,
-        new: &str,
+        expected_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(ROTATE_NODE_CERTIFICATE_SQL)
             .bind(node_id.as_str())
-            .bind(expected)
-            .bind(new)
+            .bind(expected_client_serial)
+            .bind(new_client_serial)
+            .bind(new_server_serial)
             .execute(&mut *conn)
             .await?;
 
@@ -1094,7 +1162,7 @@ impl NodeRepository {
 
     /// Overwrite a node's certificate serial (insecure/dev legacy rows only).
     ///
-    /// `audit` follows [`Self::rotate_certificate_serial`]: when present the
+    /// `audit` follows [`Self::rotate_certificate_serials`]: when present the
     /// update and the outbox enqueue are one transaction, and a missing node
     /// row commits neither.
     pub async fn update_certificate_serial(
@@ -1395,12 +1463,27 @@ impl NodeRepository {
     }
 }
 
+/// Both certificate serials recorded for a node (ADR-029 §3).
+///
+/// `certificate_serial` is the node-client identity; `server_certificate_serial`
+/// is the node-server identity and is `None` until E01.3a-2 issues it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct NodeCertificateSerials {
+    pub node_id: String,
+    pub certificate_serial: Option<String>,
+    pub server_certificate_serial: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct NodeUpsertInput {
     pub node_id: NodeId,
     pub hostname: String,
     pub display_name: String,
     pub certificate_serial: Option<String>,
+    /// The node-server certificate serial (ADR-029 §3). `None` means this
+    /// caller does not carry a server identity; the upsert preserves any
+    /// already-recorded value rather than wiping it.
+    pub server_certificate_serial: Option<String>,
     pub agent_version: Option<String>,
     pub control_plane_version: Option<String>,
     /// Learned agent endpoint advertisement (ADR-029 §4). `None` means the
