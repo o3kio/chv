@@ -221,7 +221,7 @@ two disagree.
 |---|---|
 | Owner vocabulary | `legacy-stord \| volvisor`; unknown value refuses scheduling. |
 | Class vocabulary | Per-owner, additive. `nfs` is legacy-stord-only. |
-| `nfs` class (interim, ADR-031) | Owner `legacy-stord` — **not** the strategic storage owner — with one shared export per cluster and no multi-export claim. Migratable volumes are raw-only and opened with `direct=true`. A single-writer lease is required per D-CL1; lease grant/epoch enforcement is pending E07 items 3–4. Time-boxed ADR-028 deviation with the sunset condition recorded in [`chv-cluster-storage-profile-v1`](chv-cluster-storage-profile-v1.md#sunset-clause). |
+| `nfs` class (interim, ADR-031) | Owner `legacy-stord` — **not** the strategic storage owner — with one shared export per cluster and no multi-export claim. Migratable volumes are raw-only and opened with `direct=true`. The control-plane `volume_lease` grant/epoch authority (D-CL1: single live claim, monotonic per-volume epochs, handoff tickets) is implemented; the stord export witness, agent acquire/release wiring, runtime pause/stop enforcement, and attach/detach gating remain pending. Time-boxed ADR-028 deviation with the sunset condition recorded in [`chv-cluster-storage-profile-v1`](chv-cluster-storage-profile-v1.md#sunset-clause). |
 | Volume schema | Additive columns; `volume_schema_version` fences readability. |
 | Lease epoch | Persisted in the CP store; must survive agent upgrade. |
 | Attachment fencing | Generations are opaque; never compared across components. |

@@ -8,8 +8,10 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 **ADRs:** [ADR-031](../../specs/adr/031-shared-storage-migration-substrate.md)
 (interim class), ADR-028 (time-boxed deviation)
 **Capability claim:** none. `nfs` remains interim, single-export, and
-`legacy-stord`-owned. No lease enforcement, multi-export support, or
-production qualification is claimed.
+`legacy-stord`-owned. The control-plane lease **grant/epoch authority** is
+implemented (E07.3/E07.4), but there is no export witness, no agent
+acquire/release wiring, and no runtime pause/stop enforcement yet. No
+multi-export support or production qualification is claimed.
 
 ## Environment
 
@@ -146,6 +148,106 @@ at the single open seam.
 | `chv-agent-core::spec::tests::direct_with_qcow2_nfs_is_refused_at_the_open_seam` | incoherent pair refused |
 | `chv-agent-core::spec::tests::direct_false_and_non_nfs_direct_are_accepted` | opt-out and other classes stay valid |
 
+## Lease authority (E07.3/E07.4)
+
+**Scope of this slice.** The control-plane database is now the durable
+single-writer arbiter (D-CL1). `volume_lease` (migration
+`0079_volume_lease.sql`) stores one row per committed grant; a partial unique
+index on `volume_id WHERE released_unix_ms IS NULL` allows at most one live
+claim, and the single live row may carry a `handoff_prepared` destination
+ticket. The store module is `chv-controlplane-store::volume_lease`; the gRPC
+surface is the additive `VolumeLeaseService` in
+`proto/controlplane/control-plane-node.proto`, served on the mTLS node channel
+with `make_intercept` and mandatory peer-identity pinning.
+
+**Epochs.** Allocation is `max(epoch, handoff_epoch) + 1` over **all** rows for
+the volume, released rows and aborted tickets included. A released epoch is
+never reissued; an aborted handoff ticket's epoch is never reissued either
+(the next grant skips it).
+
+### Implemented state model
+
+| From | Operation | Condition | To / result |
+|---|---|---|---|
+| absent | `Acquire(Write)` | — | `held` at `max+1` (fresh volume: epoch 1) |
+| `held(E)` | `Acquire(Write)` | same owner | idempotent renewal at `E`; `expires = now + 30 s` |
+| `held(E)` | `Acquire(Write)` | other node | refused `NFS_LEASE_HELD` naming holder and `E` |
+| `held(E)` | `Acquire(HandoffPrepare)` | other node, no ticket | `handoff_prepared`; source keeps writer at `E`; ticket at `max+1` |
+| `handoff_prepared` | `Acquire(HandoffPrepare)` | same destination | idempotent replay |
+| `handoff_prepared` | `Acquire(Write)` | any other node | refused `NFS_LEASE_HELD` |
+| `handoff_prepared` | `Release(ticket, handoff_epoch)` | destination | ticket marked aborted; source keeps `held(E)`; replay is success |
+| `handoff_prepared` | `Activate` | destination + ticket epoch + `source_confirmed_stopped` | `handoff_active`, owner = destination, epoch = ticket epoch, ticket cleared |
+| `held`/`handoff_prepared`/`handoff_active` | `Renew` | owner + current epoch | TTL extended; no epoch change |
+| any live | `Release(owner epoch)` | owner + current epoch | row marked released; history retained; replay is success |
+| `fenced`/`suspect` | any transition | — | refused; no v1 operator override |
+
+Expiry alone never frees a volume: `expires_unix_ms` is recorded, but a second
+node is still refused while the live row exists. `GetVolumeLease` returns an
+absent `lease` message for an unleased volume; it never invents a `free` or
+healthy lease.
+
+### Refusal table (implemented)
+
+| Code | Condition | `ChvError` class | gRPC |
+|---|---|---|---|
+| `NFS_LEASE_HELD` | another node holds the live claim (or a different destination holds the one ticket) | `Conflict` | `ALREADY_EXISTS` |
+| `NFS_LEASE_STALE` | renew/release/activate epoch does not match the current authority | `StaleGeneration` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_FENCED` | the live claim is fenced, or renewal finds no live claim (authority lost) | `StaleGeneration` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_SUSPECT` | the live claim is suspect (operator override) | `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_NOT_PREPARED` | activation without a live `handoff_prepared` ticket | `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_NOT_DESTINATION` | activation by a node that does not hold the ticket | `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_SOURCE_RUNNING` | activation without `source_confirmed_stopped = true` | `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `NFS_LEASE_INVALID` | empty operation id, handoff destination == source, malformed purpose | `InvalidArgument` | `INVALID_ARGUMENT` |
+
+`NFS_LEASE_SUSPECT`, `NFS_LEASE_NOT_PREPARED`, `NFS_LEASE_NOT_DESTINATION`,
+and `NFS_LEASE_SOURCE_RUNNING` are CP-side extensions not yet listed in
+`chv-cluster-storage-profile-v1` §5; the contract table must be extended before
+these are claimed as contract codes. The four contract codes (`HELD`, `STALE`,
+`FENCED`, and the documented mapping of `HELD` to `Conflict`) are implemented
+exactly.
+
+### Tests that prove the rules
+
+| Test | Proves |
+|---|---|
+| `chv-controlplane-store::volume_lease::tests::fresh_acquire_is_epoch_one_and_released_epochs_are_never_reused` | fresh = epoch 1; release → epoch 2 → epoch 3; released rows retained |
+| `chv-controlplane-store::volume_lease::tests::same_owner_acquire_renews_the_same_epoch_and_extends_expiry` | same-owner acquire renews without bumping |
+| `chv-controlplane-store::volume_lease::tests::two_nodes_race_and_exactly_one_wins` | two concurrent acquires on one SQLite pool: exactly one `held`, loser `NFS_LEASE_HELD`, one live row |
+| `chv-controlplane-store::volume_lease::tests::expiry_alone_never_transfers_authority` | second node still refused long after `expires_at` |
+| `chv-controlplane-store::volume_lease::tests::handoff_prepare_grants_a_non_writable_ticket_and_activation_switches_the_writer` | ticket at `E+1` no write authority; third node refused; activation needs evidence/destination/epoch; destination becomes writer |
+| `chv-controlplane-store::volume_lease::tests::destination_ticket_release_aborts_the_handoff_and_the_source_keeps_its_epoch` | ticket release keeps source `held(E)`; replay idempotent; re-prepared ticket skips the aborted epoch |
+| `chv-controlplane-store::volume_lease::tests::release_then_acquire_after_a_prepared_handoff_skips_the_aborted_ticket_epoch` | an aborted ticket epoch is never reissued |
+| `chv-controlplane-store::volume_lease::tests::stale_epoch_is_refused_for_renew_release_and_activate` | stale epoch → `NFS_LEASE_STALE` / `StaleGeneration` |
+| `chv-controlplane-store::volume_lease::tests::owner_release_is_idempotent_and_missing_claim_release_succeeds` | release replay and never-leased release succeed |
+| `chv-controlplane-store::volume_lease::tests::fenced_and_suspect_authority_refuse_every_transition` | fenced/suspect refuse acquire, renew, and release |
+| `chv-controlplane-store::volume_lease::tests::handoff_prepare_without_a_live_claim_is_invalid_and_missing_parents_are_not_found` | no source-less ticket; FK parents checked |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_acquire_and_get_report_the_committed_grant` | wire grant fields and `Get` projection |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_get_absent_is_unknown_not_a_free_healthy_lease` | absent claim is not invented as free |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_held_conflict_maps_to_already_exists_and_names_the_holder` | `NFS_LEASE_HELD` → `ALREADY_EXISTS`, holder/epoch in the message |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_stale_epoch_maps_to_failed_precondition` | `NFS_LEASE_STALE` → `FAILED_PRECONDITION` |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_fenced_and_suspect_map_to_failed_precondition` | `FENCED`/`SUSPECT` refusals map correctly |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_activation_requires_source_confirmation_then_switches_the_writer` | activation evidence gate and successful cutover over the wire |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_release_is_idempotent_at_the_service_boundary` | service release replay |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_rpc_requires_a_peer_identity` | unauthenticated acquire fails closed |
+| `chv-controlplane-service::volume_lease::tests::volume_lease_invalid_purpose_and_missing_parents_do_not_leak_internals` | invalid input/not-found never expose store internals |
+
+### Not yet implemented (must not be claimed)
+
+- **stord export witness**: no `.chv/leases/<volume_id>.lease` write/compare,
+  no `NFS_LEASE_FENCED` on a higher witness epoch, no split-brain refusal.
+- **Agent wiring**: no agent `AcquireVolumeLease`/`ReleaseVolumeLease` call
+  site, no witness write, no epoch recorded in observed state.
+- **Runtime enforcement**: no pause/stop after `t_self_pause = 30 s` of failed
+  renewal, no `write_unfenced` report.
+- **Attach/detach and destroy gating**: no `OpenVolume`/attach lease check, no
+  `expected_generation` destroy guard built on this row.
+- **Operator reconciliation**: `fenced`/`suspect` rows can only be produced by
+  a future slice; no `force-release`/override RPC exists, and v1 deliberately
+  refuses rather than guessing.
+- **CP restart / HA reconciliation** of in-flight handoffs.
+- **Metrics/audit**: no lease-specific metric increment at this layer; the
+  decision is logged (`info`) with `volume_id`, `epoch`, `holder`, and code.
+
 ## Refusal matrix (epic §8)
 
 | Code | Condition | Status in this slice |
@@ -153,11 +255,11 @@ at the single open seam.
 | `NFS_EXPORT_UNMOUNTED` | path is not a mountpoint or the export is gone | implemented: probe status, placement gate, stord open/destroy fence |
 | `NFS_FACTS_STALE` | no report, older than the inventory bound, future-skewed, or class unadvertised | implemented at create/delete/VM dispatch |
 | `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs | implemented as a typed reason at the stord export fence; currently carried by `BackendUnavailable`, not `Conflict` |
-| `NFS_LEASE_HELD` | another node holds a live lease | **not implemented** (E07 items 3–4) |
-| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | **not implemented** (E07 items 3–4) |
+| `NFS_LEASE_HELD` | another node holds a live lease | CP grant/epoch authority implemented; witness/agent enforcement pending |
+| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | CP renew/release/activate epoch check implemented; agent witness comparison pending |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` | migratable disk not opened with `direct=true` | **not implemented**: `direct=true` is emitted and the incoherent pair is refused, but no preflight reads persisted config yet |
-| `NFS_LEASE_FENCED` | caller presents a stale epoch | **not implemented** (E07 items 3–4) |
+| `NFS_LEASE_FENCED` | caller presents a stale epoch | CP refusal of a fenced claim implemented; export witness / higher-witness-epoch detection pending (stord) |
 | `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, or `ENOSPC` | implemented in CP create dispatch and stord create/open (`ResourceExhausted`) |
 | `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | **not implemented**: UID/GID are reported, not compared |
 
@@ -167,6 +269,9 @@ at the single open seam.
 cargo fmt --all
 cargo test -p chv-controlplane-service nfs
 cargo test -p chv-controlplane-store nfs
+cargo test -p chv-controlplane-store volume_lease
+cargo test -p chv-controlplane-service volume_lease
+cargo build -p control-plane-node-api
 cargo test -p chv-stord-backends
 cargo test -p chv-agent-core nfs
 cargo test -p chv-stord-core --test smoke
@@ -180,6 +285,9 @@ python3 -B scripts/check-docs-links.py
 | `cargo fmt --all` | clean |
 | `chv-controlplane-service nfs` | 18 passed, 0 failed |
 | `chv-controlplane-store nfs` | 11 passed, 0 failed |
+| `chv-controlplane-store volume_lease` | 11 passed, 0 failed |
+| `chv-controlplane-service volume_lease` | 9 passed, 0 failed |
+| `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 125 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
 | `chv-agent-core nfs` | 53 passed, 0 failed, 1 ignored (real NFS probe) |
 | `chv-stord-core --test smoke` | 15 passed, 0 failed |
@@ -188,9 +296,13 @@ python3 -B scripts/check-docs-links.py
 
 ## Not run
 
+The lease **grant/epoch authority** (E07 items 3–4) is implemented and
+unit-tested; the export witness, agent call sites, and runtime enforcement are
+not. The lanes below remain open.
+
 | Lane / item | Why | Owner |
 |---|---|---|
-| Lease record, epoch allocation, grant RPCs (E07 items 3–4) | not implemented in this slice | E07 / E09 |
+| Two-host acquire race over a real NFS export | only the SQLite/database race is proven here; no multi-host lane | E07 / E13 |
 | Attach/detach lease enforcement, destroy lease guard (E07 item 6) | requires the lease substrate above | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
 | 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | no multi-host KVM + NFS server here | E07 / E13 |
