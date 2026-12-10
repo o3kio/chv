@@ -58,6 +58,7 @@ pub use volume_lease_client::{
     REASON_VOLUME_DELETE,
 };
 pub use volume_lease_renewal::{
-    spawn_volume_lease_renewal, LeasePauseOutcome, LeaseVmPauser, RenewalTickReport,
-    VolumeLeaseRenewer, LEASE_RENEW_INTERVAL, LEASE_TTL_MS, NFS_LEASE_SELF_PAUSED_MARKER,
+    spawn_volume_lease_renewal, AdapterLeasePauser, LeasePauseOutcome, LeaseVmPauser,
+    RenewalTickReport, VolumeLeaseRenewer, LEASE_RENEW_INTERVAL, LEASE_TTL_MS,
+    NFS_LEASE_SELF_PAUSED_MARKER,
 };

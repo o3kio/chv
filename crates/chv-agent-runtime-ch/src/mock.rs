@@ -345,6 +345,42 @@ pub struct MockCloudHypervisorAdapter {
     /// `ChvError::Internal`. Used to pin the non-sealing branch: the transfer
     /// window must end and a paused source must be resumed.
     pub migration_definitive_failure: Arc<Mutex<bool>>,
+    /// Per-VM state returned by `vm_info`; a VM absent from this map reports
+    /// `Running` (the historical mock behaviour). `pause_vm`/`start_vm`/
+    /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
+    /// the adapter's observed state.
+    pub vm_states: Arc<Mutex<HashMap<String, String>>>,
+    /// VM ids passed to `pause_vm`, in call order.
+    pub pause_calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockCloudHypervisorAdapter {
+    /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
+    /// tests to distinguish a running guest from an already paused/stopped
+    /// one without driving a full create.
+    pub fn seed_vm(&self, vm_id: &str, state: &str) {
+        self.vms
+            .lock()
+            .unwrap()
+            .entry(vm_id.to_string())
+            .or_insert_with(|| VmConfig {
+                vm_id: vm_id.to_string(),
+                cpus: 1,
+                memory_bytes: 1024,
+                kernel_path: std::path::PathBuf::from("/dev/null"),
+                firmware_path: None,
+                disks: Vec::new(),
+                nics: Vec::new(),
+                api_socket_path: std::path::PathBuf::from("/dev/null"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+            });
+        self.vm_states
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string(), state.to_string());
+    }
 }
 
 #[async_trait]
@@ -362,19 +398,35 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .insert(config.vm_id.clone(), config.clone());
+        self.vm_states
+            .lock()
+            .unwrap()
+            .insert(config.vm_id.clone(), "Running".to_string());
         Ok(config.vm_id.clone())
     }
 
-    async fn start_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Running".to_string());
+        }
         Ok(())
     }
 
     async fn stop_vm(
         &self,
-        _vm_id: &str,
+        vm_id: &str,
         _force: bool,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Stopped".to_string());
+        }
         Ok(())
     }
 
@@ -394,6 +446,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 id: vm_id.to_string(),
             });
         }
+        self.vm_states.lock().unwrap().remove(vm_id);
         Ok(())
     }
 
@@ -401,11 +454,24 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
-    async fn pause_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn pause_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        self.pause_calls.lock().unwrap().push(vm_id.to_string());
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Paused".to_string());
+        }
         Ok(())
     }
 
-    async fn resume_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn resume_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Running".to_string());
+        }
         Ok(())
     }
 
@@ -499,8 +565,15 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
         Ok(VmInfo {
-            state: "Running".to_string(),
+            state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,
         })

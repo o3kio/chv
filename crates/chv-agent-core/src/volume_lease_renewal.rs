@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
+use chv_hypervisor_api::HypervisorAdapter;
 use tokio::sync::Mutex;
 
 use crate::cache::LeaseRecordHint;
@@ -79,6 +80,37 @@ impl LeaseVmPauser for VmRuntime {
             }
             // Paused/Stopped/Created/absent: nothing is executing. Pausing is
             // idempotent here rather than an error.
+            Ok(_) => Ok(LeasePauseOutcome::AlreadyNotRunning),
+            Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyNotRunning),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// [`LeaseVmPauser`] for compositions that hold the raw hypervisor adapter
+/// instead of a [`VmRuntime`] (core-native).
+///
+/// The adapter's `vm_info` is the only state source: only a `Running` guest
+/// executes and needs a pause. A paused/stopped/created VM, or a VM that is
+/// absent (`NotFound`), is already not running and is a no-op.
+pub struct AdapterLeasePauser {
+    adapter: Arc<dyn HypervisorAdapter>,
+}
+
+impl AdapterLeasePauser {
+    pub fn new(adapter: Arc<dyn HypervisorAdapter>) -> Self {
+        Self { adapter }
+    }
+}
+
+#[async_trait]
+impl LeaseVmPauser for AdapterLeasePauser {
+    async fn pause_for_lease_loss(&self, vm_id: &str) -> Result<LeasePauseOutcome, ChvError> {
+        match self.adapter.vm_info(vm_id).await {
+            Ok(info) if info.state == "Running" => {
+                self.adapter.pause_vm(vm_id, None).await?;
+                Ok(LeasePauseOutcome::Paused)
+            }
             Ok(_) => Ok(LeasePauseOutcome::AlreadyNotRunning),
             Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyNotRunning),
             Err(error) => Err(error),
@@ -842,6 +874,39 @@ mod tests {
         assert_eq!(report, RenewalTickReport::default());
         assert_eq!(authority.call_count(), 0);
         assert!(pauser.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adapter_pauser_pauses_a_running_vm_once() {
+        let adapter = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        adapter.seed_vm("vm-1", "Running");
+        let pauser = AdapterLeasePauser::new(adapter.clone());
+
+        assert_eq!(
+            pauser.pause_for_lease_loss("vm-1").await.unwrap(),
+            LeasePauseOutcome::Paused
+        );
+        assert_eq!(adapter.pause_calls.lock().unwrap().as_slice(), ["vm-1"]);
+    }
+
+    #[tokio::test]
+    async fn adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops() {
+        let adapter = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        adapter.seed_vm("vm-paused", "Paused");
+        adapter.seed_vm("vm-stopped", "Stopped");
+        let pauser = AdapterLeasePauser::new(adapter.clone());
+
+        for vm_id in ["vm-paused", "vm-stopped", "vm-absent"] {
+            assert_eq!(
+                pauser.pause_for_lease_loss(vm_id).await.unwrap(),
+                LeasePauseOutcome::AlreadyNotRunning,
+                "{vm_id}"
+            );
+        }
+        assert!(
+            adapter.pause_calls.lock().unwrap().is_empty(),
+            "a non-running or absent VM must never be paused"
+        );
     }
 
     #[tokio::test]

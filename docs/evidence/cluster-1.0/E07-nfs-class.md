@@ -11,17 +11,19 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 `legacy-stord`-owned. The control-plane lease **grant/epoch authority**
 (E07.3/E07.4), the **stord export witness** (E07.3), the **agent
 acquire-before-open / release-after-close wiring** (E07.3), and the **agent
-renewal + local self-pause** (E07.3) are implemented. There is still no
-voluntary stop when pause cannot be confirmed, no `write_unfenced` report, no
-shared read-only `nfs` mode, and no attach/detach/destroy lease gating beyond
-the release steps documented below. No multi-export support or production
-qualification is claimed.
+renewal + local self-pause** (E07.3) are implemented. The same manager,
+witness, renewal worker, and a lease pauser are wired into **core-native**
+(deployed authority mode), not only the legacy and Core-managed compositions.
+There is still no voluntary stop when pause cannot be confirmed, no
+`write_unfenced` report, no shared read-only `nfs` mode, and no
+attach/detach/destroy lease gating beyond the release steps documented below.
+No multi-export support or production qualification is claimed.
 
 ## Environment
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus this renewal/self-pause slice |
+| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause and core-native composition slices |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` |
@@ -348,11 +350,12 @@ Proved by:
 **Acquire before every class-`nfs` open.** `chv-agent-core::volume_lease_client`
 is the agent's client for the CP authority. It reuses the existing
 `ControlPlaneClient` mTLS/address construction, and its client surface is
-limited to `AcquireVolumeLease(Write)`, `ReleaseVolumeLease`, and
-`GetVolumeLease` (the wired paths use acquire and release); there is no
-renewal loop and no activation RPC. The production authority connects lazily
-from the persisted CP address + TLS paths, so a control plane that is down at
-agent boot makes `nfs` opens fail closed instead of failing startup.
+limited to `AcquireVolumeLease(Write)`, `RenewVolumeLease`,
+`ReleaseVolumeLease`, and `GetVolumeLease` (the wired paths use acquire,
+renew, and release); there is no activation RPC. The production authority
+connects lazily from the persisted CP address + TLS paths, so a control plane
+that is down at agent boot makes `nfs` opens fail closed instead of failing
+startup.
 
 Every open site acquires the grant **before** stord is contacted:
 
@@ -363,10 +366,19 @@ Every open site acquires the grant **before** stord is contacted:
 | `agent_server.rs::create_volume` | standalone create/open |
 | `reconcile.rs::prepare_vm_resources` | legacy reconcile create/recover/recreate |
 | `reconcile.rs` volume re-attach | legacy restart re-attach |
-| `resources.rs::AgentResourceController::open_volume` | Core-managed `HostResourceController` |
+| `resources.rs::AgentResourceController::open_volume` | Core-managed and core-native `HostResourceController` |
+
+The core-native composition builds the same manager in
+`cmd/chv-agent::start_core_native` and passes it through
+`AgentResourceController::with_volume_leases` before the controller becomes
+the Core runtime's resource seam. In that mode there is no `VmRuntime`, so the
+renewal worker pauses through `AdapterLeasePauser`, which calls the same
+`CloudHypervisorAdapter` instance the Core runtime uses.
 
 The `VolumeLeaseGrant` passed to stord is exactly the committed CP lease:
-`lease_epoch`, holder = the configured `node_id`, `lease_operation_id`, and
+`lease_epoch`, holder = this node's authoritative identity (the configured
+node id, or the Core-generated host id in core-native), `lease_operation_id`,
+and
 `lease_expires_unix_ms`. A refusal (`NFS_LEASE_HELD`, `NFS_LEASE_STALE`,
 `NFS_LEASE_FENCED`, `NFS_LEASE_INVALID`, …) or an unreachable CP returns an
 error, so no `OpenVolume`/create RPC happens. There is deliberately no
@@ -383,6 +395,23 @@ secret). It lets a release after an agent restart present the committed epoch
 instead of inventing one, and it carries the validated locator needed to
 release the stord witness. An old `cache.json` without the field still loads;
 the field is accepted and ignored by `cellhv-nodecache-migration`.
+
+Core-native deliberately does **not** persist hints into `config.cache_path`:
+a live NodeCache there trips the native-only activation fence
+(`StartupError::LegacyCachePresent` / `ActivationProvenance::
+live_cache_present`) on the next boot. It uses the dedicated sibling
+`<cache_path>.lease-hints.json` (for a cache path `node-cache.json`, the file
+is `node-cache.lease-hints.json`). Only `VolumeLeaseManager` writes that file,
+through `NodeCache::save`'s ordered temp-write + rename. Ordering is explicit:
+`StartupTransaction::activate_native_only` returns only after
+`PendingActivatedStore::finish` releases the NodeCache transaction/authority
+lock, and core-native loads the hint file and constructs the manager only
+after that call returns. The lease holder is the Core store's host identity
+(including an activation-generated id when `node_id` is unset), not the
+NodeCache bootstrap default. Core-native also rebuilds the in-memory
+VM/attachment projection from the Core store (never persisted) so the renewal
+worker can find the VMs attached to a leased volume. A missing hint file is
+normal; an unreadable one is logged and treated as no known hints.
 
 **Release after the handle closes.** The CP row is released first (it is the
 arbiter), then the stord export witness. A missing CP claim is success. A
@@ -429,6 +458,11 @@ Proved by:
 | `chv-agent-core::agent_server::tests::create_volume_nfs_refusal_never_reaches_stord` | `NFS_LEASE_HELD` → no stord open |
 | `chv-agent-core::agent_server::tests::create_volume_nfs_with_an_unreachable_cp_never_reaches_stord` | CP down → no stord open |
 | `chv-agent-core::agent_server::tests::create_volume_non_nfs_open_carries_no_lease` | non-`nfs` open is `lease: None`, zero CP calls |
+| `chv-agent-core::resources::tests::nfs_open_without_a_lease_manager_is_refused_before_any_stord_call` | the Core resource seam fails class `nfs` closed with `ControlPlaneUnavailable` and no stord call when no manager is configured |
+| `chv-agent-core::resources::tests::nfs_open_with_a_manager_acquires_and_sends_the_exact_grant` | the Core resource seam acquires before opening, sends epoch/holder/operation exactly, and persists the hint |
+| `chv-agent::tests::core_native_resources_supplies_a_volume_lease_manager` | core-native passes a manager to the resource seam and uses a sibling hint file without creating the fenced `cache.json` |
+| `chv-agent::tests::core_native_loads_persisted_lease_hints_from_the_dedicated_file` | a core-native restart restores committed hints from the dedicated file |
+| `chv-agent::tests::core_native_cache_projects_core_attachments_for_self_pause` | core-native seeds the in-memory VM/attachment projection so renewal can find a volume's VM |
 | `chv-agent-core::agent_server::tests::delete_vm_with_a_stale_lease_release_keeps_the_hint_and_succeeds` | stale release does not block delete; hint retained |
 | `chv-controlplane-service::orchestrator::tests::build_agent_vm_spec_refuses_read_only_nfs_disk` | a read-only `nfs` disk is refused before the nfs-facts fetch and names the volume |
 | `chv-agent-core::volume_lease_client::tests::read_only_nfs_open_is_refused_without_acquiring` | the agent refuses a read-only `nfs` grant without contacting the CP; read-only non-`nfs` is unaffected |
@@ -487,10 +521,15 @@ the renewal error. `reason` is `authority_lost` or `renewal_failed`.
 
 **Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
 place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
-paths), passing the process `VmRuntime` as the pauser. Each tick runs in a
-child task: a panic is logged and the supervisor continues, and a tick that
-exceeds 5 s is aborted and retried on the next cadence. Tests drive
-`VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps.
+paths), passing the process `VmRuntime` as the pauser. Core-native
+(`start_core_native`) builds the manager after native-only activation and
+starts the worker once with `AdapterLeasePauser` over the same
+`CloudHypervisorAdapter` the Core runtime uses; the pauser treats anything
+other than an observed `Running` VM — paused/stopped/created, or `NotFound` —
+as `AlreadyNotRunning`, and calls `pause_vm` at most once per episode. Each
+tick runs in a child task: a panic is logged and the supervisor continues, and
+a tick that exceeds 5 s is aborted and retried on the next cadence. Tests
+drive `VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps.
 
 Proved by:
 
@@ -504,6 +543,8 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::volume_without_an_attached_vm_pauses_nothing` | no attachment → no pause, lease kept |
 | `chv-agent-core::volume_lease_renewal::tests::non_nfs_volumes_are_never_renewed` | non-`nfs` hints make zero CP calls |
 | `chv-agent-core::volume_lease_renewal::tests::one_volumes_failure_does_not_stop_the_others` | a lost volume does not prevent the next volume renewing |
+| `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_pauses_a_running_vm_once` | the adapter-backed pauser pauses an observed `Running` VM exactly once |
+| `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyNotRunning` and never paused |
 
 ### Not yet implemented (must not be claimed)
 
@@ -537,6 +578,12 @@ Proved by:
   a future slice; no `force-release`/override RPC exists, and v1 deliberately
   refuses rather than guessing.
 - **CP restart / HA reconciliation** of in-flight handoffs.
+- **Core-native hint visibility**: core-native persists lease hints only in
+  `<cache_path>.lease-hints.json`, never in `cache.json` (the native-only
+  activation fence forbids a live NodeCache there). Tooling that reads only
+  `cache.json` will not see core-native lease hints. Unifying the two
+  projections would require a store change, not a second writer to the fenced
+  file.
 - **Metrics/audit**: `stord_release_volume_lease_total` counts releases, but
   there is no lease-specific metric increment for the CP decisions; the
   witness decision is logged (`info`) with `volume_id`, `holder`, `epoch`.
@@ -594,11 +641,11 @@ python3 -B scripts/check-docs-links.py
 | `chv-controlplane-service volume_lease` | 9 passed, 0 failed |
 | `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
-| `chv-agent-core nfs` | 53 passed, 0 failed, 1 ignored (real NFS probe) |
-| `chv-agent-core volume_lease` | 21 passed, 0 failed (13 client + 8 renewal/self-pause) |
-| `chv-agent-core volume_lease_renewal` | 8 passed, 0 failed |
-| `chv-agent-core` (full lib) | 462 passed, 0 failed, 1 ignored |
-| `chv-agent` | 24 lib + 1 integration passed, 0 failed |
+| `chv-agent-core nfs` | 64 passed, 0 failed, 1 ignored (real NFS probe) |
+| `chv-agent-core volume_lease` | 23 passed, 0 failed (13 client + 10 renewal/self-pause) |
+| `chv-agent-core volume_lease_renewal` | 10 passed, 0 failed |
+| `chv-agent-core` (full lib) | 466 passed, 0 failed, 1 ignored |
+| `chv-agent` | 27 lib + 1 integration passed, 0 failed |
 | clippy (`chv-agent-core` + `chv-agent`, all targets, `-D warnings`) | clean |
 | `cargo check --workspace --all-targets` | clean |
 | `check-no-println.sh` | passed |

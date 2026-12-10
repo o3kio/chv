@@ -1092,6 +1092,7 @@ dependencies = [
  "axum 0.7.9",
  "cellhv-core-runtime-owner",
  "cellhv-core-startup",
+ "cellhv-core-types",
  "chv-agent-core",
  "chv-agent-runtime-ch",
  "chv-common",

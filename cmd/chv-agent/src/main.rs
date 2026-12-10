@@ -371,15 +371,45 @@ async fn start_core_native(
     spawn_boot_watchdog(&process_adapter, &config.watchdog);
     let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
         process_adapter.clone();
-    let resources = Arc::new(chv_agent_core::resources::AgentResourceController::new(
-        config.stord_socket.clone(),
-        config.nwd_socket.clone(),
-    ));
+    // E07.3 core-native: the deployed authority has no VmRuntime, so the lease
+    // manager is built here and the renewal worker pauses through the same
+    // adapter the Core runtime uses. The startup transaction above has already
+    // released its NodeCache authority lock; the manager is the only writer of
+    // the dedicated lease-hint file.
+    let cache = load_core_native_cache(config).await;
+    // The Core store owns host identity in core-native. When the operator did
+    // not configure a node id, activation may have generated one; the lease
+    // holder must be that identity, never the cache bootstrap default.
+    match activated.service().host() {
+        Ok(host) => {
+            cache.lock().await.node_id = host.identity.id.to_string();
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "core-native host identity unavailable; lease grants will use the configured node id"
+            );
+        }
+    }
+    // The Core store, not NodeCache, is the VM authority in core-native. Seed
+    // the compatibility VM/attachment projection from it so the renewal worker
+    // can find the VMs attached to a volume when it must self-pause. This is
+    // in-memory only; core-native never persists `cache.json`.
+    let startup_vms = activated.service().vms();
+    if let Ok(vms) = &startup_vms {
+        cache.lock().await.rebuild_from_core(vms);
+    }
+    let volume_leases = core_native_volume_leases(config, &cache).await;
+    chv_agent_core::spawn_volume_lease_renewal(
+        volume_leases.clone(),
+        Arc::new(chv_agent_core::AdapterLeasePauser::new(adapter.clone())),
+    );
+    let resources = Arc::new(core_native_resources(config, volume_leases));
     // B9 (rc.8): same replay as the core-managed path. core-native is not the
     // qualified authority, but the nwd journal seeding contract is identical.
-    match activated.service().vms() {
+    match &startup_vms {
         Ok(vms) => {
-            if let Err(e) = replay_network_topologies(resources.as_ref(), &vms).await {
+            if let Err(e) = replay_network_topologies(resources.as_ref(), vms).await {
                 warn!(
                     error = %e,
                     "startup network topology replay did not complete; nwd will journal \
@@ -542,6 +572,83 @@ async fn resolve_tls_paths(
         .map(PathBuf::from)
         .or_else(|| config.ca_cert_path.clone());
     (tls_cert, tls_key, ca_cert)
+}
+
+/// Core-native cannot persist lease hints in `config.cache_path`: a live
+/// NodeCache file trips the native-only activation fence
+/// (`StartupError::LegacyCachePresent` / `ActivationProvenance::
+/// live_cache_present`) on the next boot. The manager therefore persists its
+/// hints in a dedicated sibling file. Only the `VolumeLeaseManager` writes
+/// this file, and it does so through `NodeCache::save`'s ordered temp+rename.
+fn core_native_lease_hint_path(config: &AgentConfig) -> PathBuf {
+    config.cache_path.with_extension("lease-hints.json")
+}
+
+/// Load the core-native cache after activation and re-seed the durable lease
+/// hints from the dedicated hint file.
+///
+/// Ordering: `StartupTransaction::activate_native_only` returns the
+/// `ActivatedStore` only after `PendingActivatedStore::finish` releases the
+/// NodeCache transaction/authority lock, so this load and every later manager
+/// save happen strictly after the startup transaction has finished. Core-native
+/// writes no other NodeCache file.
+async fn load_core_native_cache(config: &AgentConfig) -> Arc<tokio::sync::Mutex<NodeCache>> {
+    let mut cache = load_or_initialize_cache(config).await;
+    let hint_path = core_native_lease_hint_path(config);
+    match NodeCache::load(&hint_path).await {
+        Ok(saved) => {
+            cache.volume_leases = saved.volume_leases;
+            info!(
+                path = %hint_path.display(),
+                leases = cache.volume_leases.len(),
+                "restored core-native volume lease hints"
+            );
+        }
+        Err(ChvError::NotFound { .. }) => {}
+        Err(error) => {
+            warn!(
+                path = %hint_path.display(),
+                error = %error,
+                "failed to load core-native volume lease hints; a restart may not know its committed epochs"
+            );
+        }
+    }
+    Arc::new(tokio::sync::Mutex::new(cache))
+}
+
+/// Build the core-native class-`nfs` lease manager with the same authority,
+/// witness, node id and cache plumbing as the legacy/core-managed composition.
+async fn core_native_volume_leases(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> chv_agent_core::VolumeLeaseManager {
+    let (tls_cert, tls_key, ca_cert) = resolve_tls_paths(cache, config).await;
+    let node_id = cache.lock().await.node_id.clone();
+    chv_agent_core::VolumeLeaseManager::new(
+        Arc::new(chv_agent_core::ControlPlaneVolumeLease::reconnecting(
+            config.control_plane_addr.clone(),
+            tls_cert,
+            tls_key,
+            ca_cert,
+        )),
+        Arc::new(chv_agent_core::StordLeaseWitness::new(
+            config.stord_socket.clone(),
+        )),
+        node_id,
+        cache.clone(),
+        Some(core_native_lease_hint_path(config)),
+    )
+}
+
+fn core_native_resources(
+    config: &AgentConfig,
+    volume_leases: chv_agent_core::VolumeLeaseManager,
+) -> chv_agent_core::resources::AgentResourceController {
+    chv_agent_core::resources::AgentResourceController::new(
+        config.stord_socket.clone(),
+        config.nwd_socket.clone(),
+    )
+    .with_volume_leases(volume_leases)
 }
 
 async fn connect_control_plane(
@@ -2258,6 +2365,130 @@ mod tests {
         let cache = load_or_initialize_cache(&config).await;
         assert_eq!(cache.node_id, "node-123");
         assert_eq!(cache.node_state, "Bootstrapping");
+    }
+
+    #[tokio::test]
+    async fn core_native_resources_supplies_a_volume_lease_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            stord_socket: dir.path().join("stord.sock"),
+            nwd_socket: dir.path().join("nwd.sock"),
+            ..AgentConfig::default()
+        };
+
+        let cache = load_core_native_cache(&config).await;
+        let volume_leases = core_native_volume_leases(&config, &cache).await;
+        let resources = core_native_resources(&config, volume_leases);
+
+        assert!(
+            resources.has_volume_leases(),
+            "core-native must pass a lease manager to the Core resource seam"
+        );
+        assert_eq!(
+            core_native_lease_hint_path(&config),
+            dir.path().join("node-cache.lease-hints.json"),
+            "lease hints use a dedicated file so the native-only activation fence never sees cache.json"
+        );
+        assert!(
+            !config.cache_path.exists(),
+            "constructing the manager must not create the fenced NodeCache file"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_native_cache_projects_core_attachments_for_self_pause() {
+        use cellhv_core_types::{
+            BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, RequestedPowerState,
+            ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let cache = load_core_native_cache(&config).await;
+        let definition = VmDefinition {
+            id: VmId::new("vm-1").unwrap(),
+            name: "vm-1-guest".to_string(),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(1, 1024).unwrap(),
+            storage: vec![StorageAttachmentRef {
+                attachment_id: "vol-1".to_string(),
+                storage_ref: "vol-1".to_string(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: Some("nfs".to_string()),
+            }],
+            networks: vec![NetworkAttachmentRef {
+                attachment_id: "vm-1-net-0".to_string(),
+                network_ref: "net-0".to_string(),
+                mac_address: None,
+                addressing: None,
+                firewall_policy_json: None,
+            }],
+            requested_power_state: RequestedPowerState::Running,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::new(1).unwrap(),
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        };
+        cache
+            .lock()
+            .await
+            .rebuild_from_core(std::slice::from_ref(&definition));
+
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .vm_attachment_state("vm-1")
+                .map(|state| state.volume_ids.clone()),
+            Some(vec!["vol-1".to_string()]),
+            "the renewal worker must find the VM attached to an nfs volume"
+        );
+        assert!(!config.cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn core_native_loads_persisted_lease_hints_from_the_dedicated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let hint_path = core_native_lease_hint_path(&config);
+        let mut saved = NodeCache::new("node-native");
+        saved.volume_leases.insert(
+            "vol-1".to_string(),
+            chv_agent_core::cache::LeaseRecordHint {
+                node_id: "node-native".to_string(),
+                epoch: 4,
+                operation_id: "op".to_string(),
+                expires_unix_ms: 1_700_000_000_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-1.img".to_string(),
+            },
+        );
+        saved.save(&hint_path).await.unwrap();
+
+        let cache = load_core_native_cache(&config).await;
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(4)
+        );
+        assert!(!config.cache_path.exists());
     }
 
     #[test]
