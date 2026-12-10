@@ -13,7 +13,9 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 acquire-before-open / release-after-close wiring** (E07.3), and the **agent
 renewal + local self-pause** (E07.3) are implemented. The same manager,
 witness, renewal worker, and a lease pauser are wired into **core-native**
-(deployed authority mode), not only the legacy and Core-managed compositions.
+as well as the legacy and Core-managed compositions. Core-managed is the
+configured default and the mode the cluster lanes run; core-native is a
+selectable, separately verified mode (unit/helper coverage only).
 There is still no voluntary stop when pause cannot be confirmed, no
 `write_unfenced` report, no shared read-only `nfs` mode, and no
 attach/detach/destroy lease gating beyond the release steps documented below.
