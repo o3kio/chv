@@ -341,8 +341,9 @@ Contract tests for the code in this branch (not lab re-runs):
   fail-closed configuration cases.
 - `cargo test -p chv-controlplane-service dispatch_tls::tests` — control-plane
   startup parses the node CA, builds the client config (key/cert match), and
-  requires CN/SAN `chv-controlplane-client` with EKU `clientAuth`; mismatched
-  key, wrong CN, missing EKU, non-CA and unreadable-path cases are refused.
+  requires the exact subject CN `chv-controlplane-client` with EKU `clientAuth`;
+  mismatched key, wrong CN, a matching DNS SAN with a different CN, missing EKU,
+  non-CA and unreadable-path cases are refused.
 - `cargo test -p chv-agent agent_refuses_the_node_ca_as_client_ca_even_reencoded`
   and `agent_refuses_an_unparseable_client_ca_as_fatal`
   (`agent_accepts_a_distinct_client_ca` is the accepted case) — the agent

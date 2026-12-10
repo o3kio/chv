@@ -7,7 +7,10 @@
 //! of at startup. [`validate_dispatch_tls`] therefore reads all three files,
 //! parses the node CA, builds the rustls client configuration (which proves the
 //! private key matches the certificate), and enforces the identity contract:
-//! CN or DNS SAN exactly `chv-controlplane-client` and EKU `clientAuth`.
+//! the subject CN is exactly `chv-controlplane-client` and EKU is `clientAuth`.
+//! A DNS SAN carrying that name is not sufficient: the agent authorizes on the
+//! subject CN only, so a SAN-only certificate would pass startup and then fail
+//! every dispatch.
 //!
 //! Every rejection is a stable, operator-greppable string prefixed with
 //! [`ERROR_PREFIX`] that names the configuration field and file path.
@@ -20,30 +23,26 @@ use std::path::Path;
 /// Stable prefix for every dispatch-identity rejection.
 pub const ERROR_PREFIX: &str = "agent_transport.tls:";
 
-/// The one CN/DNS SAN a control-plane dispatch client may carry.
+/// The one CN a control-plane dispatch client must carry.
 pub const DISPATCH_CLIENT_COMMON_NAME: &str = "chv-controlplane-client";
 
 /// Facts extracted from the validated client leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchIdentityFacts {
-    /// Subject common name, when present.
+    /// Subject common name, when present. This is the authoritative identity.
     pub common_name: Option<String>,
-    /// DNS subject alternative names, in certificate order.
+    /// DNS subject alternative names, in certificate order. Reported in
+    /// rejection messages; a SAN never satisfies the dispatch identity.
     pub dns_sans: Vec<String>,
     /// Whether `extendedKeyUsage` contains `clientAuth`.
     pub client_auth_eku: bool,
 }
 
 impl DispatchIdentityFacts {
-    /// True when the identity contract is met: CN or a DNS SAN equals the
+    /// True when the identity contract is met: the subject CN equals the
     /// control-plane client name and the leaf is `clientAuth`.
     pub fn is_valid(&self) -> bool {
-        self.client_auth_eku
-            && (self.common_name.as_deref() == Some(DISPATCH_CLIENT_COMMON_NAME)
-                || self
-                    .dns_sans
-                    .iter()
-                    .any(|san| san == DISPATCH_CLIENT_COMMON_NAME))
+        self.client_auth_eku && self.common_name.as_deref() == Some(DISPATCH_CLIENT_COMMON_NAME)
     }
 }
 
@@ -97,15 +96,11 @@ pub fn validate_dispatch_identity_material(
              extension containing clientAuth (1.3.6.1.5.5.7.3.2) (ADR-029 §3)"
         ));
     }
-    if facts.common_name.as_deref() != Some(DISPATCH_CLIENT_COMMON_NAME)
-        && !facts
-            .dns_sans
-            .iter()
-            .any(|san| san == DISPATCH_CLIENT_COMMON_NAME)
-    {
+    if facts.common_name.as_deref() != Some(DISPATCH_CLIENT_COMMON_NAME) {
         return Err(format!(
-            "{ERROR_PREFIX} client_cert_path certificate CN or DNS SAN must be exactly \
-             {DISPATCH_CLIENT_COMMON_NAME:?}; found CN {:?}, DNS SANs {:?} (ADR-029 §3)",
+            "{ERROR_PREFIX} client_cert_path certificate subject CN must be exactly \
+             {DISPATCH_CLIENT_COMMON_NAME:?}; found CN {:?}, DNS SANs {:?} (ADR-029 §3; a \
+             DNS SAN alone is rejected by the agent, so it cannot satisfy this contract)",
             facts.common_name, facts.dns_sans
         ));
     }
@@ -347,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_expected_name_as_a_dns_san_only() {
+    fn refuses_a_matching_dns_san_when_the_subject_cn_differs() {
         let ca = test_ca();
         let leaf = leaf(
             &ca,
@@ -355,13 +350,16 @@ mod tests {
             Some(DISPATCH_CLIENT_COMMON_NAME),
             vec![ExtendedKeyUsagePurpose::ClientAuth],
         );
-        let facts = validate_dispatch_identity_material(
+        let err = validate_dispatch_identity_material(
             leaf.cert_pem.as_bytes(),
             leaf.key_pem.as_bytes(),
             ca.pem.as_bytes(),
         )
-        .expect("DNS SAN carries the dispatch identity");
-        assert!(facts.is_valid());
+        .expect_err("a DNS SAN alone must not satisfy the dispatch identity");
+        assert!(err.starts_with(ERROR_PREFIX), "{err}");
+        assert!(err.contains("subject CN"), "{err}");
+        assert!(err.contains(DISPATCH_CLIENT_COMMON_NAME), "{err}");
+        assert!(err.contains("some-other-cn"), "{err}");
     }
 
     #[test]

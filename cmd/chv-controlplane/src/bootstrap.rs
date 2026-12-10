@@ -361,8 +361,8 @@ pub async fn build_service(
 
     // The dispatch identity is startup state, not a per-dispatch detail: under
     // `mode = tcp` (or any multi-host topology) a bad certificate, key pair,
-    // CN/SAN, EKU, or node CA would otherwise fail every CP→agent dial with an
-    // opaque mTLS error. Validate it before any manager or listener is built
+    // subject CN, EKU, or node CA would otherwise fail every CP→agent dial with
+    // an opaque mTLS error. Validate it before any manager or listener is built
     // (ADR-029 §3).
     let agent_transport = config.effective_agent_transport();
     let dispatch_tls_required = agent_transport.mode == AgentTransportMode::Tcp
