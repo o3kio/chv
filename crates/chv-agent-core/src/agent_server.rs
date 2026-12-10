@@ -1457,6 +1457,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
                     id: Some(disk.volume_id.clone()),
+                    // E07.2d: the spec decides the open mode.
+                    direct: disk.direct_io(),
                 });
                 {
                     let mut cache = self.cache.lock().await;
@@ -1685,6 +1687,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             size_bytes: Some(size_bytes),
             backend_class: Some(backend_class.to_string()),
             nfs,
+            // E07.2d: a standalone volume attach carries no VM disk mode.
+            direct: None,
         };
         let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
@@ -1848,6 +1852,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             size_bytes: None,
             backend_class: Some(backend_class.to_string()),
             nfs,
+            // E07.2d: a standalone volume attach carries no VM disk mode.
+            direct: None,
         };
         let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5 class-dependent locator shaping, byte-identical to

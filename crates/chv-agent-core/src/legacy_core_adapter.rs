@@ -280,6 +280,18 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     if spec.nics.iter().any(|nic| !nic.tap_name.is_empty()) {
         return unsupported("nics.tap_name");
     }
+    // E07.2d (ADR-031 §3): O_DIRECT is a data-integrity requirement, never
+    // silently dropped. The Core definition's `StorageAttachmentRef` has no
+    // `direct` field (its journal contract is out of this slice's scope) and
+    // the executor opens buffered, so a spec that asks for O_DIRECT is
+    // refused here rather than converted into an incoherent buffered disk.
+    if spec.disks.iter().any(|disk| disk.direct_io()) {
+        return invalid(
+            "disks.direct",
+            "direct=true cannot be carried by the Core definition; \
+             migratable nfs disks require the legacy executor path",
+        );
+    }
 
     let requested_power_state = match spec.desired_state.as_str() {
         "Running" => RequestedPowerState::Running,
@@ -466,6 +478,38 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_a_direct_disk_the_core_definition_cannot_carry() {
+        // E07.2d: O_DIRECT is a data-integrity requirement — the adapter
+        // must refuse rather than let the Core executor silently open the
+        // disk buffered (its `StorageAttachmentRef` has no direct field).
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let mut spec = minimal_spec();
+        spec.disks.push(DiskSpec {
+            volume_id: "volume-a".into(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: Some("nfs".into()),
+            nfs: None,
+            direct: Some(true),
+        });
+        let err = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-a".into(),
+                spec: Box::new(spec),
+            },
+            version(1),
+        )
+        .unwrap_err();
+        match err {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "disks.direct"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn lifecycle_mapping_has_deterministic_scope_and_key() {
         let first = adapt_legacy_vm_mutation(
             &meta(),
@@ -613,6 +657,7 @@ mod tests {
             size_bytes: Some(10_737_418_240),
             backend_class: None,
             nfs: None,
+            direct: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -623,6 +668,7 @@ mod tests {
             size_bytes: None,
             backend_class: Some("lvm".into()),
             nfs: None,
+            direct: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -711,6 +757,7 @@ mod tests {
             size_bytes: None,
             backend_class: None,
             nfs: None,
+            direct: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -885,6 +932,7 @@ mod tests {
             size_bytes: None,
             backend_class: None,
             nfs: None,
+            direct: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),

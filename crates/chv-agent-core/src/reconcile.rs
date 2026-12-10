@@ -1339,6 +1339,10 @@ async fn prepare_vm_resources(
             path: PathBuf::from(export_path),
             read_only: disk.read_only,
             id: Some(disk.volume_id.clone()),
+            // E07.2d: the cached spec is the authority — a reconcile
+            // re-attach must not silently switch a migratable nfs disk
+            // back to buffered I/O.
+            direct: disk.direct_io(),
         });
         volume_ids.push(disk.volume_id.clone());
         let mut cache_guard = cache.lock().await;
@@ -3594,6 +3598,75 @@ mod tests {
                 ),
             ],
             "A1 must thread the disk spec's backend_class (defaulting to local when absent) and keep the vm-dir-nested locator"
+        );
+    }
+
+    fn direct_test_cache() -> NodeCache {
+        use crate::cache::DesiredStateFragment;
+        NodeCache {
+            node_state: "TenantReady".to_string(),
+            vm_fragments: {
+                let mut m = HashMap::new();
+                m.insert("vm-1".to_string(), DesiredStateFragment {
+                    id: "vm-1".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-direct","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-static","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#.to_vec(),
+                    policy_json: vec![],
+                    updated_at: "2024-01-01T00:00:00Z".to_string(),
+                    updated_by: "cp".to_string(),
+                });
+                m
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_vm_threads_disk_direct_flag_to_hypervisor_config() {
+        // E07.2d: a reconcile (re-)attach rebuilds the VmConfig from the
+        // cached spec, so the O_DIRECT decision must ride it — a
+        // respawned/reattached VMM must not silently switch a migratable
+        // disk back to buffered I/O. vol-direct carries the flag;
+        // vol-static (the explicit non-migratable opt-out) does not.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(direct_test_cache())),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+
+        let vms = mock.vms.lock().unwrap();
+        let config = vms.get("vm-1").expect("vm-1 created");
+        let direct = config
+            .disks
+            .iter()
+            .find(|d| d.id.as_deref() == Some("vol-direct"))
+            .expect("vol-direct disk");
+        assert!(
+            direct.direct,
+            "a migratable nfs disk must keep O_DIRECT through a reconcile re-attach"
+        );
+        let static_disk = config
+            .disks
+            .iter()
+            .find(|d| d.id.as_deref() == Some("vol-static"))
+            .expect("vol-static disk");
+        assert!(
+            !static_disk.direct,
+            "an absent direct flag must stay buffered (no inferred O_DIRECT)"
         );
     }
 

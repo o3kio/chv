@@ -526,6 +526,13 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(export_path),
             read_only: storage.read_only,
             id: Some(storage.attachment_id.clone()),
+            // E07.2d: this Core-definition path has no `DiskSpec` (the
+            // engine carries `StorageAttachmentRef`, which has no nfs
+            // identity and therefore can never shape a migratable nfs
+            // disk), so there is no spec flag to carry yet: buffered,
+            // as before. Threading `direct` here needs the Core
+            // definition contract, not this slice.
+            direct: false,
         });
         Ok(())
     }

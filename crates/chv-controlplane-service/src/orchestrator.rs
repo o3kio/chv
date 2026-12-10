@@ -2602,6 +2602,25 @@ impl Orchestrator {
             reason: format!("failed to query volume desired state: {e}"),
         })?;
 
+        // E07.2d defence in depth (ADR-031 §3): a migratable volume MUST be
+        // raw — two hosts cannot share a qcow2 image, and Cloud Hypervisor's
+        // `direct` on qcow2 is invalid. The BFF refuses the pair at accept
+        // (E07.2b-2a); this catches a hand-edited row BEFORE any agent call.
+        // It runs before the nfs facts fetch: the pair is permanently wrong,
+        // so a stale-facts retry code must not mask it.
+        for v in &volume_rows {
+            if v.migratable && v.image_type != "raw" {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: format!(
+                        "NFS_WRONG_IMAGE_TYPE: volume {} is migratable but has image_type \
+                         '{}'; a migratable volume must be raw",
+                        v.volume_id, v.image_type
+                    ),
+                });
+            }
+        }
+
         let nic_rows = sqlx::query_as::<_, VmNicRow>(
             r#"
             SELECT
@@ -2679,7 +2698,8 @@ impl Orchestrator {
         let disks: Vec<AgentDiskSpec> = volume_rows
             .into_iter()
             .map(|v| {
-                let nfs = if v.storage_class.as_deref() == Some("nfs") {
+                let is_nfs = v.storage_class.as_deref() == Some("nfs");
+                let nfs = if is_nfs {
                     nfs_record.as_ref().map(|record| AgentNfsSpec {
                         mount_path: record.mount_path.clone(),
                         fsid: record.fsid.clone(),
@@ -2705,6 +2725,14 @@ impl Orchestrator {
                     // "local" is never materialized into the spec.
                     backend_class: v.storage_class,
                     nfs,
+                    // E07.2d: O_DIRECT only for a migratable nfs disk;
+                    // every other disk omits the key entirely (the
+                    // agent's buffered default).
+                    direct: if is_nfs && v.migratable {
+                        Some(true)
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();
@@ -3110,6 +3138,13 @@ struct AgentDiskSpec {
     /// from this block.
     #[serde(skip_serializing_if = "Option::is_none")]
     nfs: Option<AgentNfsSpec>,
+    /// E07.2d (ADR-031 §3): O_DIRECT for a migratable `nfs` disk.
+    /// `Some(true)` iff the volume row is `storage_class = nfs` AND
+    /// `migratable = true` (and therefore `image_type = raw`); every other
+    /// disk OMITS the key — absence is the documented default and keeps
+    /// the pre-E07.2d wire bytes. The CP never sends `Some(false)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -4611,6 +4646,7 @@ mod tests {
             size_bytes: Some(1024),
             backend_class: None,
             nfs: None,
+            direct: None,
         };
         assert_eq!(
             serde_json::to_vec(&spec).unwrap(),
@@ -4626,6 +4662,7 @@ mod tests {
             size_bytes: Some(1024),
             backend_class: Some("lvm".to_string()),
             nfs: None,
+            direct: None,
         };
         assert_eq!(
             serde_json::to_vec(&lvm).unwrap(),
@@ -4634,7 +4671,8 @@ mod tests {
             "a non-nfs class must not grow an nfs key"
         );
 
-        // And an `nfs` disk carries the exact export identity block.
+        // And a migratable `nfs` disk carries the exact export identity
+        // block plus E07.2d's O_DIRECT flag (migratable ⇒ raw ⇒ direct).
         let nfs = AgentDiskSpec {
             volume_id: "vol-1".to_string(),
             read_only: false,
@@ -4646,11 +4684,33 @@ mod tests {
                 image_type: "raw".to_string(),
                 migratable: true,
             }),
+            direct: Some(true),
         };
         assert_eq!(
             serde_json::to_vec(&nfs).unwrap(),
-            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#.to_vec(),
-            "an nfs disk must carry the agent's exact nfs block"
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true}"#.to_vec(),
+            "a migratable nfs disk must carry direct:true after the nfs block"
+        );
+
+        // A NON-migratable `nfs` disk omits `direct` entirely: absence is
+        // the documented buffered default, never `"direct":false`.
+        let nfs_static = AgentDiskSpec {
+            volume_id: "vol-1".to_string(),
+            read_only: false,
+            size_bytes: Some(1024),
+            backend_class: Some("nfs".to_string()),
+            nfs: Some(AgentNfsSpec {
+                mount_path: "/mnt/chv-shared".to_string(),
+                fsid: "00000000000000ab".to_string(),
+                image_type: "qcow2".to_string(),
+                migratable: false,
+            }),
+            direct: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&nfs_static).unwrap(),
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}"#.to_vec(),
+            "a non-migratable nfs disk must not grow a direct key"
         );
     }
 
@@ -4687,6 +4747,24 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed nfs attachment");
+        // E07.2d: the same VM also carries a NON-migratable nfs volume,
+        // the explicit opt-out: its disk must omit `direct` entirely.
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-nfs-static', 'node-nfs', 'Vol vol-nfs-static', 1024, 'nfs', 'qcow2', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed non-migratable nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-nfs-static', 1, 'Attached', 'vm-nfs')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed non-migratable nfs attachment");
 
         let orchestrator = crate::Orchestrator::new(
             pool.clone(),
@@ -4734,12 +4812,85 @@ mod tests {
             .await
             .expect("fresh facts must build the spec");
         let spec: serde_json::Value = serde_json::from_str(&spec_json).unwrap();
-        let disk = &spec["disks"][0];
+        let disks = spec["disks"].as_array().expect("disks array");
+        let by_volume = |id: &str| {
+            disks
+                .iter()
+                .find(|d| d["volume_id"] == id)
+                .unwrap_or_else(|| panic!("disk for {id} missing: {spec}"))
+        };
+        let disk = by_volume("vol-nfs");
         assert_eq!(disk["backend_class"], "nfs");
         assert_eq!(disk["nfs"]["mount_path"], "/mnt/chv-shared");
         assert_eq!(disk["nfs"]["fsid"], "00000000000000ab");
         assert_eq!(disk["nfs"]["image_type"], "raw");
         assert_eq!(disk["nfs"]["migratable"], true);
+        // E07.2d: a migratable nfs disk is opened with O_DIRECT.
+        assert_eq!(
+            disk["direct"],
+            serde_json::json!(true),
+            "a migratable nfs disk must carry direct:true: {spec}"
+        );
+        // ... and a non-migratable one omits the key entirely (never
+        // `"direct":false`) — the agent's buffered default.
+        let static_disk = by_volume("vol-nfs-static");
+        assert!(
+            static_disk.get("direct").is_none(),
+            "a non-migratable nfs disk must omit the direct key: {spec}"
+        );
+    }
+
+    /// E07.2d defence in depth (ADR-031 §3): a `migratable` volume whose
+    /// row says `qcow2` (only possible via a hand-edited row — the BFF
+    /// refuses the pair at accept) fails the dispatch with the stable
+    /// `NFS_WRONG_IMAGE_TYPE:` reason, before any agent call. It fails
+    /// ahead of the nfs-facts check: the pair is permanently wrong, so a
+    /// stale-facts retry code must not mask it.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_migratable_qcow2_disk() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nfs").await;
+        seed_vm(&pool, "vm-bad-format", "node-nfs").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-bad', 'node-nfs', 'Vol vol-bad', 1024, 'nfs', 'qcow2', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed hand-edited volume row");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-bad', 1, 'Attached', 'vm-bad-format')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attachment");
+
+        let orchestrator = crate::Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            "/tmp/chv-{node_id}.sock".to_string(),
+            "/var/lib/chv/vmlinux".to_string(),
+            "/var/lib/chv/CLOUDHV.fd".to_string(),
+            crate::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let err = orchestrator
+            .build_agent_vm_spec("vm-bad-format")
+            .await
+            .expect_err("a migratable qcow2 row must fail the dispatch");
+        assert!(
+            err.to_string().starts_with("invalid argument")
+                && err.to_string().contains("NFS_WRONG_IMAGE_TYPE:"),
+            "the refusal must carry the stable code: {err}"
+        );
+        assert!(
+            err.to_string().contains("vol-bad"),
+            "the refusal must name the volume: {err}"
+        );
     }
 
     /// #379 PR 2 (A8): the claim query resolves the volume's storage

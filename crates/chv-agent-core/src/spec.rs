@@ -72,6 +72,19 @@ pub struct DiskSpec {
     /// [`DiskSpec::locator_options`] rather than silently ignored.
     #[serde(default)]
     pub nfs: Option<NfsVolumeSpec>,
+    /// O_DIRECT (`vm.create` disk `direct`) opt-in for this disk (ADR-031
+    /// §3, E07.2d). The control plane sets `true` iff the volume is a
+    /// migratable `nfs` volume; `None` means "not specified" (the
+    /// historical buffered open, and the explicit opt-out for a
+    /// non-migratable volume). Additive: an absent field deserializes and
+    /// serializes exactly like a pre-E07.2d spec.
+    ///
+    /// The agent never infers this from the class or `migratable` — the
+    /// control plane decides, the agent executes — it only refuses the
+    /// incoherent pair (`direct` + `nfs` qcow2, see
+    /// [`DiskSpec::locator_options`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
 }
 
 /// Operator-validated export identity for an `nfs`-class volume (ADR-031).
@@ -151,6 +164,14 @@ impl DiskSpec {
             .unwrap_or(chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS)
     }
 
+    /// Whether this disk must be opened with O_DIRECT (`vm.create` disk
+    /// `direct`), the single accessor every agent runtime site uses
+    /// (E07.2d). `None` — absent, the historical shape — means buffered
+    /// I/O.
+    pub fn direct_io(&self) -> bool {
+        self.direct.unwrap_or(false)
+    }
+
     /// Locator options for this disk's stord open. `nfs` requires the export
     /// identity; any other class must not carry it.
     ///
@@ -158,6 +179,13 @@ impl DiskSpec {
     /// contract cannot drift between VM create, standalone create, and
     /// reconcile. The map is empty for non-`nfs` classes, preserving the
     /// historical `open_volume` request byte-for-byte.
+    ///
+    /// E07.2d: Cloud Hypervisor's `direct` on a qcow2 image is invalid, so
+    /// the incoherent pair (`direct = Some(true)` + an `nfs` block with
+    /// `image_type = qcow2`) is refused here — every open path inherits
+    /// the refusal. `direct = Some(false)` is the explicit opt-out for a
+    /// non-migratable volume and is accepted; `direct` on a non-`nfs`
+    /// class is accepted but unused (local disks may legally use O_DIRECT).
     pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
         let class = self.backend_class_or_local();
         match (class, &self.nfs) {
@@ -166,7 +194,14 @@ impl DiskSpec {
                  nfs.image_type, nfs.migratable)"
                     .to_string(),
             ),
-            ("nfs", Some(nfs)) => nfs.locator_options(),
+            ("nfs", Some(nfs)) => {
+                if self.direct == Some(true) && nfs.image_type == "qcow2" {
+                    return Err("direct = true is invalid for nfs.image_type 'qcow2': \
+                         a migratable nfs disk must be raw"
+                        .to_string());
+                }
+                nfs.locator_options()
+            }
             (_, Some(_)) => Err(format!(
                 "backend class '{class}' must not carry the nfs export identity"
             )),
@@ -445,6 +480,7 @@ mod tests {
                 size_bytes: Some(1024),
                 backend_class: None,
                 nfs: None,
+                direct: None,
             }
         );
 
@@ -458,6 +494,7 @@ mod tests {
                 size_bytes: None,
                 backend_class: Some("lvm".to_string()),
                 nfs: None,
+                direct: None,
             }
         );
         // Re-parsing the same JSON is deterministic (same value back).
@@ -493,6 +530,7 @@ mod tests {
             size_bytes: None,
             backend_class: class.map(str::to_string),
             nfs,
+            direct: None,
         }
     }
 
@@ -640,6 +678,75 @@ mod tests {
             Some(nfs_spec("/mnt/chv-shared", "00000000000000ab", "raw", true))
         );
         assert_eq!(parsed.backend_class_or_local(), "nfs");
+    }
+
+    /// E07.2d (ADR-031 §3): the agent reads the CP's `direct` flag from the
+    /// exact wire bytes — present (`true`) for a migratable nfs disk,
+    /// absent for a non-migratable one and for every pre-E07.2d spec. The
+    /// agent never infers it from the class or `migratable`.
+    #[test]
+    fn direct_io_reads_the_cp_wire_shape_exactly() {
+        let migratable = r#"{"volume_id":"v","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true}"#;
+        let parsed: DiskSpec = serde_json::from_str(migratable).unwrap();
+        assert_eq!(parsed.direct, Some(true));
+        assert!(parsed.direct_io());
+
+        let static_disk = r#"{"volume_id":"v","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}"#;
+        let parsed: DiskSpec = serde_json::from_str(static_disk).unwrap();
+        assert_eq!(parsed.direct, None, "absence is the buffered default");
+        assert!(!parsed.direct_io());
+
+        // A pre-E07.2d spec deserializes exactly as before.
+        let parsed: DiskSpec = serde_json::from_str(r#"{"volume_id":"v"}"#).unwrap();
+        assert_eq!(parsed.direct, None);
+        assert!(!parsed.direct_io());
+    }
+
+    /// E07.2d: `direct = true` + an `nfs` qcow2 block is the incoherent
+    /// pair Cloud Hypervisor rejects — refused at the single open seam so
+    /// every path inherits the refusal, naming both fields.
+    #[test]
+    fn direct_with_qcow2_nfs_is_refused_at_the_open_seam() {
+        let mut disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "qcow2",
+                false,
+            )),
+        );
+        disk.direct = Some(true);
+        let error = disk.locator_options().unwrap_err();
+        assert!(error.contains("direct"), "{error}");
+        assert!(error.contains("nfs.image_type"), "{error}");
+        assert!(error.contains("qcow2"), "{error}");
+    }
+
+    /// E07.2d: an explicit opt-out (`direct = Some(false)`) is accepted for
+    /// any class, and `direct` on a non-`nfs` class is accepted but unused
+    /// (local disks may legally use O_DIRECT; this slice never sets it).
+    #[test]
+    fn direct_false_and_non_nfs_direct_are_accepted() {
+        let mut static_disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "qcow2",
+                false,
+            )),
+        );
+        static_disk.direct = Some(false);
+        let options = static_disk.locator_options().unwrap();
+        assert_eq!(options.len(), 4, "direct is not a locator option");
+
+        let mut local = nfs_disk(Some("local"), None);
+        local.direct = Some(true);
+        assert!(
+            local.locator_options().unwrap().is_empty(),
+            "direct on a non-nfs class must not fail and emits no options"
+        );
     }
 
     #[test]
