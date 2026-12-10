@@ -19,6 +19,10 @@ selectable, separately verified mode (unit/helper coverage only).
 There is still no voluntary stop when pause cannot be confirmed, no
 `write_unfenced` report, no shared read-only `nfs` mode, and no
 attach/detach/destroy lease gating beyond the release steps documented below.
+The Core-managed open path now carries the validated `nfs` export identity and
+the O_DIRECT intent through the Core definition and shapes the same absolute
+locator/option map as the legacy sites; a read-only `nfs` disk is refused at
+the Core resource seam before any CP grant or stord contact (§2e).
 No multi-export support or production qualification is claimed.
 
 ## Environment
@@ -155,6 +159,60 @@ at the single open seam.
 | `chv-agent-core::spec::tests::direct_io_reads_the_cp_wire_shape_exactly` | agent does not infer `direct` |
 | `chv-agent-core::spec::tests::direct_with_qcow2_nfs_is_refused_at_the_open_seam` | incoherent pair refused |
 | `chv-agent-core::spec::tests::direct_false_and_non_nfs_direct_are_accepted` | opt-out and other classes stay valid |
+
+## 2e. Core-managed definition and open (E07 follow-up)
+
+Core-managed is the configured default and the mode the cluster lanes run, so
+an `nfs` disk has to survive the Core definition and the Core executor, not
+only the legacy `DiskSpec` path. The definition now models what the CP already
+emits:
+
+- `cellhv_core_types::StorageAttachmentRef` carries `nfs_mount_path`,
+  `nfs_fsid`, `image_type`, `migratable`, and `direct`. Every field is
+  `Option` with `#[serde(default, skip_serializing_if = "Option::is_none")]`,
+  on both the public struct and its `RawStorageAttachmentRef` `try_from`
+  mirror, for the same journal-compatibility reason as `backend_class`: a
+  pre-E07 definition (no keys) still deserializes to `None`, and an
+  identity-bearing definition round-trips. `validate()` additionally requires
+  the four identity fields all-or-nothing; it invents no class restriction
+  beyond that invariant.
+- `legacy_core_adapter::convert_create_spec` carries the four identity fields
+  and `direct` into the definition. It no longer refuses a `direct=true`
+  legacy disk; every other legacy field Core cannot model (`nics.tap_name`,
+  …) is still refused rather than dropped.
+- `core_runtime::open_and_attach_volume` builds
+  `{nfs_mount_path}/{volume_id}.img` and the four locator options for
+  `backend_class == "nfs"`, passes the definition's real `direct` into the
+  hypervisor disk config, and passes `storage.read_only` through
+  `HostResourceController::open_volume`. Non-`nfs` opens keep the historical
+  VM-directory locator, size/seed option map, and buffered default.
+- The option keys have one producer:
+  `chv_hypervisor_api::resources::nfs_locator_options` (with
+  `nfs_volume_locator`), in the low crate both `chv-agent-core` and
+  `chv-agent-runtime-ch` depend on. `NfsVolumeSpec::locator_options` /
+  `volume_locator` delegate to it, so create/open/reconcile/destroy and the
+  Core path cannot drift; the legacy option map is byte-identical.
+- `cellhv-nodecache-migration` also carries the identity and `direct` across
+  the legacy-cache import, so a migrated Core definition does not lose them.
+- A read-only `nfs` disk through the Core resource seam is refused
+  `NFS_READ_ONLY_UNSUPPORTED` (`InvalidArgument`) by `grant_for_open` before
+  the CP is contacted, and therefore before any stord open. This closes the
+  gap where the seam hard-coded `read_only = false`; the refusal text and the
+  CP-side check are unchanged.
+
+Proved by:
+
+| Test | Proves |
+|---|---|
+| `cellhv-core-types::tests::storage_attachment_nfs_identity_and_direct_are_serde_additive` | a definition without the new keys deserializes to `None` identity; one with them (and `direct`) round-trips through the raw struct; a partial identity is rejected |
+| `chv-hypervisor-api::resources::tests::nfs_locator_options_emit_the_exact_backend_contract` | the shared producer emits exactly the four contract keys and refuses malformed identity values |
+| `chv-hypervisor-api::resources::tests::nfs_volume_locator_joins_the_validated_mount_and_refuses_unsafe_ids` | the shared locator is `{mount}/{volume_id}.img` and refuses unsafe ids |
+| `chv-agent-core::legacy_core_adapter::tests::create_carries_direct_and_the_nfs_export_identity_into_the_core_definition` | `direct=true` and all four identity fields convert and round-trip; a non-`nfs` disk stays absent/buffered |
+| `chv-agent-runtime-ch::core_runtime_test::create_vm_nfs_open_shapes_the_export_locator_options_and_direct` | Core-managed open sends the exact `/mnt/chv-shared/vol-nfs.img` locator and the four options, `direct: true`, `read_only: false` |
+| `chv-agent-runtime-ch::core_runtime_test::create_vm_non_nfs_open_keeps_the_historical_locator_and_options` | non-`nfs` opens keep the VM-dir locator, size/seed options only, and buffered I/O |
+| `chv-agent-runtime-ch::core_runtime_test::create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open` | an identity on any other class is refused before any open, matching the legacy rule |
+| `chv-agent-core::resources::tests::nfs_read_only_open_through_the_core_seam_is_refused_before_any_grant_or_stord_call` | the Core seam refuses a read-only `nfs` disk with `NFS_READ_ONLY_UNSUPPORTED:` with zero CP acquisitions and no stord contact |
+| `cellhv-nodecache-migration::tests::disk_nfs_identity_and_direct_translate_and_absent_stays_absent` | the legacy-cache import carries the identity/direct instead of rejecting or dropping them |
 
 ## Lease authority (E07.3/E07.4)
 
