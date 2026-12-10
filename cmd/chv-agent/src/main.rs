@@ -206,6 +206,7 @@ async fn start_core_managed(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     cache_path: PathBuf,
     stord_backend: &StordBackendInfo,
+    volume_leases: Option<chv_agent_core::VolumeLeaseManager>,
 ) -> Result<cellhv_core_runtime_owner::CoreRuntimeOwner, Box<dyn std::error::Error>> {
     let paths = cellhv_core_startup::StartupPaths {
         node_cache: config.cache_path.clone(),
@@ -262,10 +263,14 @@ async fn start_core_managed(
             warn!(error = %e, "core startup rebuild: skipping NodeCache rebuild from Core");
         }
     }
-    let resources = Arc::new(chv_agent_core::resources::AgentResourceController::new(
+    let mut resources = chv_agent_core::resources::AgentResourceController::new(
         config.stord_socket.clone(),
         config.nwd_socket.clone(),
-    ));
+    );
+    if let Some(volume_leases) = volume_leases {
+        resources = resources.with_volume_leases(volume_leases);
+    }
+    let resources = Arc::new(resources);
     // B9 (rc.8): re-ensure every network the Core authority says a live VM
     // uses. This seeds nwd's durable journal after a cold start/upgrade from
     // a pre-journal RC, while a later nwd-only restart recovers the journal
@@ -1055,6 +1060,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cache = Arc::new(tokio::sync::Mutex::new(cache));
 
+    // E07.3: one class-`nfs` lease coordinator for every agent surface
+    // (AgentServer lifecycle RPCs, legacy reconcile, and the Core runtime's
+    // HostResourceController). The authority connects lazily from the
+    // persisted CP address + mTLS material, so a control plane that is down at
+    // boot simply makes `nfs` opens fail closed instead of failing startup.
+    let volume_leases = {
+        let (tls_cert, tls_key, ca_cert) = resolve_tls_paths(&cache, &config).await;
+        let node_id = cache.lock().await.node_id.clone();
+        chv_agent_core::VolumeLeaseManager::new(
+            Arc::new(chv_agent_core::ControlPlaneVolumeLease::reconnecting(
+                config.control_plane_addr.clone(),
+                tls_cert,
+                tls_key,
+                ca_cert,
+            )),
+            Arc::new(chv_agent_core::StordLeaseWitness::new(
+                config.stord_socket.clone(),
+            )),
+            node_id,
+            cache.clone(),
+            Some(config.cache_path.clone()),
+        )
+    };
+
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
         let owner = match start_core_managed(
@@ -1063,6 +1092,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &cache,
             config.cache_path.clone(),
             &stord_backend,
+            Some(volume_leases.clone()),
         )
         .await
         {
@@ -1088,6 +1118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.runtime_dir.clone(),
     )
     .with_stord_backend(stord_backend.clone())
+    .with_volume_leases(volume_leases.clone())
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
@@ -1231,7 +1262,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             migration_registry,
         )
         .await
-        .with_stord_backend(stord_backend.clone()),
+        .with_stord_backend(stord_backend.clone())
+        .with_volume_leases(volume_leases.clone()),
         // Legacy: the full legacy provider-mutation surface (explicit opt-in).
         AgentAuthorityMode::Legacy => {
             warn!(
@@ -1249,6 +1281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await
             .with_stord_backend(stord_backend.clone())
+            .with_volume_leases(volume_leases.clone())
         }
         // CoreNative returns in run_core_native() well before this point; a
         // future variant here becomes a compile error instead of silently

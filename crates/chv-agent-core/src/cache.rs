@@ -4,7 +4,7 @@ use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -329,6 +329,29 @@ impl PendingControlPlaneMessage {
     }
 }
 
+/// E07.3: durable hint for a class-`nfs` volume lease this agent acquired.
+///
+/// The CP `volume_lease` row is the arbiter; this record only lets a release
+/// after an agent restart present the committed epoch instead of guessing.
+/// It carries no secret: the locator is the operator-visible export path and
+/// the operation id is the control-plane dispatch id. `backend_class` and
+/// `locator` are recorded so the stord export witness can be released even
+/// on a Core-runtime close path that no longer has the disk spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecordHint {
+    /// The node that owns the grant. Always this node for a locally cached
+    /// record; kept explicit so a copied/handwritten cache cannot be used to
+    /// release another node's authority.
+    pub node_id: String,
+    pub epoch: u64,
+    pub operation_id: String,
+    pub expires_unix_ms: i64,
+    #[serde(default)]
+    pub backend_class: String,
+    #[serde(default)]
+    pub locator: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeCache {
     pub cache_version: u32,
@@ -355,6 +378,10 @@ pub struct NodeCache {
     pub vm_attachments: HashMap<String, VmAttachmentState>,
     #[serde(default)]
     pub volume_handles: HashMap<String, String>,
+    /// E07.3: committed class-`nfs` lease hints, keyed by volume id. Absent
+    /// in an old `cache.json`; `serde(default)` keeps that file loadable.
+    #[serde(default)]
+    pub volume_leases: BTreeMap<String, LeaseRecordHint>,
     #[serde(default)]
     pub pending_control_plane: Vec<PendingControlPlaneMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +410,7 @@ impl NodeCache {
             network_fragments: HashMap::new(),
             vm_attachments: HashMap::new(),
             volume_handles: HashMap::new(),
+            volume_leases: BTreeMap::new(),
             pending_control_plane: Vec::new(),
             last_error: None,
             connectivity_state: ConnectivityState::Disconnected,
@@ -902,6 +930,40 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             CACHE_FILE_MODE
         );
+    }
+
+    #[tokio::test]
+    async fn old_cache_without_volume_leases_still_loads_and_a_new_one_roundtrips() {
+        // E07.3: `volume_leases` is additive. A cache.json written by an
+        // older agent has no such key; `serde(default)` must keep it
+        // loadable, and a new cache must persist the hint.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+
+        let old = serde_json::to_value(NodeCache::new("node-1")).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        assert!(old.remove("volume_leases").is_some());
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(CACHE_FILE_MODE)).unwrap();
+
+        let loaded = NodeCache::load(&path).await.expect("old cache loads");
+        assert!(loaded.volume_leases.is_empty());
+
+        let mut cache = NodeCache::new("node-1");
+        cache.volume_leases.insert(
+            "vol-1".to_string(),
+            LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch: 9,
+                operation_id: "op-1".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-1.img".to_string(),
+            },
+        );
+        cache.save(&path).await.unwrap();
+        let reloaded = NodeCache::load(&path).await.unwrap();
+        assert_eq!(reloaded.volume_leases.get("vol-1").unwrap().epoch, 9);
     }
 
     fn projected_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {

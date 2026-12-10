@@ -27,6 +27,7 @@ pub mod stord_backend;
 pub mod supervisor;
 pub mod telemetry;
 pub mod vm_runtime;
+pub mod volume_lease_client;
 
 pub use agent_server::{AgentAuth, AgentServer};
 pub use cache::NodeCache;
@@ -50,3 +51,7 @@ pub use state_machine::{NodeState, StateMachine};
 pub use supervisor::DaemonSupervisor;
 pub use telemetry::TelemetryReporter;
 pub use vm_runtime::{VmRecord, VmRuntime};
+pub use volume_lease_client::{
+    ControlPlaneVolumeLease, LeaseWitnessReleaser, StordLeaseWitness, VolumeLeaseAuthority,
+    VolumeLeaseManager, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
+};

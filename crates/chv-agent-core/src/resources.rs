@@ -24,6 +24,7 @@
 
 use crate::cache::NodeCache;
 use crate::daemon_clients::{NwdClient, StordClient};
+use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
@@ -40,6 +41,10 @@ use std::sync::Arc;
 pub struct AgentResourceController {
     stord_socket: PathBuf,
     nwd_socket: PathBuf,
+    /// E07.3: class-`nfs` opens acquire a CP grant before stord is contacted
+    /// and releases it after the session closes. `None` fails closed for
+    /// `nfs` (no grant can be obtained); every other class is unaffected.
+    volume_leases: Option<VolumeLeaseManager>,
 }
 
 impl AgentResourceController {
@@ -47,7 +52,15 @@ impl AgentResourceController {
         Self {
             stord_socket,
             nwd_socket,
+            volume_leases: None,
         }
+    }
+
+    /// Install the agent's class-`nfs` lease coordinator (E07.3). Builder
+    /// shape, mirroring the other optional authorities on this controller.
+    pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
+        self.volume_leases = Some(volume_leases);
+        self
     }
 
     /// Network ids nwd currently owns in its in-memory topology table.
@@ -79,10 +92,61 @@ impl HostResourceController for AgentResourceController {
         options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
-        let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
-            .open_volume_with_options(volume_id, backend_class, locator, options, operation_id)
+        let lease = match &self.volume_leases {
+            Some(manager) => {
+                manager
+                    .grant_for_open(
+                        volume_id,
+                        backend_class,
+                        locator,
+                        operation_id.unwrap_or(""),
+                    )
+                    .await?
+            }
+            None if backend_class == "nfs" => {
+                return Err(chv_errors::ChvError::ControlPlaneUnavailable {
+                    reason:
+                        "class nfs open requires a volume lease authority, and none is configured"
+                            .to_string(),
+                });
+            }
+            None => None,
+        };
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    let _ = manager.release(volume_id, REASON_VM_DELETE).await;
+                }
+                return Err(error);
+            }
+        };
+        match client
+            .open_volume_with_options(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                lease,
+                operation_id,
+            )
             .await
+        {
+            Ok(opened) => Ok(opened),
+            Err(error) => {
+                // The grant committed but the handle never existed.
+                if let Some(manager) = &self.volume_leases {
+                    if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                        tracing::warn!(
+                            volume_id,
+                            error = %release_error,
+                            "volume lease release after a failed open also failed"
+                        );
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn attach_volume_to_vm(
@@ -120,7 +184,21 @@ impl HostResourceController for AgentResourceController {
         let mut client = StordClient::connect(&self.stord_socket).await?;
         client
             .close_volume(volume_id, attachment_handle, operation_id)
-            .await
+            .await?;
+        // E07.3: the session is closed, so this node's write authority ends.
+        // Release the CP row first and the witness second; a release failure
+        // says so but never makes the close fail (the safe direction is a
+        // still-leased volume, not a resurrected writer).
+        if let Some(manager) = &self.volume_leases {
+            if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                tracing::warn!(
+                    volume_id,
+                    error = %error,
+                    "volume lease release after close failed; the volume may stay leased"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn close_detached_volume_sessions(
@@ -129,9 +207,25 @@ impl HostResourceController for AgentResourceController {
         operation_id: Option<&str>,
     ) -> Result<usize, ChvError> {
         let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
+        let closed = client
             .close_detached_volume_sessions(volume_id, operation_id)
-            .await
+            .await?;
+        // E07.3: the delete path closes detached sessions here instead of
+        // the single-handle `close_volume`. Only release when a session was
+        // actually closed: zero closed rows can mean a live attachment is
+        // still using the volume, whose authority must survive.
+        if closed > 0 {
+            if let Some(manager) = &self.volume_leases {
+                if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %error,
+                        "volume lease release after detached-session close failed; the volume may stay leased"
+                    );
+                }
+            }
+        }
+        Ok(closed)
     }
 
     async fn ensure_network_topology(

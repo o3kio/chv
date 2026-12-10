@@ -1,0 +1,1031 @@
+//! Agent-side class-`nfs` volume-lease acquisition and release (E07.3).
+//!
+//! D-CL1 makes the control plane's `volume_lease` row the only arbiter of write
+//! authority. This module is the agent's client for that authority:
+//!
+//! * **Acquire before open.** [`VolumeLeaseManager::grant_for_open`] asks the CP
+//!   for a `write` grant and only then returns the [`VolumeLeaseGrant`] the
+//!   caller presents on `OpenVolume`. stord writes/compares the export witness
+//!   after the CP commit. A refused or unreachable CP returns an error, so no
+//!   open (and no volume create) happens. There is deliberately no
+//!   "no lease" fallback.
+//! * **Persist the epoch.** The granted `(node, epoch, operation, expiry)` is
+//!   cached in [`NodeCache::volume_leases`](crate::cache::NodeCache) so a
+//!   release after an agent restart presents the committed epoch instead of
+//!   inventing one. The record also keeps the class + locator so the stord
+//!   witness can be released from paths that no longer hold the disk spec.
+//! * **Release after close.** The CP row is released first (it is the arbiter),
+//!   then the stord witness. A witness failure after a successful CP release is
+//!   logged but never resurrects authority. A stale/fenced CP release keeps the
+//!   cached hint and logs at `warn`; authority loss must not block a stop or
+//!   delete.
+//!
+//! Renewal (and the local pause/stop enforcement after failed renewal) is the
+//! next slice; this module intentionally has no renewal loop.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chv_errors::ChvError;
+use chv_stord_api::chv_stord_api as stord_proto;
+use control_plane_node_api::control_plane_node_api as proto;
+use tokio::sync::Mutex;
+
+use crate::cache::{LeaseRecordHint, NodeCache};
+use crate::control_plane::ControlPlaneClient;
+use crate::daemon_clients::StordClient;
+
+/// Release reasons recorded on the CP row. These are the authority-ending
+/// events this slice wires; other callers may pass their own reason text.
+pub const REASON_VM_STOP: &str = "vm_stop";
+pub const REASON_VM_DELETE: &str = "vm_delete";
+pub const REASON_VOLUME_DELETE: &str = "volume_delete";
+
+/// The CP-facing lease authority operations the agent needs. A trait keeps
+/// agent-core tests free of a live CP socket (and lets a future renewal slice
+/// reuse the same seam).
+#[async_trait]
+pub trait VolumeLeaseAuthority: Send + Sync {
+    async fn acquire(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        purpose: proto::VolumeLeasePurpose,
+    ) -> Result<proto::VolumeLease, ChvError>;
+
+    async fn release(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+        reason: &str,
+    ) -> Result<(), ChvError>;
+
+    async fn get(&self, volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError>;
+}
+
+/// stord-side witness release. Kept separate from the CP authority so a test
+/// can observe the order (CP first, then witness) without a daemon.
+#[async_trait]
+pub trait LeaseWitnessReleaser: Send + Sync {
+    async fn release(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        holder_node_id: &str,
+        epoch: u64,
+        reason: &str,
+    ) -> Result<(), ChvError>;
+}
+
+/// Real CP authority built on the agent's existing mTLS `ControlPlaneClient`.
+///
+/// The control plane is often unreachable at agent boot, so the production
+/// constructor ([`Self::reconnecting`]) keeps only the persisted address and
+/// TLS material and connects lazily on each lease RPC. A transport failure
+/// drops the channel so the next call reconnects; a *lease* refusal keeps the
+/// channel (the CP answered and its `NFS_LEASE_*` code is the real result).
+pub struct ControlPlaneVolumeLease {
+    client: Mutex<Option<ControlPlaneClient>>,
+    connection: Option<LeaseConnection>,
+}
+
+struct LeaseConnection {
+    endpoint: String,
+    tls_cert_path: Option<PathBuf>,
+    tls_key_path: Option<PathBuf>,
+    ca_cert_path: Option<PathBuf>,
+}
+
+impl ControlPlaneVolumeLease {
+    /// Use an already-connected client (tests, or a caller that connected for
+    /// another purpose).
+    pub fn new(client: ControlPlaneClient) -> Self {
+        Self {
+            client: Mutex::new(Some(client)),
+            connection: None,
+        }
+    }
+
+    /// Connect on demand from the persisted CP address + mTLS paths.
+    pub fn reconnecting(
+        endpoint: impl Into<String>,
+        tls_cert_path: Option<PathBuf>,
+        tls_key_path: Option<PathBuf>,
+        ca_cert_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            client: Mutex::new(None),
+            connection: Some(LeaseConnection {
+                endpoint: endpoint.into(),
+                tls_cert_path,
+                tls_key_path,
+                ca_cert_path,
+            }),
+        }
+    }
+
+    async fn ensure_connected(
+        client: &mut Option<ControlPlaneClient>,
+        connection: &Option<LeaseConnection>,
+    ) -> Result<(), ChvError> {
+        if client.is_some() {
+            return Ok(());
+        }
+        let Some(connection) = connection else {
+            return Err(ChvError::Internal {
+                reason: "volume lease client has no control-plane connection".to_string(),
+            });
+        };
+        let connected = ControlPlaneClient::new(
+            &connection.endpoint,
+            connection.tls_cert_path.as_deref(),
+            connection.tls_key_path.as_deref(),
+            connection.ca_cert_path.as_deref(),
+        )
+        .await?;
+        *client = Some(connected);
+        Ok(())
+    }
+
+    fn drop_transport(&self, client: &mut Option<ControlPlaneClient>, error: &ChvError) {
+        if matches!(error, ChvError::ControlPlaneUnavailable { .. }) {
+            *client = None;
+        }
+    }
+}
+
+fn request_meta(operation_id: &str) -> Option<proto::RequestMeta> {
+    Some(proto::RequestMeta {
+        operation_id: operation_id.to_string(),
+        requested_by: "agent".to_string(),
+        target_node_id: String::new(),
+        desired_state_version: String::new(),
+        request_unix_ms: chv_common::now_unix_ms(),
+    })
+}
+
+#[async_trait]
+impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
+    async fn acquire(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        purpose: proto::VolumeLeasePurpose,
+    ) -> Result<proto::VolumeLease, ChvError> {
+        let request = proto::AcquireVolumeLeaseRequest {
+            meta: request_meta(operation_id),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+            purpose: purpose as i32,
+        };
+        let mut guard = self.client.lock().await;
+        Self::ensure_connected(&mut guard, &self.connection).await?;
+        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+            reason: "volume lease client lost its control-plane connection".to_string(),
+        })?;
+        match client.acquire_volume_lease(request).await {
+            Ok(response) => response.lease.ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "control plane returned no lease for volume {volume_id} after a successful acquire"
+                ),
+            }),
+            Err(error) => {
+                self.drop_transport(&mut guard, &error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn release(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+        reason: &str,
+    ) -> Result<(), ChvError> {
+        let request = proto::ReleaseVolumeLeaseRequest {
+            meta: request_meta(""),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            epoch,
+            reason: reason.to_string(),
+        };
+        let mut guard = self.client.lock().await;
+        Self::ensure_connected(&mut guard, &self.connection).await?;
+        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+            reason: "volume lease client lost its control-plane connection".to_string(),
+        })?;
+        match client.release_volume_lease(request).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.drop_transport(&mut guard, &error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn get(&self, volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
+        let request = proto::GetVolumeLeaseRequest {
+            meta: request_meta(""),
+            volume_id: volume_id.to_string(),
+        };
+        let mut guard = self.client.lock().await;
+        Self::ensure_connected(&mut guard, &self.connection).await?;
+        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+            reason: "volume lease client lost its control-plane connection".to_string(),
+        })?;
+        match client.get_volume_lease(request).await {
+            Ok(response) => Ok(response.lease),
+            Err(error) => {
+                self.drop_transport(&mut guard, &error);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Real stord witness release over the local Unix socket.
+pub struct StordLeaseWitness {
+    socket: PathBuf,
+}
+
+impl StordLeaseWitness {
+    pub fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+}
+
+#[async_trait]
+impl LeaseWitnessReleaser for StordLeaseWitness {
+    async fn release(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        holder_node_id: &str,
+        epoch: u64,
+        reason: &str,
+    ) -> Result<(), ChvError> {
+        let mut client = StordClient::connect(&self.socket).await?;
+        client
+            .release_volume_lease(
+                volume_id,
+                backend_class,
+                locator,
+                holder_node_id,
+                epoch,
+                reason,
+                None,
+            )
+            .await
+    }
+}
+
+/// Per-agent coordinator: CP authority + witness releaser + the local cache
+/// that remembers this node's committed epochs.
+#[derive(Clone)]
+pub struct VolumeLeaseManager {
+    authority: Arc<dyn VolumeLeaseAuthority>,
+    witness: Arc<dyn LeaseWitnessReleaser>,
+    node_id: String,
+    cache: Arc<Mutex<NodeCache>>,
+    cache_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for VolumeLeaseManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeLeaseManager")
+            .field("node_id", &self.node_id)
+            .field("cache_path", &self.cache_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VolumeLeaseManager {
+    pub fn new(
+        authority: Arc<dyn VolumeLeaseAuthority>,
+        witness: Arc<dyn LeaseWitnessReleaser>,
+        node_id: impl Into<String>,
+        cache: Arc<Mutex<NodeCache>>,
+        cache_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            authority,
+            witness,
+            node_id: node_id.into(),
+            cache,
+            cache_path,
+        }
+    }
+
+    /// Acquire a write grant for an open of `backend_class`.
+    ///
+    /// Non-`nfs` classes return `None` and never contact the CP, which keeps
+    /// every local/lvm/ceph/iscsi open byte-identical to the pre-E07 path. An
+    /// `nfs` open either returns a grant or an error; there is no third state.
+    pub async fn grant_for_open(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        operation_id: &str,
+    ) -> Result<Option<stord_proto::VolumeLeaseGrant>, ChvError> {
+        if backend_class != "nfs" {
+            return Ok(None);
+        }
+        if self.node_id.trim().is_empty() {
+            return Err(ChvError::ControlPlaneUnavailable {
+                reason:
+                    "class nfs open requires this node's id before a volume lease can be acquired"
+                        .to_string(),
+            });
+        }
+        let lease = self
+            .authority
+            .acquire(
+                &self.node_id,
+                volume_id,
+                operation_id,
+                proto::VolumeLeasePurpose::Write,
+            )
+            .await?;
+        if lease.owner_node_id != self.node_id {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "control plane granted volume {volume_id} to node {:?}, not to this node {:?}",
+                    lease.owner_node_id, self.node_id
+                ),
+            });
+        }
+        if lease.epoch == 0 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "control plane returned epoch 0 for volume {volume_id}; refusing to invent authority"
+                ),
+            });
+        }
+        let grant_operation_id = if lease.operation_id.trim().is_empty() {
+            operation_id.to_string()
+        } else {
+            lease.operation_id.clone()
+        };
+        let hint = LeaseRecordHint {
+            node_id: self.node_id.clone(),
+            epoch: lease.epoch,
+            operation_id: grant_operation_id.clone(),
+            expires_unix_ms: lease.expires_unix_ms,
+            backend_class: backend_class.to_string(),
+            locator: locator.to_string(),
+        };
+        {
+            let mut cache = self.cache.lock().await;
+            cache.volume_leases.insert(volume_id.to_string(), hint);
+            if let Some(path) = &self.cache_path {
+                if let Err(error) = cache.save(path).await {
+                    tracing::warn!(
+                        volume_id,
+                        epoch = lease.epoch,
+                        error = %error,
+                        "failed to persist the volume lease hint; release after restart may lack the epoch"
+                    );
+                }
+            }
+        }
+        tracing::info!(
+            volume_id,
+            epoch = lease.epoch,
+            node = %self.node_id,
+            operation_id = %grant_operation_id,
+            "class nfs volume lease acquired"
+        );
+        Ok(Some(stord_proto::VolumeLeaseGrant {
+            lease_epoch: lease.epoch,
+            lease_holder_node_id: self.node_id.clone(),
+            lease_operation_id: grant_operation_id,
+            lease_expires_unix_ms: lease.expires_unix_ms,
+        }))
+    }
+
+    /// Release authority for `volume_id` after the VMM/stord handle has closed.
+    ///
+    /// Only a lease this node acquired (the cached hint) is released. That is
+    /// deliberate: a local/non-`nfs` cleanup must never query — much less
+    /// release — a CP claim it does not own, and a missing hint simply means
+    /// there is nothing of ours to release (success).
+    ///
+    /// The CP row is the arbiter, so it is released first; the stord witness
+    /// is marked released only after the CP accepted the release. On
+    /// `NFS_LEASE_STALE`/`FENCED`/`SUSPECT` or an unreachable CP the cached
+    /// hint is kept and the error returned (callers log it and continue — a
+    /// stop/delete must not be blocked by authority loss).
+    pub async fn release(&self, volume_id: &str, reason: &str) -> Result<(), ChvError> {
+        let cached = {
+            let cache = self.cache.lock().await;
+            cache.volume_leases.get(volume_id).cloned()
+        };
+        let hint = match cached {
+            Some(hint) => {
+                if hint.node_id != self.node_id {
+                    tracing::warn!(
+                        volume_id,
+                        cached_node = %hint.node_id,
+                        node = %self.node_id,
+                        "cached volume lease belongs to another node; refusing to release it"
+                    );
+                    return Ok(());
+                }
+                hint
+            }
+            None => {
+                tracing::debug!(volume_id, reason, "no cached volume lease to release");
+                return Ok(());
+            }
+        };
+
+        let release = self
+            .authority
+            .release(&self.node_id, volume_id, hint.epoch, reason)
+            .await;
+        match release {
+            Ok(()) => {
+                tracing::info!(
+                    volume_id,
+                    epoch = hint.epoch,
+                    node = %self.node_id,
+                    reason,
+                    "volume lease released"
+                );
+            }
+            Err(error) => {
+                if is_missing_lease(&error) {
+                    tracing::info!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        reason,
+                        "control-plane volume lease already absent"
+                    );
+                } else {
+                    // Keep the hint: a later retry needs the same epoch, and
+                    // clearing it would silently forget authority we may still
+                    // hold. Never blocks the caller's stop/delete.
+                    tracing::warn!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        node = %self.node_id,
+                        error = %error,
+                        "volume lease release failed; keeping the cached epoch"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+
+        {
+            let mut cache = self.cache.lock().await;
+            cache.volume_leases.remove(volume_id);
+            if let Some(path) = &self.cache_path {
+                if let Err(error) = cache.save(path).await {
+                    tracing::warn!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        error = %error,
+                        "failed to persist volume lease hint removal"
+                    );
+                }
+            }
+        }
+
+        if hint.backend_class == "nfs" && !hint.locator.is_empty() {
+            if let Err(error) = self
+                .witness
+                .release(
+                    volume_id,
+                    &hint.backend_class,
+                    &hint.locator,
+                    &self.node_id,
+                    hint.epoch,
+                    reason,
+                )
+                .await
+            {
+                // The CP row is already released, so the witness is forensic
+                // only now. A failure must not resurrect authority and must not
+                // fail the caller's stop/delete.
+                tracing::warn!(
+                    volume_id,
+                    epoch = hint.epoch,
+                    error = %error,
+                    "export witness release failed after the CP release; authority is already gone"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// This node's id, as recorded at construction (never a request value).
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+
+fn is_missing_lease(error: &ChvError) -> bool {
+    matches!(error, ChvError::NotFound { .. })
+}
+
+/// Map a `tonic::Status` from the CP lease RPC to a structured error, keeping
+/// the contract code from the message. Never invents a code: a status without
+/// an `NFS_LEASE_*` marker maps by gRPC code only.
+pub fn status_to_chv_error(status: tonic::Status, volume_id: &str) -> ChvError {
+    const CODES: &[&str] = &[
+        "NFS_LEASE_HELD",
+        "NFS_LEASE_STALE",
+        "NFS_LEASE_FENCED",
+        "NFS_LEASE_SUSPECT",
+        "NFS_LEASE_INVALID",
+        "NFS_LEASE_NOT_PREPARED",
+        "NFS_LEASE_NOT_DESTINATION",
+        "NFS_LEASE_SOURCE_RUNNING",
+        "NFS_LEASE_UNAVAILABLE",
+        "NFS_LEASE_UNFENCED",
+    ];
+    let message = status.message().to_string();
+    if let Some(code) = CODES.iter().find(|code| message.contains(**code)) {
+        return ChvError::LeaseRefused {
+            code: (*code).to_string(),
+            volume_id: volume_id.to_string(),
+            message,
+        };
+    }
+    match status.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+            ChvError::ControlPlaneUnavailable { reason: message }
+        }
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => {
+            ChvError::Unauthorized { reason: message }
+        }
+        tonic::Code::NotFound => ChvError::NotFound {
+            resource: "volume_lease".to_string(),
+            id: volume_id.to_string(),
+        },
+        tonic::Code::InvalidArgument => ChvError::InvalidArgument {
+            field: "volume_lease".to_string(),
+            reason: message,
+        },
+        _ => ChvError::Internal {
+            reason: format!("control-plane volume lease RPC failed: {message}"),
+        },
+    }
+}
+
+/// Build a `VolumeLeaseGrant` for tests/diagnostics without touching the CP.
+/// Production always goes through [`VolumeLeaseManager::grant_for_open`].
+#[cfg(test)]
+fn grant_for(
+    holder: &str,
+    operation_id: &str,
+    epoch: u64,
+    expires_unix_ms: i64,
+) -> stord_proto::VolumeLeaseGrant {
+    stord_proto::VolumeLeaseGrant {
+        lease_epoch: epoch,
+        lease_holder_node_id: holder.to_string(),
+        lease_operation_id: operation_id.to_string(),
+        lease_expires_unix_ms: expires_unix_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use crate::cache::NodeCache;
+
+    #[derive(Default)]
+    struct MockAuthority {
+        acquire_result: StdMutex<Option<Result<proto::VolumeLease, ChvError>>>,
+        get_result: StdMutex<Option<Option<proto::VolumeLease>>>,
+        releases: StdMutex<Vec<(String, u64, String)>>,
+        acquire_calls: AtomicUsize,
+        release_error: StdMutex<Option<ChvError>>,
+        next_epoch: AtomicU64,
+        trace: Arc<StdMutex<Vec<&'static str>>>,
+        /// `(node_id, volume_id, operation_id, purpose)` the manager sent.
+        requests: StdMutex<Vec<(String, String, String, i32)>>,
+    }
+
+    impl MockAuthority {
+        fn granting(epoch: u64) -> Self {
+            let authority = Self::default();
+            authority.next_epoch.store(epoch, Ordering::SeqCst);
+            authority
+        }
+    }
+
+    fn lease(volume_id: &str, node: &str, epoch: u64) -> proto::VolumeLease {
+        proto::VolumeLease {
+            volume_id: volume_id.to_string(),
+            owner_node_id: node.to_string(),
+            epoch,
+            state: proto::VolumeLeaseState::Held as i32,
+            operation_id: "op-grant".to_string(),
+            purpose: proto::VolumeLeasePurpose::Write as i32,
+            acquired_unix_ms: 1,
+            renewed_unix_ms: 1,
+            expires_unix_ms: 1_700_000_030_000,
+            handoff_destination_node_id: None,
+            handoff_epoch: None,
+        }
+    }
+
+    #[async_trait]
+    impl VolumeLeaseAuthority for MockAuthority {
+        async fn acquire(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            operation_id: &str,
+            purpose: proto::VolumeLeasePurpose,
+        ) -> Result<proto::VolumeLease, ChvError> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            self.requests.lock().unwrap().push((
+                node_id.to_string(),
+                volume_id.to_string(),
+                operation_id.to_string(),
+                purpose as i32,
+            ));
+            if let Some(result) = self.acquire_result.lock().unwrap().take() {
+                return result;
+            }
+            let epoch = self.next_epoch.load(Ordering::SeqCst);
+            Ok(lease(volume_id, node_id, epoch))
+        }
+
+        async fn release(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+            reason: &str,
+        ) -> Result<(), ChvError> {
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            self.trace.lock().unwrap().push("cp");
+            match self.release_error.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => {
+                    let _ = node_id;
+                    Ok(())
+                }
+            }
+        }
+
+        async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
+            Ok(self.get_result.lock().unwrap().take().flatten())
+        }
+    }
+
+    /// `(volume_id, holder_node, locator, epoch, reason)`.
+    type WitnessRelease = (String, String, String, u64, String);
+
+    #[derive(Default)]
+    struct MockWitness {
+        releases: StdMutex<Vec<WitnessRelease>>,
+        fail: StdMutex<Option<ChvError>>,
+        trace: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl LeaseWitnessReleaser for MockWitness {
+        async fn release(
+            &self,
+            volume_id: &str,
+            backend_class: &str,
+            locator: &str,
+            holder_node_id: &str,
+            epoch: u64,
+            reason: &str,
+        ) -> Result<(), ChvError> {
+            self.releases.lock().unwrap().push((
+                volume_id.to_string(),
+                holder_node_id.to_string(),
+                locator.to_string(),
+                epoch,
+                reason.to_string(),
+            ));
+            self.trace.lock().unwrap().push("witness");
+            let _ = backend_class;
+            match self.fail.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn manager_with(
+        authority: Arc<dyn VolumeLeaseAuthority>,
+        witness: Arc<dyn LeaseWitnessReleaser>,
+        cache: Arc<Mutex<NodeCache>>,
+        cache_path: Option<PathBuf>,
+    ) -> VolumeLeaseManager {
+        VolumeLeaseManager::new(authority, witness, "node-1", cache, cache_path)
+    }
+
+    fn nfs_locator() -> &'static str {
+        "/mnt/chv-shared/vol-1.img"
+    }
+
+    #[tokio::test]
+    async fn acquire_success_returns_the_exact_committed_grant_and_persists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(7));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness,
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+
+        let grant = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .expect("acquire")
+            .expect("nfs grant");
+        assert_eq!(
+            authority.requests.lock().unwrap().as_slice(),
+            [(
+                "node-1".to_string(),
+                "vol-1".to_string(),
+                "op-open".to_string(),
+                proto::VolumeLeasePurpose::Write as i32,
+            )],
+            "the acquire request carries this node, volume, operation, and write purpose"
+        );
+
+        assert_eq!(
+            grant,
+            stord_proto::VolumeLeaseGrant {
+                lease_epoch: 7,
+                lease_holder_node_id: "node-1".to_string(),
+                lease_operation_id: "op-grant".to_string(),
+                lease_expires_unix_ms: 1_700_000_030_000,
+            }
+        );
+        let cached = cache.lock().await.volume_leases.get("vol-1").cloned();
+        assert_eq!(
+            cached,
+            Some(LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch: 7,
+                operation_id: "op-grant".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: "nfs".to_string(),
+                locator: nfs_locator().to_string(),
+            })
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert_eq!(reloaded.volume_leases.get("vol-1").unwrap().epoch, 7);
+    }
+
+    #[tokio::test]
+    async fn non_nfs_open_never_contacts_the_cp_and_carries_no_lease() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(1));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness, cache.clone(), None);
+
+        let grant = manager
+            .grant_for_open("vol-local", "local", "vol-local.img", "op-open")
+            .await
+            .expect("no CP needed");
+        assert!(grant.is_none());
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn acquire_refusal_preserves_the_cp_code_and_persists_nothing() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(1));
+        *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::LeaseRefused {
+            code: "NFS_LEASE_HELD".to_string(),
+            volume_id: "vol-1".to_string(),
+            message: "held by node-b at epoch 3".to_string(),
+        }));
+        let manager = manager_with(
+            authority,
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+
+        let error = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains("NFS_LEASE_HELD"), "{error}");
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreachable_cp_refuses_the_nfs_grant() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(1));
+        *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::ControlPlaneUnavailable {
+            reason: "connection refused".to_string(),
+        }));
+        let manager = manager_with(
+            authority,
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        let error = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .expect_err("must fail closed");
+        assert!(matches!(error, ChvError::ControlPlaneUnavailable { .. }));
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_uses_the_cached_epoch_then_releases_the_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let trace = Arc::new(StdMutex::new(Vec::new()));
+        let authority = Arc::new(MockAuthority {
+            trace: trace.clone(),
+            ..MockAuthority::granting(11)
+        });
+        let witness = Arc::new(MockWitness {
+            trace: trace.clone(),
+            ..MockWitness::default()
+        });
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .unwrap();
+
+        manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 11, REASON_VM_DELETE.to_string())]
+        );
+        assert_eq!(
+            witness.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                "node-1".to_string(),
+                nfs_locator().to_string(),
+                11,
+                REASON_VM_DELETE.to_string(),
+            )]
+        );
+        assert_eq!(
+            trace.lock().unwrap().as_slice(),
+            ["cp", "witness"],
+            "the CP row must be released before the forensic witness"
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_without_a_live_cp_lease_is_success() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::default());
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache, None);
+
+        manager.release("vol-1", REASON_VM_STOP).await.unwrap();
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_when_the_cp_row_is_already_gone_is_success() {
+        // The CP release is idempotent, but a `NotFound` must still be
+        // treated as "nothing of mine is live": drop the hint and release
+        // the witness instead of retrying forever.
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .unwrap();
+        *authority.release_error.lock().unwrap() = Some(ChvError::NotFound {
+            resource: "volume_lease".to_string(),
+            id: "vol-1".to_string(),
+        });
+
+        manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
+
+        assert!(cache.lock().await.volume_leases.is_empty());
+        assert_eq!(witness.releases.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_release_keeps_the_hint_and_does_not_touch_the_witness() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .unwrap();
+        *authority.release_error.lock().unwrap() = Some(ChvError::LeaseRefused {
+            code: "NFS_LEASE_STALE".to_string(),
+            volume_id: "vol-1".to_string(),
+            message: "epoch 11 is behind current 12".to_string(),
+        });
+
+        let error = manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect_err("stale release surfaces for logging");
+        assert!(error.to_string().contains("NFS_LEASE_STALE"), "{error}");
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(11),
+            "a failed release must keep the epoch for the next retry"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "the witness is only released after the CP accepts the release"
+        );
+    }
+
+    #[tokio::test]
+    async fn witness_failure_after_cp_release_does_not_restore_authority() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        *witness.fail.lock().unwrap() = Some(ChvError::BackendUnavailable {
+            backend: "stord".to_string(),
+            reason: "NFS_LEASE_UNAVAILABLE".to_string(),
+        });
+        let manager = manager_with(authority.clone(), witness, cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .await
+            .unwrap();
+
+        manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
+        assert_eq!(authority.releases.lock().unwrap().len(), 1);
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[test]
+    fn status_mapping_keeps_the_cp_code_and_never_invents_one() {
+        let held = status_to_chv_error(
+            tonic::Status::already_exists("NFS_LEASE_HELD on vol-1: held by node-b"),
+            "vol-1",
+        );
+        assert!(matches!(
+            held,
+            ChvError::LeaseRefused { ref code, .. } if code == "NFS_LEASE_HELD"
+        ));
+
+        let unavailable = status_to_chv_error(tonic::Status::unavailable("offline"), "vol-1");
+        assert!(matches!(
+            unavailable,
+            ChvError::ControlPlaneUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn grant_helper_is_available_to_tests() {
+        let grant = grant_for("node-1", "op", 3, 9);
+        assert_eq!(grant.lease_epoch, 3);
+        assert_eq!(grant.lease_holder_node_id, "node-1");
+        assert_eq!(grant.lease_operation_id, "op");
+        assert_eq!(grant.lease_expires_unix_ms, 9);
+    }
+}

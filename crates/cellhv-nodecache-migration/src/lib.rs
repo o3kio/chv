@@ -89,7 +89,11 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
             "last_certificate_rotation_unix_ms must not be negative",
         ));
     }
-    let _compatibility_metadata = (cache.enrollment_complete, cache.last_error.as_deref());
+    let _compatibility_metadata = (
+        cache.enrollment_complete,
+        cache.last_error.as_deref(),
+        cache.volume_leases.len(),
+    );
     if !cache.volume_handles.is_empty() {
         return Err(unsupported("volume_handles"));
     }
@@ -455,6 +459,13 @@ struct NodeCacheV1 {
     vm_attachments: BTreeMap<String, LegacyAttachments>,
     #[serde(default)]
     volume_handles: BTreeMap<String, String>,
+    /// E07.3: node-local class-`nfs` lease hints. The migration target
+    /// (the Core store) has no place for a per-agent epoch hint, so the
+    /// field is accepted and ignored instead of rejected by
+    /// `deny_unknown_fields`; a live CP lease remains bounded by its
+    /// expiry and is re-established on the next open.
+    #[serde(default)]
+    volume_leases: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pending_control_plane: Vec<serde_json::Value>,
     #[serde(default)]
@@ -600,6 +611,24 @@ mod tests {
         assert_eq!(first.host().id.as_str(), "node-a");
         assert_eq!(first.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(first.definitions()[0].resource_version.get(), 9);
+    }
+
+    #[test]
+    fn e07_lease_hints_are_accepted_and_ignored_by_the_migration() {
+        // E07.3: a live agent cache carries `volume_leases`. The migration
+        // target has no per-agent epoch hint, so the field must not trip
+        // `deny_unknown_fields`; the definitions still migrate unchanged.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("3")).unwrap();
+        value["volume_leases"] = json!({
+            "vol-a": {
+                "node_id":"node-a","epoch":4,"operation_id":"op-1",
+                "expires_unix_ms":1700000030000_i64,
+                "backend_class":"nfs","locator":"/mnt/chv-shared/vol-a.img"
+            }
+        });
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
+        assert_eq!(plan.definitions()[0].resource_version.get(), 3);
     }
 
     #[test]

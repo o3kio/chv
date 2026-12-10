@@ -17,6 +17,7 @@ pub struct ControlPlaneClient {
     inventory: proto::inventory_service_client::InventoryServiceClient<Channel>,
     monitoring: proto::monitoring_service_client::MonitoringServiceClient<Channel>,
     enrollment: proto::enrollment_service_client::EnrollmentServiceClient<Channel>,
+    volume_lease: proto::volume_lease_service_client::VolumeLeaseServiceClient<Channel>,
 }
 
 impl ControlPlaneClient {
@@ -149,8 +150,54 @@ impl ControlPlaneClient {
             monitoring: proto::monitoring_service_client::MonitoringServiceClient::new(
                 channel.clone(),
             ),
-            enrollment: proto::enrollment_service_client::EnrollmentServiceClient::new(channel),
+            enrollment: proto::enrollment_service_client::EnrollmentServiceClient::new(
+                channel.clone(),
+            ),
+            volume_lease: proto::volume_lease_service_client::VolumeLeaseServiceClient::new(
+                channel,
+            ),
         })
+    }
+
+    /// Ask the control plane for a class-`nfs` volume lease. The CP row is the
+    /// arbiter; this method never synthesizes a grant and keeps the contract
+    /// `NFS_LEASE_*` code on every refusal.
+    pub async fn acquire_volume_lease(
+        &mut self,
+        request: proto::AcquireVolumeLeaseRequest,
+    ) -> Result<proto::AcquireVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .acquire_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Release a committed volume lease. Missing claims are success at the CP.
+    pub async fn release_volume_lease(
+        &mut self,
+        request: proto::ReleaseVolumeLeaseRequest,
+    ) -> Result<proto::ReleaseVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .release_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Read the live claim for a volume (absent = free). Read-only.
+    pub async fn get_volume_lease(
+        &mut self,
+        request: proto::GetVolumeLeaseRequest,
+    ) -> Result<proto::GetVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .get_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
     }
 
     /// Report the result of first-enrollment bootstrap.

@@ -77,6 +77,21 @@ pub enum ChvError {
     #[error("stale generation refused by peer: {reason}")]
     StaleGenerationRefused { reason: String },
 
+    /// A control-plane volume-lease refusal or authority-loss signal (D-CL1).
+    ///
+    /// `code` is always the contract code the control plane (or stord) sent —
+    /// `NFS_LEASE_HELD`, `NFS_LEASE_STALE`, `NFS_LEASE_FENCED`,
+    /// `NFS_LEASE_SUSPECT`, `NFS_LEASE_INVALID`, `NFS_LEASE_UNAVAILABLE`, … —
+    /// never a synthesized one. Keeping it a structured field (instead of
+    /// flattening the message) preserves the greppable code through every
+    /// rendering, including the gRPC status back to the control plane.
+    #[error("volume lease refused: {code} on {volume_id} — {message}")]
+    LeaseRefused {
+        code: String,
+        volume_id: String,
+        message: String,
+    },
+
     #[error("control plane unavailable: {reason}")]
     ControlPlaneUnavailable { reason: String },
 
@@ -142,6 +157,7 @@ impl ErrorCode {
     pub const TOPOLOGY_MISMATCH: &str = "TOPOLOGY_MISMATCH";
     pub const CONFLICT: &str = "CONFLICT";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
+    pub const NFS_LEASE: &str = "NFS_LEASE";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
     pub const IO: &str = "IO_ERROR";
     pub const TIMEOUT: &str = "TIMEOUT";
@@ -168,6 +184,7 @@ impl ChvError {
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
+            ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
             ChvError::ControlPlaneUnavailable { .. } => ErrorCode::CONTROL_PLANE_UNAVAILABLE,
             ChvError::Io { .. } => ErrorCode::IO,
             ChvError::Timeout { .. } => ErrorCode::TIMEOUT,
@@ -231,6 +248,19 @@ impl From<ChvError> for tonic::Status {
                     STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
                 );
                 status
+            }
+            ChvError::LeaseRefused {
+                code,
+                volume_id,
+                message,
+            } => {
+                let text = format!("{code} on {volume_id}: {message}");
+                match code.as_str() {
+                    "NFS_LEASE_HELD" => tonic::Status::already_exists(text),
+                    "NFS_LEASE_INVALID" => tonic::Status::invalid_argument(text),
+                    "NFS_LEASE_UNAVAILABLE" => tonic::Status::unavailable(text),
+                    _ => tonic::Status::failed_precondition(text),
+                }
             }
             ChvError::BackendUnavailable { backend, .. } => {
                 tonic::Status::unavailable(format!("{backend} unavailable"))

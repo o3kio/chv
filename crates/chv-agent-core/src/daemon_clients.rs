@@ -10,9 +10,9 @@ use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, CloseVolumeRequest,
     DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
     GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
-    PrepareCloneRequest, PrepareSnapshotRequest, ResizeVolumeRequest, RestoreSnapshotRequest,
-    ResumeDiskMigrationRequest, SetDevicePolicyRequest, TriggerDiskMigrationRequest,
-    VolumeHealthRequest,
+    PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
+    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest,
+    TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
 };
 use std::path::Path;
 use tokio::net::UnixStream;
@@ -106,6 +106,7 @@ impl StordClient {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        lease: Option<VolumeLeaseGrant>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         self.open_volume_with_options(
@@ -113,6 +114,7 @@ impl StordClient {
             backend_class,
             locator,
             std::collections::HashMap::new(),
+            lease,
             operation_id,
         )
         .await
@@ -124,6 +126,7 @@ impl StordClient {
         backend_class: &str,
         locator: &str,
         mut options: std::collections::HashMap<String, String>,
+        lease: Option<VolumeLeaseGrant>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         options
@@ -144,9 +147,9 @@ impl StordClient {
                 options,
             }),
             policy: None,
-            // E07.3: the export lease grant is not wired through this call
-            // site yet; class `nfs` opens are refused without it (later task).
-            lease: None,
+            // E07.3: a class-`nfs` open must carry the committed CP grant;
+            // non-`nfs` callers pass `None` and keep the historical bytes.
+            lease,
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
@@ -174,6 +177,66 @@ impl StordClient {
             }
         }
         Ok((resp.volume_id, resp.attachment_handle, resp.export_path))
+    }
+
+    /// Release the export-side lease witness for `volume_id` at `epoch`.
+    /// Idempotent; stord treats a missing witness record as success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn release_volume_lease(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        holder_node_id: &str,
+        epoch: u64,
+        reason: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let req = ReleaseVolumeLeaseRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.unwrap_or("").to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
+                backend_class: backend_class.to_string(),
+                locator: locator.to_string(),
+                options: std::collections::HashMap::new(),
+            }),
+            holder_node_id: holder_node_id.to_string(),
+            epoch,
+            reason: reason.to_string(),
+        };
+        let span = tracing::info_span!(
+            "release_volume_lease",
+            operation_id = operation_id.unwrap_or("")
+        );
+        let resp = self
+            .inner
+            .release_volume_lease(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        if !resp.status.eq_ignore_ascii_case("ok")
+            && !resp.status.eq_ignore_ascii_case("0")
+            && !resp.status.is_empty()
+        {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!(
+                    "stord release_volume_lease failed (code {}): {}",
+                    resp.error_code, resp.human_summary
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub async fn attach_volume_to_vm(

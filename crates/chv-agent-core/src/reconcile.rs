@@ -3,6 +3,7 @@ use crate::daemon_clients::{NwdClient, StordClient};
 use crate::migration_registry::MigrationTaskRegistry;
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
+use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
 use chv_errors::ChvError;
 use chv_hypervisor_api::{VmConfig, VmDiskConfig, VmNicConfig};
 use futures_util::stream::{self, StreamExt};
@@ -94,6 +95,10 @@ pub struct Reconciler {
     /// inside `LegacyMutation`) because it is read-only dispatch data,
     /// not a mutation surface.
     stord_backend: crate::stord_backend::StordBackendInfo,
+    /// E07.3: class-`nfs` lease coordinator for the legacy reconcile open and
+    /// cleanup sites. Absent means an `nfs` open fails closed; non-`nfs`
+    /// classes never consult it.
+    volume_leases: Option<VolumeLeaseManager>,
 }
 
 /// Mutation-only state for the legacy reconcile path: the VM runtime dir used
@@ -166,6 +171,7 @@ impl Reconciler {
             migration_registry,
             mutation: Some(LegacyMutation { runtime_dir }),
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
+            volume_leases: None,
         }
     }
 
@@ -195,7 +201,16 @@ impl Reconciler {
             migration_registry,
             mutation: None,
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
+            volume_leases: None,
         }
+    }
+
+    /// Install the class-`nfs` lease coordinator (E07.3). Builder shape: this
+    /// is read-only dispatch data, not a provider-mutation surface, so the
+    /// observe-only/legacy split stays fixed at construction.
+    pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
+        self.volume_leases = Some(volume_leases);
+        self
     }
 
     /// Set the node's stord backend info (#379 DP5): the LVM volume
@@ -1035,9 +1050,26 @@ impl Reconciler {
                 format!("{}.img", volume_id)
             };
             let op_id = format!("reconcile-volume-attach-{}-{}", vm_id, volume_id);
+            // E07.3: a class-`nfs` re-attach acquires the CP grant before
+            // stord is contacted. A refusal leaves the volume closed here.
+            let lease = match &self.volume_leases {
+                Some(manager) => {
+                    manager
+                        .grant_for_open(&volume_id, backend_class, &locator, &op_id)
+                        .await?
+                }
+                None if backend_class == "nfs" => {
+                    return Err(ChvError::ControlPlaneUnavailable {
+                        reason: format!(
+                            "class nfs re-attach of volume {volume_id} requires a volume lease authority, and none is configured"
+                        ),
+                    });
+                }
+                None => None,
+            };
             let open_result = if open_options.is_empty() {
                 stord
-                    .open_volume(&volume_id, backend_class, &locator, Some(&op_id))
+                    .open_volume(&volume_id, backend_class, &locator, lease, Some(&op_id))
                     .await
             } else {
                 stord
@@ -1046,6 +1078,7 @@ impl Reconciler {
                         backend_class,
                         &locator,
                         open_options,
+                        lease,
                         Some(&op_id),
                     )
                     .await
@@ -1070,6 +1103,17 @@ impl Reconciler {
                                 error = %close_err,
                                 "failed to close volume after failed reconcile re-attach"
                             );
+                        }
+                        if let Some(manager) = &self.volume_leases {
+                            if let Err(release_err) =
+                                manager.release(&volume_id, REASON_VM_DELETE).await
+                            {
+                                warn!(
+                                    volume_id = %volume_id,
+                                    error = %release_err,
+                                    "volume lease release after failed reconcile re-attach failed"
+                                );
+                            }
                         }
                     } else {
                         // Volume health check (Sprint 11 A1)
@@ -1212,6 +1256,7 @@ async fn prepare_vm_resources(
     vm_spec: &crate::spec::VmSpec,
     operation_id: &str,
     stord_backend: &crate::stord_backend::StordBackendInfo,
+    volume_leases: Option<&VolumeLeaseManager>,
 ) -> Result<VmConfig, ChvError> {
     let vm_dir = vm_runtime_dir(runtime_dir, vm_id);
     tokio::fs::create_dir_all(&vm_dir)
@@ -1297,6 +1342,24 @@ async fn prepare_vm_resources(
             locator = %locator,
             "opening volume via stord"
         );
+        // E07.3: acquire the CP grant before stord is contacted. A class-`nfs`
+        // open without a committed grant is refused here (fail closed).
+        let lease = match volume_leases {
+            Some(manager) => {
+                manager
+                    .grant_for_open(&disk.volume_id, backend_class, &locator, &open_op_id)
+                    .await?
+            }
+            None if backend_class == "nfs" => {
+                return Err(ChvError::ControlPlaneUnavailable {
+                    reason: format!(
+                        "class nfs open of volume {} requires a volume lease authority, and none is configured",
+                        disk.volume_id
+                    ),
+                });
+            }
+            None => None,
+        };
         let (_volume_id, handle, export_path) = stord
             .open_volume_with_options(
                 &disk.volume_id,
@@ -1305,6 +1368,7 @@ async fn prepare_vm_resources(
                 backend_class,
                 &locator,
                 open_options,
+                lease,
                 Some(&open_op_id),
             )
             .await?;
@@ -1321,16 +1385,35 @@ async fn prepare_vm_resources(
             // The open succeeded, so the session exists. Close it best-effort
             // before returning: a stranded `open` row is spared by the
             // detached sweep and blocks destroy_volume (#711 review).
-            if let Err(close_err) = stord
+            let closed = match stord
                 .close_volume(&disk.volume_id, &handle, Some(&open_op_id))
                 .await
             {
-                tracing::warn!(
-                    vm_id = %vm_id,
-                    volume_id = %disk.volume_id,
-                    error = %close_err,
-                    "close after failed attach also failed; session may leak"
-                );
+                Ok(()) => true,
+                Err(close_err) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        volume_id = %disk.volume_id,
+                        error = %close_err,
+                        "close after failed attach also failed; session may leak"
+                    );
+                    false
+                }
+            };
+            // Keep the lease when the close failed: the session may still
+            // hold the export.
+            if closed {
+                if let Some(manager) = volume_leases {
+                    if let Err(release_err) =
+                        manager.release(&disk.volume_id, REASON_VM_DELETE).await
+                    {
+                        warn!(
+                            volume_id = %disk.volume_id,
+                            error = %release_err,
+                            "volume lease release after failed attach failed"
+                        );
+                    }
+                }
             }
             return Err(e);
         }
@@ -1551,6 +1634,7 @@ impl Reconciler {
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
+            let volume_leases = self.volume_leases.clone();
 
             let _: Vec<()> = stream::iter(create_inputs)
                 .map(|input| {
@@ -1560,6 +1644,7 @@ impl Reconciler {
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         create_one_vm(
                             input,
@@ -1570,6 +1655,7 @@ impl Reconciler {
                             runtime_dir,
                             reconcile_tick,
                             stord_backend,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1588,6 +1674,7 @@ impl Reconciler {
             let stord_socket: Arc<PathBuf> = Arc::new(self.stord_socket.clone());
             let nwd_socket: Arc<PathBuf> = Arc::new(self.nwd_socket.clone());
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
+            let volume_leases = self.volume_leases.clone();
 
             delete_results = stream::iter(delete_ids)
                 .map(|vm_id| {
@@ -1596,6 +1683,7 @@ impl Reconciler {
                     let stord_socket = stord_socket.clone();
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         delete_one_vm(
                             vm_id,
@@ -1604,6 +1692,7 @@ impl Reconciler {
                             stord_socket,
                             nwd_socket,
                             runtime_dir,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1648,6 +1737,7 @@ impl Reconciler {
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
+            let volume_leases = self.volume_leases.clone();
 
             reconcile_results = stream::iter(reconcile_inputs)
                 .map(|input| {
@@ -1657,6 +1747,7 @@ impl Reconciler {
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         reconcile_one_vm(
                             input,
@@ -1667,6 +1758,7 @@ impl Reconciler {
                             runtime_dir,
                             reconcile_tick,
                             stord_backend,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1735,6 +1827,7 @@ async fn create_one_vm(
     runtime_dir: Arc<PathBuf>,
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) {
     let CreateInput {
         vm_id,
@@ -1805,6 +1898,7 @@ async fn create_one_vm(
         &spec,
         &op_id,
         &stord_backend,
+        volume_leases.as_ref(),
     )
     .await
     {
@@ -1847,6 +1941,7 @@ async fn delete_one_vm(
     stord_socket: Arc<PathBuf>,
     nwd_socket: Arc<PathBuf>,
     runtime_dir: Arc<PathBuf>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) -> DeleteResult {
     let span = tracing::info_span!("reconcile_delete_vm", vm_id = %vm_id);
     let _enter = span.enter();
@@ -1860,6 +1955,7 @@ async fn delete_one_vm(
         &cache,
         stord_socket.as_path(),
         nwd_socket.as_path(),
+        volume_leases.as_ref(),
         &vm_id,
         Some(&cleanup_op_id),
     )
@@ -1897,6 +1993,7 @@ async fn reconcile_one_vm(
     runtime_dir: Arc<PathBuf>,
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) -> ReconcileResult {
     let ReconcileInput {
         vm_id,
@@ -2006,6 +2103,7 @@ async fn reconcile_one_vm(
             &spec,
             &recover_op_id,
             &stord_backend,
+            volume_leases.as_ref(),
         )
         .await
         {
@@ -2106,6 +2204,7 @@ async fn reconcile_one_vm(
                     &spec,
                     &recreate_op_id,
                     &stord_backend,
+                    volume_leases.as_ref(),
                 )
                 .await
                 {
@@ -2171,6 +2270,7 @@ async fn reconcile_one_vm(
             &cache,
             stord_socket.as_path(),
             nwd_socket.as_path(),
+            volume_leases.as_ref(),
             &vm_id,
             Some(&cleanup_op_id),
         )
@@ -2227,6 +2327,7 @@ pub(crate) async fn cleanup_vm_resources(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     stord_socket: &Path,
     nwd_socket: &Path,
+    volume_leases: Option<&VolumeLeaseManager>,
     vm_id: &str,
     operation_id: Option<&str>,
 ) -> Result<(), ChvError> {
@@ -2326,12 +2427,14 @@ pub(crate) async fn cleanup_vm_resources(
                 }
                 continue;
             }
+            let mut sessions_closed = true;
             if let Some(handle) = cached_handle {
                 if let Err(e) = stord.close_volume(volume_id, handle, operation_id).await {
                     tracing::warn!(volume_id = %volume_id, error = %e, "cleanup: close_volume failed, continuing");
                     if first_error.is_none() {
                         first_error = Some(e);
                     }
+                    sessions_closed = false;
                 }
             }
             if let Err(e) = stord
@@ -2341,6 +2444,25 @@ pub(crate) async fn cleanup_vm_resources(
                 tracing::warn!(volume_id = %volume_id, error = %e, "cleanup: close_detached_volume_sessions failed, continuing");
                 if first_error.is_none() {
                     first_error = Some(e);
+                }
+                sessions_closed = false;
+            }
+            // E07.3: every session for the volume is closed above, so this
+            // node's write authority ends. Release the CP row first and the
+            // export witness second. A release failure is logged (and the
+            // hint kept) but must not fail the cleanup: leaving the volume
+            // leased is safer than blocking a stop/delete. A failed close
+            // keeps the lease too — the session may still hold the export.
+            if sessions_closed {
+                if let Some(manager) = volume_leases {
+                    if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                        tracing::warn!(
+                            volume_id = %volume_id,
+                            vm_id = %vm_id,
+                            error = %error,
+                            "cleanup: volume lease release failed, continuing"
+                        );
+                    }
                 }
             }
         }
@@ -2490,6 +2612,70 @@ mod tests {
             node_state: "TenantReady".to_string(),
             ..Default::default()
         }
+    }
+
+    /// E07.3: a class-`nfs` reconcile test needs a lease authority that
+    /// grants epoch 1 without a live control plane. The witness still uses
+    /// the test's stord socket, so release behavior stays real.
+    fn test_volume_leases(stord_socket: PathBuf) -> VolumeLeaseManager {
+        struct Granting;
+
+        #[async_trait::async_trait]
+        impl crate::volume_lease_client::VolumeLeaseAuthority for Granting {
+            async fn acquire(
+                &self,
+                node_id: &str,
+                volume_id: &str,
+                operation_id: &str,
+                _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+            ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
+            {
+                Ok(control_plane_node_api::control_plane_node_api::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: node_id.to_string(),
+                    epoch: 1,
+                    state: control_plane_node_api::control_plane_node_api::VolumeLeaseState::Held
+                        as i32,
+                    operation_id: operation_id.to_string(),
+                    purpose:
+                        control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
+                            as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: 1_700_000_030_000,
+                    handoff_destination_node_id: None,
+                    handoff_epoch: None,
+                })
+            }
+
+            async fn release(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _epoch: u64,
+                _reason: &str,
+            ) -> Result<(), ChvError> {
+                Ok(())
+            }
+
+            async fn get(
+                &self,
+                _volume_id: &str,
+            ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+            {
+                Ok(None)
+            }
+        }
+
+        VolumeLeaseManager::new(
+            Arc::new(Granting),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                stord_socket,
+            )),
+            "node-1",
+            Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1"))),
+            None,
+        )
     }
 
     /// Like [`test_cache`] but vm-1 carries two disks — one with an
@@ -3648,12 +3834,13 @@ mod tests {
         let mut rec = Reconciler::new_legacy(
             Arc::new(tokio::sync::Mutex::new(direct_test_cache())),
             VmRuntime::new(mock.clone()),
-            stord_socket,
+            stord_socket.clone(),
             nwd_socket,
             dir.path().to_path_buf(),
             Arc::new(MigrationTaskRegistry::new()),
         )
-        .await;
+        .await
+        .with_volume_leases(test_volume_leases(stord_socket));
         rec.reconcile_vms().await.unwrap();
 
         let vms = mock.vms.lock().unwrap();
@@ -3944,12 +4131,13 @@ mod tests {
             VmRuntime::new(std::sync::Arc::new(
                 chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
             )),
-            stord_socket,
+            stord_socket.clone(),
             nwd_socket,
             dir.path().to_path_buf(),
             Arc::new(MigrationTaskRegistry::new()),
         )
-        .await;
+        .await
+        .with_volume_leases(test_volume_leases(stord_socket));
         rec.reconcile_volumes().await.unwrap();
 
         assert_eq!(
