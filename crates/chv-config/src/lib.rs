@@ -2797,14 +2797,22 @@ fn default_firmware_path() -> String {
 
 pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfig, ConfigError> {
     let mut cfg = ControlPlaneConfig::default();
+    // Whether the operator actually wrote the deprecated flat alias. The
+    // field has a serde default, so after deserialization an unset key is
+    // indistinguishable from `default_agent_socket_pattern()` — warning on
+    // that would fire for every control plane and teach operators to ignore
+    // the message. The raw TOML is the only place the distinction survives.
+    let mut flat_alias_present = false;
     if let Some(p) = path {
         let text = std::fs::read_to_string(p)?;
-        cfg = toml::from_str(&text)?;
+        let value: toml::Value = toml::from_str(&text)?;
+        flat_alias_present = value.get("agent_socket_pattern").is_some();
+        cfg = ControlPlaneConfig::deserialize(value)?;
     }
     if cfg.jwt_secret == DEV_SECRET || cfg.jwt_secret.len() < 32 {
         cfg.jwt_secret = resolve_jwt_secret(&cfg.jwt_secret, "controlplane");
     }
-    if cfg.apply_agent_transport_alias() {
+    if cfg.apply_agent_transport_alias() && flat_alias_present {
         tracing::warn!(
             deprecated_key = "agent_socket_pattern",
             replacement = "[agent_transport].socket_pattern",
@@ -4542,6 +4550,38 @@ topology = "multi-host"
         );
         // Second application is a no-op: the section key now wins.
         assert!(!cfg.apply_agent_transport_alias());
+    }
+
+    #[test]
+    fn only_an_explicit_flat_alias_is_reported_as_deprecated() {
+        // The deprecation warning must fire for an operator who wrote the
+        // flat key and stay silent for every control plane that never did —
+        // `agent_socket_pattern` has a serde default, so after
+        // deserialization both look identical. The loader decides from the
+        // raw TOML.
+        let unset: toml::Value =
+            toml::from_str(&minimal_cp_toml("")).expect("parse control-plane config");
+        assert!(unset.get("agent_socket_pattern").is_none());
+
+        let written: toml::Value = toml::from_str(&minimal_cp_toml(
+            "agent_socket_pattern = \"/run/chv/agents/{node_id}.sock\"\n",
+        ))
+        .expect("parse control-plane config");
+        assert!(written.get("agent_socket_pattern").is_some());
+
+        // And the value still reaches the resolver through the loaded config.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("controlplane.toml");
+        std::fs::write(
+            &path,
+            minimal_cp_toml("agent_socket_pattern = \"/run/chv/legacy/{node_id}.sock\"\n"),
+        )
+        .expect("write config");
+        let cfg = load_controlplane_config(Some(&path)).expect("load config");
+        assert_eq!(
+            cfg.effective_agent_transport().resolved_socket_pattern(),
+            "/run/chv/legacy/{node_id}.sock"
+        );
     }
 
     #[test]
