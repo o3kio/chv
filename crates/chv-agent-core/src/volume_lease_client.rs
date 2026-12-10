@@ -19,12 +19,20 @@
 //!   logged but never resurrects authority. A stale/fenced CP release keeps the
 //!   cached hint and logs at `warn`; authority loss must not block a stop or
 //!   delete.
+//! * **Per-volume serialization.** One async lock per volume is held across a
+//!   grant or release transition (CP call + hint mutation + witness release),
+//!   so an older release can never clear a newer grant. Hint removal is also
+//!   epoch-conditional as a second guard. A second open while one is active is
+//!   accepted only at the same committed epoch — stord serves one session per
+//!   volume+path, so that is the same open (re-attach/recovery) — and otherwise
+//!   refused `NFS_LEASE_CONCURRENT_OPEN`.
 //!
 //! Renewal is served here as the CP-facing [`VolumeLeaseAuthority::renew`]
 //! call plus [`VolumeLeaseManager::renew`]; the supervised cadence and the
 //! local self-pause enforcement live in
 //! [`crate::volume_lease_renewal`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -335,6 +343,22 @@ pub struct VolumeLeaseManager {
     node_id: String,
     cache: Arc<Mutex<NodeCache>>,
     cache_path: Option<PathBuf>,
+    /// One async lock per volume, held across the whole lease transition
+    /// (CP call + cache mutation + witness release). It serializes a grant
+    /// against a concurrent release of the same volume; it is never held
+    /// across renewal-tick bookkeeping or another volume's transition.
+    volume_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Epoch of the open this manager currently holds per volume. Re-entry at
+    /// the same epoch is the same stord session (stord's open is idempotent
+    /// per volume+path) and is allowed; a different epoch while an open is
+    /// active is refused `NFS_LEASE_CONCURRENT_OPEN`.
+    open_epochs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl std::fmt::Debug for VolumeLeaseManager {
@@ -360,7 +384,20 @@ impl VolumeLeaseManager {
             node_id: node_id.into(),
             cache,
             cache_path,
+            volume_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            open_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// The per-volume transition lock. The map guard is only held long enough
+    /// to clone the entry; the returned lock is what serializes the CP call
+    /// and the cache mutation.
+    fn volume_lock(&self, volume_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = lock_unpoisoned(&self.volume_locks);
+        locks
+            .entry(volume_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Acquire a write grant for an open of `backend_class`.
@@ -400,6 +437,11 @@ impl VolumeLeaseManager {
                         .to_string(),
             });
         }
+        // Serialize the whole transition (CP acquire + hint mutation + save)
+        // against a concurrent release of the same volume. The lock is
+        // per-volume and held only for this transition.
+        let transition_lock = self.volume_lock(volume_id);
+        let _transition = transition_lock.lock_owned().await;
         let lease = self
             .authority
             .acquire(
@@ -423,6 +465,46 @@ impl VolumeLeaseManager {
                     "control plane returned epoch 0 for volume {volume_id}; refusing to invent authority"
                 ),
             });
+        }
+        // Policy: a second open of a volume already open in this process is
+        // only accepted at the same committed epoch — that is the idempotent
+        // re-attach/recovery path onto stord's one session per volume+path. A
+        // different epoch while an open is still active is a second writer
+        // generation and is refused deterministically instead of silently
+        // collapsing both opens onto one handle.
+        let active_epoch = {
+            let open_epochs = lock_unpoisoned(&self.open_epochs);
+            open_epochs.get(volume_id).copied()
+        };
+        if let Some(active_epoch) = active_epoch {
+            if active_epoch != lease.epoch {
+                let rollback = self
+                    .authority
+                    .release(
+                        &self.node_id,
+                        volume_id,
+                        lease.epoch,
+                        "concurrent_open_refused",
+                    )
+                    .await;
+                if let Err(error) = rollback {
+                    tracing::warn!(
+                        volume_id,
+                        epoch = lease.epoch,
+                        active_epoch,
+                        error = %error,
+                        "failed to roll back the CP grant refused for a concurrent open"
+                    );
+                }
+                return Err(ChvError::LeaseRefused {
+                    code: "NFS_LEASE_CONCURRENT_OPEN".to_string(),
+                    volume_id: volume_id.to_string(),
+                    message: format!(
+                        "volume is already open at epoch {active_epoch}; refusing a concurrent open at epoch {}",
+                        lease.epoch
+                    ),
+                });
+            }
         }
         let grant_operation_id = if lease.operation_id.trim().is_empty() {
             operation_id.to_string()
@@ -501,6 +583,7 @@ impl VolumeLeaseManager {
                 ),
             });
         }
+        lock_unpoisoned(&self.open_epochs).insert(volume_id.to_string(), lease.epoch);
         tracing::info!(
             volume_id,
             epoch = lease.epoch,
@@ -529,6 +612,11 @@ impl VolumeLeaseManager {
     /// hint is kept and the error returned (callers log it and continue — a
     /// stop/delete must not be blocked by authority loss).
     pub async fn release(&self, volume_id: &str, reason: &str) -> Result<(), ChvError> {
+        // Serialize against a concurrent grant/acquire of the same volume:
+        // the cached epoch read, the CP release, the hint mutation and the
+        // witness release are one transition. Another volume is unaffected.
+        let transition_lock = self.volume_lock(volume_id);
+        let _transition = transition_lock.lock_owned().await;
         let cached = {
             let cache = self.cache.lock().await;
             cache.volume_leases.get(volume_id).cloned()
@@ -590,22 +678,59 @@ impl VolumeLeaseManager {
             }
         }
 
-        {
+        let released_this_epoch = {
             let mut cache = self.cache.lock().await;
-            cache.volume_leases.remove(volume_id);
-            if let Some(path) = &self.cache_path {
-                if let Err(error) = cache.save(path).await {
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        error = %error,
-                        "failed to persist volume lease hint removal"
-                    );
+            // Epoch-conditional removal: a newer grant must never be cleared
+            // by an older release. (The per-volume lock already serializes
+            // them; this is the second, explicit guard.)
+            let still_the_released_epoch = cache
+                .volume_leases
+                .get(volume_id)
+                .is_some_and(|current| current.epoch == hint.epoch);
+            if still_the_released_epoch {
+                cache.volume_leases.remove(volume_id);
+                if let Some(path) = &self.cache_path {
+                    if let Err(error) = cache.save(path).await {
+                        tracing::warn!(
+                            volume_id,
+                            epoch = hint.epoch,
+                            error = %error,
+                            "failed to persist volume lease hint removal"
+                        );
+                    }
                 }
+            } else {
+                tracing::warn!(
+                    volume_id,
+                    released_epoch = hint.epoch,
+                    cached_epoch = cache
+                        .volume_leases
+                        .get(volume_id)
+                        .map(|current| current.epoch),
+                    "a newer lease hint replaced the released epoch; keeping it and skipping stale witness cleanup"
+                );
+            }
+            still_the_released_epoch
+        };
+        {
+            let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+            if open_epochs.get(volume_id) == Some(&hint.epoch) {
+                open_epochs.remove(volume_id);
+            }
+        }
+        // The transition is done; drop the per-volume lock entry once no
+        // waiter can still hold it.
+        {
+            let mut locks = lock_unpoisoned(&self.volume_locks);
+            if locks
+                .get(volume_id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                locks.remove(volume_id);
             }
         }
 
-        if hint.backend_class == "nfs" && !hint.locator.is_empty() {
+        if released_this_epoch && hint.backend_class == "nfs" && !hint.locator.is_empty() {
             if let Err(error) = self
                 .witness
                 .release(
@@ -731,6 +856,9 @@ pub fn status_to_chv_error(status: tonic::Status, volume_id: &str) -> ChvError {
         "NFS_LEASE_SOURCE_RUNNING",
         "NFS_LEASE_UNAVAILABLE",
         "NFS_LEASE_UNFENCED",
+        // Agent-local: the same volume is already open at a different
+        // committed epoch in this process (see `VolumeLeaseManager`).
+        "NFS_LEASE_CONCURRENT_OPEN",
     ];
     let message = status.message().to_string();
     if let Some(code) = CODES.iter().find(|code| message.contains(**code)) {
@@ -797,6 +925,9 @@ mod tests {
         trace: Arc<StdMutex<Vec<&'static str>>>,
         /// `(node_id, volume_id, operation_id, purpose)` the manager sent.
         requests: StdMutex<Vec<(String, String, String, i32)>>,
+        /// Set by the release/acquire race test: the CP release parks at
+        /// `reached` (inside the per-volume transition) and resumes at `go`.
+        release_gates: StdMutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     }
 
     impl MockAuthority {
@@ -867,6 +998,14 @@ mod tests {
                 .unwrap()
                 .push((volume_id.to_string(), epoch, reason.to_string()));
             self.trace.lock().unwrap().push("cp");
+            let gates = self.release_gates.lock().unwrap().take();
+            if let Some((reached, go)) = gates {
+                // The caller already holds the per-volume transition lock.
+                // Signal that the CP call is in flight, then wait to be let
+                // through so a concurrent grant is forced to queue.
+                reached.wait().await;
+                go.wait().await;
+            }
             match self.release_error.lock().unwrap().take() {
                 Some(error) => Err(error),
                 None => {
@@ -1223,6 +1362,177 @@ mod tests {
 
         manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
         assert_eq!(authority.releases.lock().unwrap().len(), 1);
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_open_at_a_new_epoch_is_refused_and_the_new_grant_rolled_back() {
+        // Policy (documented in the spec/evidence): stord serves one session
+        // per volume+path, so re-entry at the committed epoch is the same
+        // open (re-attach/recovery). A different epoch while one is active is
+        // a second writer generation and is refused deterministically rather
+        // than collapsing both onto one handle.
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(7));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+
+        let first = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-1", false)
+            .await
+            .expect("first open")
+            .expect("nfs grant");
+        assert_eq!(first.lease_epoch, 7);
+
+        authority.next_epoch.store(8, Ordering::SeqCst);
+        let error = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-2", false)
+            .await
+            .expect_err("a concurrent open at a new epoch must be refused");
+        match &error {
+            ChvError::LeaseRefused { code, .. } => {
+                assert_eq!(code, "NFS_LEASE_CONCURRENT_OPEN");
+            }
+            other => panic!("expected LeaseRefused, got {other:?}"),
+        }
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(7),
+            "the active open keeps its committed epoch"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                8,
+                "concurrent_open_refused".to_string()
+            )],
+            "the refused grant is rolled back, not leaked"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "the refused open never wrote a witness"
+        );
+    }
+
+    #[tokio::test]
+    async fn reentry_at_the_same_epoch_is_the_same_open() {
+        // The reconcile re-attach and the in-process recovery re-open call
+        // grant_for_open again for a volume whose session never closed. The
+        // CP returns the same epoch (same-owner acquire is idempotent), which
+        // is the same stord session, so it must stay allowed.
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(7));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        let first = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-1", false)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-attach-2", false)
+            .await
+            .expect("same-epoch re-entry is the same open")
+            .unwrap();
+        assert_eq!(first.lease_epoch, second.lease_epoch);
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(7)
+        );
+    }
+
+    #[tokio::test]
+    async fn release_of_an_older_epoch_cannot_remove_the_newer_grant() {
+        // Race shape: release(E) is inside its CP call when acquire(E+1)
+        // starts. Per-volume serialization makes the acquire queue, so the
+        // release clears E, the acquire then installs E+1, and the older
+        // release never sees or clears the newer hint and never issues
+        // witness cleanup at the newer epoch.
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-1", false)
+            .await
+            .unwrap();
+
+        let reached = Arc::new(tokio::sync::Barrier::new(2));
+        let go = Arc::new(tokio::sync::Barrier::new(2));
+        *authority.release_gates.lock().unwrap() = Some((reached.clone(), go.clone()));
+
+        let releaser = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.release("vol-1", REASON_VM_DELETE).await })
+        };
+        // The release now holds the per-volume transition lock and is parked
+        // in the CP call.
+        reached.wait().await;
+
+        authority.next_epoch.store(12, Ordering::SeqCst);
+        let acquirer = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-2", false)
+                    .await
+            })
+        };
+        // Let the release finish; the queued acquire installs the newer hint.
+        go.wait().await;
+
+        releaser.await.unwrap().unwrap();
+        let newer = acquirer.await.unwrap().expect("newer grant").unwrap();
+        assert_eq!(newer.lease_epoch, 12);
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(12),
+            "the newer grant survives the older release"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 11, REASON_VM_DELETE.to_string())],
+            "only the older epoch was released"
+        );
+        assert_eq!(
+            witness.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                "node-1".to_string(),
+                nfs_locator().to_string(),
+                11,
+                REASON_VM_DELETE.to_string(),
+            )],
+            "the witness cleanup is for the released epoch only"
+        );
+
+        // The newer epoch is still releasable.
+        manager.release("vol-1", REASON_VM_STOP).await.unwrap();
+        assert_eq!(
+            authority.releases.lock().unwrap().last(),
+            Some(&("vol-1".to_string(), 12, REASON_VM_STOP.to_string()))
+        );
         assert!(cache.lock().await.volume_leases.is_empty());
     }
 
