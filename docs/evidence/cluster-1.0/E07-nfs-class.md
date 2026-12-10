@@ -12,9 +12,9 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 (E07.3/E07.4), the **stord export witness** (E07.3), and the **agent
 acquire-before-open / release-after-close wiring** (E07.3) are implemented.
 There is still no renewal loop (so no runtime pause/stop enforcement after
-failed renewal) and no attach/detach/destroy lease gating beyond the release
-steps documented below. No multi-export support or production qualification is
-claimed.
+failed renewal), no shared read-only `nfs` mode, and no attach/detach/destroy
+lease gating beyond the release steps documented below. No multi-export support
+or production qualification is claimed.
 
 ## Environment
 
@@ -371,6 +371,10 @@ The `VolumeLeaseGrant` passed to stord is exactly the committed CP lease:
 error, so no `OpenVolume`/create RPC happens. There is deliberately no
 "no lease" fallback. Every non-`nfs` class still sends `lease: None` and never
 contacts the CP, keeping those requests byte-identical to the pre-E07 shape.
+A `read_only` `nfs` disk is not a shared-reader mode in v1: it is refused
+`NFS_READ_ONLY_UNSUPPORTED` (`InvalidArgument`, no retry) at CP dispatch and
+again in the agent before any grant is acquired, so a reader can never take
+(or fence) the writer's lease. Read-only non-`nfs` disks are unchanged.
 
 **Epoch hint.** The committed `(node, epoch, operation, expiry, class,
 locator)` is persisted in `NodeCache::volume_leases` (serde-defaulted, no
@@ -398,6 +402,7 @@ attach/detach/destroy lease *gating* remain out of scope.
 | CP refuses (held/stale/fenced/invalid) | no open; `NFS_LEASE_*` preserved in the status | unchanged |
 | CP unreachable | no open; retryable `UNAVAILABLE` | unchanged |
 | lease authority not configured | no open (fail closed) | unchanged |
+| `read_only` disk | `NFS_READ_ONLY_UNSUPPORTED` before acquire; no open | unchanged (no lease involved) |
 | open fails / attach fails and closes | CP release → witness release | no-op (no hint) |
 | stord close fails | lease kept (the session may still hold the export) | unchanged |
 | handle closes / volume detaches | CP release → witness release | no-op (no hint) |
@@ -424,6 +429,9 @@ Proved by:
 | `chv-agent-core::agent_server::tests::create_volume_nfs_with_an_unreachable_cp_never_reaches_stord` | CP down → no stord open |
 | `chv-agent-core::agent_server::tests::create_volume_non_nfs_open_carries_no_lease` | non-`nfs` open is `lease: None`, zero CP calls |
 | `chv-agent-core::agent_server::tests::delete_vm_with_a_stale_lease_release_keeps_the_hint_and_succeeds` | stale release does not block delete; hint retained |
+| `chv-controlplane-service::orchestrator::tests::build_agent_vm_spec_refuses_read_only_nfs_disk` | a read-only `nfs` disk is refused before the nfs-facts fetch and names the volume |
+| `chv-agent-core::volume_lease_client::tests::read_only_nfs_open_is_refused_without_acquiring` | the agent refuses a read-only `nfs` grant without contacting the CP; read-only non-`nfs` is unaffected |
+| `chv-agent-core::agent_server::tests::create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening` | the create seam refuses before any acquire or stord open |
 | `chv-agent-core::agent_server::tests::create_vm_threads_the_nfs_export_identity_into_locator_options` / `create_volume_threads_the_nfs_export_identity_into_locator_options` | successful `nfs` create/attach under a manager still carries the export identity |
 | `chv-agent-core::reconcile::tests::reconcile_volumes_reattach_forwards_the_nfs_export_identity` / `prepare_vm_threads_disk_direct_flag_to_hypervisor_config` | reconcile open sites acquire before opening |
 
@@ -433,6 +441,16 @@ Proved by:
   `t_self_pause = 30 s` after failed renewal, and no `write_unfenced` report.
   The CP still refuses a second writer while the live row exists, but this
   slice does not yet stop a writer whose renewal would have failed.
+- **Release on confirmed VM stop**: `stop_vm` stops the VMM but intentionally
+  does not close stord sessions, so the volume stays `held` on the stopping
+  node and a later start on another node is refused `NFS_LEASE_HELD` until the
+  lease expires or an explicit detach/delete releases it. This is deferred
+  deliberately: the source must keep write authority until the E09 cutover
+  confirms that both the VMM and the stord session are closed; releasing on
+  the stop request alone would drop authority while a stopped VM can still be
+  resumed locally. Operator consequence: cross-node restart of a *stopped*
+  (not deleted) VM waits for lease expiry or an explicit detach until the
+  stop-release slice lands.
 - **Standby create under a `handoff_prepared` ticket**: `OpenVolume` requires a
   write grant, and the witness has no non-writable ticket state, so a
   migration-receiver standby open is refused today (fail closed). The E09/agent
@@ -462,6 +480,7 @@ Proved by:
 | `NFS_LEASE_HELD` | another node holds a live lease | implemented: CP grant/epoch authority, witness held record, agent acquire-before-open (no stord open on refusal) |
 | `NFS_LEASE_STALE` | recorded epoch behind the CP grant | implemented: CP renew/release epoch check (and CP-internal activation checks its ticket epoch); stord witness refuses equal-epoch/different-holder, replay-of-released-epoch, and release epoch mismatches; agent logs and keeps the hint |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
+| `NFS_READ_ONLY_UNSUPPORTED` | a `read_only` disk requests class `nfs` | implemented at CP dispatch (before facts) and at the agent before lease acquisition (`InvalidArgument`, no retry) |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` | migratable disk not opened with `direct=true` | **not implemented**: `direct=true` is emitted and the incoherent pair is refused, but no preflight reads persisted config yet |
 | `NFS_LEASE_FENCED` | caller presents a stale epoch | implemented: CP refusal of a fenced claim, stord refuses a witness epoch higher than the grant and an `nfs` open with no grant, agent fail-closed acquire |
 | `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, or `ENOSPC` | implemented in CP create dispatch and stord create/open (`ResourceExhausted`) |
@@ -501,8 +520,8 @@ python3 -B scripts/check-docs-links.py
 | `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
 | `chv-agent-core nfs` | 53 passed, 0 failed, 1 ignored (real NFS probe) |
-| `chv-agent-core volume_lease` | 12 passed, 0 failed (lease client rules) |
-| `chv-agent-core` (full lib) | 452 passed, 0 failed, 1 ignored |
+| `chv-agent-core volume_lease` | 13 passed, 0 failed (lease client rules) |
+| `chv-agent-core` (full lib) | 454 passed, 0 failed, 1 ignored |
 | clippy (`chv-agent-core`, all targets, `-D warnings`) | clean |
 | `cargo build -p chv-stord-api` | clean (proto regenerated additively) |
 | `chv-stord-core` | 129 lib + 43 integration passed, 0 failed (includes the 30 witness/handler tests) |

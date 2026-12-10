@@ -242,10 +242,11 @@ impl AgentServer {
         backend_class: &str,
         locator: &str,
         operation_id: &str,
+        read_only: bool,
     ) -> Result<Option<chv_stord_api::chv_stord_api::VolumeLeaseGrant>, Status> {
         match &self.volume_leases {
             Some(manager) => manager
-                .grant_for_open(volume_id, backend_class, locator, operation_id)
+                .grant_for_open(volume_id, backend_class, locator, operation_id, read_only)
                 .await
                 .map_err(Status::from),
             None if backend_class == "nfs" => Err(Status::unavailable(
@@ -341,6 +342,13 @@ impl AgentServer {
             .get("backend_class")
             .and_then(|v| v.as_str())
             .unwrap_or("local");
+        // E07.3: the attach spec may carry the disk's read-only intent. It
+        // is absent from today's CP attach carrier, but parse it when
+        // present so the lease check below cannot be bypassed by one.
+        let read_only = spec
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         // #379 DP5: an LVM-class open carries a /dev/mapper/{vg}-{vid}
         // dm-path locator (VG from the same stord-config source as DP4)
         // so the standard device_allowlist admits it — the backend itself
@@ -356,7 +364,7 @@ impl AgentServer {
         };
 
         let lease = self
-            .lease_for_open(volume_id, backend_class, &locator, operation_id)
+            .lease_for_open(volume_id, backend_class, &locator, operation_id, read_only)
             .await?;
         let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
         {
@@ -1492,7 +1500,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 // refusal or an unreachable CP returns here, so no open (and
                 // no volume create) happens for a class-`nfs` disk.
                 let lease = self
-                    .lease_for_open(&disk.volume_id, backend_class, &locator, op_id)
+                    .lease_for_open(
+                        &disk.volume_id,
+                        backend_class,
+                        &locator,
+                        op_id,
+                        disk.read_only,
+                    )
                     .await?;
                 let open_result = if options.is_empty() {
                     stord
@@ -1833,7 +1847,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // E07.3: a class-`nfs` standalone create needs the committed CP grant
         // before stord creates/opens anything. A refusal leaves no volume.
         let lease = self
-            .lease_for_open(&vol.volume_id, backend_class, &locator, &meta.operation_id)
+            .lease_for_open(
+                &vol.volume_id,
+                backend_class,
+                &locator,
+                &meta.operation_id,
+                disk.read_only,
+            )
             .await?;
         let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
         {
@@ -7835,6 +7855,90 @@ mod tests {
         );
         assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
         assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening() {
+        // E07.3 defence in depth: v1 has no shared read-only `nfs` mode, so
+        // a read-only nfs disk must be refused before the CP grant (taking
+        // one would fence the real writer) and before any stord open.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(5);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let server = AgentServer::new(
+            cache,
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-nfs-ro","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs-ro","read_only":true,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs-ro".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a read-only nfs disk must refuse the create");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error.message().contains("NFS_READ_ONLY_UNSUPPORTED:"),
+            "{error}"
+        );
+        assert!(error.message().contains("vol-nfs-ro"), "{error}");
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the CP must not be asked for a write grant"
+        );
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen for a read-only nfs disk"
+        );
     }
 
     #[tokio::test]

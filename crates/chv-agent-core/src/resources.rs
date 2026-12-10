@@ -94,12 +94,19 @@ impl HostResourceController for AgentResourceController {
     ) -> Result<(String, String, String), ChvError> {
         let lease = match &self.volume_leases {
             Some(manager) => {
+                // The `HostResourceController` trait carries no read-only
+                // input (Core's `StorageAttachmentRef.read_only` is not
+                // threaded here), so this seam cannot refuse a read-only
+                // `nfs` disk itself. The CP refuses that pair at dispatch
+                // and stord refuses an `nfs` open without a grant; this
+                // slice does not invent a trait parameter.
                 manager
                     .grant_for_open(
                         volume_id,
                         backend_class,
                         locator,
                         operation_id.unwrap_or(""),
+                        false,
                     )
                     .await?
             }

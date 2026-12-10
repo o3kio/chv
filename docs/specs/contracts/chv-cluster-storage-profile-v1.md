@@ -208,6 +208,7 @@ degrades to `unknown`.
 | `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_READ_ONLY_UNSUPPORTED` | A `read_only` disk requests the `nfs` class | `InvalidArgument` | `INVALID_ARGUMENT` | No |
 | `NFS_EXPORT_UNREACHABLE` | Bounded probe fails (`ESTALE`/`EIO`/timeout) | `BackendUnavailable` | `UNAVAILABLE` | Bounded |
 | `NFS_LOW_SPACE` | Free space below the export watermark | `ResourceExhausted` (degraded, not a hard refuse on existing volumes) | `RESOURCE_EXHAUSTED` | After cleanup |
 
@@ -215,6 +216,10 @@ Rules: `NFS_EXPORT_UNMOUNTED` disables the class in inventory until
 validation passes again; it never falls back to a local path. Every refusal is
 terminal for the operation and is journaled as such. `ENOSPC` observed
 mid-write is `NFS_CAPACITY_EXHAUSTED` plus a degraded health observation.
+`NFS_READ_ONLY` describes the export mount and is a precondition failure;
+`NFS_READ_ONLY_UNSUPPORTED` is the permanently unsupported read-only disk mode
+for the `nfs` class (v1 has no shared-reader authority) and is refused at
+dispatch and at the agent before any lease is acquired.
 
 The three activation codes (`NFS_LEASE_NOT_PREPARED`,
 `NFS_LEASE_NOT_DESTINATION`, `NFS_LEASE_SOURCE_RUNNING`) are control-plane

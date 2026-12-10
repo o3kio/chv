@@ -2665,6 +2665,25 @@ impl Orchestrator {
             }
         }
 
+        // E07.3 defence in depth: v1 has no shared read-only `nfs` mode.
+        // A reader cannot be given a separate (non-write) authority, so
+        // honouring `read_only` would either take the writer's lease
+        // (`NFS_LEASE_HELD` for the real writer) or fake authority. The
+        // combination is permanently wrong, like the qcow2 pair above, so
+        // refuse it before the nfs facts fetch and any agent call.
+        for v in &volume_rows {
+            if v.read_only.unwrap_or(false) && v.storage_class.as_deref() == Some("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: "read_only".to_string(),
+                    reason: format!(
+                        "NFS_READ_ONLY_UNSUPPORTED: volume {} is read_only and class nfs; \
+                         v1 does not support shared read-only nfs disks",
+                        v.volume_id
+                    ),
+                });
+            }
+        }
+
         let nic_rows = sqlx::query_as::<_, VmNicRow>(
             r#"
             SELECT
@@ -4971,6 +4990,60 @@ mod tests {
         );
         assert!(
             err.to_string().contains("vol-bad"),
+            "the refusal must name the volume: {err}"
+        );
+    }
+
+    /// E07.3 defence in depth: a `read_only` `nfs` volume has no supported
+    /// shared-reader authority in v1. Honouring it would either take the
+    /// writer's lease or fake a non-write grant, so the dispatch fails with
+    /// the stable `NFS_READ_ONLY_UNSUPPORTED:` reason before the nfs-facts
+    /// fetch and any agent call.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_read_only_nfs_disk() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nfs-ro").await;
+        seed_vm(&pool, "vm-ro-nfs", "node-nfs-ro").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-ro', 'node-nfs-ro', 'Vol vol-ro', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed read-only nfs volume row");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-ro', 1, 'Attached', 'vm-ro-nfs', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed read-only attachment");
+
+        let orchestrator = crate::Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            "/tmp/chv-{node_id}.sock".to_string(),
+            "/var/lib/chv/vmlinux".to_string(),
+            "/var/lib/chv/CLOUDHV.fd".to_string(),
+            crate::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        // No nfs facts are seeded: a facts check that ran first would fail
+        // with a stale/unavailable-facts code instead of this refusal.
+        let err = orchestrator
+            .build_agent_vm_spec("vm-ro-nfs")
+            .await
+            .expect_err("a read-only nfs disk must fail the dispatch");
+        assert!(
+            err.to_string().starts_with("invalid argument")
+                && err.to_string().contains("NFS_READ_ONLY_UNSUPPORTED:"),
+            "the refusal must carry the stable code: {err}"
+        );
+        assert!(
+            err.to_string().contains("vol-ro"),
             "the refusal must name the volume: {err}"
         );
     }

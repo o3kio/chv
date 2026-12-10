@@ -329,13 +329,28 @@ impl VolumeLeaseManager {
     /// Non-`nfs` classes return `None` and never contact the CP, which keeps
     /// every local/lvm/ceph/iscsi open byte-identical to the pre-E07 path. An
     /// `nfs` open either returns a grant or an error; there is no third state.
+    ///
+    /// A read-only `nfs` disk is refused before the CP is contacted: v1 has
+    /// no shared-reader authority, so acquiring here would take the writer's
+    /// write lease (and fence it) or pretend a reader is a writer. The CP
+    /// refuses the same pair at dispatch; this is defence in depth.
     pub async fn grant_for_open(
         &self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
         operation_id: &str,
+        read_only: bool,
     ) -> Result<Option<stord_proto::VolumeLeaseGrant>, ChvError> {
+        if read_only && backend_class == "nfs" {
+            return Err(ChvError::InvalidArgument {
+                field: "read_only".to_string(),
+                reason: format!(
+                    "NFS_READ_ONLY_UNSUPPORTED: volume {volume_id} is read_only and class nfs; \
+                     v1 does not support shared read-only nfs disks"
+                ),
+            });
+        }
         if backend_class != "nfs" {
             return Ok(None);
         }
@@ -759,7 +774,7 @@ mod tests {
         );
 
         let grant = manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .expect("acquire")
             .expect("nfs grant");
@@ -807,12 +822,49 @@ mod tests {
         let manager = manager_with(authority.clone(), witness, cache.clone(), None);
 
         let grant = manager
-            .grant_for_open("vol-local", "local", "vol-local.img", "op-open")
+            .grant_for_open("vol-local", "local", "vol-local.img", "op-open", false)
             .await
             .expect("no CP needed");
         assert!(grant.is_none());
         assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
         assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_nfs_open_is_refused_without_acquiring() {
+        // v1 has no shared read-only `nfs` authority. Acquiring here would
+        // take the writer's write lease (or fence it), so the agent refuses
+        // the pair before the CP is contacted. A read-only non-`nfs` disk is
+        // untouched (it never needed a lease).
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(7));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+
+        let error = manager
+            .grant_for_open("vol-ro", "nfs", nfs_locator(), "op-open", true)
+            .await
+            .expect_err("a read-only nfs open must be refused");
+        match &error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "read_only");
+                assert!(reason.contains("NFS_READ_ONLY_UNSUPPORTED:"), "{reason}");
+                assert!(reason.contains("vol-ro"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+        assert!(cache.lock().await.volume_leases.is_empty());
+        assert!(witness.releases.lock().unwrap().is_empty());
+
+        assert_eq!(
+            manager
+                .grant_for_open("vol-local", "local", "vol-local.img", "op-open", true)
+                .await
+                .expect("a read-only local open needs no lease"),
+            None
+        );
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -832,7 +884,7 @@ mod tests {
         );
 
         let error = manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .expect_err("refused");
         assert!(error.to_string().contains("NFS_LEASE_HELD"), "{error}");
@@ -853,7 +905,7 @@ mod tests {
             None,
         );
         let error = manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .expect_err("must fail closed");
         assert!(matches!(error, ChvError::ControlPlaneUnavailable { .. }));
@@ -881,7 +933,7 @@ mod tests {
             Some(cache_path),
         );
         manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .unwrap();
 
@@ -931,7 +983,7 @@ mod tests {
         let witness = Arc::new(MockWitness::default());
         let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
         manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .unwrap();
         *authority.release_error.lock().unwrap() = Some(ChvError::NotFound {
@@ -952,7 +1004,7 @@ mod tests {
         let witness = Arc::new(MockWitness::default());
         let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
         manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .unwrap();
         *authority.release_error.lock().unwrap() = Some(ChvError::LeaseRefused {
@@ -993,7 +1045,7 @@ mod tests {
         });
         let manager = manager_with(authority.clone(), witness, cache.clone(), None);
         manager
-            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open")
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
             .await
             .unwrap();
 
