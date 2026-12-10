@@ -170,6 +170,22 @@ targeted tests named at the end of this section.
 - **Placement and inventory.** A node whose current serial is denylisted is
   excluded from placement candidates entirely, and the node list/detail
   response carries `identity_revoked: true` with `schedulable: false`.
+- **Presented leaf at connect and on every pooled reuse.** A TCP dispatch now
+  builds its own rustls client connector (`node_client::connect_tcp`) instead
+  of tonic's `ClientTlsConfig`. After the handshake it parses the leaf the
+  agent actually presented (same serial canonicalization as the RPC
+  interceptor) and refuses a denylisted serial with `NODE_IDENTITY_REVOKED:`;
+  an unreadable denylist also fails closed. The captured serial is stored with
+  the pooled channel and re-checked on **every** cache hit, so a channel opened
+  before a revocation is evicted and cannot be reused. A TCP pool without a
+  revocation repository refuses to connect at all.
+- **No strict serial-equality pinning (decision).** The control plane checks
+  the presented leaf against the denylist but does not require it to equal the
+  node's recorded `server_certificate_serial`. A superseded-but-never-revoked
+  leaf therefore remains usable until it expires. Containment
+  (`revoke_node_identities`, the BFF default) revokes **both** node identities,
+  which is what makes the denylist check sufficient in the refusal path; strict
+  pinning is deliberately not claimed here.
 
 Lab transcript from the earlier commit (it revoked the client serial
 explicitly; the current default would also denylist the server serial):
@@ -201,6 +217,22 @@ Contract tests for the code in this branch (not lab re-runs):
   — a revoked current client or server serial removes the node from candidates.
 - `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
   covers the `NODE_IDENTITY_REVOKED` dispatch refusal for either current serial.
+- `cargo test -p chv-controlplane-service node_client_pool::tests::a_denylisted_node_server_leaf_is_refused_at_connect`
+  and `a_pooled_channel_is_evicted_and_refused_after_its_serial_is_denylisted`
+  — the presented leaf is checked at connect and the pooled channel is evicted
+  and refused after a later revocation; `a_live_node_server_leaf_connects_and_pools`
+  covers the accepted path and reuse; `an_unreadable_denylist_fails_the_connect_closed`
+  and `tcp_endpoint_without_a_revocation_repository_is_refused` cover the
+  fail-closed configuration cases.
+- `cargo test -p chv-controlplane-service dispatch_tls::tests` — control-plane
+  startup parses the node CA, builds the client config (key/cert match), and
+  requires CN/SAN `chv-controlplane-client` with EKU `clientAuth`; mismatched
+  key, wrong CN, missing EKU, non-CA and unreadable-path cases are refused.
+- `cargo test -p chv-agent agent_refuses_the_node_ca_as_client_ca_even_reencoded`
+  and `agent_refuses_an_unparseable_client_ca_as_fatal`
+  (`agent_accepts_a_distinct_client_ca` is the accepted case) — the agent
+  refuses the enrolled node CA as `[agent.grpc].client_ca_path`, comparing DER
+  so a re-encoded PEM is still caught.
 - The BFF router is exercised from the control-plane crate:
   `cargo test -p chv-controlplane-service revoke_certificate_default_denylists_both_identities_and_audits_once`
   (dual default, one audit event, idempotent retry),
@@ -222,14 +254,18 @@ node    LISTEN 0 128 0.0.0.0:9444
 ```
 
 The generation is the pool key (`(node_id, endpoint_generation)`); the changed
-advertisement evicts the old channel. The generation did **not** bump on a
+advertisement evicts the old channel. Installing a newer generation for a node
+now removes every other generation for that node, so exactly one channel (and
+the same node-keyed breaker) remains; a late stale connect removes itself
+instead of displacing the newer entry. The generation did **not** bump on a
 plain reboot with an unchanged advertisement (`chv-e` stayed at `1`), which is
 the intended fence: only re-enrollment, an address/port change, or an applied
 certificate rotation moves it. The rotation bump is covered by
 `test_rotation_bumps_agent_endpoint_generation_for_pool_fencing` (exactly +1)
 and `test_stale_rotation_does_not_bump_agent_endpoint_generation` in
-`chv-controlplane-store`. Unit coverage for pool eviction lives in E01.4
-(`cargo test -p chv-controlplane-service node_client::`).
+`chv-controlplane-store`. Unit coverage for pool eviction lives in E01.4:
+`cargo test -p chv-controlplane-service node_client_pool::tests::installing_a_newer_generation_leaves_exactly_one_entry_for_the_node`
+and `stale_generation_is_discarded_in_favour_of_the_newer_one`.
 
 ## 5. Control-plane restart mid-session
 

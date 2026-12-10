@@ -1,6 +1,8 @@
 mod instance_lock;
 
-use chv_config::{ControlPlaneConfig, ControlPlaneTlsConfig, DeploymentTopology};
+use chv_config::{
+    AgentTransportMode, ControlPlaneConfig, ControlPlaneTlsConfig, DeploymentTopology,
+};
 use chv_controlplane_service::{
     alert_evaluator::{AlertEvaluatorWorker, EvaluatorChannels},
     audit_outbox_dispatcher::AuditOutboxDispatcher,
@@ -357,6 +359,33 @@ pub async fn build_service(
     validate_security_mode(allow_insecure)?;
     validate_tls(&config.tls, allow_insecure, config.deployment.topology)?;
 
+    // The dispatch identity is startup state, not a per-dispatch detail: under
+    // `mode = tcp` (or any multi-host topology) a bad certificate, key pair,
+    // CN/SAN, EKU, or node CA would otherwise fail every CP→agent dial with an
+    // opaque mTLS error. Validate it before any manager or listener is built
+    // (ADR-029 §3).
+    let agent_transport = config.effective_agent_transport();
+    let dispatch_tls_required = agent_transport.mode == AgentTransportMode::Tcp
+        || config.deployment.topology == DeploymentTopology::MultiHost;
+    if dispatch_tls_required {
+        let tls = agent_transport.tls.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "[agent_transport.tls] is required when [agent_transport].mode = tcp or \
+                 deployment.topology = multi-host: the control plane cannot dispatch to \
+                 agents without its client identity (ADR-029 §3)"
+                    .into(),
+            )
+        })?;
+        let facts = chv_controlplane_service::dispatch_tls::validate_dispatch_tls(tls)
+            .await
+            .map_err(ControlPlaneServiceError::Internal)?;
+        tracing::info!(
+            common_name = ?facts.common_name,
+            dns_sans = ?facts.dns_sans,
+            "validated the [agent_transport.tls] dispatch client identity"
+        );
+    }
+
     // Single-instance guard (#653): take the exclusive lock before the SQLite
     // database is opened or migrated. Two control planes sharing one database
     // would race migrations, seeding, and every lifecycle worker. The guard is
@@ -505,13 +534,17 @@ pub async fn build_service(
     // service's operator relays (resolve-inspect-required), the overlay
     // manager, and the orchestrator.
     //
-    // `effective_agent_transport()` folds the deprecated flat
-    // `agent_socket_pattern` alias into `[agent_transport].socket_pattern`
-    // once, so every dispatch path resolves the same pattern.
-    let agent_transport = config.effective_agent_transport();
+    // `effective_agent_transport()` was folded and validated at startup, so
+    // every dispatch path resolves the same pattern and the same validated
+    // TLS section.
     let node_client_pool = NodeClientPool::new()
         .with_auth_token(config.effective_agent_auth_token())
-        .with_dispatch_tls(agent_transport.tls.clone().map(Arc::new));
+        .with_dispatch_tls(agent_transport.tls.clone().map(Arc::new))
+        // The presented node-server leaf is denylist-checked at connect and on
+        // every pooled reuse; an unreadable denylist fails closed (ADR-029 §3).
+        .with_certificate_revocations(Some(
+            chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
+        ));
 
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(

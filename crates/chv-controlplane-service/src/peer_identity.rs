@@ -455,7 +455,9 @@ pub fn parse_peer_identity_from_der(
     Ok((node_id_from_cert(&cert)?, serial_from_cert(&cert)))
 }
 
-fn serial_from_cert(cert: &x509_parser::certificate::X509Certificate<'_>) -> Option<String> {
+pub(crate) fn serial_from_cert(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> Option<String> {
     let raw = cert.raw_serial();
     // Strip exactly one DER sign-padding byte. Any other leading zero was
     // already removed by the issuer's DER encoder before the cert was minted.

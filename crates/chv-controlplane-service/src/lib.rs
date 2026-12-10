@@ -9,6 +9,7 @@ pub mod compat;
 mod container;
 pub mod convergence_metrics;
 mod denial_audit;
+pub mod dispatch_tls;
 mod enrollment;
 mod error;
 mod fabric_planner;

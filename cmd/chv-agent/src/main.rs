@@ -732,6 +732,74 @@ async fn ensure_control_plane_ca_is_not_node_ca(
     ensure_distinct_ca(&control_plane_der, &node_der)
 }
 
+/// ADR-029 §3: the agent's TCP listener must not trust the enrolled node CA as
+/// its **control-plane client CA**. `client_ca_path` verifies the certificate
+/// the control plane presents; if it is the node CA, any node certificate
+/// holder could authenticate as the control plane.
+///
+/// The comparison decodes the first PEM block of each file to DER with rustls,
+/// so a re-encoded PEM for the same certificate is still caught. An unreadable
+/// or unparseable file stays fatal: the listener cannot verify peers without
+/// it, and startup must say so.
+async fn ensure_client_ca_is_not_node_ca(
+    grpc: &AgentGrpcConfig,
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<(), String> {
+    let node_ca_path = {
+        let cache = cache.lock().await;
+        cache.ca_path.clone()
+    }
+    .or_else(|| {
+        config
+            .ca_cert_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+    });
+    // Not enrolled and no configured node CA: there is nothing to confuse with
+    // the control-plane client CA yet.
+    let Some(node_ca_path) = node_ca_path else {
+        return Ok(());
+    };
+    if grpc.client_ca_path.as_path() == Path::new(&node_ca_path) {
+        return Err(format!(
+            "[agent.grpc].client_ca_path ({}) is the node CA; a node certificate must never \
+             authenticate as the control plane (ADR-029 §3)",
+            grpc.client_ca_path.display()
+        ));
+    }
+
+    let client_ca_pem = read_tls_pem(&grpc.client_ca_path, "[agent.grpc].client_ca_path").await?;
+    let node_ca_pem = read_tls_pem(Path::new(&node_ca_path), "enrolled node CA").await?;
+    let client_ca_der = first_rustls_certificate_der(&client_ca_pem, "client_ca_path")
+        .map_err(|e| format!("{e} (at {})", grpc.client_ca_path.display()))?;
+    let node_ca_der = first_rustls_certificate_der(&node_ca_pem, "enrolled node CA")
+        .map_err(|e| format!("{e} (at {node_ca_path})"))?;
+    if client_ca_der.as_ref() == node_ca_der.as_ref() {
+        return Err(format!(
+            "[agent.grpc].client_ca_path ({}) is the enrolled node CA ({}); trusting it as \
+             the control-plane client CA would let any node certificate authenticate as the \
+             control plane (ADR-029 §3)",
+            grpc.client_ca_path.display(),
+            node_ca_path
+        ));
+    }
+    Ok(())
+}
+
+/// Decode the first PEM certificate block to DER with rustls. Unlike a raw
+/// byte comparison this recognizes the same certificate across PEM line
+/// wrapping/encoding differences.
+fn first_rustls_certificate_der(
+    pem: &[u8],
+    role: &str,
+) -> Result<rustls::pki_types::CertificateDer<'static>, String> {
+    use rustls::pki_types::pem::PemObject;
+
+    rustls::pki_types::CertificateDer::from_pem_slice(pem)
+        .map_err(|e| format!("{role} is not a valid PEM certificate: {e}"))
+}
+
 async fn connect_control_plane(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     config: &AgentConfig,
@@ -1543,6 +1611,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // without a window in which the node is undialable).
     let tcp_plan = match config.agent.grpc.as_ref() {
         Some(grpc) => {
+            // ADR-029 §3: the listener's client CA verifies the control plane.
+            // It must not be the node CA, or any node certificate could
+            // authenticate as the control plane. Fatal before the listener is
+            // assembled.
+            ensure_client_ca_is_not_node_ca(grpc, &config, &cache).await?;
             let tcp = load_tcp_listener_config(grpc, &cache).await?;
 
             let node_id = cache.lock().await.node_id.clone();
@@ -3480,6 +3553,94 @@ mod tests {
             .expect_err("the node CA must never be the control-plane server CA");
         assert!(err.contains("must not be the node CA"), "{err}");
         assert!(err.contains("ADR-029"), "{err}");
+    }
+
+    /// Re-encode a PEM certificate body as one long line with CRLF endings.
+    /// The DER is identical; only the text encoding differs.
+    fn pem_with_single_line_body(pem: &str) -> String {
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        format!("-----BEGIN CERTIFICATE-----\r\n\r\n{body}\r\n-----END CERTIFICATE-----\r\n")
+    }
+
+    fn grpc_config_with_client_ca(path: &Path) -> AgentGrpcConfig {
+        AgentGrpcConfig {
+            client_ca_path: path.to_path_buf(),
+            ..grpc_test_config()
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_refuses_the_node_ca_as_client_ca_even_reencoded() {
+        let ca = enrollment_test_ca("shared-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let node_ca = dir.path().join("node-ca.crt");
+        let client_ca = dir.path().join("client-ca.crt");
+        std::fs::write(&node_ca, &ca.cert_pem).unwrap();
+        // Same DER, different PEM line wrapping and line endings.
+        std::fs::write(
+            &client_ca,
+            pem_with_single_line_body(std::str::from_utf8(&ca.cert_pem).unwrap()),
+        )
+        .unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca.to_string_lossy().to_string());
+        let err = ensure_client_ca_is_not_node_ca(
+            &grpc_config_with_client_ca(&client_ca),
+            &AgentConfig::default(),
+            &cache,
+        )
+        .await
+        .expect_err("a re-encoded node CA must still be refused as client_ca_path");
+        assert!(err.contains("client_ca_path"), "{err}");
+        assert!(err.contains("node CA"), "{err}");
+        assert!(err.contains("ADR-029"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn agent_accepts_a_distinct_client_ca() {
+        let node_ca = enrollment_test_ca("node-ca");
+        let client_ca_pki = enrollment_test_ca("control-plane-client-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let node_ca_path = dir.path().join("node-ca.crt");
+        let client_ca_path = dir.path().join("client-ca.crt");
+        std::fs::write(&node_ca_path, &node_ca.cert_pem).unwrap();
+        std::fs::write(&client_ca_path, &client_ca_pki.cert_pem).unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca_path.to_string_lossy().to_string());
+        ensure_client_ca_is_not_node_ca(
+            &grpc_config_with_client_ca(&client_ca_path),
+            &AgentConfig::default(),
+            &cache,
+        )
+        .await
+        .expect("a distinct control-plane client CA is the intended configuration");
+    }
+
+    #[tokio::test]
+    async fn agent_refuses_an_unparseable_client_ca_as_fatal() {
+        let node_ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let node_ca_path = dir.path().join("node-ca.crt");
+        let client_ca_path = dir.path().join("client-ca.crt");
+        std::fs::write(&node_ca_path, &node_ca.cert_pem).unwrap();
+        std::fs::write(&client_ca_path, b"not a certificate").unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca_path.to_string_lossy().to_string());
+        let err = ensure_client_ca_is_not_node_ca(
+            &grpc_config_with_client_ca(&client_ca_path),
+            &AgentConfig::default(),
+            &cache,
+        )
+        .await
+        .expect_err("unparseable client CA material remains fatal");
+        assert!(err.contains("client_ca_path"), "{err}");
+        assert!(err.contains("not a valid PEM certificate"), "{err}");
     }
 
     #[tokio::test]

@@ -260,9 +260,36 @@ retiring a stale leaf. After a dual revocation:
 - `resolve_node_endpoint` refuses before dialling with
   `NODE_IDENTITY_REVOKED:` and no serial in the message, so every CP→agent path
   fails closed (not only the handshake);
+- the control plane's TCP dispatch also checks the leaf the agent **actually
+  presented** at connect and again on **every pooled-channel reuse**
+  (`node_client::connect_tcp` / `node_client_pool`). A denylisted presented
+  serial aborts the connection with `NODE_IDENTITY_REVOKED:`; a pooled channel
+  opened before the revocation is evicted and refused, and an unreadable
+  denylist fails closed. A TCP pool with no revocation repository refuses to
+  connect at all;
+- installing a newer endpoint generation evicts every older generation for the
+  node, so an address rotation or certificate rotation leaves one pooled
+  channel (the breaker remains node-keyed);
+- control-plane startup validates `[agent_transport.tls]`: all three files are
+  read, the node CA must parse as a CA, and building the rustls client config
+  proves the key matches the certificate. The client leaf's CN or DNS SAN must
+  be exactly `chv-controlplane-client` and its EKU must include `clientAuth`;
+  bad material stops startup instead of failing per dispatch;
+- the agent refuses an `[agent.grpc].client_ca_path` whose first certificate
+  DER equals the enrolled node CA (`cache.ca_path`, falling back to
+  `[agent].ca_cert_path`), because trusting the node CA as the control-plane
+  client CA would let any node certificate authenticate as the control plane;
 - placement excludes the node entirely, and node list/detail reports
   `identity_revoked: true` with `schedulable: false`;
 - automatic rotation fails, so the old listener identity is not renewed.
+
+**Presented-leaf check, not serial-equality pinning.** The control plane does
+not require the presented node-server serial to equal the recorded
+`server_certificate_serial`; it requires the presented serial not to be
+denylisted. A superseded but never-revoked leaf therefore remains usable until
+it expires. This is why containment revokes **both** node identities (the BFF
+default), and why a stale leaf must be retired explicitly with
+`--certificate-serial`. Strict equality pinning is not claimed.
 
 Recovery is re-enrollment with a fresh one-time bootstrap token. Enrollment is
 the one path that admits a revoked certificate (the interceptor's `Skip`
@@ -289,6 +316,21 @@ The rotation contract is covered by:
 - `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
   — dispatch refuses either revoked current serial with
   `NODE_IDENTITY_REVOKED:` before dialling.
+- `cargo test -p chv-controlplane-service node_client_pool::tests::a_denylisted_node_server_leaf_is_refused_at_connect`
+  and `a_pooled_channel_is_evicted_and_refused_after_its_serial_is_denylisted`
+  — the presented leaf is checked at connect and a channel pooled before a
+  revocation is evicted and refused on reuse; `a_live_node_server_leaf_connects_and_pools`
+  covers reuse of a live leaf; `an_unreadable_denylist_fails_the_connect_closed`
+  and `tcp_endpoint_without_a_revocation_repository_is_refused` pin fail-closed.
+- `cargo test -p chv-controlplane-service node_client_pool::tests::installing_a_newer_generation_leaves_exactly_one_entry_for_the_node`
+  and `stale_generation_is_discarded_in_favour_of_the_newer_one` — one pooled
+  generation per node, with a stale late connect discarded.
+- `cargo test -p chv-controlplane-service dispatch_tls::tests` — CP startup
+  validates the dispatch identity (CA shape, key/cert match, CN/SAN, EKU).
+- `cargo test -p chv-agent agent_refuses_the_node_ca_as_client_ca_even_reencoded`
+  (plus `agent_accepts_a_distinct_client_ca` and
+  `agent_refuses_an_unparseable_client_ca_as_fatal`) — the agent refuses the
+  node CA as `client_ca_path`, including a re-encoded PEM of the same DER.
 - The BFF router tests live in the control-plane crate:
   `revoke_certificate_default_denylists_both_identities_and_audits_once`,
   `revoke_certificate_explicit_serial_keeps_the_other_identity_live`, and
@@ -309,7 +351,10 @@ The rotation contract is covered by:
 | `NODE_ENDPOINT_INVALID: … advertisement is incomplete` | node advertised tcp without address/port | set `[agent.grpc].advertise_addr` and `port`; re-enroll |
 | `NODE_ENDPOINT_INVALID: … advertises unix` in a multi-host fleet | the agent was configured single-host | set `deployment.topology = "multi-host"` and `[agent.grpc]` |
 | `NODE_ENDPOINT_INVALID: node … has persisted agent_transport = unix` under `mode = "auto"` | the node row is a single-host row (or was relabelled) in a multi-host fleet | re-enroll the node with a unicast TCP advertisement; `auto` never dials a socket on multi-host |
-| `NODE_IDENTITY_REVOKED: … re-enrollment … required` | the node's current client or server serial is denylisted | re-enroll with a fresh one-time bootstrap token (§5); the old denylist rows stay |
+| `NODE_IDENTITY_REVOKED: … re-enrollment … required` | the node's current client or server serial is denylisted, or the agent presented a denylisted node-server leaf at connect/reuse | re-enroll with a fresh one-time bootstrap token (§5); the old denylist rows stay |
+| `agent_transport.tls: …` at control-plane startup | dispatch identity material is unreadable, the key does not match the certificate, the client CN/SAN is not `chv-controlplane-client`, EKU is not `clientAuth`, or the node CA is not a CA | fix `[agent_transport.tls].client_cert_path`/`client_key_path`/`ca_cert_path`; startup refuses until all three validate |
+| agent: `… client_ca_path … is the node CA` | `[agent.grpc].client_ca_path` points at the enrolled node CA | point it at the dedicated control-plane client CA; trusting the node CA would let any node authenticate as the control plane |
+| agent: `[agent.grpc].client_ca_path … not a valid PEM certificate` | the configured client CA is missing or unparseable | install the control-plane client CA (§2/§4); startup is fatal |
 | `node <id> declares agent_transport = tcp but [agent_transport].mode = unix` | control plane is in `unix` mode | set `mode = "tcp"` or `"auto"` |
 
 ## 8. Not covered here
