@@ -1383,25 +1383,51 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 // (the standard device_allowlist's shape); every other
                 // class keeps the historical {volume_id}.img default.
                 let backend_class = disk.backend_class_or_local();
+                let options = disk.locator_options().map_err(Status::invalid_argument)?;
                 let locator = if backend_class == "lvm" {
                     chv_hypervisor_api::resources::lvm_locator(
                         self.stord_backend.volume_group(),
                         &disk.volume_id,
                     )
+                } else if backend_class == "nfs" {
+                    // E07.2a refuses a relative `nfs` locator: it must be an
+                    // absolute path inside the validated mount.
+                    disk.nfs_volume_locator()
+                        .ok_or_else(|| {
+                            Status::invalid_argument(
+                                "class nfs requires the export identity \
+                                 (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable)",
+                            )
+                        })?
+                        .to_string_lossy()
+                        .into_owned()
                 } else {
                     format!("{}.img", disk.volume_id)
                 };
-                let (_, handle, export_path) = stord
-                    .open_volume(
-                        &disk.volume_id,
-                        // #379 PR 1 (A10): the class value from the disk
-                        // spec instead of the inline "local" literal
-                        // (absent → local).
-                        backend_class,
-                        &locator,
-                        Some(op_id),
-                    )
-                    .await
+                let open_result = if options.is_empty() {
+                    stord
+                        .open_volume(
+                            &disk.volume_id,
+                            // #379 PR 1 (A10): the class value from the disk
+                            // spec instead of the inline "local" literal
+                            // (absent → local).
+                            backend_class,
+                            &locator,
+                            Some(op_id),
+                        )
+                        .await
+                } else {
+                    stord
+                        .open_volume_with_options(
+                            &disk.volume_id,
+                            backend_class,
+                            &locator,
+                            options,
+                            Some(op_id),
+                        )
+                        .await
+                };
+                let (_, handle, export_path) = open_result
                     .map_err(|e| Status::internal(format!("open_volume failed: {}", e)))?;
                 if let Err(e) = stord
                     .attach_volume_to_vm(&disk.volume_id, &vm.vm_id, &handle, Some(op_id))
@@ -1638,22 +1664,55 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .get("backend_class")
             .and_then(|v| v.as_str())
             .unwrap_or("local");
+        // E07.2b: the standalone create spec_json is a map, not a DiskSpec.
+        // Parse the same `nfs` object and run it through the same
+        // `DiskSpec::locator_options` seam so both create paths enforce one
+        // contract.
+        let nfs = match spec.get("nfs") {
+            Some(value) => Some(
+                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).map_err(
+                    |e| {
+                        Status::invalid_argument(format!("invalid volume spec_json nfs block: {e}"))
+                    },
+                )?,
+            ),
+            None => None,
+        };
+        let disk = crate::spec::DiskSpec {
+            volume_id: vol.volume_id.clone(),
+            read_only: false,
+            size_bytes: Some(size_bytes),
+            backend_class: Some(backend_class.to_string()),
+            nfs,
+        };
+        let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
         // carries a /dev/mapper/{vg}-{vid} dm-path token the standard
         // device_allowlist admits (VG from the same stord-config source
-        // as the VM path); every other class keeps the legacy CreateVm
-        // branch's `{volume_id}.img` default (relative — the local
-        // backend resolves it under its own runtime dir; a standalone
-        // volume has no VM dir).
+        // as the VM path); an `nfs` open carries an absolute path under
+        // its validated mount (E07.2a refuses a relative nfs locator);
+        // every other class keeps the legacy CreateVm branch's
+        // `{volume_id}.img` default (relative — the local backend resolves
+        // it under its own runtime dir; a standalone volume has no VM dir).
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(
                 self.stord_backend.volume_group(),
                 &vol.volume_id,
             )
+        } else if backend_class == "nfs" {
+            disk.nfs_volume_locator()
+                .ok_or_else(|| {
+                    Status::invalid_argument(
+                        "class nfs requires the export identity \
+                         (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable)",
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             format!("{}.img", vol.volume_id)
         };
-        let mut open_options = std::collections::HashMap::new();
+        let mut open_options = open_options_from_spec;
         open_options.insert("size_bytes".to_string(), size_bytes.to_string());
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -6215,6 +6274,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_volume_threads_the_nfs_export_identity_into_locator_options() {
+        // E07.2b: the standalone create spec_json is a map, so the same
+        // `nfs` object is parsed and validated through the same seam as a
+        // DiskSpec, then merged beside `size_bytes`.
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "create must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-cr-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-cr-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one create open");
+        assert_eq!(
+            options.get("size_bytes").map(String::as_str),
+            Some("1073741824")
+        );
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn create_volume_refuses_nfs_identity_errors_before_opening() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        for spec_json in [
+            // nfs without the export identity.
+            br#"{"backend_class":"nfs","size_bytes":1073741824}"# as &[u8],
+            // non-nfs class carrying the identity must not be silently ignored.
+            br#"{"backend_class":"local","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":false}}"#,
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+                &server,
+                Request::new(create_volume_request("vol-cr-bad", spec_json)),
+            )
+            .await;
+            assert_eq!(
+                resp.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "spec must be refused before any stord open"
+            );
+        }
+        assert!(opens.opens.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn create_volume_requires_a_positive_size_bytes() {
         // #513 PR 1 pin (the DP2 contract's hard edge): a spec_json with
         // no size (or a non-positive one) is rejected with
@@ -6892,6 +7018,137 @@ mod tests {
             ],
             "A10 must thread the disk spec's backend_class, defaulting to local when absent"
         );
+    }
+
+    #[tokio::test]
+    async fn create_vm_threads_the_nfs_export_identity_into_locator_options() {
+        // E07.2b: a class-`nfs` disk carries its operator-validated export
+        // identity into stord's locator options, and opens an absolute path
+        // under that mount (E07.2a refuses a relative nfs locator).
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let spec_json = r#"{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await;
+        assert!(resp.is_ok(), "create_vm must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one open");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_an_nfs_disk_without_the_export_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let spec_json = r#"{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs"}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await;
+        assert_eq!(resp.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert!(opens.opens.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

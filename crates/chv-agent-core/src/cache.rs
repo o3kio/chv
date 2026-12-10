@@ -671,6 +671,17 @@ impl NodeCache {
     /// its stord opens instead of the inline literal; no producer sets the
     /// field yet (the CP carry is PR 2), so every value is `"local"`.
     pub fn vm_volume_backend_classes(&self) -> HashMap<(String, String), String> {
+        self.vm_volume_disk_specs()
+            .into_iter()
+            .map(|(key, disk)| (key, disk.backend_class_or_local().to_string()))
+            .collect()
+    }
+
+    /// The full disk spec per `(vm_id, volume_id)` in the desired-state VM
+    /// fragments (E07.2b). The re-attach loop needs more than the class:
+    /// an `nfs` disk's export identity travels in the spec, and a reopen
+    /// without it would be guessed rather than validated.
+    pub fn vm_volume_disk_specs(&self) -> HashMap<(String, String), crate::spec::DiskSpec> {
         let mut out = HashMap::new();
         for (vm_id, frag) in &self.vm_fragments {
             let raw = match std::str::from_utf8(&frag.spec_json) {
@@ -682,11 +693,8 @@ impl NodeCache {
             };
             match crate::spec::VmSpec::from_json(raw) {
                 Ok(spec) => {
-                    for disk in &spec.disks {
-                        out.insert(
-                            (vm_id.clone(), disk.volume_id.clone()),
-                            disk.backend_class_or_local().to_string(),
-                        );
+                    for disk in spec.disks {
+                        out.insert((vm_id.clone(), disk.volume_id.clone()), disk);
                     }
                 }
                 Err(e) => {

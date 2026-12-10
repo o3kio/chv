@@ -612,6 +612,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(10_737_418_240),
             backend_class: None,
+            nfs: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -621,6 +622,7 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: Some("lvm".into()),
+            nfs: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -708,6 +710,7 @@ mod tests {
             read_only: false,
             size_bytes: None,
             backend_class: None,
+            nfs: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -881,6 +884,7 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: None,
+            nfs: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),

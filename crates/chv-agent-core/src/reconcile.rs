@@ -942,17 +942,16 @@ impl Reconciler {
         // M2.3 fail-closed: never run on an observe-only (core-managed)
         // Reconciler — the Core runtime is the sole provider effector.
         self.require_mutation()?;
-        let (pairs, cached_handles, volume_fragments, backend_classes) = {
+        let (pairs, cached_handles, volume_fragments, disk_specs) = {
             let cache = self.cache.lock().await;
             let pairs: HashSet<(String, String)> = cache.vm_volume_handles().into_iter().collect();
-            // #379 PR 1: the re-attach open resolves the backend class
-            // from the same desired-state spec the pairs came from
-            // (absent field = the historical "local" default — no
-            // producer sets it yet, so this is zero behavior change).
-            let backend_classes = cache.vm_volume_backend_classes();
+            // #379 PR 1 / E07.2b: the re-attach open resolves the backend
+            // class and the `nfs` export identity from the same
+            // desired-state disk spec the pairs came from.
+            let disk_specs = cache.vm_volume_disk_specs();
             let cached_handles = cache.volume_handles.clone();
             let volume_fragments = cache.volume_fragments.clone();
-            (pairs, cached_handles, volume_fragments, backend_classes)
+            (pairs, cached_handles, volume_fragments, disk_specs)
         };
         let needs_stord = !pairs.is_empty() || !volume_fragments.is_empty();
         if !needs_stord {
@@ -973,28 +972,67 @@ impl Reconciler {
             if !cached_handles.contains_key(&volume_id) {
                 continue;
             }
-            // #379 PR 1 (A2): the class value from the disk's desired-state
-            // spec instead of the inline "local" literal (absent → local).
-            let backend_class = backend_classes
-                .get(&(vm_id.clone(), volume_id.clone()))
-                .map(String::as_str)
+            // #379 PR 1 / E07.2b: the class and the `nfs` export identity
+            // come from the disk's desired-state spec.
+            let disk = disk_specs.get(&(vm_id.clone(), volume_id.clone()));
+            let backend_class = disk
+                .map(crate::spec::DiskSpec::backend_class_or_local)
                 .unwrap_or(chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS);
+            let open_options = match disk {
+                Some(disk) => match disk.locator_options() {
+                    Ok(options) => options,
+                    Err(reason) => {
+                        warn!(
+                            volume_id = %volume_id,
+                            error = %reason,
+                            "skipping volume re-attach: invalid locator options"
+                        );
+                        continue;
+                    }
+                },
+                None => std::collections::HashMap::new(),
+            };
             // #379 DP5: an LVM-class re-attach opens against the dm-path
-            // locator convention (same shaping as the create path); every
-            // other class keeps the historical {volume_id}.img default.
+            // locator convention (same shaping as the create path); an
+            // `nfs` re-attach uses the absolute path under its validated
+            // mount; every other class keeps the historical
+            // {volume_id}.img default.
             let locator = if backend_class == "lvm" {
                 chv_hypervisor_api::resources::lvm_locator(
                     self.stord_backend.volume_group(),
                     &volume_id,
                 )
+            } else if backend_class == "nfs" {
+                match disk.and_then(crate::spec::DiskSpec::nfs_volume_locator) {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None => {
+                        warn!(
+                            volume_id = %volume_id,
+                            "skipping volume re-attach: nfs disk has no export identity"
+                        );
+                        continue;
+                    }
+                }
             } else {
                 format!("{}.img", volume_id)
             };
             let op_id = format!("reconcile-volume-attach-{}-{}", vm_id, volume_id);
-            match stord
-                .open_volume(&volume_id, backend_class, &locator, Some(&op_id))
-                .await
-            {
+            let open_result = if open_options.is_empty() {
+                stord
+                    .open_volume(&volume_id, backend_class, &locator, Some(&op_id))
+                    .await
+            } else {
+                stord
+                    .open_volume_with_options(
+                        &volume_id,
+                        backend_class,
+                        &locator,
+                        open_options,
+                        Some(&op_id),
+                    )
+                    .await
+            };
+            match open_result {
                 Ok((_, handle, _)) => {
                     if let Err(e) = stord
                         .attach_volume_to_vm(&volume_id, &vm_id, &handle, Some(&op_id))
@@ -1201,17 +1239,33 @@ async fn prepare_vm_resources(
             open_options.insert("seed_from".to_string(), seed_from.to_string());
         }
         let backend_class = disk.backend_class_or_local();
+        open_options.extend(disk.locator_options().map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "nfs".to_string(),
+                reason,
+            }
+        })?);
         let disk_path = vm_dir.join(format!("{}.img", disk.volume_id));
         // #379 DP5: class-dependent locator shaping — an LVM-class disk
         // opens against a /dev/mapper/{vg}-{vid} dm-path token the
         // standard device_allowlist admits (the backend ignores the
-        // locator and derives /dev/{vg}/{vid} itself); every other class
-        // keeps the historical {volume_id}.img under the VM dir.
+        // locator and derives /dev/{vg}/{vid} itself); an `nfs` disk opens
+        // an absolute path under its validated mount (E07.2a refuses a
+        // relative nfs locator); every other class keeps the historical
+        // {volume_id}.img under the VM dir.
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(
                 stord_backend.volume_group(),
                 &disk.volume_id,
             )
+        } else if backend_class == "nfs" {
+            disk.nfs_volume_locator()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason: "class nfs requires the export identity".to_string(),
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             disk_path.to_string_lossy().into_owned()
         };
@@ -2769,6 +2823,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct StordOpenLog {
         opens: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// E07.2b: the options the agent threaded into each open.
+        open_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         /// #711 review: closes the agent issued, so a test can pin that a
         /// failed attach unwinds the session it just opened.
         closes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
@@ -2813,6 +2869,13 @@ mod tests {
                     .map(|b| b.locator.clone())
                     .unwrap_or_default(),
             ));
+            self.opens.open_options.lock().unwrap().push(
+                inner
+                    .backend
+                    .as_ref()
+                    .map(|b| b.options.clone())
+                    .unwrap_or_default(),
+            );
             Ok(Response::new(
                 chv_stord_api::chv_stord_api::OpenVolumeResponse {
                     result: Some(chv_stord_api::chv_stord_api::Result {
@@ -3602,6 +3665,60 @@ mod tests {
             ],
             "A2 must thread the disk spec's backend_class (defaulting to local when absent) and keep the relative `{{volume_id}}.img` re-attach locator"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_reattach_forwards_the_nfs_export_identity() {
+        // E07.2b: a restart with an `nfs` disk must re-open it with the
+        // full export identity, not guess it from the class alone.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one re-attach open");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
     }
 
     /// #711 review: the A2 re-attach loop must unwind the session its own
