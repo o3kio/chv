@@ -948,7 +948,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // cycle once nwd is reachable.
                     let fabric_identity =
                         chv_agent_core::inventory::fetch_fabric_identity(&config.nwd_socket).await;
-                    let inventory = reporter.build_inventory_with_fabric_identity(fabric_identity);
+                    // E07.1c: one bounded probe per inventory cycle. A failed
+                    // or hung probe reports facts with an error status and
+                    // never aborts enrollment.
+                    let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
+                        &config.storage.nfs,
+                        &stord_backend.backend_class,
+                    )
+                    .await;
+                    let inventory = reporter.build_inventory_with_nfs_and_fabric_identity(
+                        fabric_identity,
+                        nfs_report.as_ref(),
+                    );
                     let versions = reporter.build_versions();
                     let tls_cert = cache
                         .certificate_path
@@ -1788,7 +1799,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // identity is re-reported on the next cycle.
             let fabric_identity =
                 chv_agent_core::inventory::fetch_fabric_identity(&config.nwd_socket).await;
-            let inv = inventory_reporter.build_inventory_with_fabric_identity(fabric_identity);
+            // E07.1c: one bounded probe per inventory cycle, before the
+            // report is built. A failed probe must never skip or fail the
+            // inventory send.
+            let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
+                &config.storage.nfs,
+                &stord_backend.backend_class,
+            )
+            .await;
+            let inv = inventory_reporter
+                .build_inventory_with_nfs_and_fabric_identity(fabric_identity, nfs_report.as_ref());
             let ver = inventory_reporter.build_versions();
             let inv_req =
                 control_plane_node_api::control_plane_node_api::ReportNodeInventoryRequest {

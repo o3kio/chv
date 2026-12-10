@@ -55,7 +55,11 @@ pub struct NfsStorageConfig {
     /// v3 is a documented fallback only, never equally supported.
     #[serde(default)]
     pub allow_v3_fallback: bool,
-    /// Sparse preservation is mandatory unless explicitly waived for a lab.
+    /// Reporting waiver only, never a qualification waiver (ADR-031 §1.1).
+    /// When `false`, an export that materializes holes is reported as
+    /// `status = Ok` with `sparse_capable = false` instead of an error status;
+    /// class advertisement and placement eligibility still require
+    /// `sparse_capable == true`.
     #[serde(default = "default_nfs_require_sparse")]
     pub require_sparse: bool,
 }

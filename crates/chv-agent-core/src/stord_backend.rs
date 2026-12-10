@@ -85,9 +85,18 @@ impl StordBackendInfo {
             .unwrap_or(chv_hypervisor_api::resources::DEFAULT_LVM_VOLUME_GROUP)
     }
 
-    /// The classes this node's stord offers (DP4): exactly the daemon's
-    /// single backend — stord cannot serve a second class on the same
-    /// node (design §2.2).
+    /// The classes this node's stord offers (DP4) from the parsed
+    /// `stord.toml`: the daemon's single backend class (`local`, `lvm`,
+    /// `ceph`, or `iscsi` — design §2.2). This method never invents a
+    /// second class.
+    ///
+    /// The interim `nfs` class (ADR-031 §1.1) is not a second backend. It
+    /// is a second *class name* served by the same `LocalFileBackend`, so
+    /// [`crate::inventory::InventoryReporter`] appends `nfs` to the
+    /// reported list only when this node's class is `local` and the
+    /// operator-provided mount passed qualification. A non-file backend
+    /// (`lvm`/`ceph`/`iscsi`) can never serve an NFS locator and never
+    /// advertises `nfs`.
     pub fn offered_storage_classes(&self) -> Vec<String> {
         vec![self.backend_class.clone()]
     }

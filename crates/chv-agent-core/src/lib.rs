@@ -16,6 +16,7 @@ pub mod migration;
 pub mod migration_registry;
 pub mod network_replay;
 pub mod network_usage;
+pub mod nfs_advertisement;
 pub mod nfs_mount;
 pub mod projection;
 pub mod reconcile;
@@ -38,6 +39,9 @@ pub use enrollment::{BootstrapResponse, EnrollmentClient};
 pub use health::{check_host_resources, HealthAggregator, ResourcePressure};
 pub use inventory::InventoryReporter;
 pub use metrics_server::{metrics_router, MetricsState};
+pub use nfs_advertisement::{
+    nfs_inventory_report, probe_for_inventory, to_proto_facts, NfsInventoryReport,
+};
 pub use nfs_mount::{probe_nfs_mount, NfsMountConfig, NfsMountError, NfsMountFacts};
 pub use reconcile::Reconciler;
 pub use resources::{AgentResourceController, NodeCacheAttachmentSource};
