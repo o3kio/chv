@@ -22,7 +22,7 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -353,16 +353,16 @@ pub fn probe_nfs_mount_blocking(cfg: &NfsMountConfig) -> NfsMountFacts {
     }
 
     match probe_sparse(&cfg.mount_path) {
-        Ok(true) => facts.sparse_capable = true,
-        Ok(false) => {
-            facts.sparse_capable = false;
-            if cfg.require_sparse {
+        Ok(probe) => {
+            facts.sparse_capable = probe.sparse;
+            if !probe.sparse && cfg.require_sparse {
                 return failure(
                     facts,
                     NfsMountError::SparseUnsupported,
                     format!(
-                        "export materializes holes: a {SPARSE_PROBE_BYTES}-byte sparse probe \
-                         allocated more than 1% of its apparent size"
+                        "export does not preserve holes: apparent {} bytes, allocated {} bytes \
+                         after a {SPARSE_PROBE_BYTES}-byte sparse probe with two 4096-byte writes",
+                        probe.apparent_bytes, probe.allocated_bytes
                     ),
                 );
             }
@@ -502,25 +502,49 @@ fn probe_writable(dir: &Path) -> std::io::Result<(Option<u32>, Option<u32>)> {
     Ok((Some(metadata.uid()), Some(metadata.gid())))
 }
 
-fn probe_sparse(dir: &Path) -> std::io::Result<bool> {
+struct SparseProbe {
+    sparse: bool,
+    apparent_bytes: u64,
+    allocated_bytes: u64,
+}
+
+fn probe_sparse(dir: &Path) -> std::io::Result<SparseProbe> {
     let guard = ProbeFileGuard::new(dir.join(format!(".chv-probe-sparse-{}", std::process::id())));
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(guard.path())?;
-    // `set_len` (ftruncate) creates a hole; never write zeros through it.
+    // `set_len` (ftruncate) establishes the apparent size and creates a hole;
+    // never write zeros through the whole file.
     file.set_len(SPARSE_PROBE_BYTES)?;
+
+    // NFS clients derive `st_blocks` from the server's allocation for a file
+    // that was merely truncated, so a server that materializes holes only on
+    // write would still look sparse. Touch the first and last block to force
+    // the server's write-allocation path.
+    let block = [0u8; 4096];
+    file.write_at(&block, 0)?;
+    file.write_at(&block, SPARSE_PROBE_BYTES - 4096)?;
+    file.sync_data()?;
     drop(file);
 
     let metadata = fs::metadata(guard.path())?;
-    let apparent = metadata.len();
-    if apparent == 0 {
-        return Ok(true);
+    let apparent_bytes = metadata.len();
+    let allocated_bytes = metadata.blocks().saturating_mul(STAT_BLOCK_BYTES);
+    if apparent_bytes == 0 {
+        return Ok(SparseProbe {
+            sparse: true,
+            apparent_bytes,
+            allocated_bytes,
+        });
     }
-    let allocated = metadata.blocks().saturating_mul(STAT_BLOCK_BYTES);
-    // Allocated must stay below 1% of apparent size.
-    Ok(allocated.saturating_mul(100) < apparent)
+    // Allocated must stay below 1% of apparent size (~8 KiB for 1 GiB).
+    Ok(SparseProbe {
+        sparse: allocated_bytes.saturating_mul(100) < apparent_bytes,
+        apparent_bytes,
+        allocated_bytes,
+    })
 }
 
 /// Best-effort removal of a probe file. Cleanup failure is logged, not fatal:
@@ -717,6 +741,32 @@ rw,vers=4.1,hard,timeo=600
         );
     }
 
+    #[test]
+    fn sparse_probe_writes_extent_ends_and_preserves_holes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let probe = probe_sparse(dir.path()).expect("sparse probe on a local temp dir");
+
+        assert_eq!(probe.apparent_bytes, SPARSE_PROBE_BYTES);
+        assert!(
+            probe.allocated_bytes.saturating_mul(100) < probe.apparent_bytes,
+            "allocated {} bytes of {} apparent bytes",
+            probe.allocated_bytes,
+            probe.apparent_bytes
+        );
+        assert!(
+            probe.sparse,
+            "local filesystems (tmpfs/ext4) must preserve holes: allocated {} of {} bytes",
+            probe.allocated_bytes, probe.apparent_bytes
+        );
+        // The RAII guard removes the probe file on success too.
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("read temp dir").count(),
+            0,
+            "probe file must be removed"
+        );
+    }
+
     #[tokio::test]
     async fn timeout_wrapper_returns_probe_hung_from_a_slow_probe() {
         let mut cfg = config("/mnt/chv-shared");
@@ -785,6 +835,25 @@ rw,vers=4.1,hard,timeo=600
                 assert_eq!(facts.export_source.as_deref(), Some(expected.as_str()));
             }
         }
+
+        // Re-run the allocation probe directly so the observed numbers are
+        // visible in the test log, not only asserted inside the full probe.
+        let probe = probe_sparse(Path::new(&path)).expect("sparse probe on the real export");
+        assert!(
+            probe.sparse,
+            "export does not preserve holes: apparent {} bytes, allocated {} bytes",
+            probe.apparent_bytes, probe.allocated_bytes
+        );
+        assert!(
+            probe.allocated_bytes.saturating_mul(100) < probe.apparent_bytes,
+            "allocated {} bytes must stay below 1% of {} apparent bytes",
+            probe.allocated_bytes,
+            probe.apparent_bytes
+        );
+        eprintln!(
+            "sparse probe: apparent {} bytes, allocated {} bytes",
+            probe.apparent_bytes, probe.allocated_bytes
+        );
         eprintln!("NFS probe facts: {facts:?}");
     }
 }
