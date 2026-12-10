@@ -751,6 +751,229 @@ async fn node_list_flags_a_revoked_identity_as_unschedulable() {
     );
 }
 
+/// Revocation is visible on the very next list read, even when a list body was
+/// already cached, and the cached overview entries are invalidated. The list
+/// route renders clock- and denylist-derived facts, so it must not serve a
+/// previously rendered body.
+#[tokio::test]
+async fn node_list_reflects_a_revocation_immediately_and_invalidates_cached_views() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-warm-revoke",
+        "TenantReady",
+        Some(0),
+        Some(0),
+        Some("1a2b3c4d"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE nodes SET server_certificate_serial = '5e6f7081' \
+         WHERE node_id = 'node-warm-revoke'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let state = test_app_state(pool.clone());
+    let cache = state.cache.clone();
+    // Simulate a warm response cache from an older build/route: the
+    // revocation must clear it rather than leave it to the 5 s TTL.
+    cache
+        .set("nodes:list:1:50", "{\"stale\":true}".to_string())
+        .await;
+    cache
+        .set("overview:test", "{\"stale\":true}".to_string())
+        .await;
+    let app = crate::api::router::admin_router(
+        state,
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let list = |app: axum::Router| async move {
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/v1/nodes")
+                    .header("authorization", format!("Bearer {}", test_admin_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"page": 1, "page_size": 50, "filters": {}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let revoke = |app: axum::Router| async move {
+        app.oneshot(
+            axum::http::Request::post("/v1/nodes/revoke-certificate")
+                .header("authorization", format!("Bearer {}", test_admin_token()))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "node_id": "node-warm-revoke",
+                        "reason": "warm list containment"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+
+    let warm = list(app.clone()).await;
+    let warm_node = warm["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["node_id"] == "node-warm-revoke")
+        .expect("node in warm list");
+    assert_eq!(warm_node["identity_revoked"], false);
+    assert_eq!(warm_node["schedulable"], true);
+
+    let revoked = revoke(app.clone()).await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(
+        cache.get("nodes:list:1:50").await.is_none(),
+        "revocation must invalidate every nodes: cache entry"
+    );
+    assert!(
+        cache.get("overview:test").await.is_none(),
+        "revocation must invalidate overview cache entries"
+    );
+
+    let after = list(app.clone()).await;
+    let after_node = after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["node_id"] == "node-warm-revoke")
+        .expect("node after revocation");
+    assert_eq!(
+        after_node["identity_revoked"], true,
+        "the next read must observe the committed denylist row"
+    );
+    assert_eq!(after_node["schedulable"], false);
+    assert_eq!(after_node["placement"]["schedulable"], false);
+
+    // A retry is idempotent: still revoked, still unschedulable, no partial
+    // cache state left behind.
+    let retry = revoke(app.clone()).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry_body = axum::body::to_bytes(retry.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let retry_body: serde_json::Value = serde_json::from_slice(&retry_body).unwrap();
+    assert_eq!(retry_body["already_revoked"], true);
+    let after_retry = list(app).await;
+    let after_retry_node = after_retry["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["node_id"] == "node-warm-revoke")
+        .expect("node after idempotent retry");
+    assert_eq!(after_retry_node["identity_revoked"], true);
+    assert_eq!(after_retry_node["schedulable"], false);
+}
+
+/// D-CL3: a list read after the heartbeat crosses the 15 s/30 s boundaries
+/// must render `suspect`/`unreachable`, never the pre-boundary `healthy`.
+#[tokio::test]
+async fn node_list_reruns_the_health_projection_after_a_d_cl3_boundary() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-cl3-age",
+        "TenantReady",
+        Some(0),
+        Some(0),
+        Some("22334455"),
+    )
+    .await;
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let list = |app: axum::Router| async move {
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/v1/nodes")
+                    .header("authorization", format!("Bearer {}", test_admin_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"page": 1, "page_size": 50, "filters": {}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let node = |body: &serde_json::Value| {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["node_id"] == "node-cl3-age")
+            .cloned()
+            .expect("node in list")
+    };
+
+    let fresh = list(app.clone()).await;
+    let fresh = node(&fresh);
+    assert_eq!(fresh["health"], "healthy");
+    assert_eq!(fresh["placement"]["derived_health"], "healthy");
+    assert_eq!(fresh["schedulable"], true);
+
+    sqlx::query(
+        "UPDATE node_observed_state \
+         SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-20 seconds') \
+         WHERE node_id = 'node-cl3-age'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let suspect = node(&list(app.clone()).await);
+    assert_eq!(suspect["placement"]["derived_health"], "suspect");
+    assert_ne!(suspect["health"], "healthy");
+    assert_eq!(suspect["schedulable"], false);
+
+    sqlx::query(
+        "UPDATE node_observed_state \
+         SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-40 seconds') \
+         WHERE node_id = 'node-cl3-age'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unreachable = node(&list(app).await);
+    assert_eq!(unreachable["placement"]["derived_health"], "unreachable");
+    assert_eq!(unreachable["health"], "unreachable");
+    assert_eq!(unreachable["schedulable"], false);
+}
+
 /// Regression (CI webui container smoke, G3 round 1): the guest-agent
 /// browser pair must merge into the full admin router in BOTH arms.
 /// The disabled pair originally carried all five paths in one router

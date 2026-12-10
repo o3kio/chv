@@ -30,13 +30,12 @@ pub async fn list_nodes(
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
         .clamp(1, 200);
-    let cache_key = format!("nodes:list:{}:{}", page, page_size);
-    if let Some(cached) = state.cache.get(&cache_key).await {
-        return Ok(Json(
-            serde_json::from_str(&cached).map_err(|e| BffError::Internal(e.to_string()))?,
-        ));
-    }
-
+    // This route renders derived facts (`operator_health`,
+    // `placement_projection`, `identity_revoked`, evidence age) from the
+    // current clock and denylist. Caching the rendered body would serve a
+    // stale `Healthy`/`schedulable: true` across a D-CL3 boundary or a
+    // revocation, so the list is always rebuilt. `get_node` is uncached for
+    // the same reason.
     let offset = (page - 1) * page_size;
     let total_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
@@ -179,9 +178,6 @@ pub async fn list_nodes(
             "applied": {}
         },
     }));
-    if let Ok(json) = serde_json::to_string(&response.0) {
-        state.cache.set(&cache_key, json).await;
-    }
     Ok(response)
 }
 
@@ -702,6 +698,11 @@ pub async fn revoke_node_certificate(
         .await;
 
         let revocation = outcome.revocation;
+        // The list/detail projections are derived from the denylist. Make the
+        // next read observe the revocation immediately even though the list
+        // route itself no longer caches rendered bodies.
+        state.cache.invalidate("nodes:").await;
+        state.cache.invalidate("overview").await;
         return Ok(Json(json!({
             "node_id": revocation.node_id,
             "certificate_serial": revocation.certificate_serial,
@@ -766,6 +767,8 @@ pub async fn revoke_node_certificate(
         .await?
         .ok_or_else(|| BffError::Internal("revocation row vanished after commit".into()))?;
 
+    state.cache.invalidate("nodes:").await;
+    state.cache.invalidate("overview").await;
     Ok(Json(json!({
         "node_id": primary.node_id,
         "certificate_serial": primary.certificate_serial,
