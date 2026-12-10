@@ -123,15 +123,47 @@ predates the in-process reload below; the rotation wrote new material and the
 following agent start served it.
 
 **Implemented behaviour (this branch).** The agent binds the TCP socket once and
-keeps it for the process lifetime. A successful rotation writes both identities
-durably, parses the new certificate/key/client-CA bundle, and only then signals
-the live TCP serve loop, which clones the bound socket and presents the new
-node-server serial — no rebind and no restart. A malformed bundle is logged and
-the previous identity keeps serving. The same successful compare-and-swap also
-advances `agent_endpoint_generation`, so the control plane's pooled client
-cannot reuse the pre-rotation channel (ADR-029 §4/I7).
+keeps it for the process lifetime. A rotation is now an atomic generation
+commit, not five sequential overwrites: the agent writes the complete candidate
+set into a private staging directory, fsyncs every file and the directory,
+validates the client rustls config and the node-server pair through the same
+`TcpListenerConfig` parser the listener uses, renames staging to a new
+generation under `{runtime_dir}/identity/`, fsyncs the parent, records the
+previous generation as last-known-good, and only then atomically replaces
+`identity/current`. That pointer replace is the single commit point. A failure
+at any of the five writes (or validation, rename, or pointer write) leaves the
+live generation and the cached paths byte-identical; a partial generation is
+never selected. The cache is rewritten only after the pointer commit; if that
+save fails the agent rolls `current` back to the previous generation, restores
+the in-memory cache, and reports the rotation as failed. On startup the agent
+resolves `current` → `previous` → newest valid generation → a valid legacy flat
+cache identity, and rewrites the cache when the resolved generation differs, so
+a crash after the pointer commit but before the cache save recovers the new
+generation, and a damaged current generation falls back to the last known good.
+Only after the commit does the live TCP serve loop clone the bound socket and
+present the new node-server serial; a malformed replacement is logged and the
+previous identity keeps serving (the committed generation then applies on the
+next restart). The same successful compare-and-swap also advances
+`agent_endpoint_generation`, so the control plane's pooled client cannot reuse
+the pre-rotation channel (ADR-029 §4/I7).
+
+Automatic rotation applies only to the managed enrolled identity. An explicit
+`[agent.grpc].cert_path`/`key_path` pair is refused at startup: the control
+plane could neither rotate nor revoke a certificate it never issued, and the
+listener would bypass the default dual revocation. The lab capture above
+predates the generation layout (it read the old flat cache paths); it is not a
+re-capture.
 
 Regression tests:
+
+- `cargo test -p chv-agent rotation_write_failure_at_every_file_leaves_files_cache_and_restart_identity_untouched`
+  (fault injected at each of the five staged writes; files, cache, and a
+  simulated restart's listener identity unchanged),
+  `crash_after_pointer_commit_before_cache_save_recovers_the_new_generation`,
+  `cache_save_failure_rolls_the_pointer_back_to_the_previous_identity`,
+  `damaged_current_generation_falls_back_to_the_previous_one`,
+  `rotation_publishes_a_complete_generation_and_never_overwrites_live_files`,
+  and `explicit_listener_identity_override_is_refused_before_binding`.
 
 - `cargo test -p chv-agent-core agent_server::tests::tcp_listener_reload_presents_the_rotated_serial_without_restart`
   (cert A → cert B on one live listener; malformed replacement rejected while A
@@ -169,7 +201,13 @@ covered by the targeted tests named at the end of this section.
   path resolves through this function.
 - **Placement and inventory.** A node whose current serial is denylisted is
   excluded from placement candidates entirely, and the node list/detail
-  response carries `identity_revoked: true` with `schedulable: false`.
+  response carries `identity_revoked: true` with `schedulable: false`. The BFF
+  no longer caches list response bodies (only `get_node` was already uncached):
+  every list read rebuilds the health/placement/revocation projection from the
+  current rows, clock, and denylist, and both revocation return paths
+  invalidate `nodes:`/`overview`. The next read therefore observes a committed
+  revocation and a crossed D-CL3 boundary immediately, with no
+  refresh-interval-sized cached `Healthy`/`schedulable: true` window.
 - **Presented leaf at connect and on every pooled reuse.** A TCP dispatch now
   builds its own rustls client connector (`node_client::connect_tcp`) instead
   of tonic's `ClientTlsConfig`. After the handshake it parses the leaf the
@@ -240,6 +278,13 @@ Contract tests for the code in this branch (not lab re-runs):
   (single-serial semantics), and
   `node_list_flags_a_revoked_identity_as_unschedulable`
   (`identity_revoked` and forced `schedulable: false`).
+  `node_list_reflects_a_revocation_immediately_and_invalidates_cached_views`
+  warms the list/overview cache, revokes, and proves the next list read flips
+  `identity_revoked` to `true`, `schedulable`/`placement.schedulable` to
+  `false`, invalidates both cache prefixes, and stays idempotent on retry.
+  `node_list_reruns_the_health_projection_after_a_d_cl3_boundary` ages the
+  heartbeat past 15 s and 30 s and proves the next reads render
+  `suspect`/`unreachable`, never a cached `healthy`.
 
 ## 4. Endpoint-generation eviction
 
@@ -300,6 +345,9 @@ state came from `POST /v1/nodes` (`health`, `placement.derived_health`,
 This is the D-CL3 timeline with strict `>` boundaries: suspect between 15 s and
 30 s, unreachable after 30 s. The other four nodes never flipped, and `chv-e`
 recovered without re-enrollment, so there was no cross-node identity confusion.
+The `POST /v1/nodes` list is rebuilt on every request from the receipt clock, so
+a later read cannot serve a response body cached before the boundary; the
+15 s/30 s transitions are visible on the first read after they are crossed.
 
 **Contract gap fixed on this branch:** the top-level `health` field previously
 projected the agent's last *declared* `health_status`, so an unreachable node

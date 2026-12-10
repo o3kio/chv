@@ -543,6 +543,16 @@ max_reboots = 2                 # per unhealthy episode, then stand down
 healthy_reset_secs = 900        # sustained health resets the budget
 ```
 
+`[agent.grpc]` (the multi-host TCP listener) is not part of a single-host
+install; see [`runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md) §4. The
+listener always serves the managed node-server identity issued at enrollment.
+`cert_path` and `key_path` are deprecated: the agent refuses to start when
+either is set, because an operator-supplied pair cannot be rotated or revoked by
+the control plane. Automatic rotation publishes a complete validated generation
+under `{runtime_dir}/identity/` and commits it by atomically replacing
+`identity/current`; a failed rotation leaves the previous generation live, and
+startup falls back from `current` to `previous`/the newest valid generation.
+
 The control-plane → agent hop is a local Unix-domain socket (`0600`), not
 mTLS. Every RPC carries the `x-chv-agent-token` metadata credential; the
 agent compares it in constant time and also verifies the connecting UID via

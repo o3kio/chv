@@ -86,7 +86,7 @@ the node.
 | `cp-server.crt` / `cp-server.key` | yes (`[tls].server_*`) | no | the CP's own identity |
 | `cp-client-ca.crt` | no | yes (`[agent.grpc].client_ca_path`) | agent verifies the CP client identity |
 | `cp-client.crt` / `cp-client.key` | yes (`[agent_transport.tls].client_*`) | no | the CP's dispatch identity |
-| node-client / node-server | cache only | cache only | issued at enrollment |
+| node-client / node-server | no (serial only in the DB) | cache + `{runtime_dir}/identity/` generations | issued at enrollment; rotation commits a new generation |
 | `bootstrap-<node-id>.crt` / `.key` | no | one node only, until enrolled | enrollment bootstrap credential (§3) |
 
 Permissions: directory `0750`, private keys `0600`, certificates `0644`.
@@ -185,18 +185,51 @@ The agent refuses to start when:
 | `CHV_ALLOW_INSECURE=1` (any build) | the peer-identity bypass is refused in multi-host |
 | the configured control-plane CA is the enrolled node CA | a node cert holder could impersonate the CP |
 | the listener cannot resolve a node-server identity | it must never fall back to a Unix-only posture |
+| `[agent.grpc].cert_path` or `key_path` is set | only the managed identity can be rotated and revoked by the control plane |
 | `allowed_client_identity` equals this node's own id | a node must not authenticate as the control plane |
 | a TCP bind is a wildcard without `allow_wildcard_bind` | accidental exposure (ADR-029 §2.2) |
 
-The agent-server certificate used by the listener is the **enrolled node-server
-identity** (`agent-server.crt` in the cache) unless `[agent.grpc].cert_path` /
-`key_path` are set explicitly. Rotation replaces the cached identity and the
-listener adopts it **in the same rotation tick, in-process**: the rotated files
-are written durably and parsed first, then the live TCP loop swaps to the new
-`TcpListenerConfig` on the already-bound socket. There is no rebind and no agent
-restart; if the rotated files cannot be parsed, the agent logs an error and keeps
-serving the previous identity. An explicitly configured pair is never
-overwritten (the operator owns it).
+The node-server certificate used by the listener is always the **managed
+enrolled node-server identity**. Enrollment records the node-server certificate
+and key in the agent cache. Startup adoption and every rotation write a complete
+generation under `{runtime_dir}/identity/<generation>/` (`client.crt`,
+`client.key`, `ca.crt`, `server.crt`, `server.key`); `identity/current` names the
+committed generation. `[agent.grpc].cert_path` / `key_path` are **refused at
+startup**: an operator-supplied pair cannot be rotated or revoked by the control
+plane, so the listener could keep serving a certificate the control plane
+believes it retired. Remove those keys; the enrolled identity is used
+automatically. Automatic rotation therefore applies only to managed identities.
+
+Rotation is atomic and generation-based. The agent writes the complete candidate
+set into a private staging directory (`0700`, files `0644`/`0600`), fsyncs every
+file and the directory, validates the client rustls config (PEM shapes, key/cert
+match, usable CA) and validates the node-server pair through the same
+`TcpListenerConfig` parser the listener uses, renames staging to a new
+generation, fsyncs the parent, and only then atomically replaces
+`identity/current` (temp file + fsync + rename + directory fsync). That pointer
+replace is the single commit point:
+
+- a failure before it leaves the live generation and the cached paths untouched;
+  an incomplete staging directory is never selected;
+- the previous generation is retained as last-known-good and recorded in
+  `identity/previous` before the commit, never overwritten by a later rotation;
+- the cache is rewritten only after the pointer commit. If that save fails, the
+  agent rolls `current` back to the previous generation, restores the in-memory
+  cache, and reports the rotation as failed. If the rollback itself fails, both
+  generations are still complete and the new pointer wins; the next startup
+  rewrites the cache from the pointer;
+- on startup the agent resolves `current` → `previous` → newest valid
+  generation → a valid legacy flat cache identity, revalidating the material, and
+  rewrites the cache when the resolved generation differs. A corrupted pointer or
+  a partially deleted generation therefore falls back instead of bricking the
+  node (the enrollment-written flat files are the final last-known-good
+  fallback).
+
+After a successful commit the already-bound listener reloads the validated
+`TcpListenerConfig` in-process on the next tick (no rebind). If the reload
+channel is gone or the committed pair does not parse, the agent logs the failure
+and keeps serving the previous identity; the committed generation still applies
+on the next restart.
 
 ## 5. Enrollment sequence
 
@@ -244,7 +277,7 @@ openssl s_client -connect 192.168.122.11:9443 \
 
 | Credential | Mechanism | Operator action |
 |---|---|---|
-| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation`, rewrites both identities, and the live listener reloads in-process. A revoked serial is refused at the next rotation, so the listener keeps the old identity only until it expires |
+| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation leaves the previous generation live and the cache unchanged |
 | control-plane server certificate | manual | replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
@@ -280,8 +313,19 @@ retiring a stale leaf. After a dual revocation:
   `[agent].ca_cert_path`), because trusting the node CA as the control-plane
   client CA would let any node certificate authenticate as the control plane;
 - placement excludes the node entirely, and node list/detail reports
-  `identity_revoked: true` with `schedulable: false`;
-- automatic rotation fails, so the old listener identity is not renewed.
+  `identity_revoked: true` with `schedulable: false`. The BFF rebuilds those
+  derived projections from current rows and the denylist on every request and
+  invalidates its `nodes:`/`overview` entries on revocation, so the next read
+  observes the committed revocation (there is no cached response body and no
+  refresh-interval-sized stale window on the list/detail surface);
+- automatic rotation cannot recover the node: the control plane refuses to
+  exchange a revoked serial, so the agent keeps serving its last committed
+  (revoked) generation. Containment is the control-plane refusal above, not the
+  agent discarding its private key;
+- a restart does not clear the state. Startup recovers `identity/current` (or
+  `previous`/the newest valid generation, rewriting the cache) and loads the
+  same revoked identity; only re-enrollment with a fresh bootstrap token issues
+  new material. A partial or uncommitted generation is never selected.
 
 **Presented-leaf check, not serial-equality pinning.** The control plane does
 not require the presented node-server serial to equal the recorded
@@ -331,12 +375,30 @@ The rotation contract is covered by:
   (plus `agent_accepts_a_distinct_client_ca` and
   `agent_refuses_an_unparseable_client_ca_as_fatal`) — the agent refuses the
   node CA as `client_ca_path`, including a re-encoded PEM of the same DER.
+- `cargo test -p chv-agent rotation_write_failure_at_every_file_leaves_files_cache_and_restart_identity_untouched`
+  injects a failure at each of the five staged writes and proves the live
+  files, the cache, and a simulated restart's listener identity are unchanged;
+  `crash_after_pointer_commit_before_cache_save_recovers_the_new_generation`
+  and `cache_save_failure_rolls_the_pointer_back_to_the_previous_identity`
+  pin the pointer as the commit point (crash recovery and rollback);
+  `damaged_current_generation_falls_back_to_the_previous_one` proves a partial
+  generation or corrupted pointer never wins;
+  `rotation_publishes_a_complete_generation_and_never_overwrites_live_files`
+  pins the generation layout; `explicit_listener_identity_override_is_refused_before_binding`
+  pins the removed `[agent.grpc].cert_path`/`key_path` override.
 - The BFF router tests live in the control-plane crate:
   `revoke_certificate_default_denylists_both_identities_and_audits_once`,
   `revoke_certificate_explicit_serial_keeps_the_other_identity_live`, and
   `node_list_flags_a_revoked_identity_as_unschedulable` pin the dual default,
   single-serial override, one audit event, idempotent retry, and
   `identity_revoked`/`schedulable: false`.
+  `node_list_reflects_a_revocation_immediately_and_invalidates_cached_views`
+  warms the list/overview cache, revokes, and proves the very next list read is
+  `identity_revoked: true`/`schedulable: false` with those entries invalidated
+  and the retry idempotent;
+  `node_list_reruns_the_health_projection_after_a_d_cl3_boundary` ages the
+  heartbeat past 15 s/30 s and proves the next read renders
+  `suspect`/`unreachable`, never a cached `healthy`.
 
 ## 7. Failure modes
 

@@ -32,6 +32,12 @@ bootstrap_token_path = "/etc/chv/bootstrap.token"
 tls_cert_path = "/run/chv/agent/agent.crt"
 tls_key_path = "/run/chv/agent/agent.key"
 ca_cert_path = "/etc/chv/certs/ca.crt"
+# Multi-host only: [agent.grpc] declares the node's TCP listener. The listener
+# always serves the managed node-server identity issued at enrollment (and
+# atomically rotated under {runtime_dir}/identity). Never set cert_path or
+# key_path: the agent refuses to start with an operator-supplied listener
+# pair, because the control plane could neither rotate nor revoke it. See
+# docs/runbooks/multi-host-pki.md §4.
 # Trust anchor for the control-plane TLS **server** certificate (ADR-029 §3).
 # Must be the control-plane server CA, never the node CA. Required when
 # deployment.topology = "multi-host"; unset falls back to the enrolled/
