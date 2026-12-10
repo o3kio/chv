@@ -416,22 +416,36 @@ impl CloudHypervisorCoreRuntime {
             Some(_) => {
                 let runtime_dir = self.runtime_dir.clone();
                 let vm_dir_for_vsock = vm_dir.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                let prepared = tokio::task::spawn_blocking(move || {
+                    chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                })
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("vsock device preparation task failed: {e}"),
+                })
+                .and_then(|device| {
+                    device.map_err(|e| ChvError::Internal {
+                        reason: format!("vsock device preparation failed: {e}"),
                     })
-                    .await
-                    .map_err(|e| {
-                        Self::map_err(ChvError::Internal {
-                            reason: format!("vsock device preparation task failed: {e}"),
-                        })
-                    })?
-                    .map_err(|e| {
-                        Self::map_err(ChvError::Internal {
-                            reason: format!("vsock device preparation failed: {e}"),
-                        })
-                    })?,
-                )
+                });
+                match prepared {
+                    Ok(device) => Some(device),
+                    Err(error) => {
+                        // The volumes and NICs are already attached and the
+                        // device was never handed to the hypervisor: give the
+                        // prepared resources back exactly like a failed
+                        // adapter create.
+                        self.teardown_partial_create(
+                            vm_id,
+                            &vm_dir,
+                            &attached_nic_ids,
+                            &opened_volumes,
+                            op_id,
+                        )
+                        .await;
+                        return Err(Self::map_err(error));
+                    }
+                }
             }
             None => None,
         };

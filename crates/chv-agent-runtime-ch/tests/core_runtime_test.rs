@@ -832,6 +832,61 @@ async fn create_vm_failure_midway_unwinds() {
     );
 }
 
+/// Finding E: a vsock-device preparation failure happens after every volume
+/// and NIC is already attached. It must run the same partial-create teardown
+/// as a failed adapter create — not leave the sessions/NICs behind.
+#[tokio::test]
+async fn create_vm_vsock_preparation_failure_unwinds_prepared_resources() {
+    let h = harness(None);
+    std::fs::create_dir_all(&h.runtime_dir).expect("runtime dir");
+    // A non-empty unparseable cursor is the allocator's fail-loud torn-write
+    // case, so the opted-in create fails deterministically after storage/NIC
+    // preparation.
+    std::fs::write(h.runtime_dir.join("vsock-cid-cursor"), b"not-a-cid").expect("corrupt cursor");
+
+    let vm_id = "vm-vsock-fail";
+    let mut def = definition(vm_id, 1, 1);
+    def.vsock = Some(cellhv_core_types::VsockDeviceSpec { enabled: true });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-vsock-fail",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "a corrupt CID cursor must fail an opted-in create: {result:?}"
+    );
+    assert!(
+        !h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "adapter must not contain the failed VM"
+    );
+
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "open:vol-0",
+                "attach:vol-0",
+                "ensure:net-0",
+                "attach_nic:vm-vsock-fail-net-0",
+                "detach_nic:vm-vsock-fail-net-0",
+                "detach:vol-0",
+                "close:vol-0",
+            ]
+        ),
+        "a vsock failure must unwind the already-prepared volumes and NICs: {log:?}"
+    );
+    assert!(
+        !vm_dir_path(&h, vm_id).exists(),
+        "the partial-create teardown removes the VM dir"
+    );
+}
+
 /// #368 residue-idempotency (mock tier): the requeued create a re-drive
 /// executes is a FRESH CreateVm operation over the same definition — its
 /// effector re-runs the full side-effect set (open/attach per volume,
