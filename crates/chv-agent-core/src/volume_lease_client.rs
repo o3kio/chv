@@ -1081,7 +1081,10 @@ impl VolumeLeaseManager {
                         }
                     }
                 }
-                // Never blocks the caller's stop/delete.
+                // Never blocks a stop or a VM delete (their callers treat a
+                // failed release as best-effort). The volume-destroy caller
+                // does treat this error as fatal: contract §4 rule 10 forbids
+                // unlinking the backing store until authority is released.
                 tracing::warn!(
                     volume_id,
                     epoch = hint.epoch,

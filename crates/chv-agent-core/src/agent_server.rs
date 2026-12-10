@@ -257,19 +257,37 @@ impl AgentServer {
         }
     }
 
-    /// Release class-`nfs` authority after a stord handle has closed. A failure
-    /// is logged and never propagated: stopping/deleting a VM must not be
-    /// blocked by authority loss (the safe direction is a lease that remains).
-    async fn release_volume_lease(&self, volume_id: &str, reason: &str) {
-        if let Some(manager) = &self.volume_leases {
-            if let Err(error) = manager.release(volume_id, reason).await {
-                tracing::warn!(
-                    volume_id,
-                    reason,
-                    error = %error,
-                    "volume lease release failed; the volume may stay leased"
-                );
-            }
+    /// Release class-`nfs` authority after a stord handle has closed.
+    ///
+    /// Most callers are unwinds where authority loss must not block the
+    /// operation (VM stop/delete, a failed create): use
+    /// [`Self::release_volume_lease_best_effort`] there. The one caller that
+    /// must fail closed is the volume-destroy path — contract §4 rule 10
+    /// requires a released or expired lease before the backing store is
+    /// unlinked, so `delete_volume` propagates this error and refuses the
+    /// destroy.
+    ///
+    /// `Ok(())` means the release was confirmed, or there was no local claim
+    /// to release (no manager / no cached hint / already absent): the manager
+    /// treats each of those as safe to proceed.
+    async fn release_volume_lease(&self, volume_id: &str, reason: &str) -> Result<(), ChvError> {
+        match &self.volume_leases {
+            Some(manager) => manager.release(volume_id, reason).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Best-effort release for unwinds: log and continue. A stop or VM delete
+    /// must never be blocked by authority loss; the safe direction is a lease
+    /// that remains.
+    async fn release_volume_lease_best_effort(&self, volume_id: &str, reason: &str) {
+        if let Err(error) = self.release_volume_lease(volume_id, reason).await {
+            tracing::warn!(
+                volume_id,
+                reason,
+                error = %error,
+                "volume lease release failed; the volume may stay leased"
+            );
         }
     }
 
@@ -379,7 +397,8 @@ impl AgentServer {
         {
             Ok(stord) => stord,
             Err(e) => {
-                self.release_volume_lease(volume_id, REASON_VM_DELETE).await;
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
                 return Err(Status::unavailable(format!("stord unavailable: {}", e)));
             }
         };
@@ -397,7 +416,8 @@ impl AgentServer {
             Err(e) => {
                 // The CP grant committed but stord did not open: the
                 // authority ends without an attachment, so release it.
-                self.release_volume_lease(volume_id, REASON_VM_DELETE).await;
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
                 return Err(Status::internal(format!("open_volume failed: {}", e)));
             }
         };
@@ -427,7 +447,8 @@ impl AgentServer {
             // close failed the session may still hold the export, so keeping
             // the lease is the safe direction.
             if closed {
-                self.release_volume_lease(volume_id, REASON_VM_DELETE).await;
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
             }
             return Err(Status::internal(format!(
                 "attach_volume_to_vm failed: {}",
@@ -1989,7 +2010,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             Ok(stord) => stord,
             Err(e) => {
-                self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
+                self.release_volume_lease_best_effort(&vol.volume_id, REASON_VOLUME_DELETE)
                     .await;
                 return Err(Status::unavailable(format!("stord unavailable: {}", e)));
             }
@@ -2008,7 +2029,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Ok(opened) => opened,
             Err(e) => {
                 // The grant committed but the volume was never created/opened.
-                self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
+                self.release_volume_lease_best_effort(&vol.volume_id, REASON_VOLUME_DELETE)
                     .await;
                 return Err(Status::internal(format!("open_volume failed: {}", e)));
             }
@@ -2199,12 +2220,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 Status::internal(format!("close_unattached_volume_sessions failed: {}", e))
             })?;
 
-        // E07.3: authority ends here. Release the CP row first, then the
-        // export witness, BEFORE the backing store is destroyed (the witness
-        // lives beside it). A release failure is logged but does not abort the
-        // destroy: leaving the volume leased is the safe direction.
+        // E07.3 + contract §4 rule 10: authority ends here. Release the CP
+        // row (then the export witness) BEFORE the backing store is
+        // destroyed — the witness lives beside it. A confirmed release, or no
+        // local claim at all, lets the destroy proceed. Any error means this
+        // node may still hold the export (a live open, an unreachable CP, a
+        // fenced/suspect row), so the destroy MUST NOT run: unlinking a file
+        // another writer can still reach is the data-loss direction. Fail
+        // closed with a retryable UNAVAILABLE naming the contract family and
+        // the volume. The cached session was already closed above and the
+        // manager keeps the unresolved authority as `release_pending`, so the
+        // renewal worker retries the release.
         self.release_volume_lease(&inner.volume_id, REASON_VOLUME_DELETE)
-            .await;
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: the volume lease \
+                     release was not confirmed, so the backing store was not destroyed: {}",
+                    inner.volume_id, error
+                ))
+            })?;
 
         stord
             .destroy_volume(
@@ -2864,7 +2899,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // export held open, and keeping the lease is the safe direction. The
         // release is best-effort: a stale/fenced CP row is logged, never fatal.
         if closed {
-            self.release_volume_lease(&inner.volume_id, REASON_VM_STOP)
+            self.release_volume_lease_best_effort(&inner.volume_id, REASON_VM_STOP)
                 .await;
         }
 
@@ -7479,6 +7514,137 @@ mod tests {
         );
         assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
         assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// E07 destroy gate (contract §4 rule 10): the agent is the last line of
+    /// defense. If its own cached lease cannot be released, the backing store
+    /// must not be unlinked — an unreleased claim means this node (or another)
+    /// may still hold the export open. The refusal is retryable UNAVAILABLE and
+    /// names the contract family plus the volume; no stord destroy is issued.
+    #[tokio::test]
+    async fn delete_volume_refuses_destroy_when_the_lease_release_is_unconfirmed() {
+        let authority = MockLeaseAuthority::granting(1);
+        *authority.release_error.lock().unwrap() = Some(chv_errors::ChvError::LeaseRefused {
+            code: "NFS_LEASE_FENCED".to_string(),
+            volume_id: "vol-del-lease".to_string(),
+            message: "fenced by the test".to_string(),
+        });
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        {
+            let mut cache = server.cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-del-lease".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 1,
+                    operation_id: "op-del-lease".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-del-lease.img".to_string(),
+                },
+            );
+        }
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-lease",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("an unconfirmed lease release must refuse the destroy");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("NFS_LEASE"),
+            "the refusal must name the contract family: {err}"
+        );
+        assert!(
+            err.message().contains("vol-del-lease"),
+            "the refusal must name the volume: {err}"
+        );
+        assert!(
+            err.message().contains("NFS_LEASE_FENCED"),
+            "the underlying contract code must survive: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "destroy_volume must never run after an unconfirmed release"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )],
+            "the handler must attempt the release before refusing"
+        );
+    }
+
+    /// The positive half: a confirmed release (a cached hint exists and the CP
+    /// accepts the release) lets the destroy run, and the hint is removed.
+    #[tokio::test]
+    async fn delete_volume_destroys_after_a_confirmed_lease_release() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        {
+            let mut cache = server.cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-del-lease-ok".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 1,
+                    operation_id: "op-del-lease-ok".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-del-lease-ok.img".to_string(),
+                },
+            );
+        }
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-lease-ok",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a confirmed release must let the destroy run: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease-ok".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )]
+        );
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease-ok".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-lease-ok.img".to_string()
+            )]
+        );
+        assert!(
+            !server
+                .cache
+                .lock()
+                .await
+                .volume_leases
+                .contains_key("vol-del-lease-ok"),
+            "a confirmed release must remove the cached hint"
+        );
     }
 
     /// E07.2c: an `nfs` delete with NO export-identity block is refused
