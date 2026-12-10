@@ -44,6 +44,8 @@ sysinfo = "0.40"
 
 [dev-dependencies]
 metrics = { workspace = true }
+# `start_paused`/`advance` for the supervisor's aborted-tick timing tests.
+tokio = { workspace = true, features = ["test-util"] }
 cellhv-nodecache-migration = { path = "../cellhv-nodecache-migration" }
 chv-agent-runtime-ch = { path = "../chv-agent-runtime-ch" }
 cellhv-core-api = { path = "../cellhv-core-api" }

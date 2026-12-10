@@ -222,9 +222,14 @@ impl VolumeLeaseRenewer {
                 }
             }
 
-            // Take the state out so the async enforcement calls below do not
-            // hold a borrow of `self.state`.
-            let mut state = self.state.remove(&volume_id).unwrap_or_default();
+            // Snapshot the state instead of removing it. The supervisor aborts
+            // a tick that exceeds `LEASE_TICK_TIMEOUT`; if this future is
+            // dropped mid-await, the stored state must be exactly what it was
+            // before the tick, so an interrupted failure episode keeps its
+            // `first_failure_unix_ms` and an interrupted self-pause stays
+            // unhandled (and is retried next tick). The updated snapshot is
+            // written back only after this volume's tick finishes.
+            let mut state = self.state.get(&volume_id).cloned().unwrap_or_default();
             if state.lease_epoch != hint.epoch {
                 // A different grant (release then re-acquire) is a new
                 // enforcement episode; never carry "lost"/"paused" across
@@ -391,6 +396,21 @@ pub fn spawn_volume_lease_renewal(
     manager: VolumeLeaseManager,
     pauser: Arc<dyn LeaseVmPauser>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_volume_lease_renewal_with_clock(manager, pauser, chv_common::now_unix_ms)
+}
+
+/// Clock-injected form of [`spawn_volume_lease_renewal`]; production passes
+/// [`chv_common::now_unix_ms`]. Tests use a paused Tokio clock plus a
+/// controllable wall clock so the `t_self_pause` threshold can be crossed
+/// without waiting real seconds.
+fn spawn_volume_lease_renewal_with_clock<F>(
+    manager: VolumeLeaseManager,
+    pauser: Arc<dyn LeaseVmPauser>,
+    now_unix_ms: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> i64 + Send + 'static,
+{
     let renewer = Arc::new(Mutex::new(VolumeLeaseRenewer::new(manager, pauser)));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(LEASE_RENEW_INTERVAL);
@@ -402,7 +422,7 @@ pub fn spawn_volume_lease_renewal(
         );
         loop {
             interval.tick().await;
-            let now = chv_common::now_unix_ms();
+            let now = now_unix_ms();
             let renewer = renewer.clone();
             let mut tick = tokio::spawn(async move { renewer.lock().await.tick(now).await });
             match tokio::time::timeout(LEASE_TICK_TIMEOUT, &mut tick).await {
@@ -451,6 +471,9 @@ mod tests {
         Ok(i64),
         Unavailable,
         Code(&'static str),
+        /// Never completes; used to model a hung RPC/tick that the supervisor
+        /// aborts after `LEASE_TICK_TIMEOUT`.
+        Hang,
     }
 
     struct MockAuthority {
@@ -537,6 +560,9 @@ mod tests {
                     volume_id: volume_id.to_string(),
                     message: format!("refused {code}"),
                 }),
+                RenewOutcome::Hang => {
+                    std::future::pending::<Result<proto::VolumeLease, ChvError>>().await
+                }
             }
         }
 
@@ -590,6 +616,7 @@ mod tests {
         outcomes: StdMutex<HashMap<String, LeasePauseOutcome>>,
         calls: StdMutex<Vec<String>>,
         fail: StdMutex<Option<ChvError>>,
+        hang: StdMutex<bool>,
     }
 
     impl MockPauser {
@@ -598,7 +625,12 @@ mod tests {
                 outcomes: StdMutex::new(HashMap::new()),
                 calls: StdMutex::new(Vec::new()),
                 fail: StdMutex::new(None),
+                hang: StdMutex::new(false),
             }
+        }
+
+        fn set_hang(&self, hang: bool) {
+            *self.hang.lock().unwrap() = hang;
         }
 
         fn set(&self, vm_id: &str, outcome: LeasePauseOutcome) {
@@ -617,6 +649,9 @@ mod tests {
     impl LeaseVmPauser for MockPauser {
         async fn pause_for_lease_loss(&self, vm_id: &str) -> Result<LeasePauseOutcome, ChvError> {
             self.calls.lock().unwrap().push(vm_id.to_string());
+            if *self.hang.lock().unwrap() {
+                return std::future::pending::<Result<LeasePauseOutcome, ChvError>>().await;
+            }
             if let Some(error) = self.fail.lock().unwrap().take() {
                 return Err(error);
             }
@@ -1070,5 +1105,195 @@ mod tests {
 
         let later = renewer.tick(11).await;
         assert_eq!(later, RenewalTickReport::default());
+    }
+
+    /// Run ready tasks until `condition` holds. The supervisor tests drive a
+    /// paused Tokio clock, so sleeping would not make progress; yielding lets
+    /// the worker and mock authority run.
+    async fn yield_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition was not reached");
+    }
+
+    #[tokio::test]
+    async fn aborted_renewal_tick_keeps_the_first_failure_episode() {
+        // Defect: the old tick removed the per-volume state before awaiting
+        // renewal, so aborting it lost `first_failure_unix_ms` and every later
+        // tick started a fresh episode. The snapshot-and-write-back form keeps
+        // the stored episode exactly as it was before the aborted tick.
+        let (authority, _pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Hang);
+
+        let renewer = Arc::new(Mutex::new(renewer));
+        let first = renewer.lock().await.tick(1_000).await;
+        assert_eq!(first.failed, 1);
+        {
+            let guard = renewer.lock().await;
+            let state = guard.state.get("vol-1").expect("first failure is recorded");
+            assert_eq!(state.first_failure_unix_ms, Some(1_000));
+        }
+
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move { renewer.lock().await.tick(2_000).await })
+        };
+        yield_until(|| authority.call_count() == 2).await;
+        tick.abort();
+        let _ = tick.await;
+
+        let guard = renewer.lock().await;
+        let state = guard
+            .state
+            .get("vol-1")
+            .expect("an aborted tick must not remove the stored episode");
+        assert_eq!(
+            state.first_failure_unix_ms,
+            Some(1_000),
+            "the aborted tick must preserve the original failure instant"
+        );
+        assert!(!state.lost);
+        assert!(!state.self_paused);
+        assert_eq!(state.lease_epoch, 7);
+    }
+
+    #[tokio::test]
+    async fn aborted_self_pause_stays_unhandled_and_is_retried() {
+        // A pause interrupted mid-way must not be recorded as handled: the next
+        // tick retries it. A completed pause *is* recorded and is not repeated.
+        let (authority, pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        for _ in 0..4 {
+            authority.push("vol-1", RenewOutcome::Unavailable);
+        }
+
+        let renewer = Arc::new(Mutex::new(renewer));
+        let first = renewer.lock().await.tick(1_000).await;
+        assert_eq!(first.failed, 1);
+        pauser.set_hang(true);
+
+        let threshold = 1_000 + LEASE_TTL_MS + 1;
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move { renewer.lock().await.tick(threshold).await })
+        };
+        yield_until(|| pauser.calls().len() == 1).await;
+        tick.abort();
+        let _ = tick.await;
+
+        {
+            let guard = renewer.lock().await;
+            let state = guard.state.get("vol-1").expect("episode state survives");
+            assert_eq!(
+                state.first_failure_unix_ms,
+                Some(1_000),
+                "an aborted pause must not reset the episode"
+            );
+            assert!(
+                !state.self_paused,
+                "an interrupted self-pause must remain unhandled"
+            );
+        }
+
+        pauser.set_hang(false);
+        let retry = renewer.lock().await.tick(1_000 + LEASE_TTL_MS + 2).await;
+        assert_eq!(retry.self_paused, vec!["vm-1".to_string()]);
+        assert_eq!(
+            pauser.calls(),
+            vec!["vm-1".to_string(), "vm-1".to_string()],
+            "the next tick retries the interrupted pause"
+        );
+        {
+            let guard = renewer.lock().await;
+            let state = guard.state.get("vol-1").expect("episode state");
+            assert!(state.self_paused, "a completed pause is marked handled");
+        }
+
+        let later = renewer.lock().await.tick(1_000 + LEASE_TTL_MS + 3).await;
+        assert!(later.self_paused.is_empty());
+        assert_eq!(
+            pauser.calls().len(),
+            2,
+            "a handled pause is not repeated on the next tick"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_pauses_once_at_the_threshold_across_an_aborted_tick() {
+        // Tick 1 fails and records the episode. Tick 2 hangs and is aborted by
+        // the supervisor; the stored first-failure instant must survive. The
+        // next completed tick after 30 s pauses once, and a later tick does not
+        // repeat it. The wall clock is injected because `now_unix_ms` is not
+        // driven by Tokio's paused clock.
+        let authority = Arc::new(MockAuthority::new());
+        let pauser = Arc::new(MockPauser::new());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        for outcome in [
+            RenewOutcome::Unavailable,
+            RenewOutcome::Hang,
+            RenewOutcome::Unavailable,
+            RenewOutcome::Unavailable,
+        ] {
+            authority.push("vol-1", outcome);
+        }
+
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let worker_clock = clock.clone();
+        let handle = spawn_volume_lease_renewal_with_clock(manager, pauser.clone(), move || {
+            worker_clock.load(Ordering::SeqCst)
+        });
+
+        // Tick 1 runs immediately on the first interval.
+        yield_until(|| authority.call_count() == 1).await;
+        assert!(pauser.calls().is_empty());
+
+        // Tick 2 at t=10 s hangs in renewal.
+        clock.store(11_000, Ordering::SeqCst);
+        tokio::time::advance(LEASE_RENEW_INTERVAL).await;
+        yield_until(|| authority.call_count() == 2).await;
+
+        // The supervisor's 5 s tick deadline aborts it at t=15 s.
+        tokio::time::advance(LEASE_TICK_TIMEOUT).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            pauser.calls().is_empty(),
+            "an aborted tick must not record or perform a pause"
+        );
+
+        // The next completed tick is at t=20 s with a wall clock 30 s after the
+        // first failure; it must pause once.
+        clock.store(31_000, Ordering::SeqCst);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        yield_until(|| pauser.calls().len() == 1).await;
+        assert_eq!(authority.call_count(), 3);
+
+        // A later tick keeps failing but does not repeat the pause.
+        clock.store(41_000, Ordering::SeqCst);
+        tokio::time::advance(LEASE_RENEW_INTERVAL).await;
+        yield_until(|| authority.call_count() == 4).await;
+        assert_eq!(
+            pauser.calls(),
+            vec!["vm-1".to_string()],
+            "the self-pause is recorded once"
+        );
+        handle.abort();
     }
 }
