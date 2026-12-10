@@ -335,6 +335,9 @@ fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: node_id.into(),

@@ -941,7 +941,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .to_string();
                     let reporter = InventoryReporter::new(&cache.node_id, &hostname)
                         .with_stord_backend(stord_backend.clone())
-                        .with_authority_mode(config.authority_mode.clone());
+                        .with_authority_mode(config.authority_mode.clone())
+                        .with_agent_grpc(config.agent.grpc.clone());
                     // Best-effort fabric identity (ADR-021): nwd may not be
                     // up yet during enrollment; the empty identity is
                     // reported then and re-sent on the periodic inventory
@@ -1280,7 +1281,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node_id = cache.lock().await.node_id.clone();
     let inventory_reporter = InventoryReporter::new(&node_id, hostname)
         .with_stord_backend(stord_backend.clone())
-        .with_authority_mode(config.authority_mode.clone());
+        .with_authority_mode(config.authority_mode.clone())
+        .with_agent_grpc(config.agent.grpc.clone());
     let mut tick_count = 0u64;
     let mut consecutive_health_failures = 0u32;
     let mut consecutive_reconcile_failures: u32 = 0;

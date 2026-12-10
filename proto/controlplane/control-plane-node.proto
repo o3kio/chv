@@ -48,6 +48,23 @@ message NodeInventory {
   // (pre-field agents); consumers must fail OPEN on it — the agent's
   // fail-closed dispatch remains the enforcement boundary.
   AuthorityMode authority_mode = 13;
+  // Agent gRPC listener advertisement (ADR-029 §4). Reported at enrollment
+  // and on every periodic inventory cycle. The control plane persists these
+  // values verbatim and MUST NOT derive an endpoint from node_id, a hostname
+  // convention, or a socket path.
+  AgentTransport agent_transport = 14;
+  // Unicast IP literal (never a hostname) the control plane dials. Empty for
+  // the Unix transport.
+  string agent_advertise_addr = 15;
+  // Advertised agent gRPC port. 0 for the Unix transport.
+  uint32 agent_grpc_port = 16;
+}
+
+// Agent gRPC transport advertised in inventory (ADR-029 §1/§4).
+enum AgentTransport {
+  AGENT_TRANSPORT_UNSPECIFIED = 0; // pre-E01 agent: no advertisement
+  AGENT_TRANSPORT_UNIX = 1;
+  AGENT_TRANSPORT_TCP = 2; // implies mTLS (ADR-029 §1)
 }
 
 // Who owns lifecycle mutation authority on a node. Mirrors the agent

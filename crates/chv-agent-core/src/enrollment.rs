@@ -283,6 +283,9 @@ mod tests {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

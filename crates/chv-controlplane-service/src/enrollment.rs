@@ -1,4 +1,5 @@
 use crate::error::ControlPlaneServiceError;
+use crate::inventory::reported_endpoint;
 use async_trait::async_trait;
 use chv_controlplane_store::{
     BootstrapTokenRepository, BootstrapTokenValidation, NodeBootstrapResultInput,
@@ -237,6 +238,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             )));
         }
 
+        // Validate the endpoint advertisement before issuing a certificate or
+        // writing anything: a bad TCP claim must not half-enroll a node.
+        let endpoint = reported_endpoint(&inventory, &node_id)?;
+
         // Issue certificates
         let cert_issuer = self
             .cert_issuer
@@ -260,10 +265,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 certificate_serial: Some(cert.serial.clone()),
                 agent_version: Some(versions.chv_agent_version.clone()),
                 control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                agent_transport: None,
-                agent_grpc_address: None,
-                agent_grpc_port: None,
-                agent_advertise_addr: None,
+                agent_transport: endpoint.transport,
+                agent_grpc_address: endpoint.address.clone(),
+                agent_grpc_port: endpoint.port,
+                agent_advertise_addr: endpoint.advertise_addr.clone(),
                 enrolled_unix_ms: now,
                 last_seen_unix_ms: now,
             })
@@ -335,10 +340,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 // (first contact) and is re-reported on every periodic
                 // inventory cycle.
                 authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
-                agent_transport: None,
-                agent_grpc_address: None,
-                agent_grpc_port: None,
-                agent_advertise_addr: None,
+                agent_transport: endpoint.transport,
+                agent_grpc_address: endpoint.address,
+                agent_grpc_port: endpoint.port,
+                agent_advertise_addr: endpoint.advertise_addr,
                 reported_unix_ms: now,
             })
             .await?;

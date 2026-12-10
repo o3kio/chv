@@ -4,6 +4,7 @@ use chv_controlplane_store::{
     NodeInventoryInput, NodeRepository, NodeVersionInput, VtepRepository,
 };
 use chv_controlplane_types::domain::NodeId;
+use chv_controlplane_types::transport::{NodeEndpoint, NodeTransport};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +75,77 @@ pub(crate) fn authority_mode_text(mode: i32) -> Option<String> {
     }
 }
 
+/// Endpoint columns carried by a reported [`proto::NodeInventory`] (ADR-029
+/// §4). `transport == None` means the agent is pre-E01 and reported no
+/// advertisement: the persisted endpoint must be left untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReportedEndpoint {
+    pub transport: Option<NodeTransport>,
+    pub address: Option<String>,
+    pub port: Option<u16>,
+    pub advertise_addr: Option<String>,
+}
+
+/// Parse and validate the agent's endpoint advertisement.
+///
+/// `UNSPECIFIED` preserves any already-persisted endpoint (back-compatible
+/// with pre-E01 agents). `UNIX` is the supported single-host default. `TCP`
+/// is validated as a unicast IP literal with a non-zero `u16` port; the node
+/// id is used as the TLS server name (ADR-029 §4).
+pub(crate) fn reported_endpoint(
+    inventory: &proto::NodeInventory,
+    node_id: &NodeId,
+) -> Result<ReportedEndpoint, ControlPlaneServiceError> {
+    let transport = proto::AgentTransport::try_from(inventory.agent_transport).map_err(|_| {
+        ControlPlaneServiceError::InvalidArgument(format!(
+            "agent_transport: unknown value {}",
+            inventory.agent_transport
+        ))
+    })?;
+
+    match transport {
+        proto::AgentTransport::Unspecified => Ok(ReportedEndpoint::default()),
+        proto::AgentTransport::Unix => Ok(ReportedEndpoint {
+            transport: Some(NodeTransport::Unix),
+            address: None,
+            port: None,
+            advertise_addr: None,
+        }),
+        proto::AgentTransport::Tcp => {
+            let advertise_addr = inventory.agent_advertise_addr.trim();
+            if advertise_addr.is_empty() {
+                return Err(ControlPlaneServiceError::InvalidArgument(
+                    "agent_advertise_addr: must not be empty for the tcp transport".into(),
+                ));
+            }
+            let port = u16::try_from(inventory.agent_grpc_port).map_err(|_| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "agent_grpc_port: {} is out of range (must be 1..=65535)",
+                    inventory.agent_grpc_port
+                ))
+            })?;
+            if port == 0 {
+                return Err(ControlPlaneServiceError::InvalidArgument(
+                    "agent_grpc_port: must not be zero for the tcp transport".into(),
+                ));
+            }
+
+            // The node id is the TLS server name. The constructor enforces a
+            // unicast IP literal, which is exactly the ADR-029 §4 rule.
+            NodeEndpoint::tcp(advertise_addr, port, node_id.as_str()).map_err(|error| {
+                ControlPlaneServiceError::InvalidArgument(format!("agent_advertise_addr: {error}"))
+            })?;
+
+            Ok(ReportedEndpoint {
+                transport: Some(NodeTransport::Tcp),
+                address: Some(advertise_addr.to_string()),
+                port: Some(port),
+                advertise_addr: Some(advertise_addr.to_string()),
+            })
+        }
+    }
+}
+
 #[async_trait]
 impl InventoryService for InventoryServiceImplementation {
     async fn report_node_inventory(
@@ -92,6 +164,10 @@ impl InventoryService for InventoryServiceImplementation {
         let node_id = NodeId::new(inventory.node_id.clone()).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid node_id: {}", e))
         })?;
+
+        // Validate the endpoint advertisement before any write: an invalid TCP
+        // claim must not leave a stale inventory row behind (ADR-029 §4).
+        let endpoint = reported_endpoint(&inventory, &node_id)?;
 
         let now = self.now_ms();
 
@@ -172,10 +248,10 @@ impl InventoryService for InventoryServiceImplementation {
                 labels,
                 hypervisor_capabilities,
                 authority_mode: authority_mode_text(inventory.authority_mode),
-                agent_transport: None,
-                agent_grpc_address: None,
-                agent_grpc_port: None,
-                agent_advertise_addr: None,
+                agent_transport: endpoint.transport,
+                agent_grpc_address: endpoint.address,
+                agent_grpc_port: endpoint.port,
+                agent_advertise_addr: endpoint.advertise_addr,
                 reported_unix_ms: now,
             })
             .await?;

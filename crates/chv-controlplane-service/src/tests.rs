@@ -1,6 +1,7 @@
 use crate::*;
 use chv_controlplane_store::*;
 use chv_controlplane_types::domain::NodeId;
+use chv_controlplane_types::transport::NodeTransport;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::sync::Arc;
 
@@ -1248,6 +1249,9 @@ async fn test_enrollment_extended_inventory_persistence() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -1425,6 +1429,9 @@ async fn test_enrollment_registers_fabric_identity() {
             wireguard_public_key: "pub-key-material-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -1489,6 +1496,9 @@ async fn test_enrollment_registers_fabric_identity() {
                 wireguard_public_key: "pub-key-rotated".into(),
                 underlay_mtu: 0,
                 authority_mode: Default::default(),
+                agent_transport: Default::default(),
+                agent_advertise_addr: String::new(),
+                agent_grpc_port: 0,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -1556,6 +1566,9 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             wireguard_public_key: "pub-key-ep-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -1651,6 +1664,9 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             wireguard_public_key: "pub-key-v6-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -1718,6 +1734,9 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             wireguard_public_key: "pub-key-pin-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -1767,6 +1786,9 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 wireguard_public_key: "pub-key-rotated".into(),
                 underlay_mtu: 1500,
                 authority_mode: Default::default(),
+                agent_transport: Default::default(),
+                agent_advertise_addr: String::new(),
+                agent_grpc_port: 0,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -2238,6 +2260,9 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -6998,6 +7023,9 @@ async fn report_node_inventory_persists_authority_mode() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: mode,
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
     };
 
@@ -9085,4 +9113,346 @@ async fn test_removed_node_late_report_is_refused() {
         observed_generation, 1,
         "late report must not update observation"
     );
+}
+
+// ── cluster-1.0 E01.2a: endpoint advertisement over the wire ───────────
+
+fn endpoint_inventory_report(
+    node: &str,
+    transport: proto::AgentTransport,
+    advertise_addr: &str,
+    port: u32,
+    cpu_threads: u64,
+) -> proto::ReportNodeInventoryRequest {
+    proto::ReportNodeInventoryRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: format!("op-{node}-{port}"),
+            requested_by: "test".into(),
+            target_node_id: node.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        inventory: Some(proto::NodeInventory {
+            node_id: node.into(),
+            hostname: "host".into(),
+            architecture: "x86_64".into(),
+            cpu_threads,
+            memory_bytes: 1024,
+            storage_classes: vec![],
+            network_capabilities: vec![],
+            hypervisor_capabilities: vec![],
+            labels: std::collections::HashMap::new(),
+            vtep_ip: String::new(),
+            wireguard_public_key: String::new(),
+            underlay_mtu: 0,
+            authority_mode: Default::default(),
+            agent_transport: transport as i32,
+            agent_advertise_addr: advertise_addr.into(),
+            agent_grpc_port: port,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_tcp_advertisement_and_bumps_generation_once() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    );
+    let node_id = NodeId::new("node-advert-inventory").unwrap();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report(
+            "node-advert-inventory",
+            proto::AgentTransport::Unspecified,
+            "",
+            0,
+            4,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        node_repo
+            .get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        1
+    );
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report(
+            "node-advert-inventory",
+            proto::AgentTransport::Tcp,
+            "192.168.10.20",
+            9443,
+            8,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let record = node_repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.20")
+    );
+    assert_eq!(
+        record.agent_endpoint_generation, 2,
+        "the first advertised TCP endpoint must bump the generation exactly once"
+    );
+}
+
+#[tokio::test]
+async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(Arc::new(MockCertIssuer)),
+        VtepRepository::new(pool.clone()),
+    );
+
+    let hash = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, false)")
+        .bind(hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let request = proto::EnrollmentRequest {
+        bootstrap_token: "123".into(),
+        inventory: Some(proto::NodeInventory {
+            node_id: "node-advert-enroll".into(),
+            hostname: "host".into(),
+            architecture: "x86_64".into(),
+            cpu_threads: 8,
+            memory_bytes: 1024,
+            storage_classes: vec![],
+            network_capabilities: vec![],
+            hypervisor_capabilities: vec![],
+            labels: std::collections::HashMap::new(),
+            vtep_ip: String::new(),
+            wireguard_public_key: String::new(),
+            underlay_mtu: 0,
+            authority_mode: Default::default(),
+            agent_transport: proto::AgentTransport::Tcp as i32,
+            agent_advertise_addr: "192.168.10.20".into(),
+            agent_grpc_port: 9443,
+        }),
+        versions: Some(proto::ServiceVersions {
+            node_id: "node-advert-enroll".into(),
+            chv_agent_version: "1.0.0".into(),
+            chv_stord_version: "1.0.0".into(),
+            chv_nwd_version: "1.0.0".into(),
+            cloud_hypervisor_version: "40.0.0".into(),
+            host_bundle_version: "1.2.3".into(),
+        }),
+    };
+
+    service.enroll_node(request, None, None).await.unwrap();
+
+    let record = node_repo
+        .get_node_transport(&NodeId::new("node-advert-enroll").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.20")
+    );
+    assert_eq!(record.agent_endpoint_generation, 1);
+}
+
+#[tokio::test]
+async fn unspecified_advertisement_preserves_an_existing_tcp_endpoint() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    );
+    let node_id = NodeId::new("node-advert-backcompat").unwrap();
+
+    node_repo
+        .upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host".into(),
+            display_name: "node".into(),
+            certificate_serial: None,
+            agent_version: None,
+            control_plane_version: None,
+            agent_transport: Some(NodeTransport::Tcp),
+            agent_grpc_address: Some("192.168.10.20".into()),
+            agent_grpc_port: Some(9443),
+            agent_advertise_addr: Some("192.168.10.20".into()),
+            enrolled_unix_ms: 1000,
+            last_seen_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report(
+            "node-advert-backcompat",
+            proto::AgentTransport::Unspecified,
+            "",
+            0,
+            16,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let record = node_repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(record.agent_endpoint_generation, 1);
+}
+
+#[tokio::test]
+async fn invalid_tcp_advertisement_is_refused_without_writing_inventory() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    );
+    let node_id = NodeId::new("node-advert-invalid").unwrap();
+
+    // Baseline: a valid TCP endpoint plus an inventory row at 4 CPUs.
+    node_repo
+        .upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host".into(),
+            display_name: "node".into(),
+            certificate_serial: None,
+            agent_version: None,
+            control_plane_version: None,
+            agent_transport: Some(NodeTransport::Tcp),
+            agent_grpc_address: Some("192.168.10.20".into()),
+            agent_grpc_port: Some(9443),
+            agent_advertise_addr: Some("192.168.10.20".into()),
+            enrolled_unix_ms: 1000,
+            last_seen_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    node_repo
+        .upsert_inventory(&NodeInventoryInput {
+            node_id: node_id.clone(),
+            architecture: "x86_64".into(),
+            kernel_version: None,
+            os_release: None,
+            cpu_count: 4,
+            memory_bytes: 1024,
+            disk_bytes: None,
+            cloud_hypervisor_version: None,
+            chv_agent_version: None,
+            chv_stord_version: None,
+            chv_nwd_version: None,
+            host_bundle_version: None,
+            inventory_status: Some("test".into()),
+            storage_classes: None,
+            network_capabilities: None,
+            labels: None,
+            hypervisor_capabilities: None,
+            authority_mode: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
+            reported_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    for (addr, port) in [
+        ("127.0.0.1", 9443),
+        ("192.168.10.20", 0),
+        ("192.168.10.20", 65_536),
+        ("", 9443),
+    ] {
+        let error = crate::inventory::InventoryService::report_node_inventory(
+            &inventory_service,
+            endpoint_inventory_report(
+                "node-advert-invalid",
+                proto::AgentTransport::Tcp,
+                addr,
+                port,
+                32,
+            ),
+            None,
+        )
+        .await
+        .expect_err("invalid advertisement must be refused");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "expected InvalidArgument for {addr:?}:{port}, got {error:?}"
+        );
+
+        let record = node_repo.get_node_transport(&node_id).await.unwrap();
+        assert_eq!(record.agent_transport, "tcp");
+        assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+        assert_eq!(record.agent_grpc_port, Some(9443));
+        assert_eq!(record.agent_endpoint_generation, 1);
+
+        let cpu_count: i32 =
+            sqlx::query_scalar("SELECT cpu_count FROM node_inventory WHERE node_id = ?")
+                .bind("node-advert-invalid")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            cpu_count, 4,
+            "a refused advertisement must not write the inventory row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unix_advertisement_persists_unix_without_an_address() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    );
+    let node_id = NodeId::new("node-advert-unix").unwrap();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report("node-advert-unix", proto::AgentTransport::Unix, "", 0, 4),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let record = node_repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "unix");
+    assert_eq!(record.agent_grpc_address, None);
+    assert_eq!(record.agent_grpc_port, None);
+    assert_eq!(record.agent_advertise_addr, None);
+    assert_eq!(record.agent_endpoint_generation, 1);
 }
