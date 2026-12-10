@@ -172,6 +172,15 @@ pub struct AgentTransportConfig {
     pub socket_pattern: Option<String>,
     #[serde(default)]
     pub tls: Option<AgentTransportTlsConfig>,
+    /// Fleet shape, derived rather than configured: `true` when the effective
+    /// transport belongs to a `deployment.topology = multi-host` control plane.
+    ///
+    /// [`ControlPlaneConfig::effective_agent_transport`] sets it; the loaded
+    /// config never accepts this key. Dispatch uses it to refuse a persisted
+    /// non-TCP row even under `mode = auto`, because a multi-host control plane
+    /// can never reach a Unix socket.
+    #[serde(skip)]
+    pub require_tcp: bool,
 }
 
 impl AgentTransportConfig {
@@ -191,17 +200,18 @@ impl AgentTransportConfig {
     /// authenticate to its nodes cannot dispatch at all. `mode = unix` needs
     /// no TLS, but is a single-host-only posture and is refused when
     /// `deployment.topology = multi-host` (ADR-029 §1, §5). `mode = auto`
-    /// stays valid on multi-host at declaration time: the persisted transport
-    /// is what fails closed per node at dispatch.
+    /// stays valid on multi-host at declaration time: it follows each node's
+    /// persisted advertisement, and dispatch refuses a persisted non-TCP row
+    /// even in auto mode (see [`AgentTransportConfig::require_tcp`]).
     pub fn validate(&self, topology: DeploymentTopology) -> Result<(), ConfigError> {
         if topology == DeploymentTopology::MultiHost && self.mode == AgentTransportMode::Unix {
             return Err(ConfigError::TopologyMismatch(
                 "agent_transport.mode = unix is a single-host dispatch posture and is refused \
                  by deployment.topology = multi-host: a Unix-only control plane leaves every \
                  remote node unreachable. Set agent_transport.mode = tcp, or \
-                 agent_transport.mode = auto (which follows each node's persisted transport and \
-                 fails closed per node at dispatch), and configure [agent_transport.tls] \
-                 (ADR-029 §1, ADR-029 §5)"
+                 agent_transport.mode = auto (which follows each node's persisted advertisement \
+                 and refuses a persisted Unix row at dispatch), and configure \
+                 [agent_transport.tls] (ADR-029 §1, ADR-029 §5)"
                     .to_string(),
             ));
         }
@@ -258,6 +268,7 @@ impl From<String> for AgentTransportConfig {
             mode: AgentTransportMode::Auto,
             socket_pattern: Some(pattern),
             tls: None,
+            require_tcp: false,
         }
     }
 }
@@ -2852,6 +2863,7 @@ impl ControlPlaneConfig {
         if transport.socket_pattern.is_none() {
             transport.socket_pattern = Some(self.agent_socket_pattern.clone());
         }
+        transport.require_tcp = self.deployment.topology == DeploymentTopology::MultiHost;
         transport
     }
 
@@ -4616,11 +4628,23 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
     }
 
     #[test]
+    fn effective_agent_transport_derives_require_tcp_from_the_fleet_shape() {
+        let mut cfg = ControlPlaneConfig::default();
+        assert!(!cfg.effective_agent_transport().require_tcp);
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+        assert!(
+            cfg.effective_agent_transport().require_tcp,
+            "a multi-host control plane must refuse any persisted non-TCP endpoint"
+        );
+    }
+
+    #[test]
     fn tcp_mode_requires_the_dispatch_tls_section() {
         let cfg = cp_with_transport(AgentTransportConfig {
             mode: AgentTransportMode::Tcp,
             socket_pattern: None,
             tls: None,
+            require_tcp: false,
         });
         let err = cfg.validate_agent_transport().unwrap_err().to_string();
         assert!(err.contains("agent_transport.mode = tcp"), "{err}");
@@ -4650,6 +4674,7 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
             mode: AgentTransportMode::Unix,
             socket_pattern: Some("/run/chv/agent.sock".into()),
             tls: Some(test_dispatch_tls()),
+            require_tcp: false,
         });
         cfg.deployment.topology = DeploymentTopology::MultiHost;
 
@@ -4670,6 +4695,7 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
             mode: AgentTransportMode::Auto,
             socket_pattern: None,
             tls: Some(test_dispatch_tls()),
+            require_tcp: false,
         });
         cfg.deployment.topology = DeploymentTopology::MultiHost;
 
@@ -4699,6 +4725,7 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
                     client_key_path: key,
                     ca_cert_path: ca,
                 }),
+                require_tcp: false,
             });
             let err = cfg.validate_agent_transport().unwrap_err().to_string();
             assert!(err.contains("all-or-nothing"), "{err}");
@@ -4711,6 +4738,7 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
             mode: AgentTransportMode::Unix,
             socket_pattern: Some("/run/chv/agent.sock".into()),
             tls: None,
+            require_tcp: false,
         });
         assert!(cfg.validate_agent_transport().is_ok());
     }

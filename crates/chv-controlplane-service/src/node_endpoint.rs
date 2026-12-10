@@ -69,6 +69,22 @@ pub async fn resolve_node_endpoint(
             reason: format!("node {node_id}: {e}"),
         })?;
 
+    // A multi-host control plane can only reach a node over TCP. This holds
+    // regardless of `[agent_transport].mode`: `auto` follows the persisted
+    // advertisement, but a persisted Unix row is a single-host node (or a
+    // relabelled row) the fleet can never dial. Fail before constructing any
+    // local socket path.
+    if transport.require_tcp && persisted != NodeTransport::Tcp {
+        return Err(ChvError::InvalidArgument {
+            field: "NODE_ENDPOINT_INVALID".to_string(),
+            reason: format!(
+                "NODE_ENDPOINT_INVALID: node {node_id} has persisted agent_transport = \
+                 {persisted}, which a multi-host control plane cannot dial; re-enroll it with \
+                 a unicast TCP agent endpoint (ADR-029 §5)"
+            ),
+        });
+    }
+
     let endpoint = match persisted {
         NodeTransport::Unix => {
             if transport.mode == AgentTransportMode::Tcp {
@@ -168,6 +184,7 @@ mod tests {
             mode: AgentTransportMode::Auto,
             socket_pattern: Some("/run/chv/agents/{node_id}.sock".to_string()),
             tls: None,
+            require_tcp: false,
         }
     }
 
@@ -380,6 +397,111 @@ mod tests {
             .expect_err("tcp mode must not dial a local socket");
         assert!(err.to_string().contains("mode = tcp"), "{err}");
         assert!(!err.to_string().contains("/run/chv"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn multi_host_auto_refuses_a_persisted_unix_row() {
+        let repo = db().await;
+        seed_node(&repo, "node-1", Some(NodeTransport::Unix), None, None).await;
+        let mut transport = tls_config();
+        transport.mode = AgentTransportMode::Auto;
+        transport.require_tcp = true;
+
+        let err = resolve_node_endpoint(&repo, &transport, "node-1")
+            .await
+            .expect_err("a multi-host control plane cannot dial a local socket");
+        let text = err.to_string();
+        assert!(text.contains("NODE_ENDPOINT_INVALID"), "{text}");
+        assert!(text.contains("persisted agent_transport = unix"), "{text}");
+        assert!(!text.contains("/run/chv"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn multi_host_tcp_mode_refuses_a_persisted_unix_row() {
+        let repo = db().await;
+        seed_node(&repo, "node-1", Some(NodeTransport::Unix), None, None).await;
+        let mut transport = tls_config();
+        transport.mode = AgentTransportMode::Tcp;
+        transport.require_tcp = true;
+
+        let err = resolve_node_endpoint(&repo, &transport, "node-1")
+            .await
+            .expect_err("multi-host tcp mode cannot dial a local socket");
+        let text = err.to_string();
+        assert!(text.contains("NODE_ENDPOINT_INVALID"), "{text}");
+        assert!(text.contains("persisted agent_transport = unix"), "{text}");
+        assert!(!text.contains("/run/chv"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn single_host_auto_still_resolves_a_unix_row() {
+        let repo = db().await;
+        seed_node(&repo, "node-1", Some(NodeTransport::Unix), None, None).await;
+        let mut transport = tls_config();
+        transport.mode = AgentTransportMode::Auto;
+        transport.require_tcp = false;
+
+        let resolved = resolve_node_endpoint(&repo, &transport, "node-1")
+            .await
+            .expect("single-host auto keeps the Unix posture");
+        assert_eq!(
+            resolved.endpoint,
+            NodeEndpoint::unix("/run/chv/agents/node-1.sock")
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_current_identity_is_refused_before_dialling() {
+        for (column, serial) in [
+            ("certificate_serial", "client-revoked"),
+            ("server_certificate_serial", "server-revoked"),
+        ] {
+            let repo = db().await;
+            seed_node(
+                &repo,
+                "node-1",
+                Some(NodeTransport::Tcp),
+                Some("192.168.10.20"),
+                Some(9443),
+            )
+            .await;
+            let update_sql = if column == "certificate_serial" {
+                "UPDATE nodes SET certificate_serial = ? WHERE node_id = 'node-1'"
+            } else {
+                "UPDATE nodes SET server_certificate_serial = ? WHERE node_id = 'node-1'"
+            };
+            sqlx::query(update_sql)
+                .bind(serial)
+                .execute(repo.pool())
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO node_certificate_revocations \
+                 (certificate_serial, node_id, reason) VALUES (?, 'node-1', 'test')",
+            )
+            .bind(serial)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+
+            let err = resolve_node_endpoint(&repo, &tls_config(), "node-1")
+                .await
+                .expect_err("a contained node must not be dialled");
+            assert!(
+                matches!(err, ChvError::AccessDenied { .. }),
+                "expected AccessDenied, got {err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("NODE_IDENTITY_REVOKED"), "{text}");
+            assert!(
+                text.contains("re-enrollment"),
+                "the refusal must tell the operator how to recover: {text}"
+            );
+            assert!(
+                !text.contains(serial),
+                "dispatch refusals must not echo certificate serials: {text}"
+            );
+        }
     }
 
     #[tokio::test]

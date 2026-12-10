@@ -830,7 +830,8 @@ pub async fn build_service(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     );
     let inventory_service =
-        InventoryServiceImplementation::new(node_repo.clone(), vtep_repo.clone());
+        InventoryServiceImplementation::new(node_repo.clone(), vtep_repo.clone())
+            .with_deployment_topology(config.deployment.topology);
     let telemetry_service = TelemetryServiceImplementation::new(
         node_repo.clone(),
         observed_state_repo.clone(),

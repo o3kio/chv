@@ -1,5 +1,6 @@
 use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
+use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
     NodeInventoryInput, NodeRepository, NodeVersionInput, VtepRepository,
 };
@@ -33,6 +34,7 @@ pub trait InventoryService: Send + Sync {
 pub struct InventoryServiceImplementation {
     node_repo: NodeRepository,
     vtep_repo: VtepRepository,
+    deployment_topology: DeploymentTopology,
 }
 
 impl InventoryServiceImplementation {
@@ -40,7 +42,17 @@ impl InventoryServiceImplementation {
         Self {
             node_repo,
             vtep_repo,
+            deployment_topology: DeploymentTopology::SingleHost,
         }
+    }
+
+    /// Declare the control plane's shape. A multi-host inventory service
+    /// refuses a node's Unix advertisement before writing anything: the fleet
+    /// can never dial that endpoint (ADR-029 §1, §5). Matching the enrollment
+    /// service's builder keeps both ingest paths on one rule.
+    pub fn with_deployment_topology(mut self, topology: DeploymentTopology) -> Self {
+        self.deployment_topology = topology;
+        self
     }
 
     fn now_ms(&self) -> i64 {
@@ -176,6 +188,19 @@ impl InventoryService for InventoryServiceImplementation {
         // Validate the endpoint advertisement before any write: an invalid TCP
         // claim must not leave a stale inventory row behind (ADR-029 §4).
         let endpoint = reported_endpoint(&inventory, &node_id)?;
+        // A multi-host control plane can never reach a Unix socket. Rejecting
+        // the advertisement here (before `ensure_node_record` or any inventory
+        // write) keeps a relabelled single-host node from being persisted as
+        // healthy-but-undialable and matches the enrollment rule (ADR-029 §1).
+        if self.deployment_topology == DeploymentTopology::MultiHost
+            && endpoint.transport == Some(NodeTransport::Unix)
+        {
+            return Err(invalid_endpoint(format_args!(
+                "node {node_id} advertised unix; a multi-host control plane requires a \
+                 unicast TCP agent endpoint (agent_grpc_address/agent_grpc_port/\
+                 agent_advertise_addr in [agent.grpc], ADR-029 §1). Nothing was written."
+            )));
+        }
 
         let now = self.now_ms();
 

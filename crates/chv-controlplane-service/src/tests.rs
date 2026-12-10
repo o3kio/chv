@@ -10379,6 +10379,78 @@ async fn report_node_inventory_persists_tcp_advertisement_and_bumps_generation_o
 }
 
 #[tokio::test]
+async fn multi_host_inventory_rejects_a_unix_advertisement_before_writes() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    )
+    .with_deployment_topology(DeploymentTopology::MultiHost);
+
+    let error = crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report("node-mh-inventory", proto::AgentTransport::Unix, "", 0, 8),
+        None,
+    )
+    .await
+    .expect_err("a multi-host inventory must refuse a unix advertisement");
+
+    match error {
+        ControlPlaneServiceError::InvalidArgument(message) => {
+            assert!(
+                message.starts_with("NODE_ENDPOINT_INVALID: "),
+                "got: {message}"
+            );
+            assert!(message.contains("advertised unix"), "got: {message}");
+            assert!(message.contains("Nothing was written"), "got: {message}");
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    let node_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'node-mh-inventory'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node_rows, 0, "the refusal must not write a node row");
+    let inventory_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM node_inventory WHERE node_id = 'node-mh-inventory'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inventory_rows, 0, "the refusal must not write inventory");
+}
+
+#[tokio::test]
+async fn single_host_inventory_still_accepts_a_unix_advertisement() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        node_repo.clone(),
+        VtepRepository::new(pool.clone()),
+    )
+    .with_deployment_topology(DeploymentTopology::SingleHost);
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        endpoint_inventory_report("node-sh-inventory", proto::AgentTransport::Unix, "", 0, 8),
+        None,
+    )
+    .await
+    .expect("single-host inventory keeps the unix posture");
+
+    let record = node_repo
+        .get_node_transport(&NodeId::new("node-sh-inventory").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(record.agent_transport, "unix");
+}
+
+#[tokio::test]
 async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

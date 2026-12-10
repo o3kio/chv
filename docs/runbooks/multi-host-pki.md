@@ -212,14 +212,21 @@ overwritten (the operator owns it).
    default `https://127.0.0.1:8443` for a remote CP), verifies the CP server
    certificate against `control_plane_ca_cert_path`, enrolls, and receives the
    node-client and node-server identities. Delete the bootstrap pair afterwards.
-5. The control plane validates the advertisement **before** issuing anything. A
+5. The control plane first binds the inventory's asserted `node_id` to the mTLS
+   peer identity. A bootstrap credential whose CN/DNS SAN is a different node id
+   is refused with `PermissionDenied` **before** the token is consumed, so the
+   same one-time token remains usable for the correct node.
+6. The control plane validates the advertisement **before** issuing anything. A
    multi-host control plane refuses a node that advertises `unix` or no
    advertisement at all with `NODE_ENDPOINT_INVALID:` — nothing is enrolled and
-   the bootstrap token is not consumed.
-6. Dispatch resolves the endpoint through one resolver (`node_endpoint.rs`):
+   the bootstrap token is not consumed. The periodic inventory ingest applies
+   the same Unix refusal under `deployment.topology = multi-host`, before it
+   writes the node or inventory row.
+7. Dispatch resolves the endpoint through one resolver (`node_endpoint.rs`):
    the persisted transport decides, the operator's `mode` refuses a
-   contradiction, and an incomplete TCP advertisement is refused rather than
-   downgraded to a socket.
+   contradiction, a persisted `unix` row is refused under a multi-host topology
+   even with `mode = "auto"`, and an incomplete TCP advertisement is refused
+   rather than downgraded to a socket.
 
 Verify:
 
@@ -289,6 +296,8 @@ The rotation contract is covered by:
 | control plane: `mTLS dial … failed` | wrong port, agent not listening, or client certificate rejected | check `[agent.grpc].bind`/`advertise_addr`, and that `cp-client.crt` chains to the agent's `client_ca_path` |
 | `NODE_ENDPOINT_INVALID: … advertisement is incomplete` | node advertised tcp without address/port | set `[agent.grpc].advertise_addr` and `port`; re-enroll |
 | `NODE_ENDPOINT_INVALID: … advertises unix` in a multi-host fleet | the agent was configured single-host | set `deployment.topology = "multi-host"` and `[agent.grpc]` |
+| `NODE_ENDPOINT_INVALID: node … has persisted agent_transport = unix` under `mode = "auto"` | the node row is a single-host row (or was relabelled) in a multi-host fleet | re-enroll the node with a unicast TCP advertisement; `auto` never dials a socket on multi-host |
+| `NODE_IDENTITY_REVOKED: … re-enrollment … required` | the node's current client or server serial is denylisted | re-enroll with a fresh one-time bootstrap token (§5); the old denylist rows stay |
 | `node <id> declares agent_transport = tcp but [agent_transport].mode = unix` | control plane is in `unix` mode | set `mode = "tcp"` or `"auto"` |
 
 ## 8. Not covered here
