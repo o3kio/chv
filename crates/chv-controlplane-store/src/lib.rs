@@ -27,6 +27,7 @@ mod observed_state;
 mod operations;
 mod placement;
 mod users;
+mod volume_lease;
 mod vtep;
 
 pub use alert_rules::{
@@ -117,6 +118,10 @@ pub use placement::{
     POLICY_LEAST_ALLOCATED,
 };
 pub use users::UserRepository;
+pub use volume_lease::{
+    Lease, LeasePurpose, LeaseState, UnknownLeasePurpose, UnknownLeaseState, VolumeLeaseError,
+    VolumeLeaseRepository, VOLUME_LEASE_TTL_MS,
+};
 pub use vtep::{FabricPeerRecord, VtepEntry, VtepRepository};
 
 #[cfg(any(test, feature = "test-util"))]
