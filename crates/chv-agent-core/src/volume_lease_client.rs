@@ -1422,6 +1422,37 @@ impl VolumeLeaseManager {
         self.cache.lock().await.vms_attached_to_volume(volume_id)
     }
 
+    /// Whether this process currently holds a confirmed live open for
+    /// `volume_id` at any epoch. Synchronous on purpose: reconcile uses it to
+    /// avoid a duplicate same-epoch re-entry on every `TenantReady` pass.
+    pub fn has_live_open(&self, volume_id: &str) -> bool {
+        lock_unpoisoned(&self.open_epochs)
+            .get(volume_id)
+            .is_some_and(|open| open.live_opens > 0)
+    }
+
+    /// Epoch of this process's confirmed live open for `volume_id`, if any.
+    /// A pending release (`live_opens == 0`) has no live epoch.
+    pub fn current_open_epoch(&self, volume_id: &str) -> Option<u64> {
+        lock_unpoisoned(&self.open_epochs)
+            .get(volume_id)
+            .filter(|open| open.live_opens > 0)
+            .map(|open| open.epoch)
+    }
+
+    /// Epoch of the cached lease hint for `volume_id` (the committed grant
+    /// this process last recorded), or `None` when the hint is gone. The
+    /// renewal worker uses it to discard a result for an epoch that was
+    /// superseded while its RPC was in flight.
+    pub async fn cached_epoch(&self, volume_id: &str) -> Option<u64> {
+        self.cache
+            .lock()
+            .await
+            .volume_leases
+            .get(volume_id)
+            .map(|hint| hint.epoch)
+    }
+
     /// This node's id, as recorded at construction (never a request value).
     pub fn node_id(&self) -> &str {
         &self.node_id

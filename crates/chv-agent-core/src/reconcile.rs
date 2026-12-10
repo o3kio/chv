@@ -1009,6 +1009,25 @@ impl Reconciler {
             if !cached_handles.contains_key(&volume_id) {
                 continue;
             }
+            // E07 review finding 2: the grant for a same-epoch re-entry is
+            // idempotent at the CP, but every call increments this process's
+            // `live_opens`. Reconcile runs on every `TenantReady` pass, so
+            // without this guard a steady state would accumulate one phantom
+            // live open per pass and the eventual confirmed close could no
+            // longer release the grant. `has_live_open` is empty after a
+            // restart, so the first pass still re-attaches exactly once.
+            if self
+                .volume_leases
+                .as_ref()
+                .is_some_and(|manager| manager.has_live_open(&volume_id))
+            {
+                debug!(
+                    volume_id = %volume_id,
+                    vm_id = %vm_id,
+                    "volume already has a confirmed live open; skipping duplicate re-attach"
+                );
+                continue;
+            }
             // #379 PR 1 / E07.2b: the class and the `nfs` export identity
             // come from the disk's desired-state spec. The `pairs` set and
             // this map are derived from the same cache, so an absent spec is
@@ -4897,6 +4916,83 @@ mod tests {
         );
         assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
         assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// E07 review finding 2: a second reconcile pass over an already-live
+    /// `nfs` open must not re-enter the grant. Same-epoch re-entry is
+    /// idempotent at the CP but increments the local `live_opens`; repeated
+    /// passes would leave phantom opens that a single confirmed close cannot
+    /// release. The first pass still opens exactly once.
+    #[tokio::test]
+    async fn reconcile_reattach_skips_a_volume_with_a_live_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let lease_manager = manager.clone();
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+
+        rec.reconcile_volumes().await.unwrap();
+        rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            opens.opens.lock().unwrap().len(),
+            1,
+            "the second pass must not re-open or re-enter the same live grant"
+        );
+        assert!(
+            lease_manager.has_live_open("vol-nfs"),
+            "the first pass left one confirmed live open"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-nfs")
+                .map(|hint| hint.epoch),
+            Some(1),
+            "the hint still names the live epoch"
+        );
+
+        // One confirmed close must now release the single grant; an inflated
+        // live-open count would keep it held.
+        lease_manager
+            .release("vol-nfs", REASON_VM_DELETE)
+            .await
+            .expect("confirmed close releases the lease");
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().as_slice(),
+            [("vol-nfs".to_string(), 1, REASON_VM_DELETE.to_string())],
+            "exactly one release is required for the one live open"
+        );
+        assert!(!lease_manager.has_live_open("vol-nfs"));
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-nfs"));
     }
 
     /// #711 review: the A2 re-attach loop must unwind the session its own
