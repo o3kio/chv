@@ -356,6 +356,18 @@ async fn volume_class(state: &AppState, display_name: &str) -> Option<String> {
     .expect("volume row")
 }
 
+/// The stored `(image_type, migratable)` of the (single) boot volume the
+/// create tx minted for `display_name` — the pair ADR-031 §3 requires.
+async fn volume_format(state: &AppState, display_name: &str) -> (String, bool) {
+    sqlx::query_as::<_, (String, bool)>(
+        "SELECT image_type, migratable FROM volumes WHERE display_name = ?",
+    )
+    .bind(format!("{display_name}-disk"))
+    .fetch_one(&state.pool)
+    .await
+    .expect("volume row")
+}
+
 #[tokio::test]
 async fn vm_create_without_storage_class_stores_null() {
     // The additive default: a payload without the field creates the
@@ -625,6 +637,14 @@ async fn vm_create_accepts_nfs_with_fresh_facts() {
     assert_eq!(
         volume_class(&state, "vm-nfs-ok").await.as_deref(),
         Some("nfs")
+    );
+    // ADR-031 §3: a cluster-created volume defaults to migratable raw, so
+    // the boot disk can actually be the migration substrate. The schema
+    // defaults (`raw` / `0`) are the legacy-row backfill, not the API
+    // default.
+    assert_eq!(
+        volume_format(&state, "vm-nfs-ok").await,
+        ("raw".into(), true)
     );
 }
 

@@ -947,10 +947,18 @@ pub async fn create_vm(
     }
 
     // Insert volume
+    //
+    // E07.2b (ADR-031 §3): the boot volume is a cluster-created volume, so
+    // it takes the API default `migratable = true` and stord provisions it
+    // raw (`set_len` on `{volume_id}.img`, never a qcow2 body). Relying on
+    // the schema default would silently record `migratable = 0` here and
+    // make every BFF-created VM ineligible for live migration — the
+    // column's backfill default exists only for rows that predate the
+    // promise.
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'raw', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
