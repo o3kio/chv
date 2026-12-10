@@ -32,6 +32,11 @@ bootstrap_token_path = "/etc/chv/bootstrap.token"
 tls_cert_path = "/run/chv/agent/agent.crt"
 tls_key_path = "/run/chv/agent/agent.key"
 ca_cert_path = "/etc/chv/certs/ca.crt"
+# Trust anchor for the control-plane TLS **server** certificate (ADR-029 §3).
+# Must be the control-plane server CA, never the node CA. Required when
+# deployment.topology = "multi-host"; unset falls back to the enrolled/
+# bootstrap CA (single-host compatibility).
+# control_plane_ca_cert_path = "/etc/chv/tls/control-plane-server-ca.crt"
 
 # Legacy shared secret (#662). It is now only the migration master: when
 # [secrets] keys are absent they are derived from this value with

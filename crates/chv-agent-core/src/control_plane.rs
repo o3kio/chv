@@ -87,14 +87,10 @@ impl ControlPlaneClient {
         identity: Option<PemIdentity>,
     ) -> Result<Self, ChvError> {
         let is_https = endpoint_str.starts_with("https://");
-        // Extract hostname from endpoint for TLS SNI verification
-        let domain = endpoint_str
-            .strip_prefix("https://")
-            .or_else(|| endpoint_str.strip_prefix("http://"))
-            .and_then(|s| s.split(':').next())
-            .and_then(|s| s.split('/').next())
-            .unwrap_or("localhost")
-            .to_string();
+        // TLS SNI must be exactly the host the operator configured. The
+        // previous hand-rolled `split(':')` derivation mangled IPv6 literals
+        // and silently fell back to a loopback default (ADR-029 §3).
+        let domain = crate::tls::control_plane_server_name(&endpoint_str)?;
         let mut endpoint = tonic::transport::Endpoint::try_from(endpoint_str).map_err(|e| {
             ChvError::InvalidArgument {
                 field: "control_plane_addr".to_string(),

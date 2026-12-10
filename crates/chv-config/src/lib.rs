@@ -1078,6 +1078,13 @@ pub struct AgentConfig {
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub ca_cert_path: Option<PathBuf>,
+    /// Trust anchor for the control-plane TLS **server** certificate
+    /// (ADR-029 §3). Must be the control-plane server CA, never the node CA.
+    /// Required when `deployment.topology = multi-host`; when unset the
+    /// agent falls back to the enrolled/bootstrap CA (single-host
+    /// compatibility).
+    #[serde(default)]
+    pub control_plane_ca_cert_path: Option<PathBuf>,
     pub bootstrap_token_path: Option<PathBuf>,
     #[serde(default = "default_storage_base_dir")]
     pub storage_base_dir: PathBuf,
@@ -1275,6 +1282,7 @@ impl Default for AgentConfig {
             tls_cert_path: None,
             tls_key_path: None,
             ca_cert_path: None,
+            control_plane_ca_cert_path: None,
             bootstrap_token_path: None,
             storage_base_dir: PathBuf::from("/var/lib/chv/storage"),
             stord_path_allowlist: vec![],
@@ -1330,7 +1338,7 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     }
     materialize_agent_jwt_secret(&mut cfg);
     cfg.validate_secrets()?;
-    cfg.deployment.validate_agent(cfg.agent.grpc.as_ref())?;
+    cfg.validate_deployment()?;
     Ok(cfg)
 }
 
@@ -1376,6 +1384,34 @@ impl AgentConfig {
             ("secrets.console_jwt (effective)", console.as_str()),
             ("secrets.agent_auth_token (effective)", agent.as_str()),
         ])
+    }
+
+    /// Validate the agent half of the ADR-029 deployment declaration,
+    /// including the topology-dependent trust requirements: multi-host needs
+    /// a dedicated control-plane server CA and refuses the development-only
+    /// insecure authentication bypass.
+    pub fn validate_deployment(&self) -> Result<(), ConfigError> {
+        self.deployment.validate_agent(self.agent.grpc.as_ref())?;
+        if self.deployment.topology != DeploymentTopology::MultiHost {
+            return Ok(());
+        }
+        if self.control_plane_ca_cert_path.is_none() {
+            return Err(ConfigError::TopologyMismatch(
+                "deployment.topology = multi-host requires control_plane_ca_cert_path: the \
+                 control-plane TLS server certificate must chain to a dedicated control-plane \
+                 server CA that is never the node CA (ADR-029 §3)"
+                    .to_string(),
+            ));
+        }
+        if self.security.allow_insecure_agent_auth {
+            return Err(ConfigError::TopologyMismatch(
+                "deployment.topology = multi-host refuses security.allow_insecure_agent_auth = \
+                 true; the bypass is local-development only and MUST NOT be used on a multi-host \
+                 deployment (ADR-029 §1)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -4232,5 +4268,51 @@ topology = "multi-host"
             matches!(err, ConfigError::TopologyMismatch(_)),
             "expected TopologyMismatch, got {err:?}"
         );
+    }
+
+    fn multi_host_agent() -> AgentConfig {
+        let mut cfg = agent_with_master(TEST_MASTER);
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+        cfg.agent.grpc = Some(AgentGrpcConfig {
+            bind: "10.0.0.11:9443".parse().unwrap(),
+            advertise_addr: "10.0.0.11".parse().unwrap(),
+            port: DEFAULT_AGENT_GRPC_PORT,
+            allow_wildcard_bind: false,
+            client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+            cert_path: None,
+            key_path: None,
+            allowed_client_identity: default_allowed_client_identity(),
+        });
+        cfg
+    }
+
+    #[test]
+    fn multi_host_agent_requires_a_dedicated_control_plane_server_ca() {
+        let mut cfg = multi_host_agent();
+        let err = cfg.validate_deployment().unwrap_err().to_string();
+        assert!(err.contains("control_plane_ca_cert_path"), "{err}");
+        assert!(err.contains("ADR-029 §3"), "{err}");
+
+        cfg.control_plane_ca_cert_path = Some("/etc/chv/tls/control-plane-server-ca.crt".into());
+        assert!(cfg.validate_deployment().is_ok());
+    }
+
+    #[test]
+    fn single_host_agent_loads_without_a_control_plane_server_ca() {
+        let cfg = load_agent_config_from_str(&minimal_agent_toml(""))
+            .expect("single-host agent without the CP server CA must load");
+        assert_eq!(cfg.deployment.topology, DeploymentTopology::SingleHost);
+        assert!(cfg.control_plane_ca_cert_path.is_none());
+    }
+
+    #[test]
+    fn multi_host_agent_refuses_the_insecure_agent_auth_bypass() {
+        let mut cfg = multi_host_agent();
+        cfg.control_plane_ca_cert_path = Some("/etc/chv/tls/control-plane-server-ca.crt".into());
+        cfg.security.production = false;
+        cfg.security.allow_insecure_agent_auth = true;
+        let err = cfg.validate_deployment().unwrap_err().to_string();
+        assert!(err.contains("allow_insecure_agent_auth"), "{err}");
+        assert!(err.contains("multi-host"), "{err}");
     }
 }

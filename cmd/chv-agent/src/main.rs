@@ -17,6 +17,7 @@ use chv_agent_core::{
     stord_backend::StordBackendInfo,
     supervisor::DaemonSupervisor,
     telemetry::TelemetryReporter,
+    tls::{ensure_distinct_ca, first_certificate_der_from_pem},
     vm_runtime::VmRuntime,
 };
 use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
@@ -517,6 +518,23 @@ fn now_unix_ms() -> i64 {
     chv_common::now_unix_ms()
 }
 
+/// Resolve the CA the agent uses to verify the control-plane **server**.
+///
+/// Precedence: the explicitly configured `control_plane_ca_cert_path` always
+/// wins, so enrollment can never overwrite it with the node CA
+/// (`cache.ca_path`); that cached/enrolled CA is the single-host fallback,
+/// and the legacy `ca_cert_path` is the last resort.
+fn resolve_control_plane_ca_path(
+    config: &AgentConfig,
+    cached_ca_path: Option<&str>,
+) -> Option<PathBuf> {
+    config
+        .control_plane_ca_cert_path
+        .clone()
+        .or_else(|| cached_ca_path.map(PathBuf::from))
+        .or_else(|| config.ca_cert_path.clone())
+}
+
 async fn resolve_tls_paths(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     config: &AgentConfig,
@@ -532,11 +550,7 @@ async fn resolve_tls_paths(
         .as_ref()
         .map(PathBuf::from)
         .or_else(|| config.tls_key_path.clone());
-    let ca_cert = cache
-        .ca_path
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| config.ca_cert_path.clone());
+    let ca_cert = resolve_control_plane_ca_path(config, cache.ca_path.as_deref());
     (tls_cert, tls_key, ca_cert)
 }
 
@@ -623,6 +637,41 @@ async fn read_tls_pem(path: &Path, role: &str) -> Result<Vec<u8>, String> {
     tokio::fs::read(path)
         .await
         .map_err(|e| format!("failed to read {role} at {}: {e}", path.display()))
+}
+
+/// ADR-029 §3: on a multi-host node the control-plane server CA must not be
+/// the enrolled node CA. Any holder of a node certificate could otherwise
+/// impersonate the control plane. The file reads and PEM decoding live here;
+/// the certificate comparison is the pure [`ensure_distinct_ca`] helper.
+async fn ensure_control_plane_ca_is_not_node_ca(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<(), String> {
+    if config.deployment.topology != DeploymentTopology::MultiHost {
+        return Ok(());
+    }
+    let control_plane_ca_path = config.control_plane_ca_cert_path.as_ref().ok_or_else(|| {
+        "deployment.topology = multi-host requires control_plane_ca_cert_path (ADR-029 §3)"
+            .to_string()
+    })?;
+    let node_ca_path = {
+        let cache = cache.lock().await;
+        cache.ca_path.clone()
+    };
+    // Not enrolled yet: there is no node CA to confuse with the CP CA. The
+    // configured anchor is still what the enrollment connection uses.
+    let Some(node_ca_path) = node_ca_path else {
+        return Ok(());
+    };
+
+    let control_plane_pem = read_tls_pem(control_plane_ca_path, "control-plane server CA").await?;
+    let node_pem = read_tls_pem(Path::new(&node_ca_path), "enrolled node CA").await?;
+    let control_plane_der =
+        first_certificate_der_from_pem(&control_plane_pem, "control-plane server CA")
+            .map_err(|e| format!("{e} (at {})", control_plane_ca_path.display()))?;
+    let node_der = first_certificate_der_from_pem(&node_pem, "enrolled node CA")
+        .map_err(|e| format!("{e} (at {node_ca_path})"))?;
+    ensure_distinct_ca(&control_plane_der, &node_der)
 }
 
 async fn connect_control_plane(
@@ -971,11 +1020,7 @@ async fn report_enrollment_result(
             .as_ref()
             .map(PathBuf::from)
             .or_else(|| config.tls_key_path.clone());
-        let ca_cert = cache
-            .ca_path
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| config.ca_cert_path.clone());
+        let ca_cert = resolve_control_plane_ca_path(config, cache.ca_path.as_deref());
         match ControlPlaneClient::new(
             &config.control_plane_addr,
             tls_cert.as_deref(),
@@ -997,36 +1042,52 @@ async fn report_enrollment_result(
             Err(e) => Err(e),
         }
     } else {
-        match ControlPlaneClient::new_with_pem(
-            &config.control_plane_addr,
-            issued.certificate_pem.clone(),
-            issued.private_key_pem.clone(),
-            Some(issued.ca_pem.clone()),
-        )
-        .await
-        {
-            Ok(mut client) => {
-                client
-                    .report_bootstrap_result(
-                        bootstrap_result_meta(&issued.node_id),
-                        &issued.node_id,
-                        status,
-                        message,
-                    )
-                    .await
-            }
-            Err(e) => {
-                // The issued identity is the only channel the control plane
-                // will accept for this node. Do not fall back to the
-                // pre-enrollment certificate: it is guaranteed to be rejected
-                // and would leave a misleading denied audit row.
-                warn!(
-                    error = %e,
-                    "issued identity unusable for bootstrap failure report; \
-                     not attempting the pre-enrollment channel"
-                );
-                Err(e)
-            }
+        // ADR-029 §3: a configured control-plane server CA is the only
+        // acceptable trust anchor. Read it here; a read failure fails the
+        // report attempt instead of silently presenting the node CA.
+        let ca_pem = match config.control_plane_ca_cert_path.as_ref() {
+            Some(path) => tokio::fs::read(path)
+                .await
+                .map(Some)
+                .map_err(|e| ChvError::Io {
+                    path: path.to_string_lossy().to_string(),
+                    source: e,
+                }),
+            None => Ok(Some(issued.ca_pem.clone())),
+        };
+        match ca_pem {
+            Ok(ca_pem) => match ControlPlaneClient::new_with_pem(
+                &config.control_plane_addr,
+                issued.certificate_pem.clone(),
+                issued.private_key_pem.clone(),
+                ca_pem,
+            )
+            .await
+            {
+                Ok(mut client) => {
+                    client
+                        .report_bootstrap_result(
+                            bootstrap_result_meta(&issued.node_id),
+                            &issued.node_id,
+                            status,
+                            message,
+                        )
+                        .await
+                }
+                Err(e) => {
+                    // The issued identity is the only channel the control plane
+                    // will accept for this node. Do not fall back to the
+                    // pre-enrollment certificate: it is guaranteed to be rejected
+                    // and would leave a misleading denied audit row.
+                    warn!(
+                        error = %e,
+                        "issued identity unusable for bootstrap failure report; \
+                         not attempting the pre-enrollment channel"
+                    );
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
         }
     };
 
@@ -1260,11 +1321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .as_ref()
                         .map(PathBuf::from)
                         .or_else(|| config.tls_key_path.clone());
-                    let ca_cert = cache
-                        .ca_path
-                        .as_ref()
-                        .map(PathBuf::from)
-                        .or_else(|| config.ca_cert_path.clone());
+                    let ca_cert = resolve_control_plane_ca_path(&config, cache.ca_path.as_deref());
                     match EnrollmentClient::connect_with_tls(
                         &config.control_plane_addr,
                         tls_cert.as_deref(),
@@ -1415,6 +1472,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let topology_requires_tcp = config.deployment.topology == DeploymentTopology::MultiHost;
     agent_server = agent_server.with_require_tcp(topology_requires_tcp);
+
+    // ADR-029 §3: a multi-host node must trust a control-plane server CA that
+    // is not the node CA. Checked after enrollment (the node CA now exists)
+    // and before the TCP listener is assembled. Fatal for multi-host: a
+    // missing/unparseable file or a shared CA must not start.
+    ensure_control_plane_ca_is_not_node_ca(&config, &cache).await?;
 
     // ADR-029 §1–§3: resolve the node-server identity and the control-plane
     // client CA *before* either listener starts. Every read/parse failure is a
@@ -3251,6 +3314,90 @@ mod tests {
             err.contains("node-server identity"),
             "error must name the node-server identity: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn control_plane_ca_precedence_is_configured_then_cached_then_legacy() {
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let configured = PathBuf::from("/etc/chv/tls/control-plane-server-ca.crt");
+        let cached = "/run/chv/agent/ca.crt";
+        let legacy = PathBuf::from("/etc/chv/certs/ca.crt");
+        let mut config = AgentConfig {
+            control_plane_ca_cert_path: Some(configured.clone()),
+            ca_cert_path: Some(legacy.clone()),
+            ..AgentConfig::default()
+        };
+        cache.lock().await.ca_path = Some(cached.to_string());
+
+        let (_, _, ca) = resolve_tls_paths(&cache, &config).await;
+        assert_eq!(
+            ca.as_deref(),
+            Some(configured.as_path()),
+            "the configured CP server CA must beat the enrolled node CA"
+        );
+
+        config.control_plane_ca_cert_path = None;
+        let (_, _, ca) = resolve_tls_paths(&cache, &config).await;
+        assert_eq!(
+            ca.as_deref(),
+            Some(Path::new(cached)),
+            "the cached/enrolled CA is the single-host fallback"
+        );
+
+        cache.lock().await.ca_path = None;
+        let (_, _, ca) = resolve_tls_paths(&cache, &config).await;
+        assert_eq!(
+            ca.as_deref(),
+            Some(legacy.as_path()),
+            "the legacy ca_cert_path is the last resort"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_host_refuses_the_node_ca_as_control_plane_server_ca() {
+        let ca = enrollment_test_ca("shared-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let control_plane_ca = dir.path().join("control-plane-ca.crt");
+        let node_ca = dir.path().join("node-ca.crt");
+        std::fs::write(&control_plane_ca, &ca.cert_pem).unwrap();
+        std::fs::write(&node_ca, &ca.cert_pem).unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca.to_string_lossy().to_string());
+        let mut config = AgentConfig {
+            control_plane_ca_cert_path: Some(control_plane_ca),
+            ..AgentConfig::default()
+        };
+        config.deployment.topology = DeploymentTopology::MultiHost;
+
+        let err = ensure_control_plane_ca_is_not_node_ca(&config, &cache)
+            .await
+            .expect_err("the node CA must never be the control-plane server CA");
+        assert!(err.contains("must not be the node CA"), "{err}");
+        assert!(err.contains("ADR-029"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn multi_host_missing_control_plane_ca_names_the_path_and_role() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let node_ca = dir.path().join("node-ca.crt");
+        std::fs::write(&node_ca, &ca.cert_pem).unwrap();
+        let missing = dir.path().join("missing-control-plane-ca.crt");
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca.to_string_lossy().to_string());
+        let mut config = AgentConfig {
+            control_plane_ca_cert_path: Some(missing.clone()),
+            ..AgentConfig::default()
+        };
+        config.deployment.topology = DeploymentTopology::MultiHost;
+
+        let err = ensure_control_plane_ca_is_not_node_ca(&config, &cache)
+            .await
+            .expect_err("a missing CP server CA is fatal on multi-host");
+        assert!(err.contains("control-plane server CA"), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
     }
 
     #[tokio::test]

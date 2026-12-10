@@ -42,13 +42,14 @@ impl EnrollmentClient {
         tls_key_path: Option<&std::path::Path>,
         ca_cert_path: Option<&std::path::Path>,
     ) -> Result<Self, ChvError> {
-        let endpoint = tonic::transport::Endpoint::try_from(endpoint.into()).map_err(|e| {
+        let endpoint_str: String = endpoint.into();
+        let server_name = crate::tls::control_plane_server_name(&endpoint_str)?;
+        let mut endpoint = tonic::transport::Endpoint::try_from(endpoint_str).map_err(|e| {
             ChvError::InvalidArgument {
                 field: "enrollment_endpoint".to_string(),
                 reason: e.to_string(),
             }
         })?;
-        let mut endpoint = endpoint;
 
         if let (Some(cert), Some(key)) = (tls_cert_path, tls_key_path) {
             let cert_pem = tokio::fs::read(cert).await.map_err(|e| ChvError::Io {
@@ -61,7 +62,7 @@ impl EnrollmentClient {
             })?;
             let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
             let mut tls = tonic::transport::ClientTlsConfig::new()
-                .domain_name("localhost")
+                .domain_name(server_name)
                 .identity(identity);
             if let Some(ca) = ca_cert_path {
                 let ca_pem = tokio::fs::read(ca).await.map_err(|e| ChvError::Io {

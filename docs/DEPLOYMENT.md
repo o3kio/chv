@@ -482,6 +482,10 @@ bootstrap_token_path = "/etc/chv/bootstrap.token"
 tls_cert_path = "/run/chv/agent/agent.crt"
 tls_key_path = "/run/chv/agent/agent.key"
 ca_cert_path = "/etc/chv/certs/ca.crt"
+# Control-plane TLS server trust anchor (ADR-029 §3): the control-plane
+# server CA, never the node CA. Required for multi-host; optional for
+# single-host where it falls back to the enrolled/bootstrap CA.
+# control_plane_ca_cert_path = "/etc/chv/tls/control-plane-server-ca.crt"
 
 # Per-purpose secrets (#662). These MUST match the control plane's values.
 # On a single-host upgrade you may omit [secrets] entirely: both sides

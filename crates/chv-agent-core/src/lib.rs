@@ -25,6 +25,7 @@ pub mod state_machine;
 pub mod stord_backend;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tls;
 pub mod vm_runtime;
 
 pub use agent_server::{AgentAuth, AgentServer};
@@ -44,4 +45,5 @@ pub use spec::{DiskSpec, NicSpec, VmSpec};
 pub use state_machine::{NodeState, StateMachine};
 pub use supervisor::DaemonSupervisor;
 pub use telemetry::TelemetryReporter;
+pub use tls::{control_plane_server_name, ensure_distinct_ca, first_certificate_der_from_pem};
 pub use vm_runtime::{VmRecord, VmRuntime};
