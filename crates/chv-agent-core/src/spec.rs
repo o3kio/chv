@@ -208,6 +208,90 @@ impl DiskSpec {
     }
 }
 
+/// The validated inputs for one stord volume open.
+///
+/// Produced by [`preflight_disk_opens`] before a create path opens anything,
+/// so a bad later disk cannot strand an earlier disk's session and lease.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskOpenPlan {
+    pub backend_class: String,
+    pub locator: String,
+    pub options: HashMap<String, String>,
+}
+
+/// Validate every disk's identity, class, locator and export options before
+/// the first open.
+///
+/// Create paths call this once, then open from the returned plans. A failure
+/// therefore happens while nothing is open, instead of after an earlier disk
+/// already acquired a lease (the #886 review's preflight split). `volume_group`
+/// shapes the LVM locator; `local_locator` preserves each path's historical
+/// locator for every other non-`nfs` class.
+pub fn preflight_disk_opens<F>(
+    disks: &[DiskSpec],
+    volume_group: &str,
+    mut local_locator: F,
+) -> Result<Vec<DiskOpenPlan>, ChvError>
+where
+    F: FnMut(&str) -> String,
+{
+    disks
+        .iter()
+        .map(|disk| {
+            // The volume id becomes a path component of the stord locator
+            // (`{volume_id}.img` under the vm dir): a crafted id (`../..`) is
+            // a write traversal. Reject anything that is not a single safe
+            // component at the node boundary — the control plane is a
+            // trusted-but-buggy peer, and the stord path allowlist is empty
+            // by default.
+            if !chv_common::is_safe_id(&disk.volume_id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "volume_id".to_string(),
+                    reason: format!(
+                        "'{}' is not a safe volume id (must be a single path component)",
+                        disk.volume_id
+                    ),
+                });
+            }
+            let backend_class = disk.backend_class_or_local().to_string();
+            let options = disk
+                .locator_options()
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?;
+            // Class-dependent locator shaping — an LVM-class disk opens
+            // against a /dev/mapper/{vg}-{vid} dm-path token the standard
+            // device_allowlist admits; an `nfs` disk opens an absolute path
+            // under its validated mount (E07.2a refuses a relative nfs
+            // locator); every other class keeps the call site's historical
+            // locator.
+            let locator = if backend_class == "lvm" {
+                chv_hypervisor_api::resources::lvm_locator(volume_group, &disk.volume_id)
+            } else if backend_class == "nfs" {
+                disk.nfs_volume_locator()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason,
+                    })?
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: "class nfs requires the export identity".to_string(),
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                local_locator(&disk.volume_id)
+            };
+            Ok(DiskOpenPlan {
+                backend_class,
+                locator,
+                options,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct NicSpec {
     pub network_id: String,

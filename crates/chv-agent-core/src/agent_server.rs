@@ -1474,39 +1474,41 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
         let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &self.cache,
+            None,
+            None,
+            self.volume_leases.as_ref(),
+            &vm.vm_id,
+            op_id,
+            REASON_VM_DELETE,
+        );
+        // Validate every disk before contacting stord or opening anything: a
+        // later disk's refusal must leave no earlier session or lease behind.
+        let open_plans = crate::spec::preflight_disk_opens(
+            &vm_spec.disks,
+            self.stord_backend.volume_group(),
+            |volume_id| format!("{}.img", volume_id),
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let mut stord_client: Option<crate::daemon_clients::StordClient> = None;
         if !vm_spec.disks.is_empty() {
             let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
                 .await
                 .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
-            for disk in &vm_spec.disks {
-                // #379 DP5: class-dependent locator shaping — an LVM-class
-                // disk opens against a /dev/mapper/{vg}-{vid} dm-path token
-                // (the standard device_allowlist's shape); every other
-                // class keeps the historical {volume_id}.img default.
-                let backend_class = disk.backend_class_or_local();
-                let options = disk.locator_options().map_err(Status::invalid_argument)?;
-                let locator = if backend_class == "lvm" {
-                    chv_hypervisor_api::resources::lvm_locator(
-                        self.stord_backend.volume_group(),
-                        &disk.volume_id,
-                    )
-                } else if backend_class == "nfs" {
-                    // E07.2a refuses a relative `nfs` locator: it must be an
-                    // absolute path inside the validated mount.
-                    disk.nfs_volume_locator()
-                        .map_err(Status::invalid_argument)?
-                        .ok_or_else(|| {
-                            Status::invalid_argument(
-                                "class nfs requires the export identity \
-                                 (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable)",
-                            )
-                        })?
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    format!("{}.img", disk.volume_id)
-                };
+            prepared.bind(
+                &self.cache,
+                Some(&stord),
+                None,
+                self.volume_leases.as_ref(),
+                &vm.vm_id,
+                op_id,
+                REASON_VM_DELETE,
+            );
+            for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
+                let backend_class = plan.backend_class.as_str();
+                let options = plan.options;
+                let locator = plan.locator;
                 // E07.3: acquire the CP grant BEFORE stord is contacted. A
                 // refusal or an unreachable CP returns here, so no open (and
                 // no volume create) happens for a class-`nfs` disk.
@@ -1542,6 +1544,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 prepared.record_grant(
                     &disk.volume_id,
                     lease.as_ref().map(|grant| grant.lease_epoch),
+                    backend_class,
+                    &locator,
                 );
                 let open_result = if options.is_empty() {
                     stord
@@ -1656,6 +1660,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     return Err(Status::unavailable(format!("nwd unavailable: {}", e)));
                 }
             };
+            prepared.bind(
+                &self.cache,
+                stord_client.as_ref(),
+                Some(&nwd),
+                self.volume_leases.as_ref(),
+                &vm.vm_id,
+                op_id,
+                REASON_VM_DELETE,
+            );
             for nic in &vm_spec.nics {
                 let nic_cidr = if nic.cidr.is_empty() {
                     "10.0.0.0/24".to_string()

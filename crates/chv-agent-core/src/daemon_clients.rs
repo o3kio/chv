@@ -58,6 +58,7 @@ fn with_operation_id<T>(req: T, operation_id: Option<&str>) -> tonic::Request<T>
 
 pub struct StordClient {
     inner: StorageServiceClient<Channel>,
+    socket_path: std::path::PathBuf,
 }
 
 impl StordClient {
@@ -84,7 +85,14 @@ impl StordClient {
             })?;
         Ok(Self {
             inner: StorageServiceClient::new(channel),
+            socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// The Unix socket this client connected to. Used by the cancellation-safe
+    /// prepared-volume guard to reconnect for cleanup after a dropped future.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     pub async fn health_probe(&mut self) -> Result<bool, ChvError> {
@@ -863,6 +871,7 @@ impl StordClient {
 
 pub struct NwdClient {
     inner: NetworkServiceClient<Channel>,
+    socket_path: std::path::PathBuf,
 }
 
 impl NwdClient {
@@ -889,7 +898,14 @@ impl NwdClient {
             })?;
         Ok(Self {
             inner: NetworkServiceClient::new(channel),
+            socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// The Unix socket this client connected to. Used by the cancellation-safe
+    /// prepared-volume guard to reconnect for cleanup after a dropped future.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     pub async fn health_probe(&mut self) -> Result<bool, ChvError> {

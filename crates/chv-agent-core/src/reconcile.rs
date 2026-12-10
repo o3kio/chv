@@ -1069,6 +1069,19 @@ impl Reconciler {
                 None => None,
             };
             let lease_epoch = lease.as_ref().map(|grant| grant.lease_epoch);
+            let mut prepared = PreparedVolumes::new();
+            prepared.bind(
+                &self.cache,
+                Some(&stord),
+                None,
+                self.volume_leases.as_ref(),
+                &vm_id,
+                &op_id,
+                REASON_VM_DELETE,
+            );
+            // Record the grant before the open so a cancelled/dropped future
+            // or a failed open still has a record whose lease can be released.
+            prepared.record_grant(&volume_id, lease_epoch, backend_class, &locator);
             let open_result = if open_options.is_empty() {
                 stord
                     .open_volume(&volume_id, backend_class, &locator, lease, Some(&op_id))
@@ -1085,8 +1098,6 @@ impl Reconciler {
                     )
                     .await
             };
-            let mut prepared = PreparedVolumes::new();
-            prepared.record_grant(&volume_id, lease_epoch);
             match open_result {
                 Ok((_, handle, _)) => {
                     prepared.record_open(&volume_id, &handle);
@@ -1282,25 +1293,34 @@ async fn prepare_vm_resources(
         let _ = nix::unistd::chown(&vm_dir, None, Some(group.gid));
     }
 
+    // Validate every disk before the first open. A later disk's bad id,
+    // locator or export identity is refused while this path still holds
+    // nothing, so no earlier session/lease needs unwinding (and none can be
+    // stranded if the refusal races a cancellation).
+    let open_plans = crate::spec::preflight_disk_opens(
+        &vm_spec.disks,
+        stord_backend.volume_group(),
+        |volume_id| {
+            vm_dir
+                .join(format!("{}.img", volume_id))
+                .to_string_lossy()
+                .into_owned()
+        },
+    )?;
+
     let mut disks = Vec::new();
     let mut volume_ids = Vec::new();
     let mut prepared = PreparedVolumes::new();
-    for disk in &vm_spec.disks {
-        // The volume id becomes a path component of the stord locator
-        // (`{volume_id}.img` under the vm dir): a crafted id (`../..`) is a
-        // write traversal. Reject anything that is not a single safe
-        // component at the node boundary — the control plane is a
-        // trusted-but-buggy peer, and the stord path allowlist is empty by
-        // default.
-        if !chv_common::is_safe_id(&disk.volume_id) {
-            return Err(ChvError::InvalidArgument {
-                field: "volume_id".to_string(),
-                reason: format!(
-                    "'{}' is not a safe volume id (must be a single path component)",
-                    disk.volume_id
-                ),
-            });
-        }
+    prepared.bind(
+        cache,
+        Some(stord),
+        Some(nwd),
+        volume_leases,
+        vm_id,
+        operation_id,
+        REASON_VM_DELETE,
+    );
+    for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
         let open_op_id = format!("{}-open-volume-{}", operation_id, disk.volume_id);
         let mut open_options = std::collections::HashMap::new();
         if let Some(size_bytes) = disk.size_bytes {
@@ -1314,41 +1334,9 @@ async fn prepare_vm_resources(
         {
             open_options.insert("seed_from".to_string(), seed_from.to_string());
         }
-        let backend_class = disk.backend_class_or_local();
-        open_options.extend(disk.locator_options().map_err(|reason| {
-            ChvError::InvalidArgument {
-                field: "nfs".to_string(),
-                reason,
-            }
-        })?);
-        let disk_path = vm_dir.join(format!("{}.img", disk.volume_id));
-        // #379 DP5: class-dependent locator shaping — an LVM-class disk
-        // opens against a /dev/mapper/{vg}-{vid} dm-path token the
-        // standard device_allowlist admits (the backend ignores the
-        // locator and derives /dev/{vg}/{vid} itself); an `nfs` disk opens
-        // an absolute path under its validated mount (E07.2a refuses a
-        // relative nfs locator); every other class keeps the historical
-        // {volume_id}.img under the VM dir.
-        let locator = if backend_class == "lvm" {
-            chv_hypervisor_api::resources::lvm_locator(
-                stord_backend.volume_group(),
-                &disk.volume_id,
-            )
-        } else if backend_class == "nfs" {
-            disk.nfs_volume_locator()
-                .map_err(|reason| ChvError::InvalidArgument {
-                    field: "nfs".to_string(),
-                    reason,
-                })?
-                .ok_or_else(|| ChvError::InvalidArgument {
-                    field: "nfs".to_string(),
-                    reason: "class nfs requires the export identity".to_string(),
-                })?
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            disk_path.to_string_lossy().into_owned()
-        };
+        open_options.extend(plan.options);
+        let backend_class = plan.backend_class.as_str();
+        let locator = plan.locator;
         tracing::info!(
             vm_id = %vm_id,
             volume_id = %disk.volume_id,
@@ -1401,6 +1389,8 @@ async fn prepare_vm_resources(
         prepared.record_grant(
             &disk.volume_id,
             lease.as_ref().map(|grant| grant.lease_epoch),
+            backend_class,
+            &locator,
         );
         let opened = stord
             .open_volume_with_options(
@@ -4032,6 +4022,80 @@ mod tests {
         }
     }
 
+    /// Two disks where the second cannot possibly open: an `nfs` disk with no
+    /// export identity is refused by `locator_options`. Preflight must reject
+    /// it before the first disk is opened, so no stord session or lease is
+    /// ever created.
+    fn preflight_test_cache() -> NodeCache {
+        use crate::cache::DesiredStateFragment;
+        NodeCache {
+            node_state: "TenantReady".to_string(),
+            vm_fragments: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "vm-1".to_string(),
+                    DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1"},{"volume_id":"vol-2","backend_class":"nfs"}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#.to_vec(),
+                        policy_json: vec![],
+                        updated_at: "2024-01-01T00:00:00Z".to_string(),
+                        updated_by: "cp".to_string(),
+                    },
+                );
+                m
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_vm_preflights_every_disk_before_opening_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(preflight_test_cache()));
+        let (manager, _lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_vms().await.unwrap();
+
+        let opened = opens.opens.lock().unwrap().clone();
+        assert!(
+            opened.is_empty(),
+            "the valid first disk must never be opened when a later disk fails preflight: {opened:?}"
+        );
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "a VM must not be created from an un-preflighted spec"
+        );
+        let cache = cache.lock().await;
+        assert!(
+            cache.volume_handles.is_empty(),
+            "no handle may be recorded for an unopened disk: {:?}",
+            cache.volume_handles
+        );
+        assert!(
+            cache.volume_leases.is_empty(),
+            "no lease hint may survive a refused preflight: {:?}",
+            cache.volume_leases
+        );
+    }
+
     #[tokio::test]
     async fn prepare_vm_threads_disk_direct_flag_to_hypervisor_config() {
         // E07.2d: a reconcile (re-)attach rebuilds the VmConfig from the
@@ -4112,6 +4176,152 @@ mod tests {
             opens.closes.lock().unwrap().as_slice(),
             [("vol-1".to_string(), "handle-vol-1".to_string())],
             "the first opened volume must be closed after its attach fails"
+        );
+    }
+
+    /// Finding D (cancellation safety): dropping an uncommitted guard after
+    /// `record_open` (a client disconnect / dropped future) must still close
+    /// the session and release the lease, not leak them.
+    #[tokio::test]
+    async fn dropping_a_prepared_volumes_guard_closes_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let grant = manager
+            .grant_for_open("vol-1", "nfs", "/mnt/shared/vol-1.img", "op-create", false)
+            .await
+            .unwrap()
+            .expect("nfs grant");
+        let stord = StordClient::connect(&stord_socket).await.unwrap();
+        let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &cache,
+            Some(&stord),
+            None,
+            Some(&manager),
+            "vm-1",
+            "op-create",
+            crate::volume_lease_client::REASON_VM_DELETE,
+        );
+        prepared.record_grant(
+            "vol-1",
+            Some(grant.lease_epoch),
+            "nfs",
+            "/mnt/shared/vol-1.img",
+        );
+        prepared.record_open("vol-1", "handle-vol-1");
+        prepared.record_attached("vol-1");
+        cache
+            .lock()
+            .await
+            .volume_handles
+            .insert("vol-1".to_string(), "handle-vol-1".to_string());
+        prepared.record_cache_handle("vol-1");
+
+        drop(prepared);
+
+        // The cleanup is scheduled on the runtime; wait for it to finish.
+        for _ in 0..200 {
+            let released = !lease_log.cp_releases.lock().unwrap().is_empty();
+            let hint_cleared = cache.lock().await.volume_leases.is_empty();
+            if released && hint_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "vm-1".to_string())],
+            "cancellation cleanup must detach the attached volume"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "handle-vol-1".to_string())],
+            "cancellation cleanup must close the session"
+        );
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 1, "vm_delete".to_string())],
+            "the lease is released only after the confirmed close"
+        );
+        assert!(
+            cache.lock().await.volume_handles.is_empty(),
+            "the cache handle is removed after the cleanup close"
+        );
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "the lease hint is cleared after the release"
+        );
+    }
+
+    /// Finding D: when the cancellation cleanup cannot confirm the close, it
+    /// must keep the handle and the durable lease hint for a later retry.
+    #[tokio::test]
+    async fn dropping_a_prepared_volumes_guard_keeps_the_hint_when_close_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        opens
+            .fail_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let grant = manager
+            .grant_for_open("vol-1", "nfs", "/mnt/shared/vol-1.img", "op-create", false)
+            .await
+            .unwrap()
+            .expect("nfs grant");
+        let stord = StordClient::connect(&stord_socket).await.unwrap();
+        let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &cache,
+            Some(&stord),
+            None,
+            Some(&manager),
+            "vm-1",
+            "op-create",
+            crate::volume_lease_client::REASON_VM_DELETE,
+        );
+        prepared.record_grant(
+            "vol-1",
+            Some(grant.lease_epoch),
+            "nfs",
+            "/mnt/shared/vol-1.img",
+        );
+        prepared.record_open("vol-1", "handle-vol-1");
+
+        drop(prepared);
+
+        for _ in 0..200 {
+            if !opens.closes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "handle-vol-1".to_string())],
+            "the cleanup attempted the close"
+        );
+        assert!(
+            lease_log.cp_releases.lock().unwrap().is_empty(),
+            "an unconfirmed close must not release authority"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(1),
+            "the durable hint stays for the next cleanup/reconcile"
         );
     }
 
