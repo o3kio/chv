@@ -162,9 +162,24 @@ degrades to `unknown`.
    and NFS locks are never authority.
 5. Lease record fields: `volume_id`, `owner_node`, `epoch`, `acquired_at`,
    `expires_at`, `holder_boot_id`, `state ∈ {free, held, handoff_prepared,
-   handoff_active, fenced, suspect}`. An absent row is equivalent to `free`.
-   `handoff_prepared` is the only state in which a non-owner may have the file
-   open, and it is not writable.
+   handoff_active, fenced, suspect}`, and `violation_reason`. An absent row is
+   equivalent to `free`. `handoff_prepared` is the only state in which a
+   non-owner may have the file open, and it is not writable.
+
+   | State | Meaning | New grant | Renew / release / activate |
+   |---|---|---|---|
+   | `free` (absent row) | No owner. | allowed (new epoch) | n/a |
+   | `held` | One node owns write authority at epoch `E`. | refused to another node; the owner's acquire is a renewal | owner only |
+   | `handoff_prepared` | Source still owns `E`; destination holds a non-writable `E+1` ticket. | refused | source renews/releases `E`; destination releases its ticket; activation is CP-internal |
+   | `handoff_active` | Destination owns `E+1`; source confirmed stopped. | refused | destination only |
+   | `fenced` | Holder confirmed stopped or hard-powered-off; no writer. | refused | refused until operator reconciliation |
+   | `suspect` | Authority is not trustworthy (operator override, or a reported `write_unfenced`). Data MAY be inconsistent. | refused `NFS_LEASE_SUSPECT` | refused `NFS_LEASE_SUSPECT` until operator reconciliation |
+
+   A `suspect` row keeps its owner, epoch, and expiry and records the durable
+   `violation_reason` (`"<kind>: <reason>"`, for example
+   `write_unfenced: pause and stop both unconfirmed`). It is evidence, never a
+   grant. v1 has **no operator reconciliation tool** for a `suspect` or
+   `fenced` row; refusing every transition is the safe direction.
 6. `epoch` is allocated by the CP and persisted in the CP store. An agent MUST
    NOT invent, increment, or reuse an epoch. A lease grant carries the epoch
    the agent is authorized to claim. A witness epoch higher than the grant is
@@ -177,9 +192,14 @@ degrades to `unknown`.
    current write lease for. Because `stord` is not interposed on a running
    guest's writes, the agent MUST pause the VM after `t_self_pause = 30 s` of
    failed renewal and stop it if pause is unconfirmed within 10 s, reporting
-   `write_unfenced` otherwise (D-CL1). It MUST NOT permit a guest boot without
-   the current epoch; a standby create is the only pre-cutover access and is
-   not a lease.
+   `write_unfenced` otherwise (D-CL1). Reporting `write_unfenced` (or any
+   `ReportVolumeLeaseViolation`) durably closes the volume as `suspect`: the
+   control plane records `violation_reason` and **refuses all new grants,
+   renewals, releases, and handoff activation** for that volume until an
+   operator reconciles it (`NFS_LEASE_SUSPECT`). Expiry does not clear a
+   `suspect` row and does not transfer authority. The agent MUST NOT permit a
+   guest boot without the current epoch; a standby create is the only
+   pre-cutover access and is not a lease.
 9. Releasing a lease is idempotent. A missing record on release is success.
 10. Destroying a volume requires: no live session, a released or expired
     lease, and a matching `expected_generation`. This is enforced at three
@@ -218,7 +238,7 @@ degrades to `unknown`.
 | `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | No |
 | `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | `PERMISSION_DENIED` | No |
 | `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | `UNAVAILABLE` | Bounded; blocks start |
-| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
+| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure; it reports `write_unfenced` and the CP closes the volume as `suspect` (all grants/renew/release/activate refused) | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
 | `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
@@ -241,7 +261,10 @@ internal: the store's `activate` primitive emits them, but there is no
 agent-facing RPC for activation, so no agent ever receives them over the wire.
 They are listed so the E09 orchestrator and its logs share one vocabulary.
 `NFS_LEASE_SUSPECT` and `NFS_LEASE_INVALID` are reachable from the
-agent-facing acquire/renew/release surface and map as shown.
+agent-facing acquire/renew/release surface and map as shown. The
+`ReportVolumeLeaseViolation` RPC is the non-granting exception to that surface:
+it can only close an owned row, and it reports `NFS_LEASE_STALE` for a wrong
+node/epoch and `NFS_LEASE_FENCED` when no live row exists.
 
 ## 6. Idempotency and retries
 

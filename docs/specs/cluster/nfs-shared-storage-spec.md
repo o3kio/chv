@@ -244,6 +244,22 @@ volume, stop it if pause is not confirmed within 10 s, and report
 `write_unfenced` if neither succeeds (D-CL1). `O_DIRECT` is cache coherence,
 not write authority.
 
+**Fail-closed `write_unfenced` report (CP half):** the holder calls
+`ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind
+(`write_unfenced`), and reason. Only the live row's owner at that epoch may
+report; a wrong node/epoch is `NFS_LEASE_STALE` and an absent live row is
+`NFS_LEASE_FENCED`, so another holder's row is never mutated. The report moves
+the row to the existing `suspect` state and records
+`violation_reason = "<kind>: <reason>"` without releasing it or changing its
+owner, epoch, or expiry. From then on acquire, renew, release, and CP-internal
+handoff activation all refuse `NFS_LEASE_SUSPECT`, and `GetVolumeLease` exposes
+the state and reason. A replay of the same violation is idempotent (`recorded =
+false`) and does not emit a second error-level event. v1 has **no operator
+reconciliation tool** for the resulting `suspect` row; the volume stays closed
+until one is added or the row is manually reconciled with recorded evidence.
+The agent-side pause → stop → report ladder is a separate follow-up; only the
+CP authority surface it calls is implemented here.
+
 **Standby create (migration receiver):** under a CP-issued `handoff_prepared`
 ticket at `E+1`, the destination MAY `vm.create` the volume **standby
 (created, not booted)** and open it for `receive_migration` while the source
@@ -351,7 +367,10 @@ export. Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
 - `node_export_observed(node_id, export_id, identity_hash, free_bytes, health,
   observed_at)`.
 - Lease semantics: one row per volume, epoch monotonic and never reused,
-  `state ∈ held|released|fenced|unknown`; `unknown` is not free.
+  `state ∈ held|handoff_prepared|handoff_active|fenced|suspect` plus released
+  history; absence is free, never `unknown`-as-free. A `suspect` row carries a
+  durable `violation_reason` (for example `write_unfenced: …`) and refuses every
+  grant/renew/release/activation until operator reconciliation.
 
 ## 9. Failure modes and recovery
 

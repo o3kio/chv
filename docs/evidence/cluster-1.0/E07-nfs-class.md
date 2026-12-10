@@ -16,11 +16,14 @@ witness, renewal worker, and a lease pauser are wired into **core-native**
 as well as the legacy and Core-managed compositions. Core-managed is the
 configured default and the mode the cluster lanes run; core-native is a
 selectable, separately verified mode (unit/helper coverage only).
-There is still no voluntary stop when pause cannot be confirmed, no
-`write_unfenced` report, no shared read-only `nfs` mode, and no attach/detach
-lease gating. Destroy **is** gated by the live CP lease at accept, at dispatch,
-and by the agent's fail-closed release (contract §4 rule 10; see "Destroy gate"
-below).
+There is still no voluntary stop when pause cannot be confirmed, and the agent
+does not yet invoke the `write_unfenced` report. The **control-plane half** of
+that rule is implemented: `ReportVolumeLeaseViolation` durably closes an
+owned volume as `suspect` and refuses all new grants/renewals/releases/
+activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
+shared read-only `nfs` mode and no attach/detach lease gating. Destroy **is**
+gated by the live CP lease at accept, at dispatch, and by the agent's
+fail-closed release (contract §4 rule 10; see "Destroy gate" below).
 The Core-managed open path now carries the validated `nfs` export identity and
 the O_DIRECT intent through the Core definition and shapes the same absolute
 locator/option map as the legacy sites; a read-only `nfs` disk is refused at
@@ -750,9 +753,12 @@ the renewal error. `reason` is `authority_lost` or `renewal_failed`.
 - **No retry after definitive loss.** That `(volume, epoch)` is skipped until
   the normal release path removes the hint or a new grant allocates a new
   epoch; a new epoch starts a fresh enforcement episode.
-- **No operator override** and no `write_unfenced` report. D-CL1 additionally
-  requires a stop if pause is not confirmed within 10 s; this slice only logs
-  the failed pause and leaves the VM (stop/ascertainment is a later slice).
+- **No operator override.** D-CL1 additionally requires a stop if pause is not
+  confirmed within 10 s and a `write_unfenced` report if neither succeeds. This
+  slice still only logs the failed pause and leaves the VM running; the agent
+  pause → stop → report ladder is the separate follow-up wave. Only the
+  control-plane report surface it will call exists (see "Fail-closed
+  `write_unfenced` report" below).
 - **Expiry never transfers authority.** Renewal failure only pauses this
   node's local writers; it never grants, steals, or transfers an epoch.
 - **No auto-resume.** A VM paused by enforcement is not resumed when renewal
@@ -794,13 +800,84 @@ Proved by:
 | `chv-agent-core::volume_lease_client::tests::lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume` | a never-completing lease call times out as `ControlPlaneUnavailable` naming the operation and volume |
 | `chv-agent-core::volume_lease_client::tests::timed_out_lease_rpc_releases_its_client_lock_and_is_retryable` | cancelling a timed-out lease call releases the client mutex for the next tick |
 
+### Fail-closed `write_unfenced` report (E07.4, CP half)
+
+**Surface.** Additive only: `VolumeLeaseService` gains
+`ReportVolumeLeaseViolation(ReportVolumeLeaseViolationRequest) returns
+(ReportVolumeLeaseViolationResponse)`. The request carries the asserted node,
+volume, committed epoch, `kind` (for example `write_unfenced`), and a reason;
+the response is `recorded` (`true` on the durable closure, `false` on an
+idempotent replay of the same violation). `VolumeLease` gains
+`optional string violation_reason = 12`, so `GetVolumeLease` shows why a row is
+closed. No existing message or field was renumbered. The comment block now
+lists `ReportVolumeLeaseViolation` as the one non-granting agent RPC.
+
+**Durable state.** Migration `0080_volume_lease_violation.sql` adds
+`volume_lease.violation_reason TEXT` (no backfill). A `write_unfenced` report
+reuses the existing `suspect` state instead of rebuilding the CHECK constraint:
+`suspect` already means "authority is not trustworthy; refuse everything until
+operator reconciliation". The store's `report_write_unfenced` runs one
+`BEGIN IMMEDIATE` transaction and, only for the live row's owner at the reported
+epoch, sets `state='suspect'` and
+`violation_reason="<kind>: <reason>"`, keeping the owner, epoch, and
+`expires_unix_ms` unchanged (a closure is not a renewal). A wrong node or epoch
+is `NFS_LEASE_STALE`; no live row is `NFS_LEASE_FENCED`; another holder's row is
+never mutated. Replaying the same violation returns `Ok(false)` and writes
+nothing.
+
+**Refusal matrix after a recorded report.** `acquire` (any node, including the
+owner), `renew`, `release`, and the CP-internal `activate` all refuse
+`NFS_LEASE_SUSPECT`; `get` returns `state=SUSPECT` plus the reason. Expiry does
+not clear the row. A different volume still acquires normally. v1 has **no
+operator reconciliation tool** for the resulting `suspect` row: it stays closed
+until one is added or the row is manually reconciled with recorded evidence.
+
+**Service and auth.** `server.rs` implements the RPC and calls
+`enforce_peer_node_id` exactly like acquire/renew/release, so a peer certificate
+cannot assert another node's id. An empty/whitespace `kind` is
+`INVALID_ARGUMENT`. Store refusals map through the existing
+`VolumeLeaseError → ControlPlaneServiceError` table. On a newly recorded
+violation the service emits `tracing::error!` with the stable
+`NFS_WRITE_UNFENCED` marker plus volume, node, epoch, kind, and reason; an
+idempotent replay logs at `warn`. **Audit:** `VolumeLeaseServer` is constructed
+with only the lease service — it has no `AuditLogRepository` — so there is no
+ready tx-coupled audit-outbox helper on this path (the outbox/`record_grpc_audit`
+path serves lifecycle and enrollment mutations, not this high-frequency
+authority path). Wiring one in would be a new audit pipeline, so none was
+invented. The durable evidence is the `volume_lease` row (state + reason) plus
+the error log.
+
+**Agent client surface (no ladder yet).** `VolumeLeaseAuthority` and
+`ControlPlaneVolumeLease` gain `report_volume_lease_violation` (wrapped in the
+4 s `LEASE_RPC_TIMEOUT` like every other lease call), and
+`VolumeLeaseManager::report_write_unfenced(volume_id, epoch, reason)` sends
+`kind = "write_unfenced"`. A delivery failure is logged at `warn` and returns
+`false`; it never blocks, retries, or panics the local pause/stop path. The
+renewal state machine, pause logic, refcounts, and release accounting are
+unchanged, and no code calls the new manager method yet.
+
+Proved by:
+
+| Test | Proves |
+|---|---|
+| `chv-controlplane-store::volume_lease::tests::write_unfenced_report_closes_the_volume_and_refuses_every_transition` | owner report → `suspect` + reason; replay `false`; wrong node/epoch `Stale`; absent row `Fenced`; acquire/renew/release refuse `Suspect`; another volume still acquires |
+| `chv-controlplane-store::volume_lease::tests::migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it` | 0080 adds `violation_reason` to a 0079 database; acquire/report/get work after the upgrade |
+| `chv-controlplane-service::volume_lease::tests::write_unfenced_report_closes_the_volume_and_get_surfaces_the_reason` | service records, replay is idempotent, `Get` exposes state + reason, a new grant is refused `NFS_LEASE_SUSPECT` |
+| `chv-controlplane-service::volume_lease::tests::write_unfenced_report_rejects_an_empty_kind` | empty kind is `INVALID_ARGUMENT` and does not close the volume |
+| `chv-controlplane-service::volume_lease::tests::write_unfenced_report_binds_the_asserted_node_to_the_peer_identity` | a mismatched mTLS peer is `PERMISSION_DENIED` before the store; the matching peer records |
+| `chv-agent-core::volume_lease_client::tests::report_violation_rpc_is_bounded_and_names_the_volume_and_operation` | the report call is bounded by `LEASE_RPC_TIMEOUT` and elapse is `ControlPlaneUnavailable` naming the operation/volume |
+| `chv-agent-core::volume_lease_client::tests::report_write_unfenced_sends_the_kind_and_swallows_a_delivery_failure` | sends `write_unfenced` with this node's id/epoch; a failed delivery returns `false` without panicking |
+
 ### Not yet implemented (must not be claimed)
 
-- **Stop after an unconfirmed self-pause / `write_unfenced`**: renewal is
-  implemented and pauses attached VMs at `t_self_pause = 30 s`, but D-CL1's
-  next step — stop the VM if pause is not confirmed within 10 s, and report
-  `write_unfenced` if neither succeeds — is not implemented. A failed pause is
-  logged at `warn` and the VM is left running; the operator must act.
+- **Stop after an unconfirmed self-pause / agent-side `write_unfenced`
+  ladder**: renewal is implemented and pauses attached VMs at
+  `t_self_pause = 30 s`, but D-CL1's next step — stop the VM if pause is not
+  confirmed within 10 s, and report `write_unfenced` if neither succeeds — is
+  not implemented. A failed pause is logged at `warn` and the VM is left
+  running; the operator must act. The CP half (the report RPC, durable
+  `suspect` closure, and refusal matrix) and the manager helper exist, but no
+  pause/stop path invokes `report_write_unfenced` yet.
 - **Release on confirmed VM stop**: `stop_vm` stops the VMM but intentionally
   does not close stord sessions, so the volume stays `held` on the stopping
   node and a later start on another node is refused `NFS_LEASE_HELD` until the
@@ -927,17 +1004,18 @@ applies unchanged.
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
-witness**, the agent **acquire/release wiring**, and the **renewal +
-self-pause loop** are implemented and unit-tested. Stop-after-unconfirmed-pause,
-`write_unfenced`, and attach/detach/destroy gating are not. No test here
-exercises a real NFS export (the witness is tested against a temp directory as
+witness**, the agent **acquire/release wiring**, the **renewal + self-pause
+loop**, and the **CP fail-closed `write_unfenced` report** are implemented and
+unit-tested. The agent stop-after-unconfirmed-pause ladder, its invocation of
+the report, and attach/detach lease gating are not. No test here exercises a
+real NFS export (the witness is tested against a temp directory as
 `nfs_mount_path`). The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
 | Two-host acquire race over a real NFS export | only the SQLite/database race is proven here; no multi-host lane | E07 / E13 |
 | Attach/detach lease enforcement, destroy lease guard (E07 item 6) | acquire/release is wired, but no attach gate or `expected_generation` destroy guard exists yet | E07 / E09 |
-| Stop after an unconfirmed self-pause, and `write_unfenced` | renewal pauses at `t_self_pause`, but the 10 s stop fallback/report is not implemented | E07 / E09 |
+| Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | renewal pauses at `t_self_pause`; the 10 s stop fallback and the call to the (now implemented) CP report are not | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
 | 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | no multi-host KVM + NFS server here | E07 / E13 |
 | 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no multi-host KVM + NFS server here | E07 / E13 |
