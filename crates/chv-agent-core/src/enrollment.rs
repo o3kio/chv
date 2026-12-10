@@ -208,6 +208,8 @@ mod tests {
                 certificate_pem: b"cert-pem".to_vec(),
                 private_key_pem: b"key-pem".to_vec(),
                 ca_pem: b"ca-pem".to_vec(),
+                server_certificate_pem: Vec::new(),
+                server_private_key_pem: Vec::new(),
             }))
         }
 
@@ -226,6 +228,8 @@ mod tests {
                 certificate_pem: b"rotated-cert".to_vec(),
                 private_key_pem: b"rotated-key".to_vec(),
                 ca_pem: b"rotated-ca".to_vec(),
+                server_certificate_pem: Vec::new(),
+                server_private_key_pem: Vec::new(),
             }))
         }
 

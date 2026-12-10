@@ -97,6 +97,10 @@ message EnrollmentResponse {
   bytes certificate_pem = 3;
   bytes private_key_pem = 4;
   bytes ca_pem = 5;
+  // node-server identity (EKU serverAuth): the control plane dials the agent
+  // with this leaf. Additive; older agents ignore it.
+  bytes server_certificate_pem = 6;
+  bytes server_private_key_pem = 7;
 }
 
 message RotateNodeCertificateRequest {
@@ -109,6 +113,9 @@ message RotateNodeCertificateResponse {
   bytes certificate_pem = 2;
   bytes private_key_pem = 3;
   bytes ca_pem = 4;
+  // node-server identity (EKU serverAuth), rotated in the same commit.
+  bytes server_certificate_pem = 5;
+  bytes server_private_key_pem = 6;
 }
 
 message ReportBootstrapResultRequest {

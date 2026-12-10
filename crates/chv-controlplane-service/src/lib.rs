@@ -51,7 +51,7 @@ pub use container::{ControlPlaneComponents, ControlPlaneRuntime, ControlPlaneSer
 pub use convergence_metrics::{ConvergenceMetrics, SharedConvergenceMetrics};
 pub use enrollment::{
     CaBackedCertificateIssuer, CertificateIssuer, EnrollmentService,
-    EnrollmentServiceImplementation, IssuedCertificate,
+    EnrollmentServiceImplementation, IssuedCertificate, IssuedNodeIdentities,
 };
 pub use error::ControlPlaneServiceError;
 pub use fabric_planner::{CompiledFabricPlan, FabricPlanner};

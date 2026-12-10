@@ -11,15 +11,24 @@ use crate::lifecycle::LifecycleService;
 struct MockCertIssuer;
 #[async_trait::async_trait]
 impl CertificateIssuer for MockCertIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         _node_id: &NodeId,
-    ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
-        Ok(IssuedCertificate {
-            certificate_pem: vec![],
-            private_key_pem: vec![],
-            ca_pem: vec![],
-            serial: "mock-serial".into(),
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "mock-serial".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "mock-server-serial".into(),
+            },
         })
     }
 }
@@ -1863,18 +1872,30 @@ async fn seed_node_with_certificate_serial(
     node_id: &str,
     serial: Option<&str>,
 ) {
+    seed_node_with_dual_serials_and_transport(repo, node_id, serial, None, None, None, None).await;
+}
+
+async fn seed_node_with_dual_serials_and_transport(
+    repo: &NodeRepository,
+    node_id: &str,
+    client_serial: Option<&str>,
+    server_serial: Option<&str>,
+    transport: Option<NodeTransport>,
+    address: Option<&str>,
+    port: Option<u16>,
+) {
     repo.upsert_node(&NodeUpsertInput {
         node_id: NodeId::new(node_id).unwrap(),
         hostname: "host".into(),
         display_name: node_id.into(),
-        certificate_serial: serial.map(str::to_string),
-        server_certificate_serial: None,
+        certificate_serial: client_serial.map(str::to_string),
+        server_certificate_serial: server_serial.map(str::to_string),
         agent_version: Some("0.1.0".into()),
         control_plane_version: Some("0.1.0".into()),
-        agent_transport: None,
-        agent_grpc_address: None,
-        agent_grpc_port: None,
-        agent_advertise_addr: None,
+        agent_transport: transport,
+        agent_grpc_address: address.map(str::to_string),
+        agent_grpc_port: port,
+        agent_advertise_addr: address.map(str::to_string),
         enrolled_unix_ms: 1000,
         last_seen_unix_ms: 1000,
     })
@@ -2123,9 +2144,10 @@ async fn test_ca_backed_issuer_issuance() {
     let node_id = NodeId::new("test-node-1").unwrap();
 
     let issued = issuer
-        .issue_node_certificate(&node_id)
+        .issue_node_identities(&node_id, None)
         .await
-        .expect("Failed to issue cert");
+        .expect("Failed to issue cert")
+        .client;
 
     // Basic format checks
     assert!(!issued.certificate_pem.is_empty());
@@ -2178,9 +2200,10 @@ async fn test_ca_backed_issuer_bounds_certificate_lifetime() {
         .expect("create issuer");
 
     let issued = issuer
-        .issue_node_certificate(&NodeId::new("node-lifetime").unwrap())
+        .issue_node_identities(&NodeId::new("node-lifetime").unwrap(), None)
         .await
-        .expect("issue cert");
+        .expect("issue cert")
+        .client;
 
     use x509_parser::prelude::*;
     let (_, leaf_pem) = parse_x509_pem(&issued.certificate_pem).expect("parse leaf PEM");
@@ -2221,9 +2244,10 @@ async fn test_ca_backed_issuer_serial_round_trips_through_peer_parser() {
         .expect("create issuer");
 
     let issued = issuer
-        .issue_node_certificate(&NodeId::new("node-serial-round-trip").unwrap())
+        .issue_node_identities(&NodeId::new("node-serial-round-trip").unwrap(), None)
         .await
-        .expect("issue cert");
+        .expect("issue cert")
+        .client;
 
     let (_, leaf_pem) =
         x509_parser::prelude::parse_x509_pem(&issued.certificate_pem).expect("parse leaf PEM");
@@ -2235,6 +2259,591 @@ async fn test_ca_backed_issuer_serial_round_trips_through_peer_parser() {
         parsed, issued.serial,
         "parser must return the exact serial stored by CaBackedCertificateIssuer"
     );
+}
+
+fn test_ca_issuer() -> CaBackedCertificateIssuer {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.distinguished_name = DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Dual Node Test CA");
+    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key_pair = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key_pair).unwrap();
+    CaBackedCertificateIssuer::new(&ca_cert.pem(), &ca_key_pair.serialize_pem())
+        .expect("create CA-backed issuer")
+}
+
+fn leaf_der(pem: &[u8]) -> Vec<u8> {
+    use x509_parser::prelude::parse_x509_pem;
+    parse_x509_pem(pem).expect("parse leaf PEM").1.contents
+}
+
+fn assert_chv_serial_shape(serial: &str) {
+    assert_eq!(serial.len(), 8, "serial must be 8 chars, got {serial:?}");
+    assert!(
+        serial
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "serial must be lowercase hex, got {serial:?}"
+    );
+}
+
+fn first_dns_name<'a>(cert: &'a x509_parser::certificate::X509Certificate<'_>) -> &'a str {
+    use x509_parser::prelude::*;
+    let san = cert
+        .subject_alternative_name()
+        .expect("parse SAN")
+        .expect("certificate must carry a SAN");
+    match san.value.general_names.first() {
+        Some(GeneralName::DNSName(name)) => name,
+        other => panic!("first SAN must be a DNS name, got {other:?}"),
+    }
+}
+
+fn ip_sans(cert: &x509_parser::certificate::X509Certificate<'_>) -> Vec<Vec<u8>> {
+    use x509_parser::prelude::*;
+    let Some(san) = cert.subject_alternative_name().expect("parse SAN") else {
+        return Vec::new();
+    };
+    san.value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::IPAddress(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn enrollment_request(
+    node_id: &str,
+    transport: proto::AgentTransport,
+    advertise_addr: &str,
+    port: u16,
+) -> proto::EnrollmentRequest {
+    proto::EnrollmentRequest {
+        bootstrap_token: "123".into(),
+        inventory: Some(proto::NodeInventory {
+            node_id: node_id.into(),
+            hostname: "host".into(),
+            architecture: "x86_64".into(),
+            cpu_threads: 8,
+            memory_bytes: 1024,
+            agent_transport: transport as i32,
+            agent_advertise_addr: advertise_addr.into(),
+            agent_grpc_port: u32::from(port),
+            ..Default::default()
+        }),
+        versions: Some(proto::ServiceVersions {
+            node_id: node_id.into(),
+            chv_agent_version: "1.0.0".into(),
+            chv_stord_version: "1.0.0".into(),
+            chv_nwd_version: "1.0.0".into(),
+            cloud_hypervisor_version: "40.0.0".into(),
+            host_bundle_version: "1.2.3".into(),
+        }),
+    }
+}
+
+const DUAL_TOKEN_HASH: &str = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
+
+async fn seed_dual_enrollment_token(pool: &StorePool) {
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, false)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(pool)
+        .await
+        .expect("seed bootstrap token");
+}
+
+fn ca_backed_service(
+    db: &chv_controlplane_store::test_util::TestDb,
+) -> EnrollmentServiceImplementation {
+    EnrollmentServiceImplementation::new(
+        NodeRepository::new(db.pool.clone()),
+        BootstrapTokenRepository::new(db.pool.clone()),
+        Some(Arc::new(test_ca_issuer())),
+        VtepRepository::new(db.pool.clone()),
+    )
+}
+
+#[tokio::test]
+async fn ca_backed_issuer_mints_distinct_client_and_server_identities() {
+    use x509_parser::prelude::*;
+
+    let issuer = test_ca_issuer();
+    let node_id = NodeId::new("node-dual-shape").unwrap();
+    let identities = issuer
+        .issue_node_identities(&node_id, None)
+        .await
+        .expect("issue both identities");
+
+    assert_ne!(
+        identities.client.serial, identities.server.serial,
+        "the two identities must never share a serial"
+    );
+    assert_chv_serial_shape(&identities.client.serial);
+    assert_chv_serial_shape(&identities.server.serial);
+
+    let client_der = leaf_der(&identities.client.certificate_pem);
+    let (_, client) = X509Certificate::from_der(&client_der).expect("parse client DER");
+    assert_eq!(
+        client
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        node_id.as_str()
+    );
+    assert_eq!(first_dns_name(&client), node_id.as_str());
+    assert!(ip_sans(&client).is_empty(), "the client LEAF has no IP SAN");
+
+    let eku = client.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.client_auth, "client identity must allow clientAuth");
+    assert!(
+        !eku.server_auth,
+        "client identity must not allow serverAuth"
+    );
+    assert!(
+        !eku.any
+            && !eku.code_signing
+            && !eku.email_protection
+            && !eku.time_stamping
+            && !eku.ocsp_signing
+            && eku.other.is_empty(),
+        "client EKU must be exactly clientAuth"
+    );
+    let ku = client.key_usage().unwrap().unwrap().value;
+    assert!(ku.digital_signature());
+    assert!(
+        !ku.key_cert_sign()
+            && !ku.crl_sign()
+            && !ku.key_encipherment()
+            && !ku.data_encipherment()
+            && !ku.key_agreement()
+            && !ku.non_repudiation()
+            && !ku.encipher_only()
+            && !ku.decipher_only()
+    );
+
+    let server_der = leaf_der(&identities.server.certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).expect("parse server DER");
+    assert_eq!(
+        server
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        node_id.as_str()
+    );
+    assert_eq!(first_dns_name(&server), node_id.as_str());
+    assert!(
+        ip_sans(&server).is_empty(),
+        "no advertised address means no IP SAN"
+    );
+    let eku = server.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.server_auth, "server identity must allow serverAuth");
+    assert!(
+        !eku.client_auth,
+        "server identity must not allow clientAuth"
+    );
+
+    let validity = client.validity();
+    let lifetime = validity.not_after.timestamp() - validity.not_before.timestamp();
+    assert!(
+        (89..=91).contains(&(lifetime / 86_400)),
+        "lifetime must be bounded to ~90 days, got {lifetime}s"
+    );
+    let now = ::time::OffsetDateTime::now_utc().unix_timestamp();
+    assert!(
+        (validity.not_before.timestamp() - now).abs() < 15 * 60,
+        "not_before must allow only a small clock-skew window"
+    );
+    assert_eq!(
+        server.validity().not_after.timestamp(),
+        validity.not_after.timestamp(),
+        "both identities share the same validity window"
+    );
+}
+
+#[tokio::test]
+async fn ca_backed_server_identity_carries_the_advertised_ip_san() {
+    use x509_parser::prelude::*;
+
+    let issuer = test_ca_issuer();
+    let node_id = NodeId::new("node-dual-ip").unwrap();
+    let addr: std::net::IpAddr = "192.168.10.20".parse().unwrap();
+    let identities = issuer
+        .issue_node_identities(&node_id, Some(addr))
+        .await
+        .expect("issue with IP SAN");
+
+    let server_der = leaf_der(&identities.server.certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).expect("parse server DER");
+    assert_eq!(first_dns_name(&server), node_id.as_str());
+    assert_eq!(
+        ip_sans(&server),
+        vec![vec![192, 168, 10, 20]],
+        "the server identity must carry the advertised address as an IP SAN"
+    );
+
+    let client_der = leaf_der(&identities.client.certificate_pem);
+    let (_, client) = X509Certificate::from_der(&client_der).expect("parse client DER");
+    assert!(
+        ip_sans(&client).is_empty(),
+        "the client identity never carries the server IP SAN"
+    );
+}
+
+#[tokio::test]
+async fn ca_backed_issuer_rejects_non_unicast_advertise_addr() {
+    let issuer = test_ca_issuer();
+    let node_id = NodeId::new("node-dual-bad-ip").unwrap();
+
+    for raw in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "169.254.10.20",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fe80::1",
+        "ff02::1",
+    ] {
+        let addr: std::net::IpAddr = raw.parse().unwrap();
+        match issuer.issue_node_identities(&node_id, Some(addr)).await {
+            Err(ControlPlaneServiceError::InvalidArgument(message)) => assert!(
+                message.contains("agent_advertise_addr"),
+                "error must name agent_advertise_addr, got: {message}"
+            ),
+            Ok(_) => panic!("{raw} must be rejected"),
+            Err(other) => panic!("{raw} rejected with the wrong error: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn enrollment_over_tcp_returns_and_persists_both_identities() {
+    use x509_parser::prelude::*;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+
+    let response = service
+        .enroll_node(
+            enrollment_request(
+                "node-dual-enroll",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect("enroll over tcp");
+
+    assert!(!response.certificate_pem.is_empty());
+    assert!(!response.private_key_pem.is_empty());
+    assert!(!response.server_certificate_pem.is_empty());
+    assert!(!response.server_private_key_pem.is_empty());
+    assert!(!response.ca_pem.is_empty());
+
+    let node_id = NodeId::new("node-dual-enroll").unwrap();
+    let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    let client_serial = crate::parse_serial_from_der(&leaf_der(&response.certificate_pem))
+        .unwrap()
+        .unwrap();
+    let server_serial = crate::parse_serial_from_der(&leaf_der(&response.server_certificate_pem))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.certificate_serial.as_deref(),
+        Some(client_serial.as_str())
+    );
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some(server_serial.as_str())
+    );
+    assert_ne!(client_serial, server_serial);
+
+    let server_der = leaf_der(&response.server_certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).unwrap();
+    assert_eq!(ip_sans(&server), vec![vec![192, 168, 10, 20]]);
+
+    let record = node_repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(
+        record.agent_endpoint_generation, 1,
+        "dual issuance must not disturb the endpoint generation"
+    );
+}
+
+#[tokio::test]
+async fn enrollment_over_unix_issues_a_server_identity_without_ip_san() {
+    use x509_parser::prelude::*;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+
+    let response = service
+        .enroll_node(
+            enrollment_request("node-unix-enroll", proto::AgentTransport::Unix, "", 0),
+            None,
+            None,
+        )
+        .await
+        .expect("unix enrollment");
+
+    let stored = node_repo
+        .get_certificate_serials(&NodeId::new("node-unix-enroll").unwrap())
+        .await
+        .unwrap();
+    assert!(stored.certificate_serial.is_some());
+    assert!(
+        stored.server_certificate_serial.is_some(),
+        "unix nodes still receive both identities"
+    );
+    let server_der = leaf_der(&response.server_certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).unwrap();
+    assert!(
+        ip_sans(&server).is_empty(),
+        "a unix node has no advertised IP to put in a SAN"
+    );
+    assert_eq!(
+        first_dns_name(&server),
+        "node-unix-enroll",
+        "the server identity always carries the node id DNS SAN"
+    );
+}
+
+#[tokio::test]
+async fn rotation_rotates_both_serials_and_uses_the_persisted_ip_san() {
+    use x509_parser::prelude::*;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+    let node_id = NodeId::new("node-dual-rotate").unwrap();
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+    )
+    .await;
+
+    let response = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("rotate both identities");
+
+    let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    let client_serial = crate::parse_serial_from_der(&leaf_der(&response.certificate_pem))
+        .unwrap()
+        .unwrap();
+    let server_serial = crate::parse_serial_from_der(&leaf_der(&response.server_certificate_pem))
+        .unwrap()
+        .unwrap();
+    assert_ne!(client_serial, "client-old");
+    assert_ne!(server_serial, "server-old");
+    assert_ne!(client_serial, server_serial);
+    assert_eq!(
+        stored.certificate_serial.as_deref(),
+        Some(client_serial.as_str())
+    );
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some(server_serial.as_str())
+    );
+
+    let server_der = leaf_der(&response.server_certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).unwrap();
+    assert_eq!(ip_sans(&server), vec![vec![192, 168, 10, 20]]);
+    assert_eq!(first_dns_name(&server), node_id.as_str());
+}
+
+#[tokio::test]
+async fn stale_rotation_error_leaves_both_serials_unchanged() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+    let node_id = NodeId::new("node-dual-stale-rotate").unwrap();
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+    )
+    .await;
+
+    let result = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-stale".into()),
+            false,
+            None,
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::PermissionDenied(_))),
+        "a stale presented serial must keep the existing error, got {result:?}"
+    );
+    let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some("server-old")
+    );
+}
+
+#[tokio::test]
+async fn rotation_is_refused_after_revoke_node_identities() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let revocation_repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-revoked-rotate").unwrap();
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+    )
+    .await;
+
+    let revoked = revocation_repo
+        .revoke_node_identities(node_id.as_str(), "compromised", Some("ops"), None)
+        .await
+        .expect("revoke both identities");
+    assert_eq!(revoked.newly_revoked, vec!["client-old", "server-old"]);
+
+    let service = ca_backed_service(&test_db).with_certificate_revocations(revocation_repo);
+    let result = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await;
+
+    match result {
+        Err(ControlPlaneServiceError::PermissionDenied(message)) => assert!(
+            message.contains("revoked"),
+            "error must explain the revoked certificate, got: {message}"
+        ),
+        other => panic!("rotation after dual revocation must be refused, got {other:?}"),
+    }
+    let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some("server-old")
+    );
+
+    // Even without the pre-mint denylist check, the store's compare-and-swap
+    // independently refuses a revoked expected serial (check-to-commit race).
+    let service_without_precheck = ca_backed_service(&test_db);
+    let cas_result = service_without_precheck
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(cas_result, Err(ControlPlaneServiceError::Conflict(_))),
+        "the store CAS must refuse a revoked serial, got {cas_result:?}"
+    );
+    let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some("server-old")
+    );
+}
+
+#[tokio::test]
+async fn rotation_over_tcp_without_a_usable_advertise_addr_fails_closed() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+    let node_id = NodeId::new("node-dual-no-addr").unwrap();
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+    )
+    .await;
+
+    for (update, corrupt) in [
+        (
+            "UPDATE nodes SET agent_advertise_addr = NULL WHERE node_id = ?",
+            "NULL",
+        ),
+        (
+            "UPDATE nodes SET agent_advertise_addr = 'not-an-ip' WHERE node_id = ?",
+            "'not-an-ip'",
+        ),
+    ] {
+        sqlx::query(update)
+            .bind(node_id.as_str())
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+        let result = service
+            .rotate_node_certificate(
+                rotate_certificate_request(node_id.as_str()),
+                Some("client-old".into()),
+                false,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Internal(_))),
+            "tcp rotation with advertise_addr={corrupt} must fail closed, got {result:?}"
+        );
+        let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+        assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+        assert_eq!(
+            stored.server_certificate_serial.as_deref(),
+            Some("server-old")
+        );
+    }
 }
 
 #[tokio::test]

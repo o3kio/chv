@@ -6,6 +6,7 @@ use crate::audit_coupling::AdoptedAudit;
 use crate::audit_outbox_dispatcher::AuditOutboxDispatcher;
 use crate::enrollment::{
     CertificateIssuer, EnrollmentService, EnrollmentServiceImplementation, IssuedCertificate,
+    IssuedNodeIdentities,
 };
 use crate::error::ControlPlaneServiceError;
 use crate::lifecycle::LifecycleService;
@@ -890,15 +891,24 @@ struct FixedSerialIssuer;
 
 #[async_trait::async_trait]
 impl CertificateIssuer for FixedSerialIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         _node_id: &NodeId,
-    ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
-        Ok(IssuedCertificate {
-            certificate_pem: vec![],
-            private_key_pem: vec![],
-            ca_pem: vec![],
-            serial: "serial-adopted".into(),
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "serial-adopted".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "serial-adopted-server".into(),
+            },
         })
     }
 }

@@ -18,8 +18,8 @@
 
 use chv_controlplane_service::{
     parse_node_id_from_der, EnrollmentServer, EnrollmentServiceImplementation, InsecurePeer,
-    IssuedCertificate, PeerCertificateSerial, PeerIdentityInterceptor, PeerNodeId,
-    RevocationSnapshot,
+    IssuedCertificate, IssuedNodeIdentities, PeerCertificateSerial, PeerIdentityInterceptor,
+    PeerNodeId, RevocationSnapshot,
 };
 use chv_controlplane_store::{
     test_util::create_test_pool, BootstrapTokenRepository, NodeRepository, NodeUpsertInput,
@@ -54,15 +54,24 @@ struct StubIssuer;
 
 #[async_trait::async_trait]
 impl chv_controlplane_service::CertificateIssuer for StubIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         _node_id: &NodeId,
-    ) -> Result<IssuedCertificate, chv_controlplane_service::ControlPlaneServiceError> {
-        Ok(IssuedCertificate {
-            certificate_pem: b"cert".to_vec(),
-            private_key_pem: b"key".to_vec(),
-            ca_pem: b"ca".to_vec(),
-            serial: "stub-serial".into(),
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, chv_controlplane_service::ControlPlaneServiceError> {
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: b"cert".to_vec(),
+                private_key_pem: b"key".to_vec(),
+                ca_pem: b"ca".to_vec(),
+                serial: "stub-serial".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: b"server-cert".to_vec(),
+                private_key_pem: b"server-key".to_vec(),
+                ca_pem: b"ca".to_vec(),
+                serial: "stub-server-serial".into(),
+            },
         })
     }
 }
