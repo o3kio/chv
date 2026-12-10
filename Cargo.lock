@@ -1145,6 +1145,8 @@ dependencies = [
  "metrics",
  "nix",
  "prost",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sysinfo",
@@ -1157,6 +1159,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

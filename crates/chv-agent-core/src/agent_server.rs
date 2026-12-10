@@ -8,16 +8,20 @@ use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::net::{TcpListener, UnixListener};
+use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::service::InterceptorLayer;
+use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
+
+use crate::controlplane_identity::ControlPlaneIdentity;
 
 /// Interval between agent-auth rejection warnings. Prevents a broken or
 /// hostile local client from flooding the log while still surfacing the
@@ -191,6 +195,80 @@ pub struct AgentServer {
     /// [`AgentServer::with_allow_insecure_migration_dispatch`] from the
     /// agent config.
     pub allow_insecure_migration_dispatch: bool,
+    /// Defence in depth for ADR-029: when the deployment is `multi-host`, the
+    /// Unix-only `serve` entry point refuses to start if no TCP listener was
+    /// configured. Config validation already enforces this; the flag makes a
+    /// mis-wired caller fail closed too.
+    require_tcp: bool,
+}
+
+/// Resolved mTLS material for the agent's TCP listener.
+///
+/// Paths are read by the caller at startup; this type only carries the PEM
+/// bytes. `from_pem` refuses empty material so a mis-resolution can never
+/// produce a listener that silently trusts nobody (or falls back to plaintext).
+#[derive(Clone)]
+pub struct TcpListenerConfig {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    client_ca_pem: Vec<u8>,
+    allowed_client_identity: String,
+}
+
+impl TcpListenerConfig {
+    pub fn from_pem(
+        cert_pem: Vec<u8>,
+        key_pem: Vec<u8>,
+        client_ca_pem: Vec<u8>,
+        allowed_client_identity: impl Into<String>,
+    ) -> Result<Self, ChvError> {
+        if cert_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].cert_path".to_string(),
+                reason: "node-server certificate PEM is empty".to_string(),
+            });
+        }
+        if key_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].key_path".to_string(),
+                reason: "node-server private key PEM is empty".to_string(),
+            });
+        }
+        if client_ca_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].client_ca_path".to_string(),
+                reason: "control-plane client CA PEM is empty; refusing to build a TCP \
+                         listener without client-certificate verification"
+                    .to_string(),
+            });
+        }
+        let allowed_client_identity = allowed_client_identity.into();
+        if allowed_client_identity.trim().is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].allowed_client_identity".to_string(),
+                reason: "must be a non-empty control-plane client certificate CN".to_string(),
+            });
+        }
+        Ok(Self {
+            cert_pem,
+            key_pem,
+            client_ca_pem,
+            allowed_client_identity,
+        })
+    }
+
+    fn server_tls_config(&self) -> ServerTlsConfig {
+        // `client_ca_root` is what makes rustls require a client certificate;
+        // `client_auth_optional` is deliberately never set. A missing or
+        // unparseable CA/identity makes `Server::tls_config` fail in
+        // `serve_tcp`, so a broken TLS configuration can never serve.
+        ServerTlsConfig::new()
+            .identity(Identity::from_pem(
+                self.cert_pem.clone(),
+                self.key_pem.clone(),
+            ))
+            .client_ca_root(Certificate::from_pem(self.client_ca_pem.clone()))
+    }
 }
 
 impl AgentServer {
@@ -217,7 +295,16 @@ impl AgentServer {
             core_authority: None,
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
+            require_tcp: false,
         }
+    }
+
+    /// Require this process to serve the TCP listener. Set for
+    /// `deployment.topology = multi-host`; a Unix-only [`AgentServer::serve`]
+    /// then fails instead of running a node the control plane cannot dial.
+    pub fn with_require_tcp(mut self, require_tcp: bool) -> Self {
+        self.require_tcp = require_tcp;
+        self
     }
 
     /// Install the inbound control-plane authentication policy (#662).
@@ -337,7 +424,33 @@ impl AgentServer {
         Ok(handle)
     }
 
-    pub async fn serve(self, socket_path: &Path) -> Result<(), ChvError> {
+    /// Build the complete agent gRPC service set once, so the Unix and TCP
+    /// listeners cannot drift.
+    fn agent_services<L: Clone>(
+        mut builder: tonic::transport::Server<L>,
+        server: &AgentServer,
+    ) -> tonic::transport::server::Router<L> {
+        builder
+            .add_service(
+                proto::reconcile_service_server::ReconcileServiceServer::new(server.clone()),
+            )
+            .add_service(
+                proto::lifecycle_service_server::LifecycleServiceServer::new(server.clone()),
+            )
+            .add_service(
+                proto::migration_control_service_server::MigrationControlServiceServer::new(
+                    server.clone(),
+                ),
+            )
+    }
+
+    /// Serve the control plane over the Unix socket (the default transport).
+    ///
+    /// Behaviour is unchanged from E01: 0600 socket, peer-UID gate, and the
+    /// bearer-token interceptor. Used directly by existing callers/tests and
+    /// by [`AgentServer::serve`], which additionally enforces the multi-host
+    /// "TCP must be configured" defence.
+    pub async fn serve_unix(self, socket_path: &Path) -> Result<(), ChvError> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -374,6 +487,7 @@ impl AgentServer {
         // Pre-auth peer-credential gate (#662): a peer whose UID is not in
         // the allowlist is dropped before HTTP/2 is spoken, so an
         // unauthorized local process cannot even reach the token check.
+        // Unix-only: TCP peers have no peer credentials.
         let auth_for_peers = self.auth.clone();
         let uds_stream = UnixListenerStream::new(uds).filter_map(move |item| {
             let auth = auth_for_peers.clone();
@@ -404,19 +518,90 @@ impl AgentServer {
                 }
             }
         });
-        tonic::transport::Server::builder()
+        let builder = tonic::transport::Server::builder()
             .layer(chv_observability::GrpcMetricsLayer::new())
-            .layer(InterceptorLayer::new(self.auth.clone()))
-            .add_service(proto::reconcile_service_server::ReconcileServiceServer::new(self.clone()))
-            .add_service(proto::lifecycle_service_server::LifecycleServiceServer::new(self.clone()))
-            .add_service(
-                proto::migration_control_service_server::MigrationControlServiceServer::new(self),
-            )
+            .layer(InterceptorLayer::new(self.auth.clone()));
+        Self::agent_services(builder, &self)
             .serve_with_incoming(uds_stream)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!("agent server error: {e}"),
             })
+    }
+
+    /// Serve the control plane over an mTLS TCP listener (ADR-029 §1–§3).
+    ///
+    /// The Unix path is not modified or disabled by this method; callers that
+    /// need both transports must run [`AgentServer::serve_unix`] and
+    /// [`AgentServer::serve_tcp`] concurrently. A TLS-build failure or a bind
+    /// failure returns `Err` synchronously enough that the caller can abort the
+    /// Unix future instead of running a Unix-only agent.
+    pub async fn serve_tcp(self, bind: SocketAddr, tls: TcpListenerConfig) -> Result<(), ChvError> {
+        let listener = TcpListener::bind(bind).await.map_err(|e| ChvError::Io {
+            path: bind.to_string(),
+            source: e,
+        })?;
+        self.serve_tcp_listener(listener, tls).await
+    }
+
+    /// Serve on an already-bound TCP listener. Private so tests can bind
+    /// `127.0.0.1:0` and learn the ephemeral port before serving; production
+    /// always goes through [`AgentServer::serve_tcp`].
+    async fn serve_tcp_listener(
+        self,
+        listener: TcpListener,
+        tls: TcpListenerConfig,
+    ) -> Result<(), ChvError> {
+        let local_addr = listener.local_addr().map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        // `Server::tls_config` parses the identity/key/CA and is where a bad
+        // PEM bundle is refused. It runs before any connection is accepted;
+        // `client_ca_root` is mandatory and `client_auth_optional` is never
+        // set, so rustls requires a trusted client certificate at handshake.
+        let tls_builder = tonic::transport::Server::builder()
+            .layer(chv_observability::GrpcMetricsLayer::new())
+            .layer(InterceptorLayer::new(self.auth.clone()))
+            .layer(InterceptorLayer::new(ControlPlaneIdentity::new(
+                tls.allowed_client_identity.clone(),
+            )))
+            .tls_config(tls.server_tls_config())
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "[agent.grpc] tls".to_string(),
+                reason: format!(
+                    "cannot build the mTLS server configuration (cert/key/client_ca): {e}"
+                ),
+            })?;
+
+        info!(
+            listener = %local_addr,
+            transport = "tcp",
+            tls = "mutual",
+            allowed_client_identity = %tls.allowed_client_identity,
+            "agent gRPC TCP listener bound (mTLS required; client certificate CN enforced)"
+        );
+
+        Self::agent_services(tls_builder, &self)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("agent TCP server error: {e}"),
+            })
+    }
+
+    /// Unix-only entry point kept for existing callers. In a `multi-host`
+    /// deployment ([`AgentServer::with_require_tcp`]) it refuses to start,
+    /// because the control plane cannot dial a node that never bound TCP.
+    pub async fn serve(self, socket_path: &Path) -> Result<(), ChvError> {
+        if self.require_tcp {
+            return Err(ChvError::TopologyMismatch {
+                reason: "deployment.topology = multi-host requires the agent TCP listener, \
+                         but no TCP configuration was supplied"
+                    .to_string(),
+            });
+        }
+        self.serve_unix(socket_path).await
     }
 }
 
@@ -9159,5 +9344,447 @@ mod tests {
         .await;
         assert!(resp.is_ok());
         assert_eq!(server.cache.lock().await.node_state, "Draining");
+    }
+
+    // -----------------------------------------------------------------
+    // ADR-029 §1–§3: agent TCP mTLS listener (E01.2b).
+    // -----------------------------------------------------------------
+
+    struct TcpTestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert_pem: Vec<u8>,
+    }
+
+    impl TcpTestCa {
+        fn new(common_name: &str) -> Self {
+            let key = rcgen::KeyPair::generate().expect("CA keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            let cert = params.self_signed(&key).expect("CA certificate");
+            Self {
+                params,
+                key,
+                cert_pem: cert.pem().into_bytes(),
+            }
+        }
+
+        fn issue(&self, common_name: &str, server: bool) -> (Vec<u8>, Vec<u8>) {
+            use rcgen::string::Ia5String;
+
+            let key = rcgen::KeyPair::generate().expect("leaf keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            params.is_ca = rcgen::IsCa::NoCa;
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![if server {
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth
+            } else {
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth
+            }];
+            if server {
+                params.subject_alt_names.push(rcgen::SanType::DnsName(
+                    Ia5String::try_from("localhost").expect("DNS SAN"),
+                ));
+                params.subject_alt_names.push(rcgen::SanType::IpAddress(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                ));
+            }
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).expect("leaf certificate");
+            (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+        }
+    }
+
+    struct TcpTestPki {
+        server_ca: TcpTestCa,
+        client_ca: TcpTestCa,
+        server_cert: Vec<u8>,
+        server_key: Vec<u8>,
+    }
+
+    impl TcpTestPki {
+        fn new() -> Self {
+            // ring is the workspace-wide rustls provider. Process-level
+            // installation is required before any TLS handshake in tests.
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            });
+            let server_ca = TcpTestCa::new("agent-server-ca");
+            let client_ca = TcpTestCa::new("control-plane-client-ca");
+            let (server_cert, server_key) = server_ca.issue("node-1", true);
+            Self {
+                server_ca,
+                client_ca,
+                server_cert,
+                server_key,
+            }
+        }
+
+        fn listener_config(&self, allowed_client_identity: &str) -> TcpListenerConfig {
+            TcpListenerConfig::from_pem(
+                self.server_cert.clone(),
+                self.server_key.clone(),
+                self.client_ca.cert_pem.clone(),
+                allowed_client_identity,
+            )
+            .expect("valid TCP listener config")
+        }
+
+        fn client_tls(
+            &self,
+            client_cert: Vec<u8>,
+            client_key: Vec<u8>,
+        ) -> tonic::transport::ClientTlsConfig {
+            tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(self.server_ca.cert_pem.clone()))
+                .identity(Identity::from_pem(client_cert, client_key))
+                .domain_name("localhost")
+        }
+    }
+
+    async fn spawn_tcp_agent(
+        pki: &TcpTestPki,
+        auth: AgentAuth,
+        allowed_client_identity: &str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let addr = listener.local_addr().expect("listener addr");
+        let tls = pki.listener_config(allowed_client_identity);
+        let server = test_server().with_agent_auth(auth);
+        let handle = tokio::spawn(async move {
+            let _ = server.serve_tcp_listener(listener, tls).await;
+        });
+        (addr, handle)
+    }
+
+    async fn connect_tcp_reconcile(
+        addr: SocketAddr,
+        tls: tonic::transport::ClientTlsConfig,
+    ) -> proto::reconcile_service_client::ReconcileServiceClient<tonic::transport::Channel> {
+        let channel =
+            tonic::transport::Endpoint::try_from(format!("https://localhost:{}", addr.port()))
+                .expect("endpoint")
+                .tls_config(tls)
+                .expect("client TLS config")
+                .connect()
+                .await
+                .expect("mTLS connect");
+        proto::reconcile_service_client::ReconcileServiceClient::new(channel)
+    }
+
+    fn tcp_test_auth() -> AgentAuth {
+        AgentAuth::new(TEST_AGENT_TOKEN, false, Vec::new())
+    }
+
+    /// tonic's `Endpoint::connect` can be lazy, so a refused mTLS handshake
+    /// may only surface on the first RPC. Treat either outcome as a refusal;
+    /// a successful RPC is the only failure.
+    async fn assert_tcp_handshake_refused(
+        addr: SocketAddr,
+        tls: tonic::transport::ClientTlsConfig,
+    ) {
+        let endpoint =
+            tonic::transport::Endpoint::try_from(format!("https://localhost:{}", addr.port()))
+                .expect("endpoint")
+                .tls_config(tls)
+                .expect("client TLS config");
+        let refused = match endpoint.connect().await {
+            Err(_) => true,
+            Ok(channel) => {
+                let mut client =
+                    proto::reconcile_service_client::ReconcileServiceClient::new(channel);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.apply_node_desired_state(with_token(
+                        node_desired_state_request(),
+                        TEST_AGENT_TOKEN,
+                    )),
+                )
+                .await
+                .map(|result| result.is_err())
+                .unwrap_or(true)
+            }
+        };
+        assert!(
+            refused,
+            "the mTLS handshake must be refused before any RPC can succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_accepts_the_control_plane_identity_over_mtls() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let ack = client
+            .apply_node_desired_state(with_token(node_desired_state_request(), TEST_AGENT_TOKEN))
+            .await
+            .expect("authorized control-plane client must reach the handler");
+        assert_eq!(ack.into_inner().result.expect("result").status, "ok");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_client_without_a_certificate() {
+        let pki = TcpTestPki::new();
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        // Same server CA, but no client identity: rustls must reject the
+        // handshake because `client_ca_root` makes client auth mandatory.
+        let no_identity = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(pki.server_ca.cert_pem.clone()))
+            .domain_name("localhost");
+        assert_tcp_handshake_refused(addr, no_identity).await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_certificate_from_another_ca() {
+        let pki = TcpTestPki::new();
+        let other_ca = TcpTestCa::new("untrusted-ca");
+        let (client_cert, client_key) = other_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let tls = pki.client_tls(client_cert, client_key);
+        assert_tcp_handshake_refused(addr, tls).await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_non_control_plane_cn() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-node", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let status = client
+            .apply_node_desired_state(with_token(node_desired_state_request(), TEST_AGENT_TOKEN))
+            .await
+            .expect_err("a node CN must not be accepted as the control plane");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_still_requires_the_agent_bearer_token() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+
+        let missing = client
+            .apply_node_desired_state(node_desired_state_request())
+            .await
+            .expect_err("missing bearer token must be rejected on TCP too");
+        assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+
+        let wrong = client
+            .apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                "wrong-agent-token-0123456789abcdef",
+            ))
+            .await
+            .expect_err("wrong bearer token must be rejected on TCP too");
+        assert_eq!(wrong.code(), tonic::Code::Unauthenticated);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn unix_and_tcp_listeners_serve_concurrently() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let auth = AgentAuth::new(
+            TEST_AGENT_TOKEN,
+            false,
+            vec![nix::unistd::geteuid().as_raw()],
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let addr = listener.local_addr().expect("listener addr");
+        let tls = pki.listener_config("chv-controlplane-client");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let server = test_server().with_agent_auth(auth);
+        let tcp_server = server.clone();
+        let tcp_handle = tokio::spawn(async move {
+            let _ = tcp_server.serve_tcp_listener(listener, tls).await;
+        });
+        let unix_server = server.clone();
+        let unix_socket = socket.clone();
+        let unix_handle = tokio::spawn(async move {
+            let _ = unix_server.serve_unix(&unix_socket).await;
+        });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "Unix socket was not bound");
+
+        let mut unix_client = connect_reconcile(&socket).await;
+        let mut tcp_client =
+            connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let (unix_ack, tcp_ack) = tokio::join!(
+            unix_client.apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                TEST_AGENT_TOKEN,
+            )),
+            tcp_client.apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                TEST_AGENT_TOKEN,
+            )),
+        );
+        assert!(unix_ack.is_ok(), "Unix listener must keep serving");
+        assert!(tcp_ack.is_ok(), "TCP listener must serve concurrently");
+        tcp_handle.abort();
+        unix_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_plaintext_clients() {
+        let pki = TcpTestPki::new();
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let endpoint =
+            tonic::transport::Endpoint::try_from(format!("http://127.0.0.1:{}", addr.port()))
+                .expect("plaintext endpoint");
+        let refused = match endpoint.connect().await {
+            Err(_) => true,
+            Ok(channel) => {
+                let mut client =
+                    proto::reconcile_service_client::ReconcileServiceClient::new(channel);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.apply_node_desired_state(with_token(
+                        node_desired_state_request(),
+                        TEST_AGENT_TOKEN,
+                    )),
+                )
+                .await
+                .map(|result| result.is_err())
+                .unwrap_or(true)
+            }
+        };
+        assert!(
+            refused,
+            "a plaintext client must never complete an RPC against the mTLS port"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_empty_or_unparseable_tls_material() {
+        let pki = TcpTestPki::new();
+        assert!(
+            TcpListenerConfig::from_pem(
+                pki.server_cert.clone(),
+                pki.server_key.clone(),
+                Vec::new(),
+                "chv-controlplane-client",
+            )
+            .is_err(),
+            "an empty client CA must be refused"
+        );
+        assert!(
+            TcpListenerConfig::from_pem(
+                Vec::new(),
+                pki.server_key.clone(),
+                pki.client_ca.cert_pem.clone(),
+                "chv-controlplane-client",
+            )
+            .is_err(),
+            "an empty certificate must be refused"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let bad_cert = TcpListenerConfig::from_pem(
+            b"not a certificate".to_vec(),
+            pki.server_key.clone(),
+            pki.client_ca.cert_pem.clone(),
+            "chv-controlplane-client",
+        )
+        .expect("non-empty config");
+        assert!(
+            test_server()
+                .serve_tcp_listener(listener, bad_cert)
+                .await
+                .is_err(),
+            "an unparseable server certificate must refuse to serve"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let bad_key = TcpListenerConfig::from_pem(
+            pki.server_cert.clone(),
+            b"not a key".to_vec(),
+            pki.client_ca.cert_pem.clone(),
+            "chv-controlplane-client",
+        )
+        .expect("non-empty config");
+        assert!(
+            test_server()
+                .serve_tcp_listener(listener, bad_key)
+                .await
+                .is_err(),
+            "an unparseable server key must refuse to serve"
+        );
+    }
+
+    #[tokio::test]
+    async fn unix_only_serve_refuses_when_multi_host_requires_tcp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let err = test_server()
+            .with_require_tcp(true)
+            .serve(&socket)
+            .await
+            .expect_err("multi-host without a TCP listener must refuse to start");
+        assert!(matches!(err, ChvError::TopologyMismatch { .. }));
+        assert!(
+            !socket.exists(),
+            "the refused Unix listener must not bind a socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_an_already_bound_port() {
+        let pki = TcpTestPki::new();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = occupied.local_addr().expect("listener addr");
+        let err = test_server()
+            .serve_tcp(addr, pki.listener_config("chv-controlplane-client"))
+            .await
+            .expect_err("binding an in-use port must fail, never fall back to Unix-only");
+        assert!(
+            matches!(err, ChvError::Io { .. }),
+            "unexpected error: {err}"
+        );
     }
 }

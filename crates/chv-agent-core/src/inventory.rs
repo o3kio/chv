@@ -226,6 +226,10 @@ mod tests {
                 advertise_addr: "192.168.10.20".parse().expect("advertise"),
                 port: 9443,
                 allow_wildcard_bind: true,
+                client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+                cert_path: None,
+                key_path: None,
+                allowed_client_identity: "chv-controlplane-client".to_string(),
             }));
         let inventory = reporter.build_inventory();
         assert_eq!(inventory.agent_transport, proto::AgentTransport::Tcp as i32);

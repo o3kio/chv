@@ -1,6 +1,6 @@
 use chv_agent_core::network_replay::replay_network_topologies;
 use chv_agent_core::{
-    agent_server::{AgentAuth, AgentServer},
+    agent_server::{AgentAuth, AgentServer, TcpListenerConfig},
     cache::{NodeCache, PendingControlPlaneMessage},
     config::{load_agent_config, AgentAuthorityMode, AgentConfig},
     connectivity::{ConnectivityState, ConnectivityTracker},
@@ -20,6 +20,7 @@ use chv_agent_core::{
     vm_runtime::VmRuntime,
 };
 use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
+use chv_config::DeploymentTopology;
 use chv_errors::ChvError;
 use chv_observability::init_logger;
 use std::path::{Path, PathBuf};
@@ -537,6 +538,16 @@ async fn resolve_tls_paths(
         .map(PathBuf::from)
         .or_else(|| config.ca_cert_path.clone());
     (tls_cert, tls_key, ca_cert)
+}
+
+/// Read a PEM file needed by the agent's TCP listener. Every failure names the
+/// path and role and is fatal: a node must not start with a TLS material it
+/// cannot use, and it must never fall back to Unix-only in a multi-host
+/// deployment.
+async fn read_tls_pem(path: &Path, role: &str) -> Result<Vec<u8>, String> {
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("failed to read {role} at {}: {e}", path.display()))
 }
 
 async fn connect_control_plane(
@@ -1095,10 +1106,95 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // can gate on in-flight migrations (see reconcile.rs Draining arm).
     let migration_registry = agent_server.migration_tasks.clone();
     let server_socket = config.socket_path.clone();
+
+    let topology_requires_tcp = config.deployment.topology == DeploymentTopology::MultiHost;
+    agent_server = agent_server.with_require_tcp(topology_requires_tcp);
+
+    // ADR-029 §1–§3: resolve the node-server identity and the control-plane
+    // client CA *before* either listener starts. Every read/parse failure is a
+    // fatal startup error, never a Unix-only fallback.
+    let tcp_listener = match config.agent.grpc.as_ref() {
+        Some(grpc) => {
+            // Same precedence as `resolve_tls_paths`: an explicit
+            // `[agent.grpc]` server identity wins, then the enrolled/cached
+            // node material, then `[agent].tls_*`.
+            let (resolved_cert, resolved_key, _) = resolve_tls_paths(&cache, &config).await;
+            let cert_path = grpc.cert_path.clone().or(resolved_cert).ok_or_else(|| {
+                "[agent.grpc] requires cert_path (or [agent].tls_cert_path / enrolled \
+                 certificate) for the TCP listener's node-server identity"
+                    .to_string()
+            })?;
+            let key_path = grpc.key_path.clone().or(resolved_key).ok_or_else(|| {
+                "[agent.grpc] requires key_path (or [agent].tls_key_path / enrolled \
+                 private key) for the TCP listener's node-server identity"
+                    .to_string()
+            })?;
+            if grpc.cert_path.is_none() || grpc.key_path.is_none() {
+                // E01.3 splits node-client (enrollment) and node-server
+                // identities. Until then the fallback is deliberate but must
+                // not be silent: operators need to know the same credential is
+                // used for both, and that a rotation/identity split is coming.
+                warn!(
+                    cert_path = %cert_path.display(),
+                    key_path = %key_path.display(),
+                    "agent TCP listener is reusing the enrollment/node-client certificate \
+                     identity as its node-server identity; E01.3 will split node-client and \
+                     node-server credentials"
+                );
+            }
+
+            let node_id = cache.lock().await.node_id.clone();
+            if grpc.allowed_client_identity == node_id {
+                return Err(format!(
+                    "[agent.grpc].allowed_client_identity = {node_id:?} equals this node's id; \
+                     it must be the control-plane client certificate CN, never a node identity"
+                )
+                .into());
+            }
+
+            let cert_pem = read_tls_pem(&cert_path, "agent gRPC server certificate").await?;
+            let key_pem = read_tls_pem(&key_path, "agent gRPC server private key").await?;
+            let client_ca_pem =
+                read_tls_pem(&grpc.client_ca_path, "control-plane client CA").await?;
+            let tcp = TcpListenerConfig::from_pem(
+                cert_pem,
+                key_pem,
+                client_ca_pem,
+                grpc.allowed_client_identity.clone(),
+            )?;
+            info!(
+                bind = %grpc.bind,
+                advertise_addr = %grpc.advertise_addr,
+                port = grpc.port,
+                allowed_client_identity = %grpc.allowed_client_identity,
+                "agent gRPC TCP listener configured"
+            );
+            Some((grpc.bind, tcp))
+        }
+        None => None,
+    };
+
     let agent_server_clone = agent_server.clone();
+    let agent_server_exit: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let exit_slot = agent_server_exit.clone();
     let mut agent_server_handle = tokio::spawn(async move {
-        if let Err(e) = agent_server_clone.serve(&server_socket).await {
+        // Both transports must stay alive together: whichever future fails
+        // first cancels the other and the process exits non-zero, so a failed
+        // TCP bind can never leave a Unix-only agent running (ADR-029 §1).
+        let result = match tcp_listener {
+            Some((bind, tls)) => tokio::try_join!(
+                agent_server_clone.clone().serve_unix(&server_socket),
+                agent_server_clone.serve_tcp(bind, tls)
+            )
+            .map(|_| ()),
+            None => agent_server_clone.serve(&server_socket).await,
+        };
+        if let Err(e) = result {
             tracing::error!(error = %e, "agent server exited with error — node is unreachable");
+            if let Ok(mut slot) = exit_slot.lock() {
+                *slot = Some(e.to_string());
+            }
         }
     });
 
@@ -1337,7 +1433,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             _ = &mut agent_server_handle => {
-                tracing::error!("agent gRPC server exited unexpectedly — shutting down");
+                let reason = agent_server_exit
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .unwrap_or_else(|| "agent gRPC server exited unexpectedly".to_string());
+                tracing::error!(error = %reason, "agent gRPC server exited unexpectedly — shutting down");
                 supervisor.shutdown().await;
                 if let Some(owner) = core_owner.take() { let _ = owner.shutdown().await; }
                 // Exit non-zero: the systemd unit uses Restart=on-failure,
@@ -1345,7 +1446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // authority — a clean exit here would strand the node with
                 // no supervisor recovery (mirrors the executor-fatal path).
                 process_adapter.drain_and_close_consoles().await;
-                return Err("agent gRPC server exited unexpectedly".into());
+                return Err(reason.into());
             }
         }
 

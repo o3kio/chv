@@ -142,10 +142,37 @@ pub struct AgentGrpcConfig {
     /// Wildcard binds are refused unless this is explicitly set (ADR-029 §2.2).
     #[serde(default)]
     pub allow_wildcard_bind: bool,
+    /// REQUIRED: PEM bundle of the **control-plane client CA** used to verify
+    /// control-plane client certificates on this node's TCP listener. It must
+    /// never point at the node CA: a node certificate is not a control-plane
+    /// identity, and trusting the node CA here would let any node impersonate
+    /// the control plane (ADR-029 §3).
+    pub client_ca_path: PathBuf,
+    /// Node-server certificate used by the TCP listener. Falls back to
+    /// `[agent].tls_cert_path` when unset (E01.3 will split the node-client
+    /// and node-server identities).
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    /// Node-server private key used by the TCP listener. Falls back to
+    /// `[agent].tls_key_path` when unset (E01.3 will split the node-client
+    /// and node-server identities).
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Control-plane client certificate CN accepted on the TCP listener. The
+    /// control plane's client identity is not a node identity; it must be
+    /// non-empty and must not equal an enrolled node id.
+    #[serde(default = "default_allowed_client_identity")]
+    pub allowed_client_identity: String,
 }
 
 fn default_agent_grpc_port() -> u16 {
     DEFAULT_AGENT_GRPC_PORT
+}
+
+/// Default control-plane client certificate CN accepted by a node's TCP
+/// listener (ADR-029 §3).
+pub fn default_allowed_client_identity() -> String {
+    "chv-controlplane-client".to_string()
 }
 
 impl AgentGrpcConfig {
@@ -167,6 +194,23 @@ impl AgentGrpcConfig {
                  multicast; it must be a unicast management address (ADR-029 §4)",
                 self.advertise_addr
             )));
+        }
+        if self.client_ca_path.as_os_str().is_empty()
+            || self.client_ca_path.to_string_lossy().trim().is_empty()
+        {
+            return Err(ConfigError::TopologyMismatch(
+                "[agent.grpc] client_ca_path is required: it must name the control-plane \
+                 client CA (never the node CA) used to verify the control plane's mTLS \
+                 client certificate (ADR-029 §3)"
+                    .to_string(),
+            ));
+        }
+        if self.allowed_client_identity.trim().is_empty() {
+            return Err(ConfigError::TopologyMismatch(
+                "[agent.grpc] allowed_client_identity must be a non-empty control-plane \
+                 client certificate CN"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -3952,6 +3996,7 @@ topology = "multi-host"
 bind = "0.0.0.0:9443"
 advertise_addr = "10.0.0.11"
 allow_wildcard_bind = true
+client_ca_path = "/etc/chv/tls/control-plane-client-ca.crt"
 "#,
         ))
         .expect("parse agent config");
@@ -3963,7 +4008,30 @@ allow_wildcard_bind = true
         assert!(cfg.ha.enabled);
         assert!(cfg.backup.enabled);
         assert_eq!(cfg.deployment.topology, DeploymentTopology::MultiHost);
-        assert_eq!(cfg.agent.grpc.expect("grpc block").port, 9443);
+        let grpc = cfg.agent.grpc.expect("grpc block");
+        assert_eq!(grpc.port, 9443);
+        assert_eq!(
+            grpc.allowed_client_identity,
+            default_allowed_client_identity()
+        );
+    }
+
+    #[test]
+    fn agent_grpc_requires_client_ca_path_in_toml() {
+        let err = toml::from_str::<AgentConfig>(&minimal_agent_toml(
+            r#"
+[deployment]
+topology = "multi-host"
+[agent.grpc]
+bind = "10.0.0.11:9443"
+advertise_addr = "10.0.0.11"
+"#,
+        ))
+        .expect_err("a missing client_ca_path must be a parse error");
+        assert!(
+            err.to_string().contains("client_ca_path"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -4011,6 +4079,10 @@ allow_wildcard_bind = true
             advertise_addr: "10.0.0.11".parse().unwrap(),
             port: DEFAULT_AGENT_GRPC_PORT,
             allow_wildcard_bind: false,
+            client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+            cert_path: None,
+            key_path: None,
+            allowed_client_identity: default_allowed_client_identity(),
         };
         assert!(matches!(
             single.validate_agent(Some(&grpc)),
@@ -4037,6 +4109,10 @@ allow_wildcard_bind = true
             advertise_addr: "10.0.0.11".parse().unwrap(),
             port: 9443,
             allow_wildcard_bind: false,
+            client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+            cert_path: None,
+            key_path: None,
+            allowed_client_identity: default_allowed_client_identity(),
         };
         assert!(matches!(
             multi.validate_agent(Some(&wildcard_without_opt_in)),
@@ -4057,6 +4133,10 @@ allow_wildcard_bind = true
                 advertise_addr: bad.parse().unwrap(),
                 port: 9443,
                 allow_wildcard_bind: false,
+                client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+                cert_path: None,
+                key_path: None,
+                allowed_client_identity: default_allowed_client_identity(),
             };
             assert!(
                 matches!(
@@ -4066,6 +4146,45 @@ allow_wildcard_bind = true
                 "advertise_addr {bad} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn agent_grpc_requires_a_control_plane_client_ca_and_identity() {
+        let multi = DeploymentConfig {
+            topology: DeploymentTopology::MultiHost,
+        };
+        let valid = AgentGrpcConfig {
+            bind: "10.0.0.11:9443".parse().unwrap(),
+            advertise_addr: "10.0.0.11".parse().unwrap(),
+            port: 9443,
+            allow_wildcard_bind: false,
+            client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+            cert_path: None,
+            key_path: None,
+            allowed_client_identity: default_allowed_client_identity(),
+        };
+        assert!(multi.validate_agent(Some(&valid)).is_ok());
+
+        let mut missing_ca = valid.clone();
+        missing_ca.client_ca_path = PathBuf::new();
+        assert!(matches!(
+            multi.validate_agent(Some(&missing_ca)),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+
+        let mut blank_ca = valid.clone();
+        blank_ca.client_ca_path = "   ".into();
+        assert!(matches!(
+            multi.validate_agent(Some(&blank_ca)),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
+
+        let mut blank_identity = valid;
+        blank_identity.allowed_client_identity = "  ".into();
+        assert!(matches!(
+            multi.validate_agent(Some(&blank_identity)),
+            Err(ConfigError::TopologyMismatch(_))
+        ));
     }
 
     #[test]

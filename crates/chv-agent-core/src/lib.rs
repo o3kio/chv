@@ -5,6 +5,7 @@ pub mod config;
 pub mod connectivity;
 pub mod console_server;
 pub mod control_plane;
+pub mod controlplane_identity;
 pub mod daemon_clients;
 pub use cellhv_core_types as domain;
 pub mod enrollment;
