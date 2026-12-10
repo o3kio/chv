@@ -151,10 +151,24 @@ impl DiskSpec {
     /// E07.2a refuses a relative `nfs` locator (it would silently resolve
     /// against stord's local runtime dir, ADR-031 §2). Every other class
     /// keeps its historical locator shape at the call site.
-    pub fn nfs_volume_locator(&self) -> Option<PathBuf> {
-        self.nfs
-            .as_ref()
-            .map(|nfs| PathBuf::from(&nfs.mount_path).join(format!("{}.img", self.volume_id)))
+    ///
+    /// The volume id is validated here so the agent never constructs
+    /// `/mnt/chv-shared/../../etc/x.img` in the first place, even though
+    /// stord's containment check would also refuse it. A non-`nfs` disk
+    /// returns `Ok(None)`.
+    pub fn nfs_volume_locator(&self) -> Result<Option<PathBuf>, String> {
+        let Some(nfs) = self.nfs.as_ref() else {
+            return Ok(None);
+        };
+        if !chv_common::is_safe_id(&self.volume_id) {
+            return Err(format!(
+                "volume_id '{}' is not a safe id (must be a single path component)",
+                self.volume_id
+            ));
+        }
+        Ok(Some(
+            PathBuf::from(&nfs.mount_path).join(format!("{}.img", self.volume_id)),
+        ))
     }
 }
 
@@ -573,9 +587,25 @@ mod tests {
         );
         assert_eq!(
             disk.nfs_volume_locator(),
-            Some(PathBuf::from("/mnt/chv-shared/vol-nfs.img"))
+            Ok(Some(PathBuf::from("/mnt/chv-shared/vol-nfs.img")))
         );
-        assert_eq!(nfs_disk(Some("local"), None).nfs_volume_locator(), None);
+        assert_eq!(nfs_disk(Some("local"), None).nfs_volume_locator(), Ok(None));
+    }
+
+    #[test]
+    fn nfs_volume_locator_refuses_unsafe_volume_ids() {
+        for volume_id in ["../vol", "a/b", "/abs.img", "", "..", "vol/../x"] {
+            let mut disk = nfs_disk(
+                Some("nfs"),
+                Some(nfs_spec("/mnt/chv-shared", "00000000000000ab", "raw", true)),
+            );
+            disk.volume_id = volume_id.to_string();
+            let error = disk.nfs_volume_locator().unwrap_err();
+            assert!(
+                error.contains("not a safe id"),
+                "volume_id {volume_id:?} must be refused: {error}"
+            );
+        }
     }
 
     #[test]

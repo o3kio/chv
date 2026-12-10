@@ -938,6 +938,27 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Fail-closed resolution of a cached volume's desired-state disk spec.
+    ///
+    /// The re-attach pair set and this map come from the same cache, so an
+    /// absent entry is a bug. Defaulting it to `local` would silently
+    /// re-attach a fresh file under `runtime_dir` instead of the real volume
+    /// on the shared export (ADR-031 §2), so refuse instead.
+    fn reattach_disk<'a>(
+        vm_id: &str,
+        volume_id: &str,
+        disk_specs: &'a std::collections::HashMap<(String, String), crate::spec::DiskSpec>,
+    ) -> Result<&'a crate::spec::DiskSpec, ChvError> {
+        disk_specs
+            .get(&(vm_id.to_string(), volume_id.to_string()))
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cached volume handle for vm {vm_id} volume {volume_id} has no \
+                     desired-state disk spec; refusing to guess its backend class"
+                ),
+            })
+    }
+
     async fn reconcile_volumes(&mut self) -> Result<(), ChvError> {
         // M2.3 fail-closed: never run on an observe-only (core-managed)
         // Reconciler — the Core runtime is the sole provider effector.
@@ -973,25 +994,19 @@ impl Reconciler {
                 continue;
             }
             // #379 PR 1 / E07.2b: the class and the `nfs` export identity
-            // come from the disk's desired-state spec.
-            let disk = disk_specs.get(&(vm_id.clone(), volume_id.clone()));
-            let backend_class = disk
-                .map(crate::spec::DiskSpec::backend_class_or_local)
-                .unwrap_or(chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS);
-            let open_options = match disk {
-                Some(disk) => match disk.locator_options() {
-                    Ok(options) => options,
-                    Err(reason) => {
-                        warn!(
-                            volume_id = %volume_id,
-                            error = %reason,
-                            "skipping volume re-attach: invalid locator options"
-                        );
-                        continue;
-                    }
-                },
-                None => std::collections::HashMap::new(),
-            };
+            // come from the disk's desired-state spec. The `pairs` set and
+            // this map are derived from the same cache, so an absent spec is
+            // a bug — and defaulting it to `local` would silently re-attach
+            // a fresh file under runtime_dir instead of the real volume on
+            // the shared export (ADR-031 §2).
+            let disk = Self::reattach_disk(&vm_id, &volume_id, &disk_specs)?;
+            let backend_class = disk.backend_class_or_local();
+            let open_options =
+                disk.locator_options()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} volume {volume_id}: {reason}"),
+                    })?;
             // #379 DP5: an LVM-class re-attach opens against the dm-path
             // locator convention (same shaping as the create path); an
             // `nfs` re-attach uses the absolute path under its validated
@@ -1003,16 +1018,19 @@ impl Reconciler {
                     &volume_id,
                 )
             } else if backend_class == "nfs" {
-                match disk.and_then(crate::spec::DiskSpec::nfs_volume_locator) {
-                    Some(path) => path.to_string_lossy().into_owned(),
-                    None => {
-                        warn!(
-                            volume_id = %volume_id,
-                            "skipping volume re-attach: nfs disk has no export identity"
-                        );
-                        continue;
-                    }
-                }
+                disk.nfs_volume_locator()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} volume {volume_id}: {reason}"),
+                    })?
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!(
+                            "vm {vm_id} volume {volume_id}: class nfs requires the export identity"
+                        ),
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 format!("{}.img", volume_id)
             };
@@ -1260,6 +1278,10 @@ async fn prepare_vm_resources(
             )
         } else if backend_class == "nfs" {
             disk.nfs_volume_locator()
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?
                 .ok_or_else(|| ChvError::InvalidArgument {
                     field: "nfs".to_string(),
                     reason: "class nfs requires the export identity".to_string(),
@@ -3664,6 +3686,156 @@ mod tests {
                 ),
             ],
             "A2 must thread the disk spec's backend_class (defaulting to local when absent) and keep the relative `{{volume_id}}.img` re-attach locator"
+        );
+    }
+
+    #[test]
+    fn reattach_disk_refuses_to_guess_an_absent_desired_state_spec() {
+        // The pair set and the disk-spec map come from the same cache, so an
+        // absent entry is a bug. Defaulting it to `local` would silently
+        // re-attach a fresh file under runtime_dir (ADR-031 §2), so the
+        // resolution fails closed instead.
+        let specs: std::collections::HashMap<(String, String), crate::spec::DiskSpec> =
+            std::collections::HashMap::new();
+        let error = Reconciler::reattach_disk("vm-1", "vol-1", &specs)
+            .expect_err("an absent spec must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vm-1"), "{message}");
+        assert!(message.contains("vol-1"), "{message}");
+        assert!(
+            message.contains("refusing to guess its backend class"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_on_invalid_locator_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-bad","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"vmdk","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-bad".to_string(), "handle-vol-bad".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("invalid locator options must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vol-bad"), "{message}");
+        assert!(message.contains("nfs.image_type"), "{message}");
+        assert!(message.contains("vmdk"), "{message}");
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted for a disk with invalid locator options"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_when_nfs_identity_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("a class-nfs disk without its export identity must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vol-nfs"), "{message}");
+        assert!(
+            message.contains("class nfs requires the export identity"),
+            "{message}"
+        );
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted without the export identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_on_an_unsafe_nfs_volume_id() {
+        // The reconcile path parses a desired-state spec without running
+        // VmSpec::validate, so the nfs locator seam is the load-bearing
+        // guard against joining `../x` into the export mount.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"../escape","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("../escape".to_string(), "handle-escape".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("an unsafe volume id must fail the pass");
+        assert!(error.to_string().contains("not a safe id"), "{error}");
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted for an unsafe volume id"
         );
     }
 

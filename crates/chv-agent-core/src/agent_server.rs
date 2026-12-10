@@ -1393,6 +1393,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     // E07.2a refuses a relative `nfs` locator: it must be an
                     // absolute path inside the validated mount.
                     disk.nfs_volume_locator()
+                        .map_err(Status::invalid_argument)?
                         .ok_or_else(|| {
                             Status::invalid_argument(
                                 "class nfs requires the export identity \
@@ -1701,6 +1702,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
         } else if backend_class == "nfs" {
             disk.nfs_volume_locator()
+                .map_err(Status::invalid_argument)?
                 .ok_or_else(|| {
                     Status::invalid_argument(
                         "class nfs requires the export identity \
@@ -6379,21 +6381,27 @@ mod tests {
         // The volume id becomes a path component of the stord locator
         // (`{volume_id}.img`); a traversal id is rejected at the node
         // boundary (the prepare_vm_resources discipline) before any
-        // open.
+        // open. E07.2b also rejects it at the nfs locator seam.
         let (server, opens, _dir) = create_volume_test_server().await;
 
-        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
-            &server,
-            Request::new(create_volume_request(
-                "../../escape",
-                br#"{"size_bytes":1024}"#,
-            )),
-        )
-        .await;
-        assert_eq!(
-            resp.expect_err("traversal id must be rejected").code(),
-            tonic::Code::InvalidArgument
-        );
+        for (volume_id, spec_json) in [
+            ("../../escape", br#"{"size_bytes":1024}"# as &[u8]),
+            (
+                "../escape-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1024,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            ),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+                &server,
+                Request::new(create_volume_request(volume_id, spec_json)),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("traversal id must be rejected").code(),
+                tonic::Code::InvalidArgument,
+                "unsafe volume id {volume_id:?} must be refused"
+            );
+        }
         assert!(
             opens.opens.lock().unwrap().is_empty(),
             "no stord open may happen for an unsafe volume id"
@@ -7148,6 +7156,71 @@ mod tests {
         )
         .await;
         assert_eq!(resp.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert!(opens.opens.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_an_unsafe_nfs_volume_id() {
+        // E07.2b: a `..`/slash-bearing volume id must never be joined into
+        // the export mount. VmSpec::validate rejects it before any open; the
+        // nfs locator seam re-checks the same invariant.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        for volume_id in ["../escape", "/abs", "a/b"] {
+            let spec_json = format!(
+                r#"{{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{{"volume_id":"{volume_id}","backend_class":"nfs","nfs":{{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}}}],"nics":[]}}"#
+            );
+            let req = proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-nfs".to_string(),
+                    vm_spec_json: spec_json.into_bytes(),
+                }),
+            };
+            let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+                &server,
+                Request::new(req),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("unsafe volume id must be refused").code(),
+                tonic::Code::InvalidArgument,
+                "volume id {volume_id:?} must be refused"
+            );
+        }
         assert!(opens.opens.lock().unwrap().is_empty());
     }
 
