@@ -8,10 +8,11 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 **ADRs:** [ADR-031](../../specs/adr/031-shared-storage-migration-substrate.md)
 (interim class), ADR-028 (time-boxed deviation)
 **Capability claim:** none. `nfs` remains interim, single-export, and
-`legacy-stord`-owned. The control-plane lease **grant/epoch authority** is
-implemented (E07.3/E07.4), but there is no export witness, no agent
-acquire/release wiring, and no runtime pause/stop enforcement yet. No
-multi-export support or production qualification is claimed.
+`legacy-stord`-owned. The control-plane lease **grant/epoch authority**
+(E07.3/E07.4) and the **stord export witness** (E07.3) are implemented, but
+there is no agent acquire/release wiring, no runtime pause/stop enforcement,
+and no attach/detach/destroy lease gating yet. No multi-export support or
+production qualification is claimed.
 
 ## Environment
 
@@ -242,26 +243,124 @@ statuses.
 | `chv-controlplane-service::volume_lease::tests::volume_lease_rpc_requires_a_peer_identity` | unauthenticated acquire fails closed |
 | `chv-controlplane-service::volume_lease::tests::volume_lease_invalid_purpose_and_missing_parents_do_not_leak_internals` | invalid input/not-found never expose store internals |
 
+### Export witness (E07.3)
+
+**What it is.** `stord` now writes the fence witness
+`<mount_path>/.chv/leases/<volume_id>.lease` for class `nfs`. It is **not an
+arbiter**: the CP `volume_lease` row is (D-CL1). The witness exists only to
+detect that a host is running with a stale view of authority and to leave
+forensic evidence. There is deliberately no "assume ownership when the record
+is missing/unreadable" arm. All filesystem work runs on a blocking thread.
+
+**Surface.** Additive only: `OpenVolumeRequest` gains
+`VolumeLeaseGrant lease = 5` (`lease_epoch`, `lease_holder_node_id`,
+`lease_operation_id`, `lease_expires_unix_ms`), and `StorageService` gains
+`ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (Result)`. There is no
+activate RPC — activation stays CP-internal for the E09 orchestrator.
+`CloseVolume` is unchanged and **never** releases authority; `ReleaseVolumeLease`
+is the explicit detach/destroy-step call.
+
+**Location and record.** The witness directory is derived only through
+`chv-stord-backends::local::nfs_lease_directory`, which runs the full
+`NfsLocatorSpec::parse` contract and returns the normalized `fsid`; paths are
+not re-parsed in stord. The record is JSON with stable fields `volume_id`,
+`owner_node`, `epoch`, `state` (`held|released`), `operation_id`,
+`export_fsid`, `acquired_unix_ms`, `expires_unix_ms`. Unknown JSON fields are
+ignored (forward compatible); a missing field, unknown state, corrupt JSON, an
+oversize file (cap 4 KiB) or an I/O error is `NFS_LEASE_UNAVAILABLE`
+(`BackendUnavailable`) — never "free". Writes are temp file + `fsync` +
+`rename` + directory `fsync`; the directory is mode 0700 and the record 0600.
+A symlinked `.chv`, `.chv/leases` or record, or a canonical path outside the
+mount, is refused.
+
+#### Acquire state table (`OpenVolume` for class `nfs`, after the CP commit)
+
+| Existing witness | Granted epoch `E` | Result |
+|---|---|---|
+| absent | `E` | write `held(E)` |
+| `held(E')`, `E' > E` | `E` | `NFS_LEASE_FENCED` (`StaleGeneration`), witness unchanged |
+| `held(E)`, same holder **and** operation id | `E` | idempotent success, recorded expiry refreshed |
+| `held(E)`, different holder **or** operation id | `E` | `NFS_LEASE_STALE` (`StaleGeneration`) |
+| `held(E')`, `E' < E` | `E` | overwrite with `held(E)` |
+| `released(E')`, `E' < E` | `E` | overwrite with `held(E)` |
+| `released(E')`, `E' > E` | `E` | `NFS_LEASE_FENCED` |
+| `released(E)` | `E` | `NFS_LEASE_STALE` (an epoch is never reused) |
+| any, `export_fsid` differs from the locator | any | `NFS_EXPORT_IDENTITY_MISMATCH` (`Conflict`) |
+| unreadable / invalid / oversize / unknown state | any | `NFS_LEASE_UNAVAILABLE` (`BackendUnavailable`) |
+
+#### Release state table (`ReleaseVolumeLease`)
+
+| Existing witness | Release `(holder, E)` | Result |
+|---|---|---|
+| absent | any | success (idempotent) |
+| `held(E)` / `released(E)`, same holder | `E` | rewrite `released(E)`; file retained; replay success |
+| `held(E)`, different holder | `E` | `NFS_LEASE_STALE`; nothing rewritten |
+| `released(E)`, different holder | `E` | `NFS_LEASE_STALE` |
+| witness epoch `>` `E` | `E` | `NFS_LEASE_FENCED` |
+| witness epoch `<` `E` | `E` | `NFS_LEASE_STALE` (the file never recorded `E`) |
+
+Releases never delete the record, so the next epoch comparison still sees it.
+
+#### Handler refusals
+
+`OpenVolume` for `nfs` acquires the witness **before** the backend opens or
+creates anything. A missing grant, `lease_epoch == 0`, or an empty holder is
+`NFS_LEASE_FENCED` (`StaleGeneration`, "no lease grant presented") and creates
+no volume file and no witness. An empty operation id is `NFS_LEASE_INVALID`
+(`InvalidArgument`). `ReleaseVolumeLease` requires class `nfs`, a non-empty
+holder and a positive epoch; non-`nfs` classes ignore the grant fields on open
+(unchanged behavior) and are refused on release. Witness errors map through
+`to_proto_result()` unchanged.
+
+Proved by:
+
+| Test | Proves |
+|---|---|
+| `chv-stord-core::lease_witness::tests::absent_record_acquires_held_at_the_granted_epoch` | absent → `held(E)` |
+| `chv-stord-core::lease_witness::tests::higher_witness_epoch_is_fenced` | higher epoch → fenced, unchanged |
+| `chv-stord-core::lease_witness::tests::equal_epoch_same_holder_and_operation_is_idempotent` | replay is idempotent |
+| `chv-stord-core::lease_witness::tests::equal_epoch_different_holder_is_stale` / `equal_epoch_same_holder_different_operation_is_stale` | one epoch is never shared |
+| `chv-stord-core::lease_witness::tests::lower_witness_epoch_is_overwritten_by_the_newer_grant` | lower epoch → overwrite |
+| `chv-stord-core::lease_witness::tests::released_at_a_lower_epoch_is_overwritten` / `released_at_a_higher_epoch_is_fenced` / `released_at_the_same_epoch_is_stale_and_the_epoch_is_not_reused` | released-state comparisons |
+| `chv-stord-core::lease_witness::tests::corrupt_record_is_unavailable_and_never_free` / `unknown_state_is_unavailable` / `oversize_record_is_unavailable` | unreadable is unavailable, never free |
+| `chv-stord-core::lease_witness::tests::unknown_fields_are_ignored_for_forward_compatibility` | forward-compatible parse |
+| `chv-stord-core::lease_witness::tests::fsid_mismatch_is_an_identity_mismatch` | export identity fence |
+| `chv-stord-core::lease_witness::tests::release_of_a_missing_record_succeeds` | release idempotency |
+| `chv-stord-core::lease_witness::tests::release_by_the_owner_marks_released_without_deleting_the_file` / `release_replay_is_idempotent` | owner release + replay, file retained |
+| `chv-stord-core::lease_witness::tests::release_with_a_higher_witness_epoch_is_fenced` / `release_of_another_nodes_epoch_is_stale` | release fences |
+| `chv-stord-core::lease_witness::tests::symlinked_chv_directory_is_refused` / `symlinked_witness_record_is_refused` | symlink refusal (no write through the link) |
+| `chv-stord-core::lease_witness::tests::unsafe_volume_id_is_refused_before_touching_the_export` | volume id is one safe component |
+| `chv-stord-core::lease_witness::tests::witness_directories_and_record_are_privately_permissioned` | 0700 dirs, 0600 record |
+| `chv-stord-core::lease_witness::tests::resolve_requires_the_nfs_locator_contract` | witness path uses the validated locator |
+| `chv-stord-backends::local::tests::nfs_lease_directory_reuses_the_validated_locator_contract` | directory + normalized fsid from one parse |
+| `chv-stord-core::handlers::tests::nfs_open_without_a_grant_is_refused_before_creating_anything` | no grant → fenced, no file, no witness, backend not opened |
+| `chv-stord-core::handlers::tests::nfs_open_with_a_grant_writes_the_witness_then_opens` | witness written before open |
+| `chv-stord-core::handlers::tests::nfs_open_at_a_lower_epoch_is_fenced_and_does_not_reopen` | second open below the witness epoch is fenced |
+| `chv-stord-core::handlers::tests::release_volume_lease_marks_the_witness_released_and_is_idempotent` | handler release + replay |
+| `chv-stord-core::handlers::tests::release_volume_lease_refuses_another_nodes_epoch` | no cross-node release |
+| `chv-stord-core::handlers::tests::non_nfs_open_still_works_without_the_new_fields` | non-`nfs` classes ignore the grant |
+
 ### Not yet implemented (must not be claimed)
 
-- **stord export witness**: no `.chv/leases/<volume_id>.lease` write/compare,
-  no `NFS_LEASE_FENCED` on a higher witness epoch, no split-brain refusal.
 - **Agent wiring**: no agent `AcquireVolumeLease`/`ReleaseVolumeLease` call
-  site, no witness write, no epoch recorded in observed state.
+  site, no grant threaded into `OpenVolume`, no epoch recorded in observed
+  state. (`chv-agent-core` passes `lease: None` today, so an `nfs` open from
+  the current agent is refused `NFS_LEASE_FENCED`.)
 - **Activation RPC**: intentionally none. `VolumeLeaseRepository::activate` is
   CP-internal; the E09 orchestrator must verify the source stopped before
   calling it. Adding an agent-facing activation RPC would be a split-brain
   regression, not a feature.
 - **Runtime enforcement**: no pause/stop after `t_self_pause = 30 s` of failed
   renewal, no `write_unfenced` report.
-- **Attach/detach and destroy gating**: no `OpenVolume`/attach lease check, no
+- **Attach/detach and destroy gating**: no attach lease check and no
   `expected_generation` destroy guard built on this row.
 - **Operator reconciliation**: `fenced`/`suspect` rows can only be produced by
   a future slice; no `force-release`/override RPC exists, and v1 deliberately
   refuses rather than guessing.
 - **CP restart / HA reconciliation** of in-flight handoffs.
-- **Metrics/audit**: no lease-specific metric increment at this layer; the
-  decision is logged (`info`) with `volume_id`, `epoch`, `holder`, and code.
+- **Metrics/audit**: `stord_release_volume_lease_total` counts releases, but
+  there is no lease-specific metric increment for the CP decisions; the
+  witness decision is logged (`info`) with `volume_id`, `holder`, `epoch`.
 
 ## Refusal matrix (epic §8)
 
@@ -269,12 +368,12 @@ statuses.
 |---|---|---|
 | `NFS_EXPORT_UNMOUNTED` | path is not a mountpoint or the export is gone | implemented: probe status, placement gate, stord open/destroy fence |
 | `NFS_FACTS_STALE` | no report, older than the inventory bound, future-skewed, or class unadvertised | implemented at create/delete/VM dispatch |
-| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs | implemented as a typed reason at the stord export fence; currently carried by `BackendUnavailable`, not `Conflict` |
-| `NFS_LEASE_HELD` | another node holds a live lease | CP grant/epoch authority implemented; witness/agent enforcement pending |
-| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | CP renew/release epoch check implemented (and CP-internal activation checks its ticket epoch); agent witness comparison pending |
+| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs | implemented as a typed reason at the stord export fence (`BackendUnavailable`), and as `Conflict` when the witness record's `export_fsid` differs from the locator |
+| `NFS_LEASE_HELD` | another node holds a live lease | CP grant/epoch authority implemented; witness writes/compares the held record; agent wiring pending |
+| `NFS_LEASE_STALE` | recorded epoch behind the CP grant | CP renew/release epoch check implemented (and CP-internal activation checks its ticket epoch); stord witness refuses equal-epoch/different-holder, replay-of-released-epoch, and release epoch mismatches |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` | migratable disk not opened with `direct=true` | **not implemented**: `direct=true` is emitted and the incoherent pair is refused, but no preflight reads persisted config yet |
-| `NFS_LEASE_FENCED` | caller presents a stale epoch | CP refusal of a fenced claim implemented; export witness / higher-witness-epoch detection pending (stord) |
+| `NFS_LEASE_FENCED` | caller presents a stale epoch | CP refusal of a fenced claim implemented; stord refuses a witness epoch higher than the grant and an `nfs` open with no grant; agent wiring pending |
 | `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, or `ENOSPC` | implemented in CP create dispatch and stord create/open (`ResourceExhausted`) |
 | `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | **not implemented**: UID/GID are reported, not compared |
 
@@ -287,11 +386,15 @@ cargo test -p chv-controlplane-store nfs
 cargo test -p chv-controlplane-store volume_lease
 cargo test -p chv-controlplane-service volume_lease
 cargo build -p control-plane-node-api
+cargo build -p chv-stord-api
 cargo test -p chv-stord-backends
+cargo test -p chv-stord-core
 cargo test -p chv-agent-core nfs
 cargo test -p chv-stord-core --test smoke
 cargo clippy -p chv-controlplane-service -p chv-stord-backends \
   -p chv-controlplane-store --all-targets -- -D warnings
+cargo clippy -p chv-stord-core -p chv-stord-backends -p chv-stord-api \
+  --all-targets -- -D warnings
 python3 -B scripts/check-docs-links.py
 ```
 
@@ -303,17 +406,21 @@ python3 -B scripts/check-docs-links.py
 | `chv-controlplane-store volume_lease` | 11 passed, 0 failed |
 | `chv-controlplane-service volume_lease` | 9 passed, 0 failed |
 | `cargo build -p control-plane-node-api` | clean |
-| `chv-stord-backends` | 125 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
+| `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
 | `chv-agent-core nfs` | 53 passed, 0 failed, 1 ignored (real NFS probe) |
+| `cargo build -p chv-stord-api` | clean (proto regenerated additively) |
+| `chv-stord-core` | 129 lib + 43 integration passed, 0 failed (includes the 30 witness/handler tests) |
 | `chv-stord-core --test smoke` | 15 passed, 0 failed |
-| clippy (three crates, all targets, `-D warnings`) | clean |
-| `check-docs-links.py` | OK (16 files) |
+| clippy (control-plane/stord crates, all targets, `-D warnings`) | clean |
+| `check-docs-links.py` | OK |
 
 ## Not run
 
-The lease **grant/epoch authority** (E07 items 3–4) is implemented and
-unit-tested; the export witness, agent call sites, and runtime enforcement are
-not. The lanes below remain open.
+The lease **grant/epoch authority** (E07 items 3–4) and the stord **export
+witness** are implemented and unit-tested; agent call sites and runtime
+enforcement are not. No test here exercises a real NFS export (the witness is
+tested against a temp directory as `nfs_mount_path`). The lanes below remain
+open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
