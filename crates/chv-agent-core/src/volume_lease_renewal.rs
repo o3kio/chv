@@ -10,6 +10,12 @@
 //! * **Unknown failures keep retrying.** A CP `UNAVAILABLE`/transport error
 //!   does not prove authority was lost, so the worker records the first
 //!   failure instant and keeps renewing.
+//! * **Orphaned pending releases are released, not renewed.** A hint whose
+//!   live opens reached zero is authority a confirmed close could not release.
+//!   Renewing it would keep a dead lease alive and block another node, so the
+//!   worker retries the epoch-checked release instead. Without a confirmed
+//!   close (for example a hint restored after a restart) it keeps renewing the
+//!   safe direction until reconcile acts.
 //! * **Self-pause, never release.** When renewal definitively loses authority
 //!   (`NFS_LEASE_STALE`/`FENCED`/`SUSPECT`) or has not succeeded for longer
 //!   than [`LEASE_TTL_MS`] (`t_self_pause`), every VM the cache records as
@@ -36,7 +42,9 @@ use tokio::sync::Mutex;
 
 use crate::cache::LeaseRecordHint;
 use crate::vm_runtime::VmRuntime;
-use crate::volume_lease_client::{is_definitive_lease_loss, VolumeLeaseManager};
+use crate::volume_lease_client::{
+    is_definitive_lease_loss, VolumeLeaseManager, REASON_PENDING_RELEASE_RETRY,
+};
 
 /// Lease TTL from D-CL1 §"Expiry, renewal, and runtime enforcement".
 pub const LEASE_TTL_MS: i64 = 30_000;
@@ -146,6 +154,10 @@ pub struct RenewalTickReport {
     pub self_paused: Vec<String>,
     /// Volumes skipped because a definitive loss was already recorded.
     pub skipped_lost: usize,
+    /// Orphaned cached leases (no live open) released instead of renewed.
+    pub released_orphaned: usize,
+    /// Orphaned cached leases whose release failed; retried next tick.
+    pub release_failed: usize,
 }
 
 /// The renewal worker's state: the lease manager plus a local pause surface.
@@ -174,6 +186,40 @@ impl VolumeLeaseRenewer {
             // local/lvm/ceph/iscsi volume.
             if hint.backend_class != "nfs" {
                 continue;
+            }
+
+            // A cached hint whose live opens reached zero is unresolved
+            // authority left by a confirmed close whose CP release failed.
+            // Renewing it would keep a dead lease alive and block another
+            // node, so retry the release instead. This is idempotent and
+            // epoch-checked; a failure is retried on the next tick and never
+            // falls back to renewal.
+            match self
+                .manager
+                .release_if_orphaned(&volume_id, REASON_PENDING_RELEASE_RETRY)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    report.released_orphaned += 1;
+                    self.state.remove(&volume_id);
+                    tracing::info!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        "released a class nfs volume lease with no live open instead of renewing it"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    report.release_failed += 1;
+                    tracing::warn!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        error = %error,
+                        "class nfs volume lease has no live open and its release failed; not renewing it"
+                    );
+                    continue;
+                }
             }
 
             // Take the state out so the async enforcement calls below do not
@@ -392,6 +438,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex as StdMutex;
 
     use control_plane_node_api::control_plane_node_api as proto;
@@ -409,6 +456,9 @@ mod tests {
     struct MockAuthority {
         outcomes: StdMutex<HashMap<String, VecDeque<RenewOutcome>>>,
         calls: StdMutex<Vec<(String, u64)>>,
+        acquire_epoch: AtomicU64,
+        releases: StdMutex<Vec<(String, u64, String)>>,
+        release_error: StdMutex<Option<ChvError>>,
     }
 
     impl MockAuthority {
@@ -416,6 +466,9 @@ mod tests {
             Self {
                 outcomes: StdMutex::new(HashMap::new()),
                 calls: StdMutex::new(Vec::new()),
+                acquire_epoch: AtomicU64::new(7),
+                releases: StdMutex::new(Vec::new()),
+                release_error: StdMutex::new(None),
             }
         }
 
@@ -446,12 +499,13 @@ mod tests {
     impl VolumeLeaseAuthority for MockAuthority {
         async fn acquire(
             &self,
-            _node_id: &str,
-            _volume_id: &str,
+            node_id: &str,
+            volume_id: &str,
             _operation_id: &str,
             _purpose: proto::VolumeLeasePurpose,
         ) -> Result<proto::VolumeLease, ChvError> {
-            unreachable!("renewal tests never acquire")
+            let epoch = self.acquire_epoch.load(Ordering::SeqCst);
+            Ok(lease(volume_id, node_id, epoch, 1_700_000_030_000))
         }
 
         async fn renew(
@@ -489,11 +543,18 @@ mod tests {
         async fn release(
             &self,
             _node_id: &str,
-            _volume_id: &str,
-            _epoch: u64,
-            _reason: &str,
+            volume_id: &str,
+            epoch: u64,
+            reason: &str,
         ) -> Result<(), ChvError> {
-            unreachable!("renewal tests never release")
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            match self.release_error.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
 
         async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
@@ -501,20 +562,27 @@ mod tests {
         }
     }
 
-    struct MockWitness;
+    #[derive(Default)]
+    struct MockWitness {
+        releases: StdMutex<Vec<(String, u64, String)>>,
+    }
 
     #[async_trait]
     impl LeaseWitnessReleaser for MockWitness {
         async fn release(
             &self,
-            _volume_id: &str,
+            volume_id: &str,
             _backend_class: &str,
             _locator: &str,
             _holder_node_id: &str,
-            _epoch: u64,
-            _reason: &str,
+            epoch: u64,
+            reason: &str,
         ) -> Result<(), ChvError> {
-            unreachable!("renewal tests never release the witness")
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            Ok(())
         }
     }
 
@@ -680,7 +748,7 @@ mod tests {
         let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
         let manager = VolumeLeaseManager::new(
             authority.clone(),
-            Arc::new(MockWitness),
+            Arc::new(MockWitness::default()),
             "node-1",
             cache.clone(),
             cache_path,
@@ -937,5 +1005,70 @@ mod tests {
             1_700_000_123_000,
             "the second volume still renews after the first is lost"
         );
+    }
+
+    #[tokio::test]
+    async fn renewal_releases_an_orphaned_pending_release_instead_of_renewing() {
+        // A confirmed close whose CP release failed leaves `live_opens == 0`
+        // and `release_pending == true`. With no further open/close, the
+        // renewal worker must retry that release, not renew a dead lease.
+        let authority = Arc::new(MockAuthority::new());
+        let witness = Arc::new(MockWitness::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            witness.clone(),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        manager
+            .grant_for_open(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                "op-open",
+                false,
+            )
+            .await
+            .expect("acquire")
+            .expect("nfs grant");
+        *authority.release_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        });
+        manager
+            .release("vol-1", "vm_delete")
+            .await
+            .expect_err("the CP release fails and leaves a pending release");
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+
+        let pauser = Arc::new(MockPauser::new());
+        let mut renewer = VolumeLeaseRenewer::new(manager, pauser);
+        let report = renewer.tick(10).await;
+
+        assert_eq!(report.renewed, 0, "an orphaned release must not be renewed");
+        assert_eq!(report.released_orphaned, 1);
+        assert_eq!(report.release_failed, 0);
+        assert_eq!(
+            authority.call_count(),
+            0,
+            "the renewal CP call is replaced by the release retry"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                ("vol-1".to_string(), 7, "vm_delete".to_string()),
+                (
+                    "vol-1".to_string(),
+                    7,
+                    REASON_PENDING_RELEASE_RETRY.to_string()
+                ),
+            ]
+        );
+        assert_eq!(witness.releases.lock().unwrap().len(), 1);
+        assert!(cache.lock().await.volume_leases.is_empty());
+
+        let later = renewer.tick(11).await;
+        assert_eq!(later, RenewalTickReport::default());
     }
 }
