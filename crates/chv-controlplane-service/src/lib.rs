@@ -30,6 +30,7 @@ mod reconcile;
 mod revocation;
 mod server;
 mod telemetry;
+pub mod tls_identity;
 
 pub mod monitoring_agent;
 pub mod monitoring_ingest;
