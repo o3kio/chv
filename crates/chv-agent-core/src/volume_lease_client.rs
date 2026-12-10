@@ -437,19 +437,69 @@ impl VolumeLeaseManager {
             backend_class: backend_class.to_string(),
             locator: locator.to_string(),
         };
-        {
+        // Insert before saving so a failed save still leaves the committed
+        // epoch in memory: that in-memory hint is the retry record a later
+        // release uses to end the CP row.
+        let persist_error = {
             let mut cache = self.cache.lock().await;
             cache.volume_leases.insert(volume_id.to_string(), hint);
-            if let Some(path) = &self.cache_path {
-                if let Err(error) = cache.save(path).await {
+            match &self.cache_path {
+                Some(path) => cache.save(path).await.err(),
+                None => None,
+            }
+        };
+        if let Some(error) = persist_error {
+            // A committed grant that cannot be recovered after a restart is
+            // worse than a refused open: release after a restart would find
+            // no hint and leave the `volume_lease` row held forever. Roll the
+            // CP grant back and never hand it to the stord open. A failed
+            // rollback keeps the in-memory hint above as the cleanup record.
+            let rollback = self
+                .authority
+                .release(
+                    &self.node_id,
+                    volume_id,
+                    lease.epoch,
+                    "lease_hint_persist_failed",
+                )
+                .await;
+            match rollback {
+                Ok(()) => {
                     tracing::warn!(
                         volume_id,
                         epoch = lease.epoch,
                         error = %error,
-                        "failed to persist the volume lease hint; release after restart may lack the epoch"
+                        "failed to persist the volume lease hint; rolled the committed CP grant back and refused the open"
+                    );
+                    let mut cache = self.cache.lock().await;
+                    cache.volume_leases.remove(volume_id);
+                    if let Some(path) = &self.cache_path {
+                        if let Err(remove_error) = cache.save(path).await {
+                            tracing::warn!(
+                                volume_id,
+                                epoch = lease.epoch,
+                                error = %remove_error,
+                                "failed to persist the rolled-back lease hint removal"
+                            );
+                        }
+                    }
+                }
+                Err(rollback_error) => {
+                    tracing::error!(
+                        volume_id,
+                        epoch = lease.epoch,
+                        error = %error,
+                        rollback_error = %rollback_error,
+                        "failed to persist the volume lease hint and failed to roll the CP grant back; keeping the in-memory hint for a later release"
                     );
                 }
             }
+            return Err(ChvError::InvalidArgument {
+                field: "node_cache_lease_hint".to_string(),
+                reason: format!(
+                    "NFS_LEASE_HINT_UNPERSISTED: volume {volume_id} refused its class nfs open because the committed lease hint could not be persisted: {error}"
+                ),
+            });
         }
         tracing::info!(
             volume_id,
@@ -1174,6 +1224,103 @@ mod tests {
         manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
         assert_eq!(authority.releases.lock().unwrap().len(), 1);
         assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hint_persist_failure_rolls_back_the_grant_and_refuses_the_open() {
+        // A committed grant whose hint cannot survive a restart would let the
+        // CP row stay held forever (release finds no hint). The manager must
+        // roll the grant back and refuse the open instead of handing the grant
+        // to stord.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(7));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+
+        let error = manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
+            .await
+            .expect_err("a grant whose hint cannot be persisted must not be handed on");
+
+        assert!(
+            matches!(
+                error,
+                ChvError::InvalidArgument { ref field, .. } if field == "node_cache_lease_hint"
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("vol-1"), "{error}");
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                7,
+                "lease_hint_persist_failed".to_string()
+            )],
+            "the committed CP grant is rolled back before the open is refused"
+        );
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "a successful rollback also drops the in-memory hint"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "no witness was written, so there is nothing to release"
+        );
+    }
+
+    #[tokio::test]
+    async fn hint_persist_failure_with_a_failed_rollback_keeps_the_cleanup_hint() {
+        // If the rollback also fails, the in-memory hint is the retryable
+        // cleanup record: the next release presents the committed epoch. The
+        // open is still refused.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(9));
+        *authority.release_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        });
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            Some(cache_path),
+        );
+
+        let error = manager
+            .grant_for_open("vol-2", "nfs", nfs_locator(), "op-open", false)
+            .await
+            .expect_err("the open is refused even when the rollback fails");
+        assert!(
+            error.to_string().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-2")
+                .map(|hint| hint.epoch),
+            Some(9),
+            "the committed epoch stays as the retryable cleanup record"
+        );
     }
 
     #[test]

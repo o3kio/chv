@@ -6753,6 +6753,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_volume_nfs_with_an_unpersistable_hint_never_reaches_stord() {
+        // A committed grant whose hint cannot survive a restart must be
+        // rolled back and refused before the stord open, not handed on.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(3);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await;
+        let error = resp.expect_err("an unpersistable hint must refuse the create");
+        assert!(
+            error.message().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert!(error.message().contains("vol-cr-nfs"), "{error}");
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen after the hint persistence failure"
+        );
+        assert_eq!(
+            authority
+                .releases
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(volume, epoch, reason)| (volume.as_str(), *epoch, reason.as_str()))
+                .collect::<Vec<_>>(),
+            [("vol-cr-nfs", 3, "lease_hint_persist_failed")],
+            "the committed grant is rolled back"
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
     async fn create_volume_refuses_nfs_identity_errors_before_opening() {
         let (server, opens, _dir) = create_volume_test_server().await;
 
