@@ -754,6 +754,10 @@ impl VolumeLeaseManager {
         // grant/hint mutation. A re-entry that arrived before this release
         // raised the count, so an older close can no longer tear down the
         // newer open's authority. Only the last confirmed close proceeds.
+        // Keep the count until the CP accepts the release: if the release
+        // fails, a later same-epoch re-entry must still add a reference so a
+        // retried release cannot tear down the newer open either.
+        let mut last_open = false;
         {
             let mut open_epochs = lock_unpoisoned(&self.open_epochs);
             if let Some(open) = open_epochs.get(volume_id) {
@@ -772,7 +776,7 @@ impl VolumeLeaseManager {
                         );
                         return Ok(());
                     }
-                    open_epochs.remove(volume_id);
+                    last_open = true;
                 } else {
                     tracing::warn!(
                         volume_id,
@@ -790,6 +794,9 @@ impl VolumeLeaseManager {
             .await;
         match release {
             Ok(()) => {
+                if last_open {
+                    lock_unpoisoned(&self.open_epochs).remove(volume_id);
+                }
                 tracing::info!(
                     volume_id,
                     epoch = hint.epoch,
@@ -800,6 +807,9 @@ impl VolumeLeaseManager {
             }
             Err(error) => {
                 if is_missing_lease(&error) {
+                    if last_open {
+                        lock_unpoisoned(&self.open_epochs).remove(volume_id);
+                    }
                     tracing::info!(
                         volume_id,
                         epoch = hint.epoch,
@@ -1507,6 +1517,87 @@ mod tests {
             witness.releases.lock().unwrap().is_empty(),
             "the witness is only released after the CP accepts the release"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_release_keeps_accounting_so_a_retry_cannot_tear_down_a_new_open() {
+        // A confirmed close whose CP release fails keeps the hint. If the
+        // volume is then re-opened at the same epoch, the unresolved release
+        // must still count so its retry cannot release the new open's grant.
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-1", false)
+            .await
+            .unwrap();
+        *authority.release_error.lock().unwrap() = Some(ChvError::LeaseRefused {
+            code: "NFS_LEASE_STALE".to_string(),
+            volume_id: "vol-1".to_string(),
+            message: "epoch 11 is behind current 12".to_string(),
+        });
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect_err("stale release surfaces for logging");
+        assert_eq!(
+            manager
+                .open_epochs
+                .lock()
+                .unwrap()
+                .get("vol-1")
+                .map(|open| (open.epoch, open.count)),
+            Some((11, 1)),
+            "a failed release must keep its open accounting for the retry"
+        );
+
+        // Same-epoch re-entry while the release is unresolved adds a
+        // reference (and keeps the shared hint/grant).
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open-2", false)
+            .await
+            .expect("same-epoch re-open")
+            .expect("nfs grant");
+        assert_eq!(
+            manager
+                .open_epochs
+                .lock()
+                .unwrap()
+                .get("vol-1")
+                .map(|open| (open.epoch, open.count)),
+            Some((11, 2))
+        );
+
+        // The old release retries: it only decrements to one, so no CP call
+        // and no authority loss for the new open.
+        *authority.release_error.lock().unwrap() = None;
+        let releases_before = authority.releases.lock().unwrap().len();
+        manager.release("vol-1", REASON_VM_DELETE).await.unwrap();
+        assert_eq!(
+            authority.releases.lock().unwrap().len(),
+            releases_before,
+            "the retried older release must not contact the CP while another open exists"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(11),
+            "the shared hint stays live for the new open"
+        );
+
+        // The new open's close is the last reference and releases normally.
+        manager.release("vol-1", REASON_VM_STOP).await.unwrap();
+        assert_eq!(
+            authority.releases.lock().unwrap().len(),
+            releases_before + 1
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+        assert_eq!(witness.releases.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

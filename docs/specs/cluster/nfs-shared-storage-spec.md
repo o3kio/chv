@@ -181,10 +181,13 @@ re-attach/recovery onto stord's one session per volume+path) adds a reference
 without creating new authority, so an older same-epoch close can never release
 a grant a newer local open still uses; the CP row, then the witness, is
 released only when the last reference closes. Records are kept for audit. A
-grant acquired for an open that fails before the VM owns the volume (a later
-disk or NIC step, a vsock failure, or the hypervisor create itself) is released
-only after that session is confirmed closed; a failed close keeps both the
-lease and the cached hint so a later cleanup or re-attach can retry.
+release the CP refuses keeps its reference and hint until the retry; a
+same-epoch re-entry in between adds to the count, so the retried release still
+cannot tear down the newer open. A grant acquired for an open that fails before
+the VM owns the volume (a later disk or NIC step, a vsock failure, or the
+hypervisor create itself) is released only after that session is confirmed
+closed; a failed close keeps both the lease and the cached hint so a later
+cleanup or re-attach can retry.
 
 **Lease-hint persistence:** a newly committed grant (refcount 0→1) whose hint
 cannot be persisted is rolled back and the open refused, so an agent restart

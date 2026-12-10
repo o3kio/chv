@@ -610,6 +610,7 @@ Proved by:
 | `chv-agent-core::volume_lease_client::tests::release_of_an_older_epoch_cannot_remove_the_newer_grant` | per-volume serialization + epoch-conditional hint removal |
 | `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_keeps_authority_until_the_second_close` | an older same-epoch close decrements only; the CP row/witness survive until the last confirmed close |
 | `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_hint_persist_failure_keeps_the_first_open` | an unpersistable re-entry hint restores the previous hint, fails only that re-open, and never releases the live grant |
+| `chv-agent-core::volume_lease_client::tests::failed_release_keeps_accounting_so_a_retry_cannot_tear_down_a_new_open` | a failed CP release keeps its reference; a later same-epoch open adds one, so the retried release only decrements and cannot release the new open's grant |
 | `chv-agent-core::volume_lease_client::tests::per_volume_lock_entries_are_reclaimed_after_the_last_release` | the per-volume transition lock entry is reclaimed after the last release |
 | `chv-agent-core::volume_lease_client::tests::a_per_volume_lock_with_a_waiter_is_not_reclaimed` | reclamation never removes a lock another task still references |
 | `chv-agent-core::reconcile::tests::prepare_vm_preflights_every_disk_before_opening_any` | a later disk's invalid export identity is refused before the first disk is opened; no handle/lease exists |
