@@ -1274,5 +1274,16 @@ mod audit_coupling_tests {
             .await
             .expect("count outbox");
         assert_eq!(outbox_rows, 0, "no outbox row survives the rollback");
+        let history_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM node_certificate_issued_serials \
+             WHERE node_id = 'node-a' AND serial IN ('serial-new', 'serial-new-server')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("count issued history");
+        assert_eq!(
+            history_rows, 0,
+            "issued-serial history commits (or rolls back) with the rotation"
+        );
     }
 }

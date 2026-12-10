@@ -825,6 +825,100 @@ mod tests {
         );
     }
 
+    /// HIGH review finding: a node that rotated several times still holds
+    /// older, unexpired client leaves. Steady-state auth accepts a
+    /// non-denylisted leaf, so the default compromise revocation must deny the
+    /// whole issuance history, not only the current/predecessor pair.
+    #[tokio::test]
+    async fn superseded_client_leaf_is_accepted_before_default_revocation_and_denied_after() {
+        use chv_controlplane_store::{
+            test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
+        };
+
+        let db = TestDb::new().await;
+        let node_repo = NodeRepository::new(db.pool.clone());
+        let node_id = NodeId::new("node-rotated-client").unwrap();
+        node_repo
+            .upsert_node(&NodeUpsertInput {
+                node_id: node_id.clone(),
+                hostname: "host".into(),
+                display_name: "node-rotated-client".into(),
+                certificate_serial: Some("old-client".into()),
+                server_certificate_serial: Some("old-server".into()),
+                agent_version: None,
+                control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
+                enrolled_unix_ms: 1_000,
+                last_seen_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        // Two rotations move "old-client" out of both the current and the
+        // single predecessor column; only the issuance history still names it.
+        for (expected, new_client, new_server) in [
+            ("old-client", "gen2-client", "gen2-server"),
+            ("gen2-client", "gen3-client", "gen3-server"),
+        ] {
+            assert!(node_repo
+                .rotate_certificate_serials(&node_id, expected, new_client, Some(new_server), None)
+                .await
+                .unwrap());
+        }
+        let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+        assert_eq!(stored.certificate_serial.as_deref(), Some("gen3-client"));
+        assert_eq!(
+            stored.previous_certificate_serial.as_deref(),
+            Some("gen2-client")
+        );
+        assert_ne!(stored.certificate_serial.as_deref(), Some("old-client"));
+        assert_ne!(
+            stored.previous_certificate_serial.as_deref(),
+            Some("old-client")
+        );
+
+        let revocation_repo = CertificateRevocationRepository::new(db.pool.clone());
+        let before = RevocationSnapshot::load(&revocation_repo).await.unwrap();
+        let before_interceptor = PeerIdentityInterceptor::new(false, before).unwrap();
+        let accepted = before_interceptor
+            .authorize_peer(
+                tonic::Request::new(()),
+                node_id.clone(),
+                Some("old-client".into()),
+            )
+            .expect("an older, never-denylisted client leaf is accepted before containment");
+        assert_eq!(
+            accepted.extensions().get::<PeerCertificateSerial>(),
+            Some(&PeerCertificateSerial(Some("old-client".into())))
+        );
+
+        let revoked = revocation_repo
+            .revoke_node_identities(
+                node_id.as_str(),
+                "host compromise",
+                Some("admin"),
+                None,
+                None,
+            )
+            .await
+            .expect("default containment");
+        assert!(
+            revoked.targeted_serials.contains(&"old-client".into()),
+            "the superseded serial must be targeted: {:?}",
+            revoked.targeted_serials
+        );
+
+        let after = RevocationSnapshot::load(&revocation_repo).await.unwrap();
+        let after_interceptor = PeerIdentityInterceptor::new(false, after).unwrap();
+        let status = after_interceptor
+            .authorize_peer(tonic::Request::new(()), node_id, Some("old-client".into()))
+            .expect_err("the same superseded client leaf must be denied after containment");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.message(), "peer certificate is revoked");
+    }
+
     #[test]
     fn enrollment_interceptor_admits_revoked_serial_but_binds_identity() {
         // B1 (#661): a revoked node must be able to reach `EnrollNode` with a

@@ -329,13 +329,18 @@ responses do not wedge the node. Re-enrollment clears the predecessor: an
 identity from an older enrollment can never satisfy rotation proof. A
 denylisted presented serial — current or previous — is refused.
 
-Revoking a node's identities (`revoke_node_identities`) denylists both the
-node-client and node-server serials, plus the bounded previous serials when a
-rotation recorded them (they are valid rotation proof, so leaving them live
-would let a stolen predecessor rotate), in one transaction. The BFF default
-(`chvctl node revoke-certificate <id>`, no `certificate_serial`) uses that dual
-form; an explicit `certificate_serial` keeps single-serial semantics for
-retiring a stale leaf. After a dual revocation:
+Revoking a node's identities (`revoke_node_identities`) denylists **every
+serial ever issued to the node** in one transaction: both current
+node-client/node-server serials, the bounded previous serials when a rotation
+recorded them (they are valid rotation proof, so leaving them live would let a
+stolen predecessor rotate), and every superseded generation in the append-only
+`node_certificate_issued_serials` history (written by enrollment and each
+successful rotation, and never deleted by re-enrollment). The set is
+deduplicated and inserted once. The BFF default
+(`chvctl node revoke-certificate <id>`, no `certificate_serial`) uses that
+containment form and emits one audit event per newly denied serial; an explicit
+`certificate_serial` keeps single-serial semantics for retiring a stale leaf.
+After a containment revocation:
 
 - every steady-state RPC from either presented leaf is refused;
 - `resolve_node_endpoint` refuses before dialling with
@@ -379,9 +384,17 @@ retiring a stale leaf. After a dual revocation:
 not require the presented node-server serial to equal the recorded
 `server_certificate_serial`; it requires the presented serial not to be
 denylisted. A superseded but never-revoked leaf therefore remains usable until
-it expires. This is why containment revokes **both** node identities (the BFF
-default), and why a stale leaf must be retired explicitly with
+it expires. This is why containment revokes **every serial ever issued to the
+node** (the BFF default), and why a stale leaf must be retired explicitly with
 `--certificate-serial`. Strict equality pinning is not claimed.
+
+**Retention and upgrade residual.** `node_certificate_issued_serials` is
+append-only and retained indefinitely today — in every case longer than the
+~90-day certificate lifetime. No code prunes it. Migration 0078 backfills only
+the active client/server and previous serials that an upgraded install still
+records; serials displaced by two or more rotations before the upgrade are not
+recoverable and remain a residual exposure until they expire (see
+[`node-certificate-compromise.md`](node-certificate-compromise.md) §5).
 
 Recovery is re-enrollment with a fresh one-time bootstrap token. Enrollment is
 the one path that admits a revoked certificate (the interceptor's `Skip`
@@ -405,7 +418,10 @@ The rotation contract is covered by:
 - `cargo test -p chv-controlplane-store test_revoke_node_identities_revokes_both_and_is_idempotent`
   — one call denylists both current serials; a retry reports `already_revoked`.
   `test_revoke_node_identities_includes_the_bounded_previous_serials` proves the
-  predecessor serials are denylisted too (they are valid rotation proof).
+  predecessor serials are denylisted too (they are valid rotation proof), and
+  `test_default_revocation_denies_every_historical_generation_once` proves
+  superseded rotation generations from `node_certificate_issued_serials` are
+  included, deduplicated, and idempotent.
   `revoked_identity_is_not_a_placement_target` pins placement exclusion.
 - `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
   — dispatch refuses either revoked current serial with
@@ -463,11 +479,12 @@ The rotation contract is covered by:
   service accepts the immediate predecessor, does not wedge on repeated lost
   responses, and refuses anything older.
 - The BFF router tests live in the control-plane crate:
-  `revoke_certificate_default_denylists_both_identities_and_audits_once`,
+  `revoke_certificate_default_denylists_all_identities_and_audits_each_new_serial`,
+  `revoke_certificate_default_includes_superseded_generations`,
   `revoke_certificate_explicit_serial_keeps_the_other_identity_live`, and
-  `node_list_flags_a_revoked_identity_as_unschedulable` pin the dual default,
-  single-serial override, one audit event, idempotent retry, and
-  `identity_revoked`/`schedulable: false`.
+  `node_list_flags_a_revoked_identity_as_unschedulable` pin history
+  containment, single-serial override, one audit event per newly denied serial,
+  idempotent retry, and `identity_revoked`/`schedulable: false`.
   `node_list_reflects_a_revocation_immediately_and_invalidates_cached_views`
   warms the list/overview cache, revokes, and proves the very next list read is
   `identity_revoked: true`/`schedulable: false` with those entries invalidated

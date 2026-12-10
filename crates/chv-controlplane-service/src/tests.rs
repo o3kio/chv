@@ -493,10 +493,10 @@ async fn revoke_certificate_serial_shape_is_validated() {
 }
 
 /// Default revocation contains the node: both current identities are denylisted
-/// in one call, one audit event names both newly denied serials, and a retry is
-/// idempotent (no second event).
+/// in one call, one audit event names each newly denied serial, and a retry is
+/// idempotent (no additional events).
 #[tokio::test]
-async fn revoke_certificate_default_denylists_both_identities_and_audits_once() {
+async fn revoke_certificate_default_denylists_all_identities_and_audits_each_new_serial() {
     use axum::body::Body;
     use axum::http::StatusCode;
     use tower::ServiceExt;
@@ -565,18 +565,28 @@ async fn revoke_certificate_default_denylists_both_identities_and_audits_once() 
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(audit_count, 1, "one request emits one audit event");
-    let message: String = sqlx::query_scalar(
+    assert_eq!(
+        audit_count, 2,
+        "the default emits one audit event per newly denied serial"
+    );
+    let messages: Vec<String> = sqlx::query_scalar(
         "SELECT message FROM events \
-         WHERE event_type = 'Audit' AND resource_id = 'node-dual-revoke'",
+         WHERE event_type = 'Audit' AND resource_id = 'node-dual-revoke' \
+         ORDER BY message",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert!(message.contains("0c1d2e3f"), "{message}");
-    assert!(message.contains("0d2e3f40"), "{message}");
+    assert!(
+        messages.iter().any(|message| message.contains("0c1d2e3f")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| message.contains("0d2e3f40")),
+        "{messages:?}"
+    );
 
-    // Retry: still success, no new denial, no second audit event.
+    // Retry: still success, no new denial, no additional audit events.
     let retry = app.oneshot(post(body)).await.unwrap();
     assert_eq!(retry.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(retry.into_body(), 64 * 1024)
@@ -597,7 +607,97 @@ async fn revoke_certificate_default_denylists_both_identities_and_audits_once() 
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(audit_count, 1, "a retry must not inflate the journal");
+    assert_eq!(audit_count, 2, "a retry must not inflate the journal");
+}
+
+/// A node that rotated before compromise has older serials that are neither
+/// current nor the single recorded predecessor. The default containment must
+/// denylist the whole issuance history, not just the active pair.
+#[tokio::test]
+async fn revoke_certificate_default_includes_superseded_generations() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-history-revoke",
+        Some("1a2b3c4d"),
+        Some("2b3c4d5e"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let node_id = NodeId::new("node-history-revoke").unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "1a2b3c4d", "3c4d5e6f", Some("4d5e6f70"), None)
+        .await
+        .unwrap());
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "3c4d5e6f", "5e6f7081", Some("6f708192"), None)
+        .await
+        .unwrap());
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::post("/v1/nodes/revoke-certificate")
+                .header("authorization", format!("Bearer {}", test_admin_token()))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "node_id": "node-history-revoke",
+                        "reason": "host compromise"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let expected =
+        serde_json::json!(["5e6f7081", "6f708192", "3c4d5e6f", "4d5e6f70", "1a2b3c4d", "2b3c4d5e"]);
+    assert_eq!(parsed["revoked_serials"], expected);
+    assert_eq!(parsed["newly_revoked_serials"], expected);
+    assert_eq!(parsed["already_revoked"], false);
+
+    let repo = chv_controlplane_store::CertificateRevocationRepository::new(pool.clone());
+    for serial in [
+        "1a2b3c4d", "2b3c4d5e", "3c4d5e6f", "4d5e6f70", "5e6f7081", "6f708192",
+    ] {
+        assert!(
+            repo.is_revoked(serial).await.unwrap(),
+            "{serial} must be denied"
+        );
+    }
+    assert_eq!(
+        repo.list_for_node("node-history-revoke")
+            .await
+            .unwrap()
+            .len(),
+        6
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type = 'Audit' AND resource_id = 'node-history-revoke'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 6, "one audit event per newly denied serial");
 }
 
 /// An explicit serial keeps single-serial semantics: it can retire a stale
@@ -2461,6 +2561,21 @@ async fn test_rotate_certificate_accepts_matching_presented_serial() {
             .as_deref(),
         Some("mock-serial"),
         "rotation must persist the newly issued serial"
+    );
+    assert_eq!(
+        node_repo
+            .list_issued_certificate_serials(&NodeId::new("node-rot").unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.serial, row.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("old-serial".into(), "client".into()),
+            ("mock-serial".into(), "client".into()),
+            ("mock-server-serial".into(), "server".into()),
+        ],
+        "a successful service rotation records both newly issued serials"
     );
 }
 

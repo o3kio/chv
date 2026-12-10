@@ -21,11 +21,21 @@ This runbook covers:
 CHV v1 has no CRL or OCSP responder. Node certificates are short-lived
 (issued with a ~90-day lifetime; agents rotate every 12 hours) and the
 control plane keeps a durable **denylist keyed by certificate serial**
-(`node_certificate_revocations`). Every steady-state production mTLS request
-is checked against an in-memory snapshot of that table by the gRPC
+(`node_certificate_revocations`) plus a durable **issued-serial history**
+(`node_certificate_issued_serials`). Every steady-state production mTLS request
+is checked against an in-memory snapshot of the denylist by the gRPC
 peer-identity interceptor before the handler runs. The token-authenticated
 `EnrollNode` recovery path is the sole exception (see *Recovery exemption*
 below).
+
+The history table records every serial issued by enrollment or a successful
+rotation, for both the node-client and node-server identity. `nodes` keeps only
+the active serial and one rotation predecessor, so the history is what lets
+containment deny an older generation whose key was stolen before this fix.
+Rows are retained indefinitely today, and in every case longer than the
+certificate lifetime: the retention rule is **at least 90 days, never pruned
+while a certificate could still authenticate**. There is no automatic pruning
+code.
 
 Revocation is therefore two independent guarantees:
 
@@ -62,7 +72,9 @@ Run on the control-plane host as an admin. `chvctl` must be logged in with an
 admin token.
 
 ```bash
-# Revoke the node's currently recorded serial.
+# Contain the node: deny every serial ever issued to it — current
+# client/server, the recorded predecessor, and every superseded rotation
+# generation still inside its validity window.
 chvctl node revoke-certificate <NODE_ID> \
   --reason "suspected host compromise: incident INC-1234"
 
@@ -95,15 +107,29 @@ curl -sS -X POST http://127.0.0.1:8080/v1/nodes/revoke-certificate \
   }'
 ```
 
-The endpoint is **admin-only**, **idempotent**, and records an `Audit` event
-with the serial, reason, actor, and timestamp. A repeat call returns
-`"already_revoked": true` and keeps the original reason/time/actor.
+Omitting `certificate_serial` contains the **whole lineage**, not just the
+active pair: the control plane reads `node_certificate_issued_serials` (every
+serial written by enrollment or a successful rotation), adds the current and
+predecessor columns, deduplicates, and denylists the set in one transaction.
+An explicit `certificate_serial` keeps single-serial semantics so an operator
+can retire a stale leaf without taking down the node's current identity.
 
-Get the active serial if you do not know it:
+The endpoint is **admin-only**, **idempotent**, and records one `Audit` event
+per newly denied serial, naming the serial, reason, actor, and timestamp. A
+repeat call returns `"already_revoked": true`, keeps the original
+reason/time/actor, and emits no additional audit events.
+
+Get the active serial and the recorded lineage if you need to inspect them:
 
 ```bash
 sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
-  "SELECT node_id, certificate_serial FROM nodes WHERE node_id = '<NODE_ID>';"
+  "SELECT node_id, certificate_serial, previous_certificate_serial,
+          server_certificate_serial, previous_server_certificate_serial
+     FROM nodes WHERE node_id = '<NODE_ID>';"
+
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT serial, kind, issued_at FROM node_certificate_issued_serials
+    WHERE node_id = '<NODE_ID>' ORDER BY issued_at, rowid;"
 ```
 
 > **Do not write to the live database.** Use the CLI/API. Manual writes require
@@ -114,7 +140,22 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
 
 ## 2. Verify revocation
 
-### 2.1 Confirm the row exists
+### 2.1 Confirm the rows exist
+
+For default containment, compare the node's issuance history with the
+denylist — every historical serial should have a row:
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT h.serial, h.kind, r.node_id, r.reason, r.revoked_at, r.revoked_by
+     FROM node_certificate_issued_serials h
+     LEFT JOIN node_certificate_revocations r
+       ON r.certificate_serial = h.serial
+    WHERE h.node_id = '<NODE_ID>'
+    ORDER BY h.issued_at, h.rowid;"
+```
+
+For an explicit-serial revocation, confirm that one row:
 
 ```bash
 sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
@@ -241,10 +282,13 @@ If the agent still fails with `presented certificate serial does not match`:
      not a stale flat `agent.crt` left from an older layout.
 2. If the node holds a serial older than the single recorded predecessor, it
    must re-enroll ([step 4](#4-re-enroll-a-compromised-node)). Do **not** delete
-   or edit the serial in the database to force a rotation. A response lost
-   *across* the upgrade that introduced `previous_certificate_serial` has no
-   recorded predecessor (the column starts `NULL` for existing rows), so it
-   recovers through this re-enrollment path, not by retrying the old serial.
+   or edit the serial in the database to force a rotation. The durable
+   issuance history does not widen the rotation-proof window: it exists so
+   compromise containment can deny every issued leaf, not so any older leaf can
+   rotate. A response lost *across* the upgrade that introduced
+   `previous_certificate_serial` has no recorded predecessor (the column starts
+   `NULL` for existing rows), so it recovers through this re-enrollment path,
+   not by retrying the old serial.
 3. Never roll `identity/current` back by hand. The pointer is the commit point;
    a manual rollback makes the running listener, the cache, and the control
    plane disagree.
@@ -295,8 +339,10 @@ production does not accept unauthenticated TLS clients.
 
    The agent consumes the token, receives a **new certificate with a new
    serial**, publishes it as a fresh generation (atomically superseding any
-   older one), and records it. The old serial stays in the denylist; no operator
-   action removes it.
+   older one), and records it. Re-enrollment appends the new client/server
+   serials to the issuance history and never deletes serials from the old
+   lineage; those remain containment targets. The old serial also stays in the
+   denylist; no operator action removes it.
 
    If only the cache was deleted and a valid generation remains, the agent
    deliberately does **not** finalize from that markerless generation: it
@@ -341,10 +387,13 @@ production does not accept unauthenticated TLS clients.
 
 **Does:**
 
-- Rejects the leaf certificate at the gRPC peer-identity interceptor with
-  `UNAUTHENTICATED` on steady-state production mTLS node RPCs (inventory,
-  telemetry, reconcile, lifecycle, monitoring ingest).
-- Rejects the revoked serial on `RotateNodeCertificate` at the handler
+- Default containment rejects **every serial ever issued to the node** — both
+  current identities, the recorded predecessor, and every superseded rotation
+  generation recorded in `node_certificate_issued_serials` — at the gRPC
+  peer-identity interceptor with `UNAUTHENTICATED` on steady-state production
+  mTLS node RPCs (inventory, telemetry, reconcile, lifecycle, monitoring
+  ingest).
+- Rejects any revoked serial on `RotateNodeCertificate` at the handler
   (`UNAUTHENTICATED: peer certificate is revoked`).
 - Allows `EnrollNode` to proceed **only** with a valid one-time bootstrap token;
   the revoked certificate satisfies TLS client authentication but is not the
@@ -371,6 +420,18 @@ production does not accept unauthenticated TLS clients.
   will say `node-a` even if the request came from an attacker's host. Treat
   actions by that node id as untrusted during an incident.
 - Protect a deployment running `CHV_ALLOW_INSECURE=1` (dev only).
+
+**Residual — serials issued before the history table existed.** Migration
+`0078_node_certificate_issued_serials.sql` backfills only what an upgraded
+install still records: the active client/server serials and the single
+predecessor pair from 0077. If a host rotated two or more times before upgrading
+to a build with 0078, serials older than that predecessor are not recoverable
+from `nodes`; they are absent from the history and default containment cannot
+deny them. They still expire with their ~90-day certificate lifetime. Until
+then, treat a pre-0078 host with multiple rotations as having an unknown older
+exposure: rotate/re-enroll it (a fresh identity is recorded) and, if the CA is
+shared with third-party trust, treat those unknown serials as untrusted. New
+issuances are all recorded, so the gap closes at the migration boundary.
 
 **Residual design risk — 32-bit serials.** CHV serials come from
 `chv_common::gen_short_id()` (4 random bytes, 8 hex chars) and
@@ -410,6 +471,15 @@ the row. If you believe a row is wrong, capture evidence first, then re-enroll.
 - Migration `0067_node_certificate_revocations.sql` adds a new table and two
   indexes; it does not alter existing tables. Rollback of the binary leaves the
   table in place (inert). Do not drop it while an incident is live.
+- Migration `0078_node_certificate_issued_serials.sql` adds the append-only
+  issuance-history table and backfills the current and predecessor serials of
+  every existing node. It does not alter `nodes` or the denylist. Rollback of
+  the binary leaves it in place (inert, and harmless: new binary versions keep
+  appending). Do not drop it while an incident is live — dropping it discards
+  the only durable list of superseded serials, which would let an unexpired
+  older leaf authenticate again. Retention is **at least 90 days and currently
+  indefinite**; no code prunes this table. Any future pruner must not remove a
+  serial while its certificate can still authenticate.
 - Refresh interval: set `CHV_REVOCATION_REFRESH_SECS` (1–300) in the control
   plane's environment file and restart. Lowering it shortens the revocation
   propagation window; it does not affect rotation, which is database-enforced.

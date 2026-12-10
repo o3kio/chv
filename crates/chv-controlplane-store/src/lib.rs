@@ -92,10 +92,10 @@ pub use monitoring_agents::{
 pub use network_exposures::NetworkExposureInput;
 pub use networks::{NetworkRepository, NetworkRow};
 pub use nodes::{
-    NodeBootstrapResultInput, NodeCertificateSerials, NodeDrainIntentInput,
-    NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow, NodeRemovalInput,
-    NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
-    NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
+    IssuedNodeCertificateSerial, NodeBootstrapResultInput, NodeCertificateSerials,
+    NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
+    NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
+    NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
     AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
 };
 pub use notification_outbox::{

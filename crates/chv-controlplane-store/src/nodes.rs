@@ -238,6 +238,37 @@ UPDATE nodes SET
 WHERE node_id = $1
 "#;
 
+/// Record every serial the control plane has ever issued to a node.
+///
+/// The active identity columns and the single rotation predecessor are not
+/// enough for containment: a node that rotated several times still holds
+/// older, unexpired certificates whose serials no longer appear in `nodes`.
+/// This table is the durable issuance history the default compromise
+/// revocation reads. Rows are append-only (retained indefinitely, and always
+/// longer than the 90-day certificate lifetime).
+const INSERT_ISSUED_CERTIFICATE_SERIAL_SQL: &str = r#"
+INSERT INTO node_certificate_issued_serials (
+    node_id,
+    serial,
+    kind,
+    issued_at
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    COALESCE($4, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+)
+ON CONFLICT (node_id, serial, kind) DO NOTHING
+"#;
+
+const SELECT_ISSUED_CERTIFICATE_SERIALS_SQL: &str = r#"
+SELECT node_id, serial, kind, issued_at
+FROM node_certificate_issued_serials
+WHERE node_id = ?
+ORDER BY issued_at, rowid
+"#;
+
 /// Compare-and-swap certificate rotation, atomically updating both node
 /// identities (ADR-029 §3).
 ///
@@ -633,6 +664,25 @@ UPDATE nodes SET
 WHERE node_id = $1 AND removed_at IS NULL
 "#;
 
+async fn record_issued_certificate_serial_on(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &NodeId,
+    serial: Option<&str>,
+    kind: &str,
+) -> Result<(), StoreError> {
+    let Some(serial) = serial.map(str::trim).filter(|serial| !serial.is_empty()) else {
+        return Ok(());
+    };
+    sqlx::query(INSERT_ISSUED_CERTIFICATE_SERIAL_SQL)
+        .bind(node_id.as_str())
+        .bind(serial)
+        .bind(kind)
+        .bind(None::<&str>)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct NodeRepository {
     pool: StorePool,
@@ -649,6 +699,7 @@ impl NodeRepository {
 
     pub async fn upsert_node(&self, input: &NodeUpsertInput) -> Result<(), StoreError> {
         let endpoint = EndpointBinding::from_upsert(input)?;
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(UPSERT_NODE_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.hostname)
@@ -664,17 +715,37 @@ impl NodeRepository {
             .bind(endpoint.advertise_addr)
             .bind(endpoint.reported)
             .bind(&input.server_certificate_serial)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if result.rows_affected() == 0 {
             // The only reason the upsert is a no-op is the tombstone guard:
             // a removed node id must never be resurrected (ADR-030 §3).
+            tx.rollback().await?;
             return Err(StoreError::Conflict {
                 entity: "node",
                 id: input.node_id.to_string(),
                 reason: "node id is a tombstone; re-enroll with a new node_id",
             });
         }
+        // Enrollment issues both identities; record them in the same
+        // transaction as the node row so history can never lag the active
+        // serials. A re-enrollment writes a new lineage but never deletes the
+        // previous lineage's history rows (containment still covers them).
+        record_issued_certificate_serial_on(
+            &mut tx,
+            &input.node_id,
+            input.certificate_serial.as_deref(),
+            "client",
+        )
+        .await?;
+        record_issued_certificate_serial_on(
+            &mut tx,
+            &input.node_id,
+            input.server_certificate_serial.as_deref(),
+            "server",
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1161,6 +1232,24 @@ impl NodeRepository {
         })
     }
 
+    /// Every serial ever issued to a node, in issuance order.
+    ///
+    /// Used by the compromise-revocation containment path and by operators
+    /// auditing a node's credential lineage. Rows are never removed by
+    /// re-enrollment or rotation; retention is at least the 90-day certificate
+    /// lifetime and currently indefinite.
+    pub async fn list_issued_certificate_serials(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<IssuedNodeCertificateSerial>, StoreError> {
+        let rows =
+            sqlx::query_as::<_, IssuedNodeCertificateSerial>(SELECT_ISSUED_CERTIFICATE_SERIALS_SQL)
+                .bind(node_id.as_str())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
     /// Atomically rotate a node's certificate serials.
     ///
     /// Returns `Ok(true)` when the conditional update matched (exactly one
@@ -1224,16 +1313,31 @@ impl NodeRepository {
     ) -> Result<bool, StoreError> {
         match audit {
             None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::rotate_certificate_serials_on(
-                    &mut conn,
+                let mut tx = self.pool.begin().await?;
+                let rotated = Self::rotate_certificate_serials_on(
+                    &mut tx,
                     node_id,
                     expected_client_serial,
                     presented_client_serial,
                     new_client_serial,
                     new_server_serial,
                 )
-                .await
+                .await?;
+                if !rotated {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                record_issued_certificate_serial_on(
+                    &mut tx,
+                    node_id,
+                    Some(new_client_serial),
+                    "client",
+                )
+                .await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
+                    .await?;
+                tx.commit().await?;
+                Ok(true)
             }
             Some(audit) => {
                 let mut tx = self.pool.begin().await?;
@@ -1250,6 +1354,18 @@ impl NodeRepository {
                     tx.rollback().await?;
                     return Ok(false);
                 }
+                // The issued-serial history commits with the serial update: a
+                // failed history write rolls the rotation back instead of
+                // leaving an unrecorded credential in the wild.
+                record_issued_certificate_serial_on(
+                    &mut tx,
+                    node_id,
+                    Some(new_client_serial),
+                    "client",
+                )
+                .await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
+                    .await?;
                 enqueue_adopted_row(&mut tx, audit).await?;
                 tx.commit().await?;
                 Ok(true)
@@ -1290,12 +1406,18 @@ impl NodeRepository {
     ) -> Result<(), StoreError> {
         match audit {
             None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::update_certificate_serial_on(&mut conn, node_id, serial).await
+                let mut tx = self.pool.begin().await?;
+                Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
+                    .await?;
+                tx.commit().await?;
+                Ok(())
             }
             Some(audit) => {
                 let mut tx = self.pool.begin().await?;
                 Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
+                    .await?;
                 enqueue_adopted_row(&mut tx, audit).await?;
                 tx.commit().await?;
                 Ok(())
@@ -1596,6 +1718,20 @@ pub struct NodeCertificateSerials {
     /// The immediately previous node-server serial, if a rotation issued a
     /// replacement server pair.
     pub previous_server_certificate_serial: Option<String>,
+}
+
+/// One certificate serial the control plane issued to a node.
+///
+/// `kind` is `client` (node-client identity, agent → CP) or `server`
+/// (node-server identity, CP → agent). The table is append-only so containment
+/// still sees serials that a later rotation or re-enrollment displaced from
+/// `nodes.certificate_serial` / `previous_certificate_serial`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssuedNodeCertificateSerial {
+    pub node_id: String,
+    pub serial: String,
+    pub kind: String,
+    pub issued_at: String,
 }
 
 /// A live node row's current denylist state (ADR-029 §3).

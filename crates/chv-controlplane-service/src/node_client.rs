@@ -2241,10 +2241,13 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata, with_timeout,
-        NodeClient,
+        ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
+        with_operation_id_metadata, with_timeout, NodeClient,
     };
-    use chv_controlplane_store::{test_util::TestDb, CertificateRevocationRepository};
+    use chv_controlplane_store::{
+        test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
+    };
+    use chv_controlplane_types::domain::NodeId;
     use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
     use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
@@ -2634,6 +2637,83 @@ mod tests {
         let db = TestDb::new().await;
         let repo = CertificateRevocationRepository::new(db.pool.clone());
         (db, repo)
+    }
+
+    /// HIGH review finding: the presented node-server leaf is denylist-checked,
+    /// not pinned to `server_certificate_serial`. A node that rotated several
+    /// times therefore still has older server leaves that authenticate until
+    /// expiry unless the default compromise revocation covers the issuance
+    /// history. Prove the old leaf is accepted before and refused after.
+    #[tokio::test]
+    async fn superseded_server_leaf_is_accepted_before_default_revocation_and_denied_after() {
+        let db = TestDb::new().await;
+        let node_repo = NodeRepository::new(db.pool.clone());
+        let revocation = CertificateRevocationRepository::new(db.pool.clone());
+        let node_id = NodeId::new("node-rotated-server").unwrap();
+        node_repo
+            .upsert_node(&NodeUpsertInput {
+                node_id: node_id.clone(),
+                hostname: "host".into(),
+                display_name: "node-rotated-server".into(),
+                certificate_serial: Some("old-client".into()),
+                server_certificate_serial: Some("old-server".into()),
+                agent_version: None,
+                control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
+                enrolled_unix_ms: 1_000,
+                last_seen_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        for (expected, new_client, new_server) in [
+            ("old-client", "gen2-client", "gen2-server"),
+            ("gen2-client", "gen3-client", "gen3-server"),
+        ] {
+            assert!(node_repo
+                .rotate_certificate_serials(&node_id, expected, new_client, Some(new_server), None)
+                .await
+                .unwrap());
+        }
+        let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+        assert_eq!(
+            stored.server_certificate_serial.as_deref(),
+            Some("gen3-server")
+        );
+        assert_ne!(
+            stored.server_certificate_serial.as_deref(),
+            Some("old-server")
+        );
+        assert_ne!(
+            stored.previous_server_certificate_serial.as_deref(),
+            Some("old-server")
+        );
+
+        ensure_serial_not_revoked(&revocation, "old-server")
+            .await
+            .expect("an older, never-denylisted server leaf is accepted before containment");
+
+        revocation
+            .revoke_node_identities(
+                node_id.as_str(),
+                "host compromise",
+                Some("admin"),
+                None,
+                None,
+            )
+            .await
+            .expect("default containment");
+
+        let err = ensure_serial_not_revoked(&revocation, "old-server")
+            .await
+            .expect_err("the same superseded server leaf must be denied after containment");
+        assert!(
+            matches!(err, ChvError::AccessDenied { .. }),
+            "expected the NODE_IDENTITY_REVOKED refusal class, got {err:?}"
+        );
+        assert!(err.to_string().contains("NODE_IDENTITY_REVOKED:"), "{err}");
     }
 
     #[tokio::test]

@@ -578,15 +578,17 @@ pub async fn enroll_node(
 /// ```
 ///
 /// `certificate_serial` is optional. When omitted, the request **contains the
-/// node**: the current node-client and node-server serials are denylisted in one
-/// transaction. When supplied, only that serial is denylisted, so an operator
-/// can retire a stale/previous certificate without taking down the node's
-/// current identity. `expires_at` (RFC 3339) is optional pruning metadata only —
-/// a row always denies its serial regardless of that value.
+/// node**: every serial ever issued to it in the durable history — current
+/// client/server, the bounded predecessor, and superseded rotation generations
+/// still inside their validity window — is denylisted in one transaction.
+/// When supplied, only that serial is denylisted, so an operator can retire a
+/// stale/previous certificate without taking down the node's current identity.
+/// `expires_at` (RFC 3339) is optional pruning metadata only — a row always
+/// denies its serial regardless of that value.
 ///
-/// Idempotent: a repeat request for an already-revoked serial returns 200 with
+/// Idempotent: a repeat request for already-revoked serials returns 200 with
 /// `already_revoked: true`, keeps the original reason/time/actor, and does not
-/// duplicate the audit event. Revoking also burns certificate rotation for the
+/// duplicate audit events. Revoking also burns certificate rotation for the
 /// serial: the store's compare-and-swap refuses it, forcing re-enrollment.
 pub async fn revoke_node_certificate(
     BearerToken(claims): BearerToken,
@@ -718,8 +720,9 @@ pub async fn revoke_node_certificate(
         })));
     }
 
-    // Default: contain the node. Revoke every recorded identity in one
-    // transaction so a compromise cannot leave the second serial usable.
+    // Default: contain the node. Revoke every recorded identity and every
+    // serial in the durable issuance history in one transaction, so a
+    // compromise cannot leave a superseded-but-unexpired generation usable.
     if recorded_client.is_none() && recorded_server.is_none() {
         return Err(BffError::BadRequest(format!(
             "node {node_id} has no recorded certificate serials (legacy enrollment); \
@@ -738,23 +741,23 @@ pub async fn revoke_node_certificate(
         .await?;
     let already_revoked = outcome.newly_revoked.is_empty();
 
-    emit_revocation_audit(
-        &state,
-        &claims.username,
-        &node_id,
-        reason,
-        expires_at,
-        &outcome.newly_revoked,
-    )
-    .await;
+    // One audit event per newly denied serial: the journal names every
+    // generation this containment retired, and a retry emits none.
+    for serial in &outcome.newly_revoked {
+        emit_revocation_audit(
+            &state,
+            &claims.username,
+            &node_id,
+            reason,
+            expires_at,
+            std::slice::from_ref(serial),
+        )
+        .await;
+    }
 
-    // Report the identities this request targeted, in node-client then
-    // node-server order, so a repeat still names both denylisted serials.
-    let revoked_serials: Vec<String> = [recorded_client, recorded_server]
-        .into_iter()
-        .flatten()
-        .map(str::to_string)
-        .collect();
+    // Report every identity this request targeted, in current, predecessor,
+    // then issuance-history order, so a repeat still names the full set.
+    let revoked_serials = outcome.targeted_serials;
     // `revoke_node_identities` committed at least one row (the check above
     // guaranteed a serial existed) and the primary row is the compatibility
     // shape for old clients. Read it after commit so reason/actor/timestamp
