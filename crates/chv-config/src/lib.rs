@@ -118,6 +118,141 @@ impl DeploymentConfig {
     }
 }
 
+/// Selects how the control plane dials node agents (ADR-029 §5).
+///
+/// `Auto` follows the transport persisted per node; `Unix` and `Tcp` are
+/// operator assertions that refuse a node advertised over the other
+/// transport, so a declaration can never silently dial the network (or a
+/// local socket) against its stated posture.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentTransportMode {
+    #[default]
+    Auto,
+    Unix,
+    Tcp,
+}
+
+/// The control plane's client identity for TCP agent dispatch
+/// (`[agent_transport.tls]`, ADR-029 §3).
+///
+/// Trust directions are **not** symmetric and these files belong to different
+/// CAs:
+///
+/// - `ca_cert_path` is the **node CA**: it verifies the agent's
+///   `node-server` certificate (EKU `serverAuth`, first DNS SAN = node id).
+/// - The agent's `[agent.grpc].client_ca_path` is the **control-plane client
+///   CA**: it verifies this control plane's client certificate (EKU
+///   `clientAuth`, CN `chv-controlplane-client`).
+///
+/// They must never point at the same file by accident: a node certificate
+/// must not be accepted as a control-plane identity, and vice versa.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AgentTransportTlsConfig {
+    /// Control-plane client certificate presented to agents
+    /// (`chv-controlplane-client`, `clientAuth`).
+    pub client_cert_path: PathBuf,
+    /// Private key for `client_cert_path`.
+    pub client_key_path: PathBuf,
+    /// The **node CA**, used to verify agent `node-server` certificates.
+    /// Never the control-plane client CA configured on the agent.
+    pub ca_cert_path: PathBuf,
+}
+
+/// `[agent_transport]` (ADR-029 §5): how dispatch resolves a node's agent.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AgentTransportConfig {
+    #[serde(default)]
+    pub mode: AgentTransportMode,
+    /// Unix socket pattern. When unset, the deprecated flat
+    /// `agent_socket_pattern` alias supplies it (see
+    /// [`ControlPlaneConfig::effective_agent_transport`]); the built-in
+    /// default applies if neither is set.
+    #[serde(default)]
+    pub socket_pattern: Option<String>,
+    #[serde(default)]
+    pub tls: Option<AgentTransportTlsConfig>,
+}
+
+impl AgentTransportConfig {
+    /// The Unix socket pattern this config resolves with, falling back to the
+    /// daemon default when the loaded config supplied neither the section key
+    /// nor the legacy alias.
+    pub fn resolved_socket_pattern(&self) -> &str {
+        self.socket_pattern
+            .as_deref()
+            .unwrap_or(DEFAULT_CONTROLPLANE_AGENT_SOCKET_PATTERN)
+    }
+
+    /// Validate dispatch posture against the declared topology (ADR-029 §3).
+    ///
+    /// Pure and topology-aware: `mode = tcp` and any multi-host control plane
+    /// need the dispatch client identity, because a multi-host CP that cannot
+    /// authenticate to its nodes cannot dispatch at all. `mode = unix` needs
+    /// no TLS.
+    pub fn validate(&self, topology: DeploymentTopology) -> Result<(), ConfigError> {
+        if let Some(tls) = &self.tls {
+            let missing: Vec<&str> = [
+                ("client_cert_path", &tls.client_cert_path),
+                ("client_key_path", &tls.client_key_path),
+                ("ca_cert_path", &tls.ca_cert_path),
+            ]
+            .into_iter()
+            .filter(|(_, path)| {
+                path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty()
+            })
+            .map(|(key, _)| key)
+            .collect();
+            if !missing.is_empty() {
+                return Err(ConfigError::TopologyMismatch(format!(
+                    "[agent_transport.tls] requires client_cert_path, client_key_path, and \
+                     ca_cert_path together; missing {}. TLS dispatch is all-or-nothing (ADR-029 §3)",
+                    missing.join(", ")
+                )));
+            }
+        }
+
+        if self.mode == AgentTransportMode::Tcp && self.tls.is_none() {
+            return Err(ConfigError::TopologyMismatch(
+                "agent_transport.mode = tcp requires [agent_transport.tls] with \
+                 client_cert_path, client_key_path, and ca_cert_path: the control plane must \
+                 present its client identity to agents (ADR-029 §3)"
+                    .to_string(),
+            ));
+        }
+
+        if topology == DeploymentTopology::MultiHost && self.tls.is_none() {
+            return Err(ConfigError::TopologyMismatch(
+                "deployment.topology = multi-host requires [agent_transport.tls] with \
+                 client_cert_path, client_key_path, and ca_cert_path: a multi-host control \
+                 plane must authenticate to its nodes (ADR-029 §3)"
+                    .to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Accept a bare Unix socket pattern as an `Auto` transport config. This keeps
+/// the legacy pattern injection points (and their tests) working while
+/// production configuration comes from `[agent_transport]`.
+impl From<String> for AgentTransportConfig {
+    fn from(pattern: String) -> Self {
+        Self {
+            mode: AgentTransportMode::Auto,
+            socket_pattern: Some(pattern),
+            tls: None,
+        }
+    }
+}
+
+impl From<&str> for AgentTransportConfig {
+    fn from(pattern: &str) -> Self {
+        Self::from(pattern.to_string())
+    }
+}
+
 /// Default agent gRPC port (ADR-029 §2): distinct from console 8444, CP gRPC
 /// 8443, and the stord migration receiver.
 pub const DEFAULT_AGENT_GRPC_PORT: u16 = 9443;
@@ -2485,8 +2620,14 @@ pub struct ControlPlaneConfig {
     /// Dedicated migration-authorization configuration (issue #663).
     #[serde(default)]
     pub migration: ControlPlaneMigrationConfig,
+    /// Deprecated flat alias for `[agent_transport].socket_pattern`
+    /// (ADR-029 §5). Honored only when the section key is unset; startup logs
+    /// a warning naming this key. Kept for the P1 window.
     #[serde(default = "default_agent_socket_pattern")]
     pub agent_socket_pattern: String,
+    /// Agent dispatch transport posture (`[agent_transport]`, ADR-029 §5).
+    #[serde(default)]
+    pub agent_transport: AgentTransportConfig,
     #[serde(default = "default_agent_runtime_dir")]
     pub agent_runtime_dir: PathBuf,
     #[serde(default = "default_kernel_path")]
@@ -2605,6 +2746,7 @@ impl Default for ControlPlaneConfig {
             http_tls: None,
             migration: ControlPlaneMigrationConfig::default(),
             agent_socket_pattern: default_agent_socket_pattern(),
+            agent_transport: AgentTransportConfig::default(),
             agent_runtime_dir: default_agent_runtime_dir(),
             kernel_path: default_kernel_path(),
             firmware_path: default_firmware_path(),
@@ -2662,13 +2804,52 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     if cfg.jwt_secret == DEV_SECRET || cfg.jwt_secret.len() < 32 {
         cfg.jwt_secret = resolve_jwt_secret(&cfg.jwt_secret, "controlplane");
     }
+    if cfg.apply_agent_transport_alias() {
+        tracing::warn!(
+            deprecated_key = "agent_socket_pattern",
+            replacement = "[agent_transport].socket_pattern",
+            "the flat agent_socket_pattern key is a deprecated alias; set \
+             [agent_transport].socket_pattern instead (it will be removed in a documented \
+             breaking change)"
+        );
+    }
     cfg.audit.validate().map_err(ConfigError::Invalid)?;
     cfg.validate_secrets()?;
     cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
+    cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
 }
 
 impl ControlPlaneConfig {
+    /// The dispatch transport actually used at runtime: `[agent_transport]`
+    /// with `socket_pattern` filled from the deprecated flat
+    /// `agent_socket_pattern` key when the section key is unset.
+    pub fn effective_agent_transport(&self) -> AgentTransportConfig {
+        let mut transport = self.agent_transport.clone();
+        if transport.socket_pattern.is_none() {
+            transport.socket_pattern = Some(self.agent_socket_pattern.clone());
+        }
+        transport
+    }
+
+    /// Validate the dispatch posture against the declared topology. Called by
+    /// [`load_controlplane_config`]; exposed for tests and for callers that
+    /// assemble a `ControlPlaneConfig` without the loader.
+    pub fn validate_agent_transport(&self) -> Result<(), ConfigError> {
+        self.effective_agent_transport()
+            .validate(self.deployment.topology)
+    }
+
+    /// Fill `[agent_transport].socket_pattern` from the deprecated flat key.
+    /// Returns `true` when the alias was used (the loader warns once).
+    fn apply_agent_transport_alias(&mut self) -> bool {
+        if self.agent_transport.socket_pattern.is_some() {
+            return false;
+        }
+        self.agent_transport.socket_pattern = Some(self.agent_socket_pattern.clone());
+        true
+    }
+
     /// End-user session JWT signing key.
     pub fn effective_user_jwt_secret(&self) -> String {
         self.secrets.user_jwt(&self.jwt_secret)
@@ -4314,5 +4495,157 @@ topology = "multi-host"
         let err = cfg.validate_deployment().unwrap_err().to_string();
         assert!(err.contains("allow_insecure_agent_auth"), "{err}");
         assert!(err.contains("multi-host"), "{err}");
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-029 §5: [agent_transport] resolution and validation
+    // -----------------------------------------------------------------------
+
+    fn test_dispatch_tls() -> AgentTransportTlsConfig {
+        AgentTransportTlsConfig {
+            client_cert_path: "/etc/chv/tls/chv-controlplane-client.crt".into(),
+            client_key_path: "/etc/chv/tls/chv-controlplane-client.key".into(),
+            ca_cert_path: "/etc/chv/tls/node-ca.crt".into(),
+        }
+    }
+
+    fn cp_with_transport(transport: AgentTransportConfig) -> ControlPlaneConfig {
+        ControlPlaneConfig {
+            agent_transport: transport,
+            ..ControlPlaneConfig::default()
+        }
+    }
+
+    #[test]
+    fn agent_transport_defaults_to_auto_without_tls() {
+        let cfg: ControlPlaneConfig =
+            toml::from_str(&minimal_cp_toml("")).expect("parse control-plane config");
+        assert_eq!(cfg.agent_transport.mode, AgentTransportMode::Auto);
+        assert!(cfg.agent_transport.tls.is_none());
+        assert!(cfg.agent_transport.socket_pattern.is_none());
+        assert!(cfg.validate_agent_transport().is_ok());
+    }
+
+    #[test]
+    fn flat_socket_pattern_is_honored_as_the_deprecated_alias() {
+        let mut cfg: ControlPlaneConfig = toml::from_str(&minimal_cp_toml(
+            "agent_socket_pattern = \"/run/chv/agents/{node_id}.sock\"\n",
+        ))
+        .expect("parse control-plane config");
+        assert!(cfg.agent_transport.socket_pattern.is_none());
+
+        // The loader path: alias applied exactly once, then effective.
+        assert!(cfg.apply_agent_transport_alias());
+        assert_eq!(
+            cfg.effective_agent_transport().resolved_socket_pattern(),
+            "/run/chv/agents/{node_id}.sock"
+        );
+        // Second application is a no-op: the section key now wins.
+        assert!(!cfg.apply_agent_transport_alias());
+    }
+
+    #[test]
+    fn agent_transport_socket_pattern_wins_over_the_flat_alias() {
+        let cfg: ControlPlaneConfig = toml::from_str(&minimal_cp_toml(
+            r#"
+agent_socket_pattern = "/run/chv/legacy/{node_id}.sock"
+[agent_transport]
+socket_pattern = "/run/chv/current/{node_id}.sock"
+"#,
+        ))
+        .expect("parse control-plane config");
+        assert_eq!(
+            cfg.effective_agent_transport().resolved_socket_pattern(),
+            "/run/chv/current/{node_id}.sock"
+        );
+    }
+
+    #[test]
+    fn tcp_mode_requires_the_dispatch_tls_section() {
+        let cfg = cp_with_transport(AgentTransportConfig {
+            mode: AgentTransportMode::Tcp,
+            socket_pattern: None,
+            tls: None,
+        });
+        let err = cfg.validate_agent_transport().unwrap_err().to_string();
+        assert!(err.contains("agent_transport.mode = tcp"), "{err}");
+        assert!(err.contains("[agent_transport.tls]"), "{err}");
+        assert!(err.contains("ADR-029 §3"), "{err}");
+    }
+
+    #[test]
+    fn multi_host_requires_the_dispatch_tls_section() {
+        let mut cfg = cp_with_transport(AgentTransportConfig::default());
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+        let err = cfg.validate_agent_transport().unwrap_err().to_string();
+        assert!(err.contains("deployment.topology = multi-host"), "{err}");
+        assert!(err.contains("[agent_transport.tls]"), "{err}");
+        assert!(err.contains("ADR-029 §3"), "{err}");
+
+        cfg.agent_transport.tls = Some(test_dispatch_tls());
+        assert!(cfg.validate_agent_transport().is_ok());
+    }
+
+    #[test]
+    fn dispatch_tls_fields_are_all_or_nothing() {
+        for (cert, key, ca) in [
+            (PathBuf::new(), PathBuf::from("/k"), PathBuf::from("/ca")),
+            (PathBuf::from("/c"), PathBuf::new(), PathBuf::from("/ca")),
+            (PathBuf::from("/c"), PathBuf::from("/k"), PathBuf::new()),
+            (
+                PathBuf::from("  "),
+                PathBuf::from("/k"),
+                PathBuf::from("/ca"),
+            ),
+        ] {
+            let cfg = cp_with_transport(AgentTransportConfig {
+                mode: AgentTransportMode::Tcp,
+                socket_pattern: None,
+                tls: Some(AgentTransportTlsConfig {
+                    client_cert_path: cert,
+                    client_key_path: key,
+                    ca_cert_path: ca,
+                }),
+            });
+            let err = cfg.validate_agent_transport().unwrap_err().to_string();
+            assert!(err.contains("all-or-nothing"), "{err}");
+        }
+    }
+
+    #[test]
+    fn unix_mode_needs_no_dispatch_tls() {
+        let cfg = cp_with_transport(AgentTransportConfig {
+            mode: AgentTransportMode::Unix,
+            socket_pattern: Some("/run/chv/agent.sock".into()),
+            tls: None,
+        });
+        assert!(cfg.validate_agent_transport().is_ok());
+    }
+
+    #[test]
+    fn control_plane_loader_refuses_tcp_mode_without_dispatch_tls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("controlplane.toml");
+        std::fs::write(
+            &path,
+            minimal_cp_toml(
+                r#"
+jwt_secret = "legacy-master-0123456789abcdef0123456789abcdef"
+[security]
+production = false
+allow_insecure_agent_auth = true
+[agent_transport]
+mode = "tcp"
+"#,
+            ),
+        )
+        .expect("write config");
+
+        let err = load_controlplane_config(Some(&path)).expect_err("must refuse");
+        assert!(
+            matches!(err, ConfigError::TopologyMismatch(_)),
+            "expected TopologyMismatch, got {err:?}"
+        );
+        assert!(err.to_string().contains("[agent_transport.tls]"), "{err}");
     }
 }

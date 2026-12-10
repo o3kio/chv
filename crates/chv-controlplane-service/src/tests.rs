@@ -6318,7 +6318,7 @@ async fn resolve_relay_validates_payload_before_egress() {
     // A target_node_id that is not a single safe path component would be
     // substituted into the agent socket pattern: rejected at the request
     // boundary (parse_node_id) before any socket resolution (injection
-    // defense; resolve_agent_socket re-checks at substitution).
+    // defense; resolve_node_endpoint re-checks at substitution).
     let mut injected_meta = meta.clone();
     injected_meta.target_node_id = "../../etc/passwd".into();
     let result = LifecycleService::resolve_inspect_required_operation(

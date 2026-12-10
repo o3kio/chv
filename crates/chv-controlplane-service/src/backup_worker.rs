@@ -1,5 +1,6 @@
 use crate::backup_shipper::shipper_from_destination;
 use crate::node_client_pool::NodeClientPool;
+use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     BackupJobCreateInput, BackupJobStatusUpdateInput, BackupRepository, StorePool,
 };
@@ -73,7 +74,7 @@ fn next_occurrence(
 pub struct BackupWorker {
     pool: StorePool,
     backup_repo: BackupRepository,
-    _agent_socket_pattern: String,
+    _agent_transport: AgentTransportConfig,
     tick_interval: Duration,
     _node_client_pool: NodeClientPool,
     backup_staging_dir: PathBuf,
@@ -83,14 +84,14 @@ impl BackupWorker {
     pub fn new(
         pool: StorePool,
         backup_repo: BackupRepository,
-        agent_socket_pattern: String,
+        agent_transport: impl Into<AgentTransportConfig>,
         node_client_pool: NodeClientPool,
         backup_staging_dir: PathBuf,
     ) -> Self {
         Self {
             pool,
             backup_repo,
-            _agent_socket_pattern: agent_socket_pattern,
+            _agent_transport: agent_transport.into(),
             tick_interval: Duration::from_secs(30),
             _node_client_pool: node_client_pool,
             backup_staging_dir,
@@ -777,7 +778,7 @@ mod tests {
         let worker = BackupWorker::new(
             test_db.pool.clone(),
             repo.clone(),
-            "/tmp/agent.sock".into(),
+            "/tmp/agent.sock",
             NodeClientPool::new(),
             PathBuf::from("/tmp"),
         );

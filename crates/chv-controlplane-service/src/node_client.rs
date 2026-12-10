@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
-use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
 use tower::service_fn;
 use tracing::Instrument;
 
@@ -263,7 +263,94 @@ impl NodeClient {
                 backend: "agent".to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(Self {
+        Ok(Self::from_channel(channel, circuit_breaker, token))
+    }
+
+    /// Connect to a node agent over mTLS (ADR-029 §1/§3).
+    ///
+    /// `server_name` is the node id and is set explicitly as the TLS server
+    /// name: certificate verification is pinned to identity, so an address
+    /// change never breaks (or bypasses) verification. An IP literal is
+    /// refused — the endpoint's learned address is for dialling only.
+    ///
+    /// Every TLS material problem is an error. There is no fallback to a Unix
+    /// socket: a failed TCP dial must not be hidden behind a local success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_tcp(
+        host: &str,
+        port: u16,
+        server_name: &str,
+        client_cert_path: &Path,
+        client_key_path: &Path,
+        ca_cert_path: &Path,
+        circuit_breaker: Arc<CircuitBreaker>,
+        token: Option<&str>,
+    ) -> Result<Self, ChvError> {
+        let server_name = server_name.trim();
+        if server_name.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.server_name".to_string(),
+                reason: "the agent TLS server name must be the node id, not empty".to_string(),
+            });
+        }
+        if server_name.parse::<std::net::IpAddr>().is_ok() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.server_name".to_string(),
+                reason: format!(
+                    "agent TLS server name {server_name:?} is an IP address; it must be the \
+                     node id so endpoint changes cannot break certificate verification \
+                     (ADR-029 §4)"
+                ),
+            });
+        }
+
+        let client_cert = read_tls_pem(client_cert_path, "agent_transport.tls.client_cert_path")?;
+        let client_key = read_tls_pem(client_key_path, "agent_transport.tls.client_key_path")?;
+        let ca_cert = read_tls_pem(ca_cert_path, "agent_transport.tls.ca_cert_path")?;
+
+        let tls = ClientTlsConfig::new()
+            .domain_name(server_name)
+            .identity(Identity::from_pem(client_cert, client_key))
+            .ca_certificate(Certificate::from_pem(ca_cert));
+
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.address".to_string(),
+                reason: "the agent TCP host must not be empty".to_string(),
+            });
+        }
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let channel = Endpoint::try_from(format!("https://{authority}"))
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "agent_transport.address".to_string(),
+                reason: format!("invalid agent TCP endpoint {authority:?}: {e}"),
+            })?
+            .tls_config(tls)
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "agent_transport.tls".to_string(),
+                reason: format!("invalid agent dispatch TLS configuration: {e}"),
+            })?
+            .connect()
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("mTLS dial to {authority} failed: {e}"),
+            })?;
+
+        Ok(Self::from_channel(channel, circuit_breaker, token))
+    }
+
+    fn from_channel(
+        channel: Channel,
+        circuit_breaker: Arc<CircuitBreaker>,
+        token: Option<&str>,
+    ) -> Self {
+        Self {
             reconcile: proto::reconcile_service_client::ReconcileServiceClient::new(
                 channel.clone(),
             ),
@@ -277,7 +364,7 @@ impl NodeClient {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(Arc::<str>::from),
-        })
+        }
     }
 
     pub async fn apply_vm_desired_state(
@@ -1775,6 +1862,13 @@ impl NodeClient {
     }
 }
 
+fn read_tls_pem(path: &Path, field: &str) -> Result<Vec<u8>, ChvError> {
+    std::fs::read(path).map_err(|e| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason: format!("cannot read {}: {e}", path.display()),
+    })
+}
+
 fn with_operation_id_metadata<T>(
     req: T,
     operation_id: &str,
@@ -1905,8 +1999,10 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata, with_timeout,
+        NodeClient,
     };
     use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+    use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
 
     /// #662: every dispatch request carries both the operation id and the
@@ -2127,5 +2223,278 @@ mod tests {
             b"{}".to_vec(),
             "a non-'data' kind keeps the embedded shape (the DP8 stamp is the discriminator)"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-029 §1/§3: TCP dispatch mTLS (E01.4)
+    // -----------------------------------------------------------------------
+
+    struct TcpTestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert_der: rustls::pki_types::CertificateDer<'static>,
+        cert_pem: String,
+    }
+
+    impl TcpTestCa {
+        fn new(common_name: &str) -> Self {
+            let key = rcgen::KeyPair::generate().expect("CA keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            let cert = params.self_signed(&key).expect("CA certificate");
+            let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+            let cert_pem = cert.pem();
+            Self {
+                params,
+                key,
+                cert_der,
+                cert_pem,
+            }
+        }
+
+        fn issue(&self, common_name: &str, server: bool) -> (String, String) {
+            use rcgen::string::Ia5String;
+
+            let key = rcgen::KeyPair::generate().expect("leaf keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            params.is_ca = rcgen::IsCa::NoCa;
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![if server {
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth
+            } else {
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth
+            }];
+            if server {
+                // ADR-029 §3: the first DNS SAN is exactly the node id, which
+                // is also the TLS server name the control plane pins.
+                params.subject_alt_names.push(rcgen::SanType::DnsName(
+                    Ia5String::try_from(common_name).expect("DNS SAN"),
+                ));
+            }
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).expect("leaf certificate");
+            (cert.pem(), key.serialize_pem())
+        }
+    }
+
+    struct TcpTestPki {
+        node_ca: TcpTestCa,
+        client_ca: TcpTestCa,
+        server_cert: String,
+        server_key: String,
+    }
+
+    impl TcpTestPki {
+        fn new() -> Self {
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            });
+            let node_ca = TcpTestCa::new("agent-node-ca");
+            let client_ca = TcpTestCa::new("control-plane-client-ca");
+            let (server_cert, server_key) = node_ca.issue("node-1", true);
+            Self {
+                node_ca,
+                client_ca,
+                server_cert,
+                server_key,
+            }
+        }
+
+        fn client_identity(&self) -> (String, String) {
+            self.client_ca.issue("chv-controlplane-client", false)
+        }
+
+        fn server_config(&self) -> rustls::ServerConfig {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(self.client_ca.cert_der.clone())
+                .expect("trust the client CA");
+            // No `allow_unauthenticated()`: a dispatch client MUST present a
+            // certificate, exactly like the agent listener (ADR-029 §3).
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .expect("client verifier");
+            let certs =
+                rustls::pki_types::CertificateDer::pem_slice_iter(self.server_cert.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("server cert PEM");
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(self.server_key.as_bytes())
+                .expect("server key PEM");
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .expect("server TLS config");
+            config.alpn_protocols.push(b"h2".to_vec());
+            config
+        }
+    }
+
+    /// A TLS acceptor is enough to prove the dial: `Endpoint::connect`
+    /// performs the handshake eagerly, so certificate and client-identity
+    /// failures surface before any gRPC method is called.
+    async fn spawn_tls_acceptor(pki: &TcpTestPki) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let port = listener.local_addr().expect("listener addr").port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config()));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        // Keep the transport open for the client's lifetime.
+                        let mut buf = [0u8; 64];
+                        while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn write_pem(dir: &std::path::Path, name: &str, contents: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("write PEM file");
+        path
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_pins_the_node_identity_and_presents_the_client_cert() {
+        let pki = TcpTestPki::new();
+        let (port, server) = spawn_tls_acceptor(&pki).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+
+        let client = NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-1",
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            Arc::new(super::CircuitBreaker::new()),
+            Some("agent-token-0123456789abcdef"),
+        )
+        .await
+        .expect("mTLS dial with the node CA and the CP client identity");
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_the_wrong_server_name_without_a_unix_fallback() {
+        let pki = TcpTestPki::new();
+        let (port, server) = spawn_tls_acceptor(&pki).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-2", // certificate SAN is node-1
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a node-1 certificate must not verify as node-2"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ChvError::BackendUnavailable { .. }),
+            "expected a TLS dial failure, got {text}"
+        );
+        assert!(!text.contains("/run/chv"), "{text}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_a_missing_client_identity_without_a_unix_fallback() {
+        let pki = TcpTestPki::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("absent-client.crt");
+        let client_key = write_pem(dir.path(), "client.key", "not used");
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            1,
+            "node-1",
+            &missing,
+            &client_key,
+            &ca_cert,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a missing client certificate must fail closed"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ChvError::InvalidArgument { .. }),
+            "expected an identity error, got {text}"
+        );
+        assert!(text.contains("client_cert_path"), "{text}");
+        assert!(!text.contains("/run/chv"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_an_ip_literal_as_the_server_name() {
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            9443,
+            "192.168.10.20",
+            std::path::Path::new("/nonexistent.crt"),
+            std::path::Path::new("/nonexistent.key"),
+            std::path::Path::new("/nonexistent-ca.crt"),
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the TLS server name must be the node id, never the IP"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("IP address"), "{err}");
     }
 }

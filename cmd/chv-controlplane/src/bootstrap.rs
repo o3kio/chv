@@ -504,8 +504,14 @@ pub async fn build_service(
     // Created before the service implementations: shared by the lifecycle
     // service's operator relays (resolve-inspect-required), the overlay
     // manager, and the orchestrator.
-    let node_client_pool =
-        NodeClientPool::new().with_auth_token(config.effective_agent_auth_token());
+    //
+    // `effective_agent_transport()` folds the deprecated flat
+    // `agent_socket_pattern` alias into `[agent_transport].socket_pattern`
+    // once, so every dispatch path resolves the same pattern.
+    let agent_transport = config.effective_agent_transport();
+    let node_client_pool = NodeClientPool::new()
+        .with_auth_token(config.effective_agent_auth_token())
+        .with_dispatch_tls(agent_transport.tls.clone().map(Arc::new));
 
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
@@ -514,10 +520,7 @@ pub async fn build_service(
             event_repo.clone(),
             desired_state_repo.clone(),
         )
-        .with_node_egress(
-            node_client_pool.clone(),
-            config.agent_socket_pattern.clone(),
-        ),
+        .with_node_egress(node_client_pool.clone(), agent_transport.clone()),
     );
 
     let bff_state = chv_webui_bff::AppState {
@@ -922,7 +925,8 @@ pub async fn build_service(
 
     let overlay_manager = chv_controlplane_service::OverlayManager::new(
         node_client_pool.clone(),
-        config.agent_socket_pattern.clone(),
+        node_repo.clone(),
+        agent_transport.clone(),
     );
 
     // Dedicated migration-signing secret (issue #663). Deliberately a
@@ -959,7 +963,7 @@ pub async fn build_service(
     let orchestrator = Orchestrator::new(
         pool.clone(),
         operation_repo.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
         config.kernel_path.clone(),
         config.firmware_path.clone(),
         node_client_pool.clone(),
@@ -984,7 +988,7 @@ pub async fn build_service(
     let backup_worker = chv_controlplane_service::BackupWorker::new(
         pool.clone(),
         backup_repo.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
         node_client_pool.clone(),
         backup_staging_dir,
     );
@@ -1240,7 +1244,7 @@ pub async fn build_service(
     let mut migration_reaper = chv_controlplane_service::MigrationReaper::new(
         pool.clone(),
         node_client_pool.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
     );
     // Operator override for the no-progress (stall) timeout. This is not a
     // total-runtime cap: a migration may run for hours as long as it keeps

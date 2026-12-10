@@ -23,6 +23,7 @@ mod netbox_projection_worker;
 pub mod netbox_demo;
 mod node_client;
 mod node_client_pool;
+pub mod node_endpoint;
 mod orchestrator;
 pub mod overlay;
 pub mod peer_identity;
