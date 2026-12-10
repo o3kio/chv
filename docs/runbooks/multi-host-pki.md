@@ -216,8 +216,8 @@ replace is the single commit point:
 - the cache is rewritten only after the pointer commit. If that save fails, the
   agent rolls `current` back to the previous generation, restores the in-memory
   cache, and reports the rotation as failed. If the rollback itself fails, both
-  generations are still complete and the new pointer wins; the next startup
-  rewrites the cache from the pointer;
+  generations are still complete; the durable `current` pointer decides which
+  one the next startup loads, and startup rewrites the cache from it;
 - on startup the agent resolves `current` → `previous` → newest valid
   generation → a valid legacy flat cache identity, revalidating the material, and
   rewrites the cache when the resolved generation differs. A corrupted pointer or

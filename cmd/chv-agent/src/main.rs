@@ -1084,9 +1084,9 @@ async fn existing_server_material(cache: &NodeCache) -> Option<(Vec<u8>, Vec<u8>
 /// On a cache-save failure the pointer is rolled back to the previous
 /// generation and the in-memory cache is restored, so the process keeps serving
 /// exactly what the cache records. If the rollback itself fails, both
-/// generations remain valid and the new pointer wins; the cache is left with
-/// the new paths so the running process and the pointer agree, and the next
-/// startup rewrites the cache from the pointer.
+/// generations remain complete; the durable pointer decides which one the next
+/// startup loads and rewrites the cache from, while this process keeps using
+/// the newly validated generation it already resolved.
 async fn apply_rotation(
     config: &AgentConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
@@ -1201,8 +1201,8 @@ async fn apply_rotation(
                     error = %error,
                     rollback_error = %rollback_error,
                     generation = %published.generation,
-                    "cache save and identity-pointer rollback both failed; keeping the new \
-                     validated generation selected by the pointer (startup rewrites the cache)"
+                    "cache save and identity-pointer rollback both failed; both validated \
+                     generations remain complete and startup resolves the durable pointer"
                 );
             }
         }
