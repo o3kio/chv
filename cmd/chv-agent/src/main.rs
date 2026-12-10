@@ -514,6 +514,38 @@ async fn load_or_initialize_cache(config: &AgentConfig) -> NodeCache {
     }
 }
 
+/// ADR-029 §1: `CHV_ALLOW_INSECURE` is a dev-only compile-time escape hatch.
+/// A production build refuses it unconditionally; a multi-host deployment
+/// refuses it even on a `dev` build, because relaxing the peer-identity
+/// requirement on a network listener is exactly the posture the ADR prohibits.
+fn refuse_insecure_mode(
+    requested: bool,
+    dev_build: bool,
+    topology: DeploymentTopology,
+) -> Result<(), String> {
+    if !requested {
+        return Ok(());
+    }
+    if !dev_build {
+        return Err(
+            "CHV_ALLOW_INSECURE=1 is set but this build does not have the 'dev' Cargo feature. \
+             This env var relaxes the enrolled-agent mTLS credential requirement and must never \
+             be enabled in production. To use it for local development, rebuild with: \
+             cargo build --features dev"
+                .to_string(),
+        );
+    }
+    if topology == DeploymentTopology::MultiHost {
+        return Err(
+            "CHV_ALLOW_INSECURE=1 is refused when deployment.topology = multi-host \
+             (ADR-029 §1): the insecure mode relaxes the enrolled-agent mTLS credential \
+             requirement and a multi-host node must never run without its peer identity"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn now_unix_ms() -> i64 {
     chv_common::now_unix_ms()
 }
@@ -1250,15 +1282,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let allow_insecure_requested = std::env::var("CHV_ALLOW_INSECURE")
         .map(|v| v == "1")
         .unwrap_or(false);
-    if allow_insecure_requested && !cfg!(feature = "dev") {
-        return Err(
-            "CHV_ALLOW_INSECURE=1 is set but this build does not have the 'dev' Cargo feature. \
-             This env var relaxes the enrolled-agent mTLS credential requirement and must never \
-             be enabled in production. To use it for local development, rebuild with: \
-             cargo build --features dev"
-                .into(),
-        );
-    }
+    refuse_insecure_mode(
+        allow_insecure_requested,
+        cfg!(feature = "dev"),
+        config.deployment.topology,
+    )?;
 
     // #662: the agent-auth bypass is a second local-development escape
     // hatch. Config validation already refuses it when production = true;
@@ -3430,6 +3458,22 @@ mod tests {
             .await
             .expect_err("cert_path without key_path is a configuration error");
         assert!(err.contains("key_path"), "{err}");
+    }
+
+    #[test]
+    fn refuses_insecure_mode_on_a_multi_host_deployment() {
+        use chv_config::DeploymentTopology;
+        assert!(refuse_insecure_mode(false, true, DeploymentTopology::MultiHost).is_ok());
+        assert!(refuse_insecure_mode(true, true, DeploymentTopology::SingleHost).is_ok());
+
+        let dev_multi = refuse_insecure_mode(true, true, DeploymentTopology::MultiHost)
+            .expect_err("multi-host refuses the insecure bypass even on a dev build");
+        assert!(dev_multi.contains("multi-host"), "{dev_multi}");
+        assert!(dev_multi.contains("ADR-029"), "{dev_multi}");
+
+        let non_dev = refuse_insecure_mode(true, false, DeploymentTopology::MultiHost)
+            .expect_err("a production build refuses the insecure bypass first");
+        assert!(non_dev.contains("dev' Cargo feature"), "{non_dev}");
     }
 
     #[test]
