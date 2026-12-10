@@ -192,7 +192,10 @@ degrades to `unknown`.
    current write lease for. Because `stord` is not interposed on a running
    guest's writes, the agent MUST pause the VM after `t_self_pause = 30 s` of
    failed renewal and stop it if pause is unconfirmed within 10 s, reporting
-   `write_unfenced` otherwise (D-CL1). Reporting `write_unfenced` (or any
+   `write_unfenced` otherwise (D-CL1). The 10 s pause + 10 s stop ladder runs
+   in a dedicated supervised enforcement worker; the 5 s renewal tick only
+   dispatches it, so a hanging pause cannot starve renewal or the next
+   enforcement episode. Reporting `write_unfenced` (or any
    `ReportVolumeLeaseViolation`) durably closes the volume as `suspect`: the
    control plane records `violation_reason` and **refuses all new grants,
    renewals, releases, and handoff activation** for that volume until an

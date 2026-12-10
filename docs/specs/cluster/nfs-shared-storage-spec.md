@@ -180,9 +180,14 @@ local state per `(volume, epoch)`: the number of confirmed **live opens** and a
 whose open close was confirmed decrements it. A same-epoch re-entry (reconcile
 re-attach/recovery onto stord's one session per volume+path) adds a live open
 without creating new authority, so an older same-epoch close can never release
-a grant a newer local open still uses. When the last live open closes, the
-agent drops `live_opens` to zero and releases the CP row, then the witness, then
-removes the hint epoch-conditionally; records are kept for audit. A release the
+a grant a newer local open still uses. Because the agent's reconcile loop runs
+on every `TenantReady` pass, it skips a `(vm, volume)` re-attach while the
+process already holds a confirmed live open for that volume; after a restart
+the accounting is empty, so the first pass re-attaches exactly once instead of
+adding a phantom open (and an unreleasable grant) per pass. When the last live
+open closes, the agent drops `live_opens` to zero and releases the CP row, then
+the witness, then removes the hint epoch-conditionally; records are kept for
+audit. A release the
 CP refuses does **not** stay in `live_opens`: it sets `release_pending` and
 retains the hint, so the next last close, a strictly newer grant, or the
 renewal supervisor for an orphaned pending release retries the idempotent,
@@ -212,11 +217,19 @@ session.
 **Cancellation-safe renewal and bounded CP calls:** each renewal tick
 snapshots its per-volume failure state and writes it back only after that
 volume's tick completes. A tick aborted at the supervisor's 5 s deadline
-therefore leaves `first_failure_unix_ms`, `lost`, and `self_paused` exactly as
-they were, so the 30 s `t_self_pause` is measured across aborted ticks and a
-hung tick cannot reset the episode; an interrupted self-pause stays unhandled
-and is retried, while a completed one is recorded once. The agent's
-control-plane connect is bounded (5 s) and every volume-lease
+therefore leaves `first_failure_unix_ms` and `lost` exactly as they were, so
+the 30 s `t_self_pause` is measured across aborted ticks and a hung tick cannot
+reset the episode. Enforcement progress (which VMs are confirmed paused/stopped
+or unfenced) lives in a separate per-volume book owned by a dedicated
+supervised enforcement worker, so it is never torn down by an aborted tick. The
+tick only dispatches a job; the 10 s pause + 10 s stop ladder runs in the
+worker and never consumes the 5 s tick budget, and one volume's ladder does not
+block another volume's job. A job re-checks the cached epoch and this process's
+confirmed live-open epoch before acting on each VM, so a release + new grant
+during the await invalidates the job instead of pausing a VM that is healthy
+under the new epoch. A successful renewal clears the episode once no job is in
+flight, so a later failure starts a fresh episode and can pause again. The
+agent's control-plane connect is bounded (5 s) and every volume-lease
 `acquire`/`renew`/`release`/`get` call is bounded to 4 s (including the lazy
 reconnect for the lease surface). Elapse is a retryable
 `ControlPlaneUnavailable` naming the operation and volume; the timed-out call
@@ -241,8 +254,10 @@ handle and before permitting a boot, but it is **not** synchronously interposed
 on a running guest's writes. The enforceable runtime fence is the agent: after
 `t_self_pause = 30 s` of failed renewal it MUST pause every VM holding the
 volume, stop it if pause is not confirmed within 10 s, and report
-`write_unfenced` if neither succeeds (D-CL1). `O_DIRECT` is cache coherence,
-not write authority.
+`write_unfenced` if neither succeeds (D-CL1). The pause and stop use the local
+Cloud Hypervisor API, not the user stop/delete path, and the enforcement path
+never releases or transfers the lease. `O_DIRECT` is cache coherence, not write
+authority.
 
 **Fail-closed `write_unfenced` report (CP half):** the holder calls
 `ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind
@@ -257,8 +272,10 @@ the state and reason. A replay of the same violation is idempotent (`recorded =
 false`) and does not emit a second error-level event. v1 has **no operator
 reconciliation tool** for the resulting `suspect` row; the volume stays closed
 until one is added or the row is manually reconciled with recorded evidence.
-The agent-side pause → stop → report ladder is a separate follow-up; only the
-CP authority surface it calls is implemented here.
+The agent-side pause → stop → report ladder is implemented: an unconfirmed
+pause is followed by a hard stop, and a failed stop (or a report delivery
+failure) keeps the VM in the retry set while the next renewal tick retries the
+idempotent report.
 
 **Standby create (migration receiver):** under a CP-issued `handoff_prepared`
 ticket at `E+1`, the destination MAY `vm.create` the volume **standby

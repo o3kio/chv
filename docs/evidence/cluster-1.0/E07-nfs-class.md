@@ -16,9 +16,12 @@ witness, renewal worker, and a lease pauser are wired into **core-native**
 as well as the legacy and Core-managed compositions. Core-managed is the
 configured default and the mode the cluster lanes run; core-native is a
 selectable, separately verified mode (unit/helper coverage only).
-There is still no voluntary stop when pause cannot be confirmed, and the agent
-does not yet invoke the `write_unfenced` report. The **control-plane half** of
-that rule is implemented: `ReportVolumeLeaseViolation` durably closes an
+The agent now implements the full D-CL1 pause → stop → `write_unfenced`
+ladder: an unconfirmed pause is followed by a hard stop under the distinct
+`lease-unfenced` operation id, and if neither is confirmed the agent reports
+`write_unfenced`. The 10 s + 10 s ladder runs in a dedicated supervised
+enforcement worker, so the 5 s renewal tick only dispatches it and never blocks
+on a hung VMM call. `ReportVolumeLeaseViolation` durably closes an
 owned volume as `suspect` and refuses all new grants/renewals/releases/
 activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
 shared read-only `nfs` mode and no attach/detach lease gating. Destroy **is**
@@ -484,8 +487,10 @@ rolled back and the open refused, because a restart could otherwise not find
 the epoch to release. A same-epoch re-entry creates no new authority: it
 compares the refreshed hint with the persisted one, and if the new hint cannot
 be written it restores the previous in-memory hint and fails only that re-open.
-It never releases the shared CP row, removes the hint or changes the first
-open's live-open count.
+That failed attempt never releases the shared CP row, removes the hint, or
+increments `live_opens`; a successful re-entry does increment it (and the
+matching close decrements it), which is the accounting model that protects a
+newer same-epoch open from an older close.
 
 **Release after the handle closes.** The manager separates two pieces of local
 state per `(volume, epoch)`: confirmed **live opens** and a **pending-release**
@@ -692,16 +697,29 @@ other non-authority-ending error) is *unknown*: the worker records the first
 failure instant and keeps renewing. `NFS_LEASE_STALE`, `NFS_LEASE_FENCED`, and
 `NFS_LEASE_SUSPECT` are definitive authority loss.
 
-**Cancellation-safe tick state and bounded RPCs.** Each tick snapshots a
-volume's renewal state and writes it back only after that volume's tick
-completes. The supervisor aborts a tick that exceeds `LEASE_TICK_TIMEOUT`
-(5 s); an abort while renewing or pausing now leaves the stored
-`first_failure_unix_ms`, `lost`, and `self_paused` exactly as they were. The
-30 s `t_self_pause` is therefore measured across aborted ticks: a hung tick
-cannot reset the failure episode or postpone self-pause indefinitely. An
-interrupted self-pause remains unhandled and is retried on the next tick; a
-completed pause is marked handled and not repeated. The other volumes in the
-loop still renew after a failed volume.
+**Cancellation-safe tick state, asynchronous enforcement, and bounded RPCs.**
+Each tick snapshots a volume's renewal state and writes it back only after that
+volume's tick completes. The supervisor aborts a tick that exceeds
+`LEASE_TICK_TIMEOUT` (5 s); an abort while renewing leaves the stored
+`first_failure_unix_ms` and `lost` exactly as they were. The 30 s
+`t_self_pause` is therefore measured across aborted ticks: a hung renewal
+cannot reset the failure episode or postpone self-pause indefinitely. The other
+volumes in the loop still renew after a failed volume.
+
+Per-VM enforcement progress (confirmed paused/stopped, unfenced, and whether a
+job is in flight) lives in a separate per-volume book owned by a dedicated
+supervised enforcement worker, so an aborted tick cannot tear it down. The tick
+only dispatches a job inside its 5 s budget; the 10 s pause + 10 s stop ladder
+runs in the worker, and one volume's ladder does not block another's. A job
+re-checks the cached epoch and the process's confirmed live-open epoch
+immediately before acting on each VM, and again before the stop/report steps.
+A renewal result is also discarded when the cached epoch changed while its RPC
+was in flight (a release plus a new grant superseded it), instead of recording
+a stale loss or pausing under the old epoch. A successful renewal ends the
+episode once no job is in flight, so a later failure starts a fresh episode and
+can pause again; an epoch change resets the book. A job that panics or is
+aborted clears its in-flight marker through a drop guard and the supervisor
+keeps running.
 
 The agent's control-plane `connect()` is bounded by
 `CONTROL_PLANE_CONNECT_TIMEOUT` (5 s) and the volume-lease `acquire`/`renew`/
@@ -725,23 +743,36 @@ confirmed close: it keeps being renewed, the safe direction, until reconcile
 re-attaches or releases it. This does not change the renewal cadence, and the
 self-pause path still never releases authority.
 
-**Exact pause conditions.** The worker pauses every VM the cache records as
-attached to the volume (`NodeCache::vm_attachments`) through the local Cloud
-Hypervisor pause path when either:
+**Exact enforcement conditions.** The worker enforces every VM the cache
+records as attached to the volume (`NodeCache::vm_attachments`) through the
+local Cloud Hypervisor API when either:
 
 1. renewal returns a definitive authority loss (`NFS_LEASE_STALE` /
    `NFS_LEASE_FENCED` / `NFS_LEASE_SUSPECT`), or
 2. renewal has not succeeded for `>= LEASE_TTL_MS` (30 s) — `t_self_pause` —
    since the first failed attempt.
 
-Pause is idempotent: an already paused/stopped/absent VM is
-`AlreadyNotRunning`, not an error, and the same enforcement episode does not
-pause it again. The VM is **never stopped or deleted** by this path. A volume
-with no attached VM pauses nothing. Non-`nfs` volumes are never renewed.
+For each VM the ladder is: pause; if the pause is confirmed
+(`Paused`/`AlreadyNotRunning`) the VM is fenced. A pause error, or no
+confirmation within `LEASE_PAUSE_CONFIRM_TIMEOUT` (10 s), falls back to the
+D-CL1 hard stop through the local Cloud Hypervisor API under the distinct
+`lease-unfenced` operation id. This is **not** the user stop/delete path and
+never releases the lease. A confirmed stop is fenced. If the stop also errors
+or is unconfirmed within `LEASE_STOP_CONFIRM_TIMEOUT` (10 s), the worker marks
+the VM unfenced, logs `NFS_WRITE_UNFENCED:`, and calls
+`ReportVolumeLeaseViolation` with `kind = write_unfenced`. A report delivery
+failure keeps the VM in the unfenced set and retries the ladder and the
+idempotent report on the next tick. A VM confirmed paused/stopped in the
+current episode is not touched again; a successful renewal ends the episode so
+a later failure can enforce again. A volume with no attached VM enforces
+nothing. Non-`nfs` volumes are never renewed. The path never deletes a VM,
+never resumes one, and never transfers authority.
 
-**Marker.** Every enforcement action logs at `warn` with the stable
+**Markers.** Every pause/stop enforcement action logs at `warn` with the stable
 `NFS_LEASE_SELF_PAUSED:` marker plus `volume_id`, `epoch`, `vm`, `reason`, and
-the renewal error. `reason` is `authority_lost` or `renewal_failed`.
+the failure detail. The final "neither pause nor stop confirmed" path logs the
+stable literal `NFS_WRITE_UNFENCED:` marker (also carried in the `marker`
+field). `reason` is `authority_lost` or `renewal_failed`.
 
 **What is deliberately not done.**
 
@@ -750,19 +781,15 @@ the renewal error. `reason` is `authority_lost` or `renewal_failed`.
   by the enforcement path. The separate orphaned-pending-release retry only
   runs when `live_opens == 0` (a confirmed close already happened) and is not
   part of the self-pause decision.
-- **No retry after definitive loss.** That `(volume, epoch)` is skipped until
-  the normal release path removes the hint or a new grant allocates a new
-  epoch; a new epoch starts a fresh enforcement episode.
-- **No operator override.** D-CL1 additionally requires a stop if pause is not
-  confirmed within 10 s and a `write_unfenced` report if neither succeeds. This
-  slice still only logs the failed pause and leaves the VM running; the agent
-  pause → stop → report ladder is the separate follow-up wave. Only the
-  control-plane report surface it will call exists (see "Fail-closed
-  `write_unfenced` report" below).
-- **Expiry never transfers authority.** Renewal failure only pauses this
+- **No renewal retry after definitive loss.** That `(volume, epoch)` is skipped
+  for renewal until the normal release path removes the hint or a new grant
+  allocates a new epoch; a new epoch starts a fresh enforcement episode.
+  Enforcement itself is still retried for a VM that remains unfenced (for
+  example after a failed `write_unfenced` report delivery).
+- **Expiry never transfers authority.** Renewal failure only pauses/stops this
   node's local writers; it never grants, steals, or transfers an epoch.
-- **No auto-resume.** A VM paused by enforcement is not resumed when renewal
-  later succeeds; recovery is an operator/E09 decision.
+- **No auto-resume.** A VM paused or stopped by enforcement is not resumed when
+  renewal later succeeds; recovery is an operator/E09 decision.
 
 **Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
 place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
@@ -771,13 +798,14 @@ paths), passing the process `VmRuntime` as the pauser. Core-native
 starts the worker once with `AdapterLeasePauser` over the same
 `CloudHypervisorAdapter` the Core runtime uses; the pauser treats anything
 other than an observed `Running` VM — paused/stopped/created, or `NotFound` —
-as `AlreadyNotRunning`, and calls `pause_vm` at most once per episode. Each
-tick runs in a child task: a panic is logged and the supervisor continues, and
-a tick that exceeds 5 s is aborted and retried on the next cadence. Aborting a
-tick preserves its per-volume state (see above), so the failure episode and
-any unhandled self-pause survive. Tests drive
-`VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps; the
-supervisor test injects a clock and uses paused Tokio time.
+as `AlreadyNotRunning`. Each tick runs in a child task: a panic is logged and
+the supervisor continues, and a tick that exceeds 5 s is aborted and retried on
+the next cadence. Aborting a tick preserves its per-volume renewal state (see
+above). The enforcement worker is owned by the renewer, so dropping or aborting
+the renewal supervisor also aborts the worker and its in-flight jobs; a job
+panic is logged without ending the worker, and its drop guard clears the
+in-flight marker. Tests drive `VolumeLeaseRenewer::tick(now_unix_ms)` directly,
+so no test sleeps; the supervisor and ladder tests use paused Tokio time.
 
 Proved by:
 
@@ -794,13 +822,20 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::renewal_releases_an_orphaned_pending_release_instead_of_renewing` | a hint with `live_opens == 0` and a pending release is released (not renewed), the hint is cleared and the witness released |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_pauses_a_running_vm_once` | the adapter-backed pauser pauses an observed `Running` VM exactly once |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyNotRunning` and never paused |
+| `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_stops_a_vm_for_lease_loss` | the hard-stop fallback stops the local VMM and treats an absent VM as already stopped |
 | `chv-agent-core::volume_lease_renewal::tests::aborted_renewal_tick_keeps_the_first_failure_episode` | aborting a hung tick preserves `first_failure_unix_ms` instead of resetting the episode |
-| `chv-agent-core::volume_lease_renewal::tests::aborted_self_pause_stays_unhandled_and_is_retried` | an interrupted self-pause stays unhandled and is retried; a completed pause is marked handled |
+| `chv-agent-core::volume_lease_renewal::tests::in_flight_enforcement_is_not_clobbered_by_a_successful_renewal` | a success does not clear per-VM enforcement state under a running ladder; the deferred clear runs when the job finishes |
+| `chv-agent-core::volume_lease_renewal::tests::a_successful_renewal_ends_the_episode_so_a_new_failure_pauses_again` | recovery ends the episode, so a later failure starts a new one and pauses again |
+| `chv-agent-core::volume_lease_renewal::tests::renewal_result_is_discarded_when_the_epoch_changes_in_flight` | an epoch release + new grant during renewal discards the stale result instead of recording loss or pausing |
+| `chv-agent-core::volume_lease_renewal::tests::unconfirmed_pause_falls_back_to_a_stop` | an unconfirmed pause triggers the hard-stop fallback and a confirmed stop fences the VM |
+| `chv-agent-core::volume_lease_renewal::tests::unconfirmed_pause_and_stop_reports_write_unfenced_and_retries` | failed pause + failed stop reports `write_unfenced` and retries the ladder/report on the next tick |
 | `chv-agent-core::volume_lease_renewal::tests::supervisor_pauses_once_at_the_threshold_across_an_aborted_tick` | with paused time, a hung tick does not postpone the `>= 30 s` pause; it happens once and is not repeated |
+| `chv-agent-core::volume_lease_renewal::tests::aborting_the_supervisor_aborts_the_enforcement_worker_mid_job` | aborting the renewal supervisor stops the enforcement worker even while a hanging tick still holds the renewer, so the dropped job cannot later run its stop fallback |
 | `chv-agent-core::volume_lease_client::tests::lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume` | a never-completing lease call times out as `ControlPlaneUnavailable` naming the operation and volume |
 | `chv-agent-core::volume_lease_client::tests::timed_out_lease_rpc_releases_its_client_lock_and_is_retryable` | cancelling a timed-out lease call releases the client mutex for the next tick |
+| `chv-agent-core::reconcile::tests::reconcile_reattach_skips_a_volume_with_a_live_open` | a second reconcile pass over a live `nfs` open does not re-enter the grant or inflate `live_opens` |
 
-### Fail-closed `write_unfenced` report (E07.4, CP half)
+### Fail-closed `write_unfenced` report (E07.4, CP surface + agent invocation)
 
 **Surface.** Additive only: `VolumeLeaseService` gains
 `ReportVolumeLeaseViolation(ReportVolumeLeaseViolationRequest) returns
@@ -852,9 +887,11 @@ the error log.
 4 s `LEASE_RPC_TIMEOUT` like every other lease call), and
 `VolumeLeaseManager::report_write_unfenced(volume_id, epoch, reason)` sends
 `kind = "write_unfenced"`. A delivery failure is logged at `warn` and returns
-`false`; it never blocks, retries, or panics the local pause/stop path. The
-renewal state machine, pause logic, refcounts, and release accounting are
-unchanged, and no code calls the new manager method yet.
+`false`; it never blocks the local pause/stop path. The enforcement worker
+calls this method after an unconfirmed pause and stop, and an undelivered
+report leaves the VM in the unfenced set for the next renewal tick to retry.
+The renewal refcounts and release accounting are unchanged: the enforcement
+path never releases authority.
 
 Proved by:
 
@@ -870,14 +907,6 @@ Proved by:
 
 ### Not yet implemented (must not be claimed)
 
-- **Stop after an unconfirmed self-pause / agent-side `write_unfenced`
-  ladder**: renewal is implemented and pauses attached VMs at
-  `t_self_pause = 30 s`, but D-CL1's next step — stop the VM if pause is not
-  confirmed within 10 s, and report `write_unfenced` if neither succeeds — is
-  not implemented. A failed pause is logged at `warn` and the VM is left
-  running; the operator must act. The CP half (the report RPC, durable
-  `suspect` closure, and refusal matrix) and the manager helper exist, but no
-  pause/stop path invokes `report_write_unfenced` yet.
 - **Release on confirmed VM stop**: `stop_vm` stops the VMM but intentionally
   does not close stord sessions, so the volume stays `held` on the stopping
   node and a later start on another node is refused `NFS_LEASE_HELD` until the
@@ -899,9 +928,9 @@ Proved by:
   regression, not a feature.
 - **Attach/detach and destroy gating**: no attach lease check and no
   `expected_generation` destroy guard built on this row.
-- **Operator reconciliation**: `fenced`/`suspect` rows can only be produced by
-  a future slice; no `force-release`/override RPC exists, and v1 deliberately
-  refuses rather than guessing.
+- **Operator reconciliation**: `fenced` rows and `suspect` rows produced by a
+  `write_unfenced` report have no `force-release`/override RPC; v1 deliberately
+  refuses until an operator reconciles with recorded evidence.
 - **CP restart / HA reconciliation** of in-flight handoffs.
 - **Core-native hint visibility**: core-native persists lease hints only in
   `<cache_path>.lease-hints.json`, never in `cache.json` (the native-only
