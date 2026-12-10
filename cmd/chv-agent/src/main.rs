@@ -24,11 +24,14 @@ use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
 use chv_config::{AgentGrpcConfig, DeploymentTopology};
 use chv_errors::ChvError;
 use chv_observability::init_logger;
+use identity::{GenerationMaterial, IdentityPaths, ServerValidation, StageHooks};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
+
+mod identity;
 
 const FAILED_THRESHOLD: u32 = 6; // 6 ticks * 5s = 30s
 /// How often the composition-internal journal poller drives `scan_ready`.
@@ -586,46 +589,66 @@ async fn resolve_tls_paths(
     (tls_cert, tls_key, ca_cert)
 }
 
-/// Node-server identity for the TCP listener: explicit config wins, then the
-/// adopted server identity. The node-client credential is never a fallback.
+/// Refuse an explicitly configured listener identity.
 ///
-/// `[agent.grpc]` `cert_path`/`key_path` must be a complete pair; a
-/// half-configured pair is an error rather than a reason to fall back. When
-/// both are absent the enrolled node-server identity from the cache is used.
-/// `[agent].tls_*` is deliberately not consulted: after E01.3 that credential
-/// is the `clientAuth`-only node-client identity and must never be served
+/// `[agent.grpc]` is only valid on a multi-host node, and enrollment always
+/// issues a managed node-server identity. Serving an operator-supplied pair
+/// would bypass the control plane's rotation and the default revocation of the
+/// managed serial, so there is no supported configuration that needs it.
+#[derive(Debug)]
+struct ExplicitListenerIdentityOverride;
+
+impl std::fmt::Display for ExplicitListenerIdentityOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[agent.grpc] cert_path/key_path is not supported: the TCP listener must serve \
+             the managed node-server identity issued by the control plane at enrollment and \
+             rotated by it (the cached generation under {{runtime_dir}}/identity). An \
+             operator-supplied pair would bypass managed rotation and the default revocation \
+             of the served certificate. Remove cert_path and key_path from [agent.grpc] and \
+             restart the agent; it uses the enrolled node-server identity recorded in the \
+             cache and rotates once at startup if that identity is missing."
+        )
+    }
+}
+
+impl std::error::Error for ExplicitListenerIdentityOverride {}
+
+fn refuse_explicit_server_identity_override(
+    grpc: Option<&AgentGrpcConfig>,
+) -> Result<(), ExplicitListenerIdentityOverride> {
+    match grpc {
+        Some(grpc) if grpc.cert_path.is_some() || grpc.key_path.is_some() => {
+            Err(ExplicitListenerIdentityOverride)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Node-server identity for the TCP listener. Only the managed identity
+/// recorded by enrollment (and recovered from a generation) is eligible. The
+/// node-client credential is never a fallback, and `[agent].tls_*` is
+/// deliberately not consulted: after E01.3 that credential is the
+/// `clientAuth`-only node-client identity and must never be served
 /// (ADR-029 §3).
 async fn resolve_server_identity_paths(
-    grpc: &AgentGrpcConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
 ) -> Result<(PathBuf, PathBuf), String> {
-    match (grpc.cert_path.clone(), grpc.key_path.clone()) {
-        (Some(cert), Some(key)) => Ok((cert, key)),
-        (Some(_), None) => Err(
-            "[agent.grpc] cert_path is set without key_path; the node-server identity \
-             must be a complete certificate/key pair"
+    let cache = cache.lock().await;
+    match (
+        cache.server_certificate_path.as_deref(),
+        cache.server_private_key_path.as_deref(),
+    ) {
+        (Some(cert), Some(key)) => Ok((PathBuf::from(cert), PathBuf::from(key))),
+        _ => Err(
+            "[agent.grpc] requires the managed node-server identity issued at enrollment \
+             (the cache records no node-server certificate and private key); complete \
+             enrollment or re-enroll — an operator-supplied cert_path/key_path is not \
+             supported because the control plane must be able to rotate and revoke the \
+             served certificate"
                 .to_string(),
         ),
-        (None, Some(_)) => Err(
-            "[agent.grpc] key_path is set without cert_path; the node-server identity \
-             must be a complete certificate/key pair"
-                .to_string(),
-        ),
-        (None, None) => {
-            let cache = cache.lock().await;
-            match (
-                cache.server_certificate_path.as_deref(),
-                cache.server_private_key_path.as_deref(),
-            ) {
-                (Some(cert), Some(key)) => Ok((PathBuf::from(cert), PathBuf::from(key))),
-                _ => Err(
-                    "[agent.grpc] requires a node-server identity: set cert_path/key_path \
-                     or complete enrollment (the cache records no node-server certificate \
-                     and private key)"
-                        .to_string(),
-                ),
-            }
-        }
     }
 }
 
@@ -639,17 +662,7 @@ async fn resolve_server_identity_paths(
 /// E01.3a). Both cache paths must be present *and* the files must exist;
 /// anything else triggers exactly one adoption attempt.
 fn needs_server_identity_adoption(grpc: Option<&AgentGrpcConfig>, cache: &NodeCache) -> bool {
-    let Some(grpc) = grpc else {
-        return false;
-    };
-    // An operator-supplied pair *is* the identity the listener serves, so the
-    // control-plane-issued server material is unused either way. Adopting it
-    // would not make the store's recorded serial match what is served, and
-    // against a pre-E01.3a control plane the rotation returns no server
-    // identity — which would fail startup even though the listener has
-    // everything it needs. A half-configured pair is not adoption's problem
-    // either: listener resolution reports it as the configuration error it is.
-    if grpc.cert_path.is_some() || grpc.key_path.is_some() {
+    if grpc.is_none() {
         return false;
     }
     let (Some(cert), Some(key)) = (
@@ -661,6 +674,99 @@ fn needs_server_identity_adoption(grpc: Option<&AgentGrpcConfig>, cache: &NodeCa
     !(Path::new(cert).exists() && Path::new(key).exists())
 }
 
+fn cached_identity_paths(cache: &NodeCache) -> Option<IdentityPaths> {
+    Some(IdentityPaths {
+        generation: None,
+        client_certificate: PathBuf::from(cache.certificate_path.as_deref()?),
+        client_private_key: PathBuf::from(cache.private_key_path.as_deref()?),
+        ca_certificate: PathBuf::from(cache.ca_path.as_deref()?),
+        server_certificate: cache.server_certificate_path.as_deref().map(PathBuf::from),
+        server_private_key: cache.server_private_key_path.as_deref().map(PathBuf::from),
+    })
+}
+
+fn server_validation(grpc: Option<&AgentGrpcConfig>) -> Option<ServerValidation<'_>> {
+    grpc.map(|grpc| ServerValidation {
+        client_ca_path: &grpc.client_ca_path,
+        allowed_client_identity: &grpc.allowed_client_identity,
+    })
+}
+
+/// Resolve and record the newest valid identity generation before enrollment,
+/// adoption, or listener assembly. A pointer-committed generation wins over
+/// stale cache paths, and a damaged current generation falls back to the
+/// previous/newest valid one. A legacy flat cache identity remains usable.
+async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
+    let cached = cached_identity_paths(cache);
+    let Some(resolved) = identity::resolve_identity(
+        &config.runtime_dir,
+        cached.as_ref(),
+        server_validation(config.agent.grpc.as_ref()),
+        config.agent.grpc.is_some(),
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(generation) = resolved.generation.as_deref() else {
+        return;
+    };
+
+    let client_certificate = resolved
+        .paths
+        .client_certificate
+        .to_string_lossy()
+        .to_string();
+    let client_private_key = resolved
+        .paths
+        .client_private_key
+        .to_string_lossy()
+        .to_string();
+    let ca_certificate = resolved.paths.ca_certificate.to_string_lossy().to_string();
+    let server_certificate = resolved
+        .paths
+        .server_certificate
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    let server_private_key = resolved
+        .paths
+        .server_private_key
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+
+    let changed = cache.certificate_path.as_deref() != Some(client_certificate.as_str())
+        || cache.private_key_path.as_deref() != Some(client_private_key.as_str())
+        || cache.ca_path.as_deref() != Some(ca_certificate.as_str())
+        || (server_certificate.is_some()
+            && cache.server_certificate_path.as_deref() != server_certificate.as_deref())
+        || (server_private_key.is_some()
+            && cache.server_private_key_path.as_deref() != server_private_key.as_deref());
+    if !changed {
+        return;
+    }
+
+    info!(
+        generation,
+        "recovered the managed node identity generation and rewrote the cache"
+    );
+    cache.certificate_path = Some(client_certificate);
+    cache.private_key_path = Some(client_private_key);
+    cache.ca_path = Some(ca_certificate);
+    if server_certificate.is_some() {
+        cache.server_certificate_path = server_certificate;
+    }
+    if server_private_key.is_some() {
+        cache.server_private_key_path = server_private_key;
+    }
+    if let Err(error) = cache.save(&config.cache_path).await {
+        warn!(
+            error = %error,
+            "recovered identity generation is usable but the cache could not be rewritten; \
+             the next startup will resolve it again"
+        );
+    }
+}
+
 /// Resolve and validate the mTLS material the agent's TCP listener serves.
 ///
 /// Called at startup (fatal on failure) and after every successful applicable
@@ -670,7 +776,7 @@ async fn load_tcp_listener_config(
     grpc: &AgentGrpcConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
 ) -> Result<TcpListenerConfig, String> {
-    let (cert_path, key_path) = resolve_server_identity_paths(grpc, cache).await?;
+    let (cert_path, key_path) = resolve_server_identity_paths(cache).await?;
     TcpListenerConfig::from_files(
         &cert_path,
         &key_path,
@@ -954,114 +1060,171 @@ async fn write_server_identity(
     write_private_file(private_key_path, private_key_pem).await
 }
 
-/// Where a rotation response must be written. The node-client paths are
-/// authoritative in the cache; the node-server paths come from the cache when
-/// present, otherwise from the runtime dir (first adoption of a
-/// pre-E01.3a enrollment).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RotationTargets {
-    client_certificate: PathBuf,
-    client_private_key: PathBuf,
-    ca: PathBuf,
-    server_certificate: PathBuf,
-    server_private_key: PathBuf,
+#[derive(Debug, Clone)]
+struct RotationOutcome {
+    generation: String,
+    server_paths: Option<(PathBuf, PathBuf)>,
 }
 
-fn rotation_targets(runtime_dir: &Path, cache: &NodeCache) -> Result<RotationTargets, String> {
-    let client_certificate = cache
-        .certificate_path
-        .as_deref()
-        .ok_or("cache records no node-client certificate path")?;
-    let client_private_key = cache
-        .private_key_path
-        .as_deref()
-        .ok_or("cache records no node-client private key path")?;
-    let ca = cache
-        .ca_path
-        .as_deref()
-        .ok_or("cache records no node-client CA path")?;
-    Ok(RotationTargets {
-        client_certificate: PathBuf::from(client_certificate),
-        client_private_key: PathBuf::from(client_private_key),
-        ca: PathBuf::from(ca),
-        server_certificate: cache
-            .server_certificate_path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| runtime_dir.join("agent-server.crt")),
-        server_private_key: cache
-            .server_private_key_path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| runtime_dir.join("agent-server.key")),
-    })
+async fn existing_server_material(cache: &NodeCache) -> Option<(Vec<u8>, Vec<u8>)> {
+    let certificate = cache.server_certificate_path.as_deref()?;
+    let private_key = cache.server_private_key_path.as_deref()?;
+    match (
+        tokio::fs::read(certificate).await,
+        tokio::fs::read(private_key).await,
+    ) {
+        (Ok(certificate), Ok(private_key)) => Some((certificate, private_key)),
+        _ => None,
+    }
 }
 
-/// Write a rotation response. Both identities rotate in one commit, so a
-/// response carrying a node-server identity replaces the old server pair too;
-/// an empty server half keeps the existing files. Returns whether the
-/// node-server material was written (so the caller only records server paths
-/// that exist on disk).
-async fn write_rotation_material(
-    targets: &RotationTargets,
+/// Persist a rotation as one validated generation and commit it with the
+/// `identity/current` pointer. The cache is updated only after that commit.
+///
+/// On a cache-save failure the pointer is rolled back to the previous
+/// generation and the in-memory cache is restored, so the process keeps serving
+/// exactly what the cache records. If the rollback itself fails, both
+/// generations remain valid and the new pointer wins; the cache is left with
+/// the new paths so the running process and the pointer agree, and the next
+/// startup rewrites the cache from the pointer.
+async fn apply_rotation(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     rotated: &RotatedCertificate,
-) -> Result<bool, String> {
-    write_file_durable(&targets.client_certificate, &rotated.certificate_pem, 0o644)
-        .await
-        .map_err(|e| {
-            format!(
-                "failed to write rotated node-client certificate at {}: {e}",
-                targets.client_certificate.display()
-            )
-        })?;
-    write_private_file(&targets.client_private_key, &rotated.private_key_pem)
-        .await
-        .map_err(|e| {
-            format!(
-                "failed to write rotated node-client private key at {}: {e}",
-                targets.client_private_key.display()
-            )
-        })?;
-    write_file_durable(&targets.ca, &rotated.ca_pem, 0o644)
-        .await
-        .map_err(|e| {
-            format!(
-                "failed to write rotated CA certificate at {}: {e}",
-                targets.ca.display()
-            )
-        })?;
-    if !server_identity_present(
+    hooks: StageHooks,
+) -> Result<RotationOutcome, String> {
+    let snapshot = cache.lock().await.clone();
+    if snapshot.certificate_path.is_none()
+        || snapshot.private_key_path.is_none()
+        || snapshot.ca_path.is_none()
+    {
+        return Err("cache records no node-client certificate/key/CA path".to_string());
+    }
+
+    let server_material = if server_identity_present(
         &rotated.server_certificate_pem,
         &rotated.server_private_key_pem,
     ) {
-        return Ok(false);
+        Some((
+            rotated.server_certificate_pem.clone(),
+            rotated.server_private_key_pem.clone(),
+        ))
+    } else {
+        existing_server_material(&snapshot).await
+    };
+    if config.agent.grpc.is_some() && server_material.is_none() {
+        return Err(
+            "the control plane returned no node-server identity and the cache has no usable \
+             node-server pair; refusing to replace the listener identity with an incomplete \
+             generation"
+                .to_string(),
+        );
     }
-    write_server_identity(
-        &targets.server_certificate,
-        &targets.server_private_key,
-        &rotated.server_certificate_pem,
-        &rotated.server_private_key_pem,
+
+    let material = GenerationMaterial {
+        client_certificate: &rotated.certificate_pem,
+        client_private_key: &rotated.private_key_pem,
+        ca_certificate: &rotated.ca_pem,
+        server_certificate: server_material
+            .as_ref()
+            .map(|(certificate, _)| certificate.as_slice()),
+        server_private_key: server_material
+            .as_ref()
+            .map(|(_, private_key)| private_key.as_slice()),
+    };
+    let published = identity::publish_generation(
+        &config.runtime_dir,
+        material,
+        server_validation(config.agent.grpc.as_ref()),
+        hooks,
     )
     .await
-    .map_err(|e| {
-        format!(
-            "failed to write rotated node-server identity at {}: {e}",
-            targets.server_certificate.display()
+    .map_err(|error| format!("failed to publish the rotated certificate generation: {error}"))?;
+
+    let client_certificate = published
+        .paths
+        .client_certificate
+        .to_string_lossy()
+        .to_string();
+    let client_private_key = published
+        .paths
+        .client_private_key
+        .to_string_lossy()
+        .to_string();
+    let ca_certificate = published.paths.ca_certificate.to_string_lossy().to_string();
+    let server_paths = match (
+        published.paths.server_certificate.as_ref(),
+        published.paths.server_private_key.as_ref(),
+    ) {
+        (Some(certificate), Some(private_key)) => Some((certificate.clone(), private_key.clone())),
+        _ => None,
+    };
+    let server_certificate = server_paths
+        .as_ref()
+        .map(|(certificate, _)| certificate.to_string_lossy().to_string());
+    let server_private_key = server_paths
+        .as_ref()
+        .map(|(_, private_key)| private_key.to_string_lossy().to_string());
+
+    let save_result = {
+        let mut cache = cache.lock().await;
+        cache.certificate_path = Some(client_certificate);
+        cache.private_key_path = Some(client_private_key);
+        cache.ca_path = Some(ca_certificate);
+        if server_certificate.is_some() {
+            cache.server_certificate_path = server_certificate;
+        }
+        if server_private_key.is_some() {
+            cache.server_private_key_path = server_private_key;
+        }
+        cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
+        cache.save(&config.cache_path).await
+    };
+
+    if let Err(error) = save_result {
+        match identity::rollback_current_pointer(
+            &config.runtime_dir,
+            published.previous.as_deref(),
+            Some(published.generation.as_str()),
         )
-    })?;
-    Ok(true)
+        .await
+        {
+            Ok(()) => {
+                *cache.lock().await = snapshot;
+                return Err(format!(
+                    "failed to save the cache after certificate rotation; rolled the identity \
+                     pointer back to the previous generation: {error}"
+                ));
+            }
+            Err(rollback_error) => {
+                warn!(
+                    error = %error,
+                    rollback_error = %rollback_error,
+                    generation = %published.generation,
+                    "cache save and identity-pointer rollback both failed; keeping the new \
+                     validated generation selected by the pointer (startup rewrites the cache)"
+                );
+            }
+        }
+    }
+
+    Ok(RotationOutcome {
+        generation: published.generation,
+        server_paths,
+    })
 }
 
 /// Adopt the node-server identity once at startup (E01.3a §5).
 ///
 /// Used by an agent whose control plane was upgraded first: the store already
 /// records a `server_certificate_serial`, but this node never adopted the
-/// matching keypair. One rotation issues both identities; both are persisted
-/// before the cache records them, and the TCP listener only starts afterwards.
+/// matching keypair. One rotation issues both identities; the generation is
+/// committed before the cache records it, and the TCP listener only starts
+/// afterwards.
 async fn adopt_server_identity(
     config: &AgentConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
-) -> Result<(), String> {
+) -> Result<RotationOutcome, String> {
     let mut client = connect_enrollment_client(cache, config)
         .await
         .map_err(|e| format!("failed to connect for node-server identity adoption: {e}"))?;
@@ -1077,35 +1240,21 @@ async fn adopt_server_identity(
         .rotate_node_certificate(meta, &node_id)
         .await
         .map_err(|e| format!("node-server identity rotation failed for node {node_id}: {e}"))?;
-    let targets = {
-        let cache = cache.lock().await;
-        rotation_targets(&config.runtime_dir, &cache)
-            .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?
-    };
-    let wrote_server = write_rotation_material(&targets, &rotated)
+    let outcome = apply_rotation(config, cache, &rotated, StageHooks::default())
         .await
         .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?;
-    if !wrote_server {
+    if outcome.server_paths.is_none() {
         return Err(format!(
             "control plane returned no node-server identity for node {node_id}; the TCP \
-             listener cannot start without it (upgrade the control plane or set \
-             [agent.grpc].cert_path/key_path)"
+             listener cannot start without it (upgrade the control plane)"
         ));
     }
-    let mut cache = cache.lock().await;
-    cache.server_certificate_path = Some(targets.server_certificate.to_string_lossy().to_string());
-    cache.server_private_key_path = Some(targets.server_private_key.to_string_lossy().to_string());
-    cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
-    cache
-        .save(&config.cache_path)
-        .await
-        .map_err(|e| format!("failed to save cache after node-server identity adoption: {e}"))?;
     info!(
         node_id = %node_id,
-        server_certificate = %targets.server_certificate.display(),
+        generation = %outcome.generation,
         "adopted the enrolled node-server identity"
     );
-    Ok(())
+    Ok(outcome)
 }
 
 /// Report the first-enrollment result on the newly issued node identity.
@@ -1353,6 +1502,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     init_logger(&config.log_level)?;
 
+    // A listener identity supplied by the operator cannot be rotated or revoked
+    // by the control plane. Refuse it before any cache, network, or listener
+    // work so the remediation is unambiguous.
+    refuse_explicit_server_identity_override(config.agent.grpc.as_ref())?;
+
     // The agent's view of the node's stord backend (#379 DP4/DP5): learned
     // from the operator's stord.toml via the #385 stord_config_path key —
     // the same file the supervisor parses for respawn validation — so it
@@ -1410,6 +1564,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut cache = load_or_initialize_cache(&config).await;
+    // A pointer-committed generation wins over stale cache paths, and a
+    // damaged current generation falls back to the last-known-good one. This
+    // runs before enrollment so the enrollment client uses the recovered
+    // node-client pair.
+    recover_identity_layout(&config, &mut cache).await;
 
     // Enrollment
     if !cache.enrollment_complete {
@@ -1986,76 +2145,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     match client.rotate_node_certificate(meta, &node_id).await {
                         Ok(resp) => {
-                            let targets = {
-                                let cache = cache.lock().await;
-                                rotation_targets(&config.runtime_dir, &cache)
-                            };
-                            match targets {
-                                Ok(targets) => {
-                                    match write_rotation_material(&targets, &resp).await {
-                                        Ok(wrote_server) => {
-                                            // The cache is saved only after the
-                                            // rotated files are on disk, so a
-                                            // restart never points at material
-                                            // that was not written.
-                                            {
-                                                let mut cache = cache.lock().await;
-                                                if wrote_server {
-                                                    cache.server_certificate_path = Some(
-                                                        targets
-                                                            .server_certificate
-                                                            .to_string_lossy()
-                                                            .to_string(),
-                                                    );
-                                                    cache.server_private_key_path = Some(
-                                                        targets
-                                                            .server_private_key
-                                                            .to_string_lossy()
-                                                            .to_string(),
-                                                    );
-                                                }
-                                                cache.last_certificate_rotation_unix_ms = Some(now);
-                                                if let Err(e) = cache.save(&config.cache_path).await
-                                                {
-                                                    warn!(error = %e, "failed to save cache after certificate rotation");
-                                                }
-                                            }
-                                            // Blocker A: only now — both files
-                                            // durably written, cache saved — may
-                                            // the live listener switch identity.
-                                            // The replacement is read from disk
-                                            // and fully parsed first; a malformed
-                                            // bundle is logged and the old
-                                            // identity keeps serving.
-                                            if wrote_server {
-                                                if let Some(grpc) = config.agent.grpc.as_ref() {
-                                                    match load_tcp_listener_config(grpc, &cache)
-                                                        .await
-                                                    {
-                                                        Ok(tls) => {
-                                                            if let Some(tx) = tls_reload_tx.as_ref()
-                                                            {
-                                                                if tx.send(tls).is_err() {
-                                                                    warn!(
-                                                                        "TCP listener reload receiver is gone; \
-                                                                         the rotated identity applies on restart"
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            tracing::error!(
-                                                                error = %e,
-                                                                "rotated node-server identity failed validation; \
-                                                                 continuing to serve the previous identity"
+                            match apply_rotation(&config, &cache, &resp, StageHooks::default())
+                                .await
+                            {
+                                Ok(outcome) => {
+                                    info!(
+                                        generation = %outcome.generation,
+                                        "published a complete rotated identity generation"
+                                    );
+                                    // Only now — the generation is durable,
+                                    // validated, pointer-committed, and the
+                                    // cache saved — may the live listener
+                                    // switch identity. The replacement is read
+                                    // from disk and fully parsed first.
+                                    if outcome.server_paths.is_some() {
+                                        if let Some(grpc) = config.agent.grpc.as_ref() {
+                                            match load_tcp_listener_config(grpc, &cache).await {
+                                                Ok(tls) => {
+                                                    if let Some(tx) = tls_reload_tx.as_ref() {
+                                                        if tx.send(tls).is_err() {
+                                                            warn!(
+                                                                "TCP listener reload receiver is gone; \
+                                                                 the rotated identity applies on restart"
                                                             );
                                                         }
                                                     }
                                                 }
+                                                Err(e) => {
+                                                    tracing::error!(
+                                                        error = %e,
+                                                        "rotated node-server identity failed validation; \
+                                                         continuing to serve the previous identity"
+                                                    );
+                                                }
                                             }
-                                        }
-                                        Err(e) => {
-                                            warn!(error = %e, "failed to persist rotated certificate material");
                                         }
                                     }
                                 }
@@ -3352,103 +3475,440 @@ mod tests {
         assert!(cache.server_private_key_path.is_none());
     }
 
-    #[tokio::test]
-    async fn rotation_replaces_both_identity_pairs() {
-        let dir = tempfile::tempdir().unwrap();
-        let client_cert = dir.path().join("agent.crt");
-        let client_key = dir.path().join("agent.key");
-        let ca_path = dir.path().join("ca.crt");
-        let server_cert = dir.path().join("agent-server.crt");
-        let server_key = dir.path().join("agent-server.key");
-        for path in [
-            &client_cert,
-            &client_key,
-            &ca_path,
-            &server_cert,
-            &server_key,
-        ] {
-            std::fs::write(path, b"old").unwrap();
+    fn grpc_with_client_ca(ca: &EnrollmentTestCa, dir: &Path) -> AgentGrpcConfig {
+        let client_ca = dir.join("control-plane-client-ca.crt");
+        std::fs::write(&client_ca, &ca.cert_pem).unwrap();
+        AgentGrpcConfig {
+            client_ca_path: client_ca,
+            ..grpc_test_config()
         }
-        let mut cache = NodeCache::new("node-1");
-        cache.certificate_path = Some(client_cert.to_string_lossy().to_string());
-        cache.private_key_path = Some(client_key.to_string_lossy().to_string());
-        cache.ca_path = Some(ca_path.to_string_lossy().to_string());
-        cache.server_certificate_path = Some(server_cert.to_string_lossy().to_string());
-        cache.server_private_key_path = Some(server_key.to_string_lossy().to_string());
+    }
 
-        let targets = rotation_targets(dir.path(), &cache).unwrap();
-        let rotated = RotatedCertificate {
-            certificate_pem: b"new-client-cert".to_vec(),
-            private_key_pem: b"new-client-key".to_vec(),
-            ca_pem: b"new-ca".to_vec(),
-            server_certificate_pem: b"new-server-cert".to_vec(),
-            server_private_key_pem: b"new-server-key".to_vec(),
-        };
-        assert!(
-            write_rotation_material(&targets, &rotated).await.unwrap(),
-            "a response carrying server material must write it"
-        );
-        assert_eq!(std::fs::read(client_cert).unwrap(), b"new-client-cert");
-        assert_eq!(std::fs::read(client_key).unwrap(), b"new-client-key");
-        assert_eq!(std::fs::read(ca_path).unwrap(), b"new-ca");
-        assert_eq!(std::fs::read(server_cert).unwrap(), b"new-server-cert");
-        assert_eq!(std::fs::read(server_key).unwrap(), b"new-server-key");
+    fn rotation_config(dir: &tempfile::TempDir, ca: &EnrollmentTestCa) -> AgentConfig {
+        // The rotation validates the node-server pair with the same
+        // `TcpListenerConfig` builder the listener uses; installing the
+        // process provider here keeps these tests valid in isolation
+        // (nextest runs each test in its own process).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut config = enrollment_test_config(dir);
+        config.agent.grpc = Some(grpc_with_client_ca(ca, dir.path()));
+        config
+    }
+
+    fn issued_rotation(ca: &EnrollmentTestCa) -> RotatedCertificate {
+        let (client_cert, client_key, _) = issue_enrollment_test_leaf(ca, "node-1", false);
+        let (server_cert, server_key, _) = issue_enrollment_test_leaf(ca, "node-1", true);
+        RotatedCertificate {
+            certificate_pem: client_cert,
+            private_key_pem: client_key,
+            ca_pem: ca.cert_pem.clone(),
+            server_certificate_pem: server_cert,
+            server_private_key_pem: server_key,
+        }
+    }
+
+    fn seed_legacy_identity(
+        config: &AgentConfig,
+        cache: &mut NodeCache,
+        ca: &EnrollmentTestCa,
+    ) -> [PathBuf; 5] {
+        let (client_cert, client_key, _) = issue_enrollment_test_leaf(ca, "node-1", false);
+        let (server_cert, server_key, _) = issue_enrollment_test_leaf(ca, "node-1", true);
+        let paths = [
+            config.runtime_dir.join("agent.crt"),
+            config.runtime_dir.join("agent.key"),
+            config.runtime_dir.join("ca.crt"),
+            config.runtime_dir.join("agent-server.crt"),
+            config.runtime_dir.join("agent-server.key"),
+        ];
+        std::fs::create_dir_all(&config.runtime_dir).unwrap();
+        for (path, contents) in paths.iter().zip([
+            client_cert.as_slice(),
+            client_key.as_slice(),
+            ca.cert_pem.as_slice(),
+            server_cert.as_slice(),
+            server_key.as_slice(),
+        ]) {
+            std::fs::write(path, contents).unwrap();
+        }
+        cache.certificate_path = Some(paths[0].to_string_lossy().to_string());
+        cache.private_key_path = Some(paths[1].to_string_lossy().to_string());
+        cache.ca_path = Some(paths[2].to_string_lossy().to_string());
+        cache.server_certificate_path = Some(paths[3].to_string_lossy().to_string());
+        cache.server_private_key_path = Some(paths[4].to_string_lossy().to_string());
+        paths
+    }
+
+    fn generation_material<'a>(rotated: &'a RotatedCertificate) -> GenerationMaterial<'a> {
+        GenerationMaterial {
+            client_certificate: &rotated.certificate_pem,
+            client_private_key: &rotated.private_key_pem,
+            ca_certificate: &rotated.ca_pem,
+            server_certificate: Some(&rotated.server_certificate_pem),
+            server_private_key: Some(&rotated.server_private_key_pem),
+        }
+    }
+
+    fn read_files(paths: &[PathBuf]) -> Vec<Vec<u8>> {
+        paths
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect()
+    }
+
+    fn test_server_validation(grpc: &AgentGrpcConfig) -> ServerValidation<'_> {
+        ServerValidation {
+            client_ca_path: &grpc.client_ca_path,
+            allowed_client_identity: &grpc.allowed_client_identity,
+        }
     }
 
     #[tokio::test]
-    async fn rotation_without_server_pems_keeps_old_server_files() {
+    async fn rotation_publishes_a_complete_generation_and_never_overwrites_live_files() {
+        let ca = enrollment_test_ca("node-ca");
         let dir = tempfile::tempdir().unwrap();
-        let client_cert = dir.path().join("agent.crt");
-        let client_key = dir.path().join("agent.key");
-        let ca_path = dir.path().join("ca.crt");
-        let server_cert = dir.path().join("agent-server.crt");
-        let server_key = dir.path().join("agent-server.key");
-        for path in [
-            &client_cert,
-            &client_key,
-            &ca_path,
-            &server_cert,
-            &server_key,
-        ] {
-            std::fs::write(path, b"old").unwrap();
-        }
-        let mut cache = NodeCache::new("node-1");
-        cache.certificate_path = Some(client_cert.to_string_lossy().to_string());
-        cache.private_key_path = Some(client_key.to_string_lossy().to_string());
-        cache.ca_path = Some(ca_path.to_string_lossy().to_string());
-        cache.server_certificate_path = Some(server_cert.to_string_lossy().to_string());
-        cache.server_private_key_path = Some(server_key.to_string_lossy().to_string());
+        let config = rotation_config(&dir, &ca);
+        let mut seeded = NodeCache::new("node-1");
+        let live_paths = seed_legacy_identity(&config, &mut seeded, &ca);
+        let live_bytes = read_files(&live_paths);
+        let cache = Arc::new(tokio::sync::Mutex::new(seeded));
+        let rotated = issued_rotation(&ca);
 
-        let targets = rotation_targets(dir.path(), &cache).unwrap();
-        let rotated = RotatedCertificate {
-            certificate_pem: b"new-client-cert".to_vec(),
-            private_key_pem: b"new-client-key".to_vec(),
-            ca_pem: b"new-ca".to_vec(),
-            server_certificate_pem: Vec::new(),
-            server_private_key_pem: Vec::new(),
-        };
+        let outcome = apply_rotation(&config, &cache, &rotated, StageHooks::default())
+            .await
+            .expect("a complete validated rotation must commit");
+
         assert!(
-            !write_rotation_material(&targets, &rotated).await.unwrap(),
-            "an empty server half must not claim to have written one"
+            outcome.generation.starts_with('g'),
+            "generation {} must be managed",
+            outcome.generation
         );
-        assert_eq!(std::fs::read(client_cert).unwrap(), b"new-client-cert");
-        assert_eq!(std::fs::read(server_cert).unwrap(), b"old");
-        assert_eq!(std::fs::read(server_key).unwrap(), b"old");
+        assert_eq!(
+            read_files(&live_paths),
+            live_bytes,
+            "the previous live files must never be overwritten"
+        );
+        let current =
+            std::fs::read_to_string(identity::identity_dir(&config.runtime_dir).join("current"))
+                .unwrap();
+        assert_eq!(current.trim(), outcome.generation);
+        let (server_cert, server_key) = outcome.server_paths.expect("server pair published");
+        assert_eq!(
+            std::fs::read(server_cert).unwrap(),
+            rotated.server_certificate_pem
+        );
+        assert_eq!(
+            std::fs::read(server_key).unwrap(),
+            rotated.server_private_key_pem
+        );
+
+        let cache = cache.lock().await;
+        assert!(cache
+            .certificate_path
+            .as_deref()
+            .unwrap()
+            .contains("/identity/g"));
+        assert_eq!(
+            std::fs::read(cache.certificate_path.as_deref().unwrap()).unwrap(),
+            rotated.certificate_pem
+        );
+        assert!(cache.last_certificate_rotation_unix_ms.is_some());
     }
 
     #[tokio::test]
-    async fn server_identity_resolution_prefers_explicit_config() {
+    async fn rotation_without_server_pems_reuses_the_last_known_good_server_pair() {
+        let ca = enrollment_test_ca("node-ca");
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
-        cache.lock().await.server_certificate_path = Some("/cached/server.crt".to_string());
-        cache.lock().await.server_private_key_path = Some("/cached/server.key".to_string());
+        let config = rotation_config(&dir, &ca);
+        let mut seeded = NodeCache::new("node-1");
+        let live_paths = seed_legacy_identity(&config, &mut seeded, &ca);
+        let live_server_certificate = std::fs::read(&live_paths[3]).unwrap();
+        let live_server_private_key = std::fs::read(&live_paths[4]).unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(seeded));
+        let mut rotated = issued_rotation(&ca);
+        rotated.server_certificate_pem.clear();
+        rotated.server_private_key_pem.clear();
+
+        let outcome = apply_rotation(&config, &cache, &rotated, StageHooks::default())
+            .await
+            .expect("a client-only rotation must reuse the live server pair");
+
+        let (server_cert, server_key) = outcome.server_paths.expect("server pair carried over");
+        assert_eq!(std::fs::read(server_cert).unwrap(), live_server_certificate);
+        assert_eq!(std::fs::read(server_key).unwrap(), live_server_private_key);
+        assert_eq!(
+            std::fs::read(&live_paths[3]).unwrap(),
+            live_server_certificate,
+            "the old listener files stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotation_write_failure_at_every_file_leaves_files_cache_and_restart_identity_untouched(
+    ) {
+        for fail_at in 0..5 {
+            let ca = enrollment_test_ca("node-ca");
+            let dir = tempfile::tempdir().unwrap();
+            let config = rotation_config(&dir, &ca);
+            let mut seeded = NodeCache::new("node-1");
+            let live_paths = seed_legacy_identity(&config, &mut seeded, &ca);
+            seeded.save(&config.cache_path).await.unwrap();
+            let live_bytes = read_files(&live_paths);
+            let cache_bytes = std::fs::read(&config.cache_path).unwrap();
+            let cache = Arc::new(tokio::sync::Mutex::new(seeded));
+            let rotated = issued_rotation(&ca);
+
+            let error = apply_rotation(
+                &config,
+                &cache,
+                &rotated,
+                StageHooks {
+                    fail_write_at: Some(fail_at),
+                },
+            )
+            .await
+            .expect_err("an injected staged write failure must abort the rotation");
+            assert!(
+                error.contains("injected staged identity write failure"),
+                "failure {fail_at} must preserve the injected IO reason: {error}"
+            );
+
+            assert_eq!(
+                read_files(&live_paths),
+                live_bytes,
+                "failure {fail_at}: every pre-existing file must be byte-identical"
+            );
+            assert_eq!(
+                std::fs::read(&config.cache_path).unwrap(),
+                cache_bytes,
+                "failure {fail_at}: the cache must be unchanged"
+            );
+
+            let cache_guard = cache.lock().await;
+            let resolved = identity::resolve_identity(
+                &config.runtime_dir,
+                cached_identity_paths(&cache_guard).as_ref(),
+                Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
+                true,
+            )
+            .await
+            .expect("a simulated restart must still load a valid identity");
+            assert!(
+                resolved.generation.is_none(),
+                "failure {fail_at}: no generation was committed, so the legacy pair must win"
+            );
+            assert_eq!(read_files(&live_paths), live_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_after_pointer_commit_before_cache_save_recovers_the_new_generation() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let mut seeded = NodeCache::new("node-1");
+        seed_legacy_identity(&config, &mut seeded, &ca);
+        let rotated = issued_rotation(&ca);
+        let grpc = config.agent.grpc.as_ref().unwrap();
+
+        // Simulate the commit and a crash immediately after it: the pointer is
+        // new, the cache still points at the old flat files.
+        let published = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&rotated),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .expect("pointer commit");
+
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            cached_identity_paths(&seeded).as_ref(),
+            Some(test_server_validation(grpc)),
+            true,
+        )
+        .await
+        .expect("startup must recover a valid identity");
+        assert_eq!(
+            resolved.generation.as_deref(),
+            Some(published.generation.as_str()),
+            "the pointer-committed generation must win over the stale cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn damaged_current_generation_falls_back_to_the_previous_one() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let grpc = config.agent.grpc.as_ref().unwrap();
+        let first = issued_rotation(&ca);
+        let second = issued_rotation(&ca);
+
+        let first_published = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&first),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+        let second_published = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&second),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+
+        // A partially deleted current generation must not brick startup.
+        std::fs::remove_file(
+            identity::identity_dir(&config.runtime_dir)
+                .join(&second_published.generation)
+                .join("server.key"),
+        )
+        .unwrap();
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            None,
+            Some(test_server_validation(grpc)),
+            true,
+        )
+        .await
+        .expect("the previous complete generation must be used");
+        assert_eq!(
+            resolved.generation.as_deref(),
+            Some(first_published.generation.as_str())
+        );
+
+        // A corrupted pointer is ignored and the newest valid generation wins.
+        std::fs::write(
+            identity::identity_dir(&config.runtime_dir).join("current"),
+            "../escape",
+        )
+        .unwrap();
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            None,
+            Some(test_server_validation(grpc)),
+            true,
+        )
+        .await
+        .expect("a corrupted pointer must fall through to the newest valid generation");
+        assert_eq!(
+            resolved.generation.as_deref(),
+            Some(first_published.generation.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn damaged_first_generation_falls_back_to_the_enrollment_layout() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let grpc = config.agent.grpc.as_ref().unwrap();
+        let mut seeded = NodeCache::new("node-1");
+        let live_paths = seed_legacy_identity(&config, &mut seeded, &ca);
+        let live_bytes = read_files(&live_paths);
+
+        let published = identity::publish_generation(
+            &config.runtime_dir,
+            generation_material(&issued_rotation(&ca)),
+            Some(test_server_validation(grpc)),
+            StageHooks::default(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(
+            identity::identity_dir(&config.runtime_dir)
+                .join(&published.generation)
+                .join("client.key"),
+        )
+        .unwrap();
+
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            None,
+            Some(test_server_validation(grpc)),
+            true,
+        )
+        .await
+        .expect("the enrollment layout is the last-known-good identity");
+        assert!(resolved.generation.is_none());
+        assert_eq!(resolved.paths.client_certificate, live_paths[0]);
+        assert_eq!(read_files(&live_paths), live_bytes);
+    }
+
+    #[tokio::test]
+    async fn cache_save_failure_rolls_the_pointer_back_to_the_previous_identity() {
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let mut seeded = NodeCache::new("node-1");
+        let live_paths = seed_legacy_identity(&config, &mut seeded, &ca);
+        let live_bytes = read_files(&live_paths);
+        // A directory where the cache file belongs makes the atomic cache save
+        // fail after the generation has been published.
+        std::fs::create_dir(&config.cache_path).unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(seeded));
+        let rotated = issued_rotation(&ca);
+
+        let error = apply_rotation(&config, &cache, &rotated, StageHooks::default())
+            .await
+            .expect_err("a cache-save failure must not be reported as a committed rotation");
+        assert!(
+            error.contains("rolled the identity pointer back"),
+            "the error must name the rollback: {error}"
+        );
+        assert!(
+            !identity::identity_dir(&config.runtime_dir)
+                .join("current")
+                .exists(),
+            "with no previous generation the commit pointer must be removed"
+        );
+        assert_eq!(read_files(&live_paths), live_bytes);
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.certificate_path.as_deref(),
+            Some(live_paths[0].to_string_lossy().as_ref()),
+            "the in-memory cache must be restored to the on-disk record"
+        );
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            cached_identity_paths(&cache).as_ref(),
+            Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
+            true,
+        )
+        .await
+        .expect("startup must keep loading the old identity after the rollback");
+        assert!(resolved.generation.is_none());
+    }
+
+    #[test]
+    fn explicit_listener_identity_override_is_refused_before_binding() {
+        let dir = tempfile::tempdir().unwrap();
         let mut grpc = grpc_test_config();
         grpc.cert_path = Some(dir.path().join("explicit.crt"));
         grpc.key_path = Some(dir.path().join("explicit.key"));
 
-        let (cert, key) = resolve_server_identity_paths(&grpc, &cache).await.unwrap();
-        assert_eq!(cert, dir.path().join("explicit.crt"));
-        assert_eq!(key, dir.path().join("explicit.key"));
+        let error = refuse_explicit_server_identity_override(Some(&grpc))
+            .expect_err("an operator-supplied listener identity must be refused");
+        let message = error.to_string();
+        assert!(message.contains("[agent.grpc]"), "{message}");
+        assert!(
+            message.contains("managed node-server identity"),
+            "{message}"
+        );
+        assert!(message.contains("rotation"), "{message}");
+        assert!(message.contains("revocation"), "{message}");
+        assert!(
+            refuse_explicit_server_identity_override(Some(&grpc_test_config())).is_ok(),
+            "the enrolled identity is the only supported listener source"
+        );
+        assert!(refuse_explicit_server_identity_override(None).is_ok());
     }
 
     #[tokio::test]
@@ -3468,9 +3928,7 @@ mod tests {
                 .to_string(),
         );
 
-        let (cert, key) = resolve_server_identity_paths(&grpc_test_config(), &cache)
-            .await
-            .unwrap();
+        let (cert, key) = resolve_server_identity_paths(&cache).await.unwrap();
         assert_eq!(cert, dir.path().join("agent-server.crt"));
         assert_eq!(key, dir.path().join("agent-server.key"));
     }
@@ -3485,12 +3943,16 @@ mod tests {
             cache.ca_path = Some("/cached/ca.crt".to_string());
         }
 
-        let err = resolve_server_identity_paths(&grpc_test_config(), &cache)
+        let err = resolve_server_identity_paths(&cache)
             .await
             .expect_err("a node-client credential must never serve the listener");
         assert!(
             err.contains("node-server identity"),
             "error must name the node-server identity: {err}"
+        );
+        assert!(
+            err.contains("operator-supplied"),
+            "error must explain the removed override: {err}"
         );
     }
 
@@ -3680,22 +4142,10 @@ mod tests {
         assert!(agent_config.tls_cert_path.is_some());
         assert!(agent_config.tls_key_path.is_some());
 
-        let err = resolve_server_identity_paths(&grpc_test_config(), &cache)
+        let err = resolve_server_identity_paths(&cache)
             .await
             .expect_err("[agent].tls_* must not stand in for the node-server identity");
         assert!(err.contains("node-server identity"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn server_identity_resolution_rejects_half_configured_pair() {
-        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
-        let mut grpc = grpc_test_config();
-        grpc.cert_path = Some(PathBuf::from("/etc/chv/tls/server.crt"));
-
-        let err = resolve_server_identity_paths(&grpc, &cache)
-            .await
-            .expect_err("cert_path without key_path is a configuration error");
-        assert!(err.contains("key_path"), "{err}");
     }
 
     #[test]
@@ -3750,31 +4200,17 @@ mod tests {
     }
 
     #[test]
-    fn needs_server_identity_adoption_defers_to_an_explicit_config_pair() {
-        // An operator-supplied pair is served as-is; the control-plane-issued
-        // server identity is unused, so a rotation would neither make the
-        // store's serial match nor help against an older control plane that
-        // returns no server PEMs (which would otherwise fail startup).
+    fn needs_server_identity_adoption_only_considers_the_managed_identity() {
+        // An explicit [agent.grpc] pair is refused before this point, so a
+        // listener without a managed identity always needs one adoption.
         let cache = NodeCache::new("node-1");
         assert!(
             needs_server_identity_adoption(Some(&grpc_test_config()), &cache),
-            "an enrolled node with no server identity needs adoption"
+            "an enrolled node with no managed server identity needs adoption"
         );
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut explicit = grpc_test_config();
-        explicit.cert_path = Some(dir.path().join("server.crt"));
-        explicit.key_path = Some(dir.path().join("server.key"));
         assert!(
-            !needs_server_identity_adoption(Some(&explicit), &cache),
-            "an explicit complete pair needs no adoption"
-        );
-
-        let mut half = grpc_test_config();
-        half.cert_path = Some(dir.path().join("server.crt"));
-        assert!(
-            !needs_server_identity_adoption(Some(&half), &cache),
-            "a half-configured pair is a listener configuration error, not an adoption trigger"
+            !needs_server_identity_adoption(None, &cache),
+            "a node without a TCP listener needs no server identity"
         );
     }
 }
