@@ -148,14 +148,18 @@ pub struct AgentGrpcConfig {
     /// identity, and trusting the node CA here would let any node impersonate
     /// the control plane (ADR-029 §3).
     pub client_ca_path: PathBuf,
-    /// Node-server certificate used by the TCP listener. Falls back to
-    /// `[agent].tls_cert_path` when unset (E01.3 will split the node-client
-    /// and node-server identities).
+    /// Node-server certificate used by the TCP listener. When this and
+    /// `key_path` are both set they take precedence over the enrolled
+    /// node-server identity recorded in the agent cache. The node-client
+    /// (enrollment) credential and `[agent].tls_cert_path` are never used as a
+    /// fallback (ADR-029 §3).
     #[serde(default)]
     pub cert_path: Option<PathBuf>,
-    /// Node-server private key used by the TCP listener. Falls back to
-    /// `[agent].tls_key_path` when unset (E01.3 will split the node-client
-    /// and node-server identities).
+    /// Node-server private key used by the TCP listener. When this and
+    /// `cert_path` are both set they take precedence over the enrolled
+    /// node-server identity recorded in the agent cache. The node-client
+    /// (enrollment) credential and `[agent].tls_key_path` are never used as a
+    /// fallback (ADR-029 §3).
     #[serde(default)]
     pub key_path: Option<PathBuf>,
     /// Control-plane client certificate CN accepted on the TCP listener. The

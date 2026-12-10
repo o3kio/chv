@@ -6,17 +6,29 @@ pub struct EnrollmentClient {
     inner: proto::enrollment_service_client::EnrollmentServiceClient<Channel>,
 }
 
+/// Node identity issued for the *client* direction (agent → control plane),
+/// plus the node-server identity the control plane dials (ADR-029 §3).
+///
+/// The server fields are empty when the control plane predates E01.3a: an
+/// older control plane does not mint the second identity, and an agent must
+/// then keep whatever node-server identity it already holds.
 pub struct BootstrapResponse {
     pub node_id: String,
     pub certificate_pem: Vec<u8>,
     pub private_key_pem: Vec<u8>,
     pub ca_pem: Vec<u8>,
+    pub server_certificate_pem: Vec<u8>,
+    pub server_private_key_pem: Vec<u8>,
 }
 
+/// Both identities rotated in one commit. `server_*` is empty when the control
+/// plane predates E01.3a.
 pub struct RotatedCertificate {
     pub certificate_pem: Vec<u8>,
     pub private_key_pem: Vec<u8>,
     pub ca_pem: Vec<u8>,
+    pub server_certificate_pem: Vec<u8>,
+    pub server_private_key_pem: Vec<u8>,
 }
 
 impl EnrollmentClient {
@@ -116,6 +128,8 @@ impl EnrollmentClient {
             certificate_pem: inner.certificate_pem,
             private_key_pem: inner.private_key_pem,
             ca_pem: inner.ca_pem,
+            server_certificate_pem: inner.server_certificate_pem,
+            server_private_key_pem: inner.server_private_key_pem,
         })
     }
 
@@ -146,6 +160,8 @@ impl EnrollmentClient {
             certificate_pem: inner.certificate_pem,
             private_key_pem: inner.private_key_pem,
             ca_pem: inner.ca_pem,
+            server_certificate_pem: inner.server_certificate_pem,
+            server_private_key_pem: inner.server_private_key_pem,
         })
     }
 
@@ -208,8 +224,8 @@ mod tests {
                 certificate_pem: b"cert-pem".to_vec(),
                 private_key_pem: b"key-pem".to_vec(),
                 ca_pem: b"ca-pem".to_vec(),
-                server_certificate_pem: Vec::new(),
-                server_private_key_pem: Vec::new(),
+                server_certificate_pem: b"server-cert-pem".to_vec(),
+                server_private_key_pem: b"server-key-pem".to_vec(),
             }))
         }
 
@@ -228,8 +244,8 @@ mod tests {
                 certificate_pem: b"rotated-cert".to_vec(),
                 private_key_pem: b"rotated-key".to_vec(),
                 ca_pem: b"rotated-ca".to_vec(),
-                server_certificate_pem: Vec::new(),
-                server_private_key_pem: Vec::new(),
+                server_certificate_pem: b"rotated-server-cert".to_vec(),
+                server_private_key_pem: b"rotated-server-key".to_vec(),
             }))
         }
 
@@ -308,6 +324,8 @@ mod tests {
         assert_eq!(resp.certificate_pem, b"cert-pem");
         assert_eq!(resp.private_key_pem, b"key-pem");
         assert_eq!(resp.ca_pem, b"ca-pem");
+        assert_eq!(resp.server_certificate_pem, b"server-cert-pem");
+        assert_eq!(resp.server_private_key_pem, b"server-key-pem");
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
@@ -351,6 +369,8 @@ mod tests {
         assert_eq!(resp.certificate_pem, b"rotated-cert");
         assert_eq!(resp.private_key_pem, b"rotated-key");
         assert_eq!(resp.ca_pem, b"rotated-ca");
+        assert_eq!(resp.server_certificate_pem, b"rotated-server-cert");
+        assert_eq!(resp.server_private_key_pem, b"rotated-server-key");
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;

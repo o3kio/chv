@@ -257,6 +257,21 @@ impl TcpListenerConfig {
         })
     }
 
+    /// Parse the configured material exactly as [`AgentServer::serve_tcp`]
+    /// will, without binding a socket. Startup tests use this to prove that
+    /// persisted key material is accepted before a listener is assembled.
+    pub fn validate(&self) -> Result<(), ChvError> {
+        tonic::transport::Server::builder()
+            .tls_config(self.server_tls_config())
+            .map(|_| ())
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "[agent.grpc] tls".to_string(),
+                reason: format!(
+                    "cannot build the mTLS server configuration (cert/key/client_ca): {e}"
+                ),
+            })
+    }
+
     fn server_tls_config(&self) -> ServerTlsConfig {
         // `client_ca_root` is what makes rustls require a client certificate;
         // `client_auth_optional` is deliberately never set. A missing or

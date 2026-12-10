@@ -7,7 +7,7 @@ use chv_agent_core::{
     console_server::ConsoleServer,
     control_plane::ControlPlaneClient,
     daemon_clients::{NwdClient, StordClient},
-    enrollment::{BootstrapResponse, EnrollmentClient},
+    enrollment::{BootstrapResponse, EnrollmentClient, RotatedCertificate},
     health::{check_host_resources, HealthAggregator},
     inventory::InventoryReporter,
     metrics_server::{metrics_router, MetricsState},
@@ -20,7 +20,7 @@ use chv_agent_core::{
     vm_runtime::VmRuntime,
 };
 use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
-use chv_config::DeploymentTopology;
+use chv_config::{AgentGrpcConfig, DeploymentTopology};
 use chv_errors::ChvError;
 use chv_observability::init_logger;
 use std::path::{Path, PathBuf};
@@ -540,6 +540,71 @@ async fn resolve_tls_paths(
     (tls_cert, tls_key, ca_cert)
 }
 
+/// Node-server identity for the TCP listener: explicit config wins, then the
+/// adopted server identity. The node-client credential is never a fallback.
+///
+/// `[agent.grpc]` `cert_path`/`key_path` must be a complete pair; a
+/// half-configured pair is an error rather than a reason to fall back. When
+/// both are absent the enrolled node-server identity from the cache is used.
+/// `[agent].tls_*` is deliberately not consulted: after E01.3 that credential
+/// is the `clientAuth`-only node-client identity and must never be served
+/// (ADR-029 §3).
+async fn resolve_server_identity_paths(
+    grpc: &AgentGrpcConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<(PathBuf, PathBuf), String> {
+    match (grpc.cert_path.clone(), grpc.key_path.clone()) {
+        (Some(cert), Some(key)) => Ok((cert, key)),
+        (Some(_), None) => Err(
+            "[agent.grpc] cert_path is set without key_path; the node-server identity \
+             must be a complete certificate/key pair"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "[agent.grpc] key_path is set without cert_path; the node-server identity \
+             must be a complete certificate/key pair"
+                .to_string(),
+        ),
+        (None, None) => {
+            let cache = cache.lock().await;
+            match (
+                cache.server_certificate_path.as_deref(),
+                cache.server_private_key_path.as_deref(),
+            ) {
+                (Some(cert), Some(key)) => Ok((PathBuf::from(cert), PathBuf::from(key))),
+                _ => Err(
+                    "[agent.grpc] requires a node-server identity: set cert_path/key_path \
+                     or complete enrollment (the cache records no node-server certificate \
+                     and private key)"
+                        .to_string(),
+                ),
+            }
+        }
+    }
+}
+
+/// True when the TCP listener is enabled but no adopted node-server identity is
+/// usable on disk.
+///
+/// A control plane upgraded before its agents has already minted and recorded a
+/// `server_certificate_serial` for a keypair this node never adopted. Starting
+/// the listener without that identity would leave the store pointing at a
+/// certificate nobody holds, so the node must rotate once at startup (§5 of
+/// E01.3a). Both cache paths must be present *and* the files must exist;
+/// anything else triggers exactly one adoption attempt.
+fn needs_server_identity_adoption(grpc_enabled: bool, cache: &NodeCache) -> bool {
+    if !grpc_enabled {
+        return false;
+    }
+    let (Some(cert), Some(key)) = (
+        cache.server_certificate_path.as_deref(),
+        cache.server_private_key_path.as_deref(),
+    ) else {
+        return true;
+    };
+    !(Path::new(cert).exists() && Path::new(key).exists())
+}
+
 /// Read a PEM file needed by the agent's TCP listener. Every failure names the
 /// path and role and is fatal: a node must not start with a TLS material it
 /// cannot use, and it must never fall back to Unix-only in a multi-host
@@ -590,10 +655,12 @@ fn bootstrap_result_meta(
     }
 }
 
-/// Persist the newly issued identity and record it in the NodeCache.
+/// Persist the newly issued identities and record them in the NodeCache.
 ///
-/// Returns `true` only when all three files and the NodeCache record were
-/// durably written. A partial write or a cache-save failure is treated as
+/// Both the node-client (enrollment/reporting) identity and, when the control
+/// plane issued one, the node-server identity the TCP listener serves are
+/// written. Returns `true` only when every issued file and the NodeCache record
+/// were durably written. A partial write or a cache-save failure is treated as
 /// failure: the caller must not trust a half-written credential, must not
 /// mark enrollment complete, and must report the failure using the issued
 /// identity still held in memory.
@@ -605,6 +672,8 @@ async fn persist_enrollment_material(
     let cert_path = config.runtime_dir.join("agent.crt");
     let key_path = config.runtime_dir.join("agent.key");
     let ca_path = config.runtime_dir.join("ca.crt");
+    let server_cert_path = config.runtime_dir.join("agent-server.crt");
+    let server_key_path = config.runtime_dir.join("agent-server.key");
     if let Err(e) = tokio::fs::create_dir_all(&config.runtime_dir).await {
         warn!(error = %e, "failed to create runtime dir");
         return false;
@@ -623,6 +692,31 @@ async fn persist_enrollment_material(
         warn!(error = %e, "failed to write ca certificate");
         ok = false;
     }
+    // Older control planes return no node-server identity. Keep any existing
+    // server files and leave the cache record untouched rather than clearing
+    // an identity this node may already serve.
+    let adopted_server_identity = if server_identity_present(
+        &issued.server_certificate_pem,
+        &issued.server_private_key_pem,
+    ) {
+        match write_server_identity(
+            &server_cert_path,
+            &server_key_path,
+            &issued.server_certificate_pem,
+            &issued.server_private_key_pem,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(error = %e, "failed to write node-server identity");
+                ok = false;
+                false
+            }
+        }
+    } else {
+        false
+    };
     if !ok {
         return false;
     }
@@ -631,6 +725,10 @@ async fn persist_enrollment_material(
     cache.certificate_path = Some(cert_path.to_string_lossy().to_string());
     cache.private_key_path = Some(key_path.to_string_lossy().to_string());
     cache.ca_path = Some(ca_path.to_string_lossy().to_string());
+    if adopted_server_identity {
+        cache.server_certificate_path = Some(server_cert_path.to_string_lossy().to_string());
+        cache.server_private_key_path = Some(server_key_path.to_string_lossy().to_string());
+    }
     cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
     cache.enrollment_complete = true;
     if let Err(e) = cache.save(&config.cache_path).await {
@@ -643,6 +741,186 @@ async fn persist_enrollment_material(
     }
     info!(node_id = %issued.node_id, "enrollment complete");
     true
+}
+
+/// Warn once and return `false` when the control plane returned no node-server
+/// identity (an older control plane, or a malformed empty half-pair). Callers
+/// then keep whatever node-server identity the node already holds.
+fn server_identity_present(certificate_pem: &[u8], private_key_pem: &[u8]) -> bool {
+    if certificate_pem.is_empty() || private_key_pem.is_empty() {
+        warn!(
+            "control plane returned no node-server identity; keeping the existing \
+             node-server certificate and private key"
+        );
+        return false;
+    }
+    true
+}
+
+/// Write the node-server certificate/key pair. The certificate is public
+/// material (0644); the key goes through the private (0600) durable writer.
+async fn write_server_identity(
+    certificate_path: &Path,
+    private_key_path: &Path,
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+) -> std::io::Result<()> {
+    write_file_durable(certificate_path, certificate_pem, 0o644).await?;
+    write_private_file(private_key_path, private_key_pem).await
+}
+
+/// Where a rotation response must be written. The node-client paths are
+/// authoritative in the cache; the node-server paths come from the cache when
+/// present, otherwise from the runtime dir (first adoption of a
+/// pre-E01.3a enrollment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RotationTargets {
+    client_certificate: PathBuf,
+    client_private_key: PathBuf,
+    ca: PathBuf,
+    server_certificate: PathBuf,
+    server_private_key: PathBuf,
+}
+
+fn rotation_targets(runtime_dir: &Path, cache: &NodeCache) -> Result<RotationTargets, String> {
+    let client_certificate = cache
+        .certificate_path
+        .as_deref()
+        .ok_or("cache records no node-client certificate path")?;
+    let client_private_key = cache
+        .private_key_path
+        .as_deref()
+        .ok_or("cache records no node-client private key path")?;
+    let ca = cache
+        .ca_path
+        .as_deref()
+        .ok_or("cache records no node-client CA path")?;
+    Ok(RotationTargets {
+        client_certificate: PathBuf::from(client_certificate),
+        client_private_key: PathBuf::from(client_private_key),
+        ca: PathBuf::from(ca),
+        server_certificate: cache
+            .server_certificate_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime_dir.join("agent-server.crt")),
+        server_private_key: cache
+            .server_private_key_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime_dir.join("agent-server.key")),
+    })
+}
+
+/// Write a rotation response. Both identities rotate in one commit, so a
+/// response carrying a node-server identity replaces the old server pair too;
+/// an empty server half keeps the existing files. Returns whether the
+/// node-server material was written (so the caller only records server paths
+/// that exist on disk).
+async fn write_rotation_material(
+    targets: &RotationTargets,
+    rotated: &RotatedCertificate,
+) -> Result<bool, String> {
+    write_file_durable(&targets.client_certificate, &rotated.certificate_pem, 0o644)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to write rotated node-client certificate at {}: {e}",
+                targets.client_certificate.display()
+            )
+        })?;
+    write_private_file(&targets.client_private_key, &rotated.private_key_pem)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to write rotated node-client private key at {}: {e}",
+                targets.client_private_key.display()
+            )
+        })?;
+    write_file_durable(&targets.ca, &rotated.ca_pem, 0o644)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to write rotated CA certificate at {}: {e}",
+                targets.ca.display()
+            )
+        })?;
+    if !server_identity_present(
+        &rotated.server_certificate_pem,
+        &rotated.server_private_key_pem,
+    ) {
+        return Ok(false);
+    }
+    write_server_identity(
+        &targets.server_certificate,
+        &targets.server_private_key,
+        &rotated.server_certificate_pem,
+        &rotated.server_private_key_pem,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "failed to write rotated node-server identity at {}: {e}",
+            targets.server_certificate.display()
+        )
+    })?;
+    Ok(true)
+}
+
+/// Adopt the node-server identity once at startup (E01.3a §5).
+///
+/// Used by an agent whose control plane was upgraded first: the store already
+/// records a `server_certificate_serial`, but this node never adopted the
+/// matching keypair. One rotation issues both identities; both are persisted
+/// before the cache records them, and the TCP listener only starts afterwards.
+async fn adopt_server_identity(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<(), String> {
+    let mut client = connect_enrollment_client(cache, config)
+        .await
+        .map_err(|e| format!("failed to connect for node-server identity adoption: {e}"))?;
+    let node_id = cache.lock().await.node_id.clone();
+    let meta = control_plane_node_api::control_plane_node_api::RequestMeta {
+        operation_id: format!("server-identity-adoption-{node_id}"),
+        requested_by: "agent".to_string(),
+        target_node_id: node_id.clone(),
+        desired_state_version: String::new(),
+        request_unix_ms: now_unix_ms(),
+    };
+    let rotated = client
+        .rotate_node_certificate(meta, &node_id)
+        .await
+        .map_err(|e| format!("node-server identity rotation failed for node {node_id}: {e}"))?;
+    let targets = {
+        let cache = cache.lock().await;
+        rotation_targets(&config.runtime_dir, &cache)
+            .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?
+    };
+    let wrote_server = write_rotation_material(&targets, &rotated)
+        .await
+        .map_err(|e| format!("cannot persist the adopted node-server identity: {e}"))?;
+    if !wrote_server {
+        return Err(format!(
+            "control plane returned no node-server identity for node {node_id}; the TCP \
+             listener cannot start without it (upgrade the control plane or set \
+             [agent.grpc].cert_path/key_path)"
+        ));
+    }
+    let mut cache = cache.lock().await;
+    cache.server_certificate_path = Some(targets.server_certificate.to_string_lossy().to_string());
+    cache.server_private_key_path = Some(targets.server_private_key.to_string_lossy().to_string());
+    cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
+    cache
+        .save(&config.cache_path)
+        .await
+        .map_err(|e| format!("failed to save cache after node-server identity adoption: {e}"))?;
+    info!(
+        node_id = %node_id,
+        server_certificate = %targets.server_certificate.display(),
+        "adopted the enrolled node-server identity"
+    );
+    Ok(())
 }
 
 /// Report the first-enrollment result on the newly issued node identity.
@@ -1050,6 +1328,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cache = Arc::new(tokio::sync::Mutex::new(cache));
 
+    // E01.3a §5 (upgrade window): a control plane upgraded before its agents
+    // already minted a `server_certificate_serial` for a keypair this node
+    // never adopted. One rotation at startup adopts both identities; a failure
+    // is fatal, because a TCP listener without the recorded node-server
+    // identity is worse than no listener at all. Exactly one attempt: no loop,
+    // no background retry.
+    let adoption_needed = {
+        let cache = cache.lock().await;
+        cache.enrollment_complete
+            && needs_server_identity_adoption(config.agent.grpc.is_some(), &cache)
+    };
+    if adoption_needed {
+        info!("node-server identity is missing; adopting it with one certificate rotation");
+        adopt_server_identity(&config, &cache)
+            .await
+            .map_err(|e| format!("cannot start the TCP listener: {e}"))?;
+    }
+
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
         let owner = match start_core_managed(
@@ -1112,36 +1408,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ADR-029 §1–§3: resolve the node-server identity and the control-plane
     // client CA *before* either listener starts. Every read/parse failure is a
-    // fatal startup error, never a Unix-only fallback.
+    // fatal startup error, never a Unix-only fallback. The node-client
+    // credential is never served (§4 of E01.3a).
     let tcp_listener = match config.agent.grpc.as_ref() {
         Some(grpc) => {
-            // Same precedence as `resolve_tls_paths`: an explicit
-            // `[agent.grpc]` server identity wins, then the enrolled/cached
-            // node material, then `[agent].tls_*`.
-            let (resolved_cert, resolved_key, _) = resolve_tls_paths(&cache, &config).await;
-            let cert_path = grpc.cert_path.clone().or(resolved_cert).ok_or_else(|| {
-                "[agent.grpc] requires cert_path (or [agent].tls_cert_path / enrolled \
-                 certificate) for the TCP listener's node-server identity"
-                    .to_string()
-            })?;
-            let key_path = grpc.key_path.clone().or(resolved_key).ok_or_else(|| {
-                "[agent.grpc] requires key_path (or [agent].tls_key_path / enrolled \
-                 private key) for the TCP listener's node-server identity"
-                    .to_string()
-            })?;
-            if grpc.cert_path.is_none() || grpc.key_path.is_none() {
-                // E01.3 splits node-client (enrollment) and node-server
-                // identities. Until then the fallback is deliberate but must
-                // not be silent: operators need to know the same credential is
-                // used for both, and that a rotation/identity split is coming.
-                warn!(
-                    cert_path = %cert_path.display(),
-                    key_path = %key_path.display(),
-                    "agent TCP listener is reusing the enrollment/node-client certificate \
-                     identity as its node-server identity; E01.3 will split node-client and \
-                     node-server credentials"
-                );
-            }
+            let (cert_path, key_path) = resolve_server_identity_paths(grpc, &cache).await?;
 
             let node_id = cache.lock().await.node_id.clone();
             if grpc.allowed_client_identity == node_id {
@@ -1500,42 +1771,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     match client.rotate_node_certificate(meta, &node_id).await {
                         Ok(resp) => {
-                            let (cert_path, key_path, ca_path) = {
+                            let targets = {
                                 let cache = cache.lock().await;
-                                (
-                                    cache.certificate_path.clone(),
-                                    cache.private_key_path.clone(),
-                                    cache.ca_path.clone(),
-                                )
+                                rotation_targets(&config.runtime_dir, &cache)
                             };
-                            if let (Some(cert_path), Some(key_path), Some(ca_path)) =
-                                (cert_path, key_path, ca_path)
-                            {
-                                let write_result = async {
-                                    write_file_durable(
-                                        Path::new(&cert_path),
-                                        &resp.certificate_pem,
-                                        0o644,
-                                    )
-                                    .await?;
-                                    write_private_file(Path::new(&key_path), &resp.private_key_pem)
-                                        .await?;
-                                    write_file_durable(Path::new(&ca_path), &resp.ca_pem, 0o644)
-                                        .await?;
-                                    Ok::<(), std::io::Error>(())
-                                }
-                                .await;
-                                match write_result {
-                                    Ok(()) => {
-                                        let mut cache = cache.lock().await;
-                                        cache.last_certificate_rotation_unix_ms = Some(now);
-                                        if let Err(e) = cache.save(&config.cache_path).await {
-                                            warn!(error = %e, "failed to save cache after certificate rotation");
+                            match targets {
+                                Ok(targets) => {
+                                    match write_rotation_material(&targets, &resp).await {
+                                        Ok(wrote_server) => {
+                                            // The cache is saved only after the
+                                            // rotated files are on disk, so a
+                                            // restart never points at material
+                                            // that was not written.
+                                            let mut cache = cache.lock().await;
+                                            if wrote_server {
+                                                cache.server_certificate_path = Some(
+                                                    targets
+                                                        .server_certificate
+                                                        .to_string_lossy()
+                                                        .to_string(),
+                                                );
+                                                cache.server_private_key_path = Some(
+                                                    targets
+                                                        .server_private_key
+                                                        .to_string_lossy()
+                                                        .to_string(),
+                                                );
+                                            }
+                                            cache.last_certificate_rotation_unix_ms = Some(now);
+                                            if let Err(e) = cache.save(&config.cache_path).await {
+                                                warn!(error = %e, "failed to save cache after certificate rotation");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "failed to persist rotated certificate material");
                                         }
                                     }
-                                    Err(e) => {
-                                        warn!(error = %e, "failed to persist rotated certificate material");
-                                    }
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "failed to persist rotated certificate material");
                                 }
                             }
                         }
@@ -2514,6 +2788,10 @@ mod tests {
             certificate_pem: issued_cert,
             private_key_pem: issued_key,
             ca_pem: ca.cert_pem.clone(),
+            // Older control planes return no node-server identity; these
+            // tests cover the node-client/reporting path only.
+            server_certificate_pem: Vec::new(),
+            server_private_key_pem: Vec::new(),
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -2562,6 +2840,10 @@ mod tests {
             certificate_pem: issued_cert,
             private_key_pem: issued_key,
             ca_pem: ca.cert_pem.clone(),
+            // Older control planes return no node-server identity; these
+            // tests cover the node-client/reporting path only.
+            server_certificate_pem: Vec::new(),
+            server_private_key_pem: Vec::new(),
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -2607,6 +2889,10 @@ mod tests {
             certificate_pem: issued_cert,
             private_key_pem: issued_key,
             ca_pem: ca.cert_pem.clone(),
+            // Older control planes return no node-server identity; these
+            // tests cover the node-client/reporting path only.
+            server_certificate_pem: Vec::new(),
+            server_private_key_pem: Vec::new(),
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -2632,5 +2918,394 @@ mod tests {
         assert_eq!(reports[0].message, "failed to persist enrollment material");
         drop(reports);
         let _ = shutdown.send(());
+    }
+
+    // ---- E01.3a-3: node-server identity ----------------------------------
+
+    const EXPECTED_FILE_MODES: [(&str, u32); 5] = [
+        ("agent.crt", 0o644),
+        ("agent.key", 0o600),
+        ("ca.crt", 0o644),
+        ("agent-server.crt", 0o644),
+        ("agent-server.key", 0o600),
+    ];
+
+    fn enrollment_response_with_server_identity(
+        ca: &EnrollmentTestCa,
+    ) -> (BootstrapResponse, Vec<u8>, Vec<u8>) {
+        let (client_cert, client_key, _) = issue_enrollment_test_leaf(ca, "node-1", false);
+        let (server_cert, server_key, _) = issue_enrollment_test_leaf(ca, "node-1", true);
+        let issued = BootstrapResponse {
+            node_id: "node-1".to_string(),
+            certificate_pem: client_cert,
+            private_key_pem: client_key,
+            ca_pem: ca.cert_pem.clone(),
+            server_certificate_pem: server_cert.clone(),
+            server_private_key_pem: server_key.clone(),
+        };
+        (issued, server_cert, server_key)
+    }
+
+    fn enrollment_test_config(dir: &tempfile::TempDir) -> AgentConfig {
+        AgentConfig {
+            runtime_dir: dir.path().join("runtime"),
+            cache_path: dir.path().join("agent-cache.json"),
+            ..AgentConfig::default()
+        }
+    }
+
+    fn grpc_test_config() -> AgentGrpcConfig {
+        AgentGrpcConfig {
+            bind: "0.0.0.0:9443".parse().unwrap(),
+            advertise_addr: "192.0.2.10".parse().unwrap(),
+            port: 9443,
+            allow_wildcard_bind: true,
+            client_ca_path: PathBuf::from("/etc/chv/tls/control-plane-client-ca.crt"),
+            cert_path: None,
+            key_path: None,
+            allowed_client_identity: "chv-controlplane-client".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_persists_both_node_identities() {
+        let ca = enrollment_test_ca("test-ca");
+        let (issued, server_cert, server_key) = enrollment_response_with_server_identity(&ca);
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let mut cache = NodeCache::new("qual-enroll");
+
+        assert!(
+            persist_enrollment_material(&config, &mut cache, &issued).await,
+            "both identities must persist"
+        );
+        assert!(cache.enrollment_complete, "enrollment must be complete");
+
+        for (name, mode) in EXPECTED_FILE_MODES {
+            let metadata = std::fs::metadata(config.runtime_dir.join(name)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, mode, "{name} mode");
+        }
+        assert_eq!(
+            std::fs::read(config.runtime_dir.join("agent-server.crt")).unwrap(),
+            server_cert
+        );
+        assert_eq!(
+            std::fs::read(config.runtime_dir.join("agent-server.key")).unwrap(),
+            server_key
+        );
+
+        assert_eq!(
+            cache.server_certificate_path.as_deref(),
+            config.runtime_dir.join("agent-server.crt").to_str()
+        );
+        assert_eq!(
+            cache.server_private_key_path.as_deref(),
+            config.runtime_dir.join("agent-server.key").to_str()
+        );
+        assert_eq!(
+            cache.certificate_path.as_deref(),
+            config.runtime_dir.join("agent.crt").to_str()
+        );
+        assert_eq!(
+            cache.private_key_path.as_deref(),
+            config.runtime_dir.join("agent.key").to_str()
+        );
+        assert_eq!(
+            cache.ca_path.as_deref(),
+            config.runtime_dir.join("ca.crt").to_str()
+        );
+
+        // The persisted node-server key must be usable by the listener: the
+        // issuer mints ECDSA PKCS#8, and rustls parses it here exactly as
+        // `serve_tcp` will. `validate` builds a rustls config, so the
+        // process-level provider must be installed (this test also runs in
+        // isolation, where no other test installed it).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListenerConfig::from_pem(
+            std::fs::read(config.runtime_dir.join("agent-server.crt")).unwrap(),
+            std::fs::read(config.runtime_dir.join("agent-server.key")).unwrap(),
+            ca.cert_pem.clone(),
+            "chv-controlplane-client",
+        )
+        .expect("persisted node-server material must build a listener config");
+        listener
+            .validate()
+            .expect("rustls must accept the persisted ECDSA PKCS#8 node-server key");
+    }
+
+    #[tokio::test]
+    async fn enrollment_without_server_pems_keeps_existing_server_identity() {
+        let ca = enrollment_test_ca("test-ca");
+        let (client_cert, client_key, _) = issue_enrollment_test_leaf(&ca, "node-1", false);
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        std::fs::create_dir_all(&config.runtime_dir).unwrap();
+        let server_cert_path = config.runtime_dir.join("agent-server.crt");
+        let server_key_path = config.runtime_dir.join("agent-server.key");
+        std::fs::write(&server_cert_path, b"old-server-cert").unwrap();
+        std::fs::write(&server_key_path, b"old-server-key").unwrap();
+
+        let mut cache = NodeCache::new("qual-enroll");
+        cache.server_certificate_path = Some(server_cert_path.to_string_lossy().to_string());
+        cache.server_private_key_path = Some(server_key_path.to_string_lossy().to_string());
+
+        let issued = BootstrapResponse {
+            node_id: "node-1".to_string(),
+            certificate_pem: client_cert,
+            private_key_pem: client_key,
+            ca_pem: ca.cert_pem.clone(),
+            // An older control plane: no node-server identity in the response.
+            server_certificate_pem: Vec::new(),
+            server_private_key_pem: Vec::new(),
+        };
+
+        assert!(
+            persist_enrollment_material(&config, &mut cache, &issued).await,
+            "client material alone must still enroll"
+        );
+        assert!(cache.enrollment_complete);
+        assert_eq!(
+            std::fs::read(&server_cert_path).unwrap(),
+            b"old-server-cert"
+        );
+        assert_eq!(std::fs::read(&server_key_path).unwrap(), b"old-server-key");
+        assert_eq!(
+            cache.server_certificate_path.as_deref(),
+            Some(server_cert_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cache.server_private_key_path.as_deref(),
+            Some(server_key_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_server_key_write_keeps_enrollment_incomplete() {
+        let ca = enrollment_test_ca("test-ca");
+        let (issued, _, _) = enrollment_response_with_server_identity(&ca);
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        std::fs::create_dir_all(&config.runtime_dir).unwrap();
+        // A directory where the server key belongs makes the atomic rename of
+        // the private file fail after the client material has been written.
+        std::fs::create_dir(config.runtime_dir.join("agent-server.key")).unwrap();
+        let mut cache = NodeCache::new("qual-enroll");
+
+        assert!(
+            !persist_enrollment_material(&config, &mut cache, &issued).await,
+            "a failed node-server key write must not claim durable enrollment"
+        );
+        assert!(!cache.enrollment_complete);
+        assert!(cache.server_certificate_path.is_none());
+        assert!(cache.server_private_key_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn rotation_replaces_both_identity_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_cert = dir.path().join("agent.crt");
+        let client_key = dir.path().join("agent.key");
+        let ca_path = dir.path().join("ca.crt");
+        let server_cert = dir.path().join("agent-server.crt");
+        let server_key = dir.path().join("agent-server.key");
+        for path in [
+            &client_cert,
+            &client_key,
+            &ca_path,
+            &server_cert,
+            &server_key,
+        ] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        let mut cache = NodeCache::new("node-1");
+        cache.certificate_path = Some(client_cert.to_string_lossy().to_string());
+        cache.private_key_path = Some(client_key.to_string_lossy().to_string());
+        cache.ca_path = Some(ca_path.to_string_lossy().to_string());
+        cache.server_certificate_path = Some(server_cert.to_string_lossy().to_string());
+        cache.server_private_key_path = Some(server_key.to_string_lossy().to_string());
+
+        let targets = rotation_targets(dir.path(), &cache).unwrap();
+        let rotated = RotatedCertificate {
+            certificate_pem: b"new-client-cert".to_vec(),
+            private_key_pem: b"new-client-key".to_vec(),
+            ca_pem: b"new-ca".to_vec(),
+            server_certificate_pem: b"new-server-cert".to_vec(),
+            server_private_key_pem: b"new-server-key".to_vec(),
+        };
+        assert!(
+            write_rotation_material(&targets, &rotated).await.unwrap(),
+            "a response carrying server material must write it"
+        );
+        assert_eq!(std::fs::read(client_cert).unwrap(), b"new-client-cert");
+        assert_eq!(std::fs::read(client_key).unwrap(), b"new-client-key");
+        assert_eq!(std::fs::read(ca_path).unwrap(), b"new-ca");
+        assert_eq!(std::fs::read(server_cert).unwrap(), b"new-server-cert");
+        assert_eq!(std::fs::read(server_key).unwrap(), b"new-server-key");
+    }
+
+    #[tokio::test]
+    async fn rotation_without_server_pems_keeps_old_server_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_cert = dir.path().join("agent.crt");
+        let client_key = dir.path().join("agent.key");
+        let ca_path = dir.path().join("ca.crt");
+        let server_cert = dir.path().join("agent-server.crt");
+        let server_key = dir.path().join("agent-server.key");
+        for path in [
+            &client_cert,
+            &client_key,
+            &ca_path,
+            &server_cert,
+            &server_key,
+        ] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        let mut cache = NodeCache::new("node-1");
+        cache.certificate_path = Some(client_cert.to_string_lossy().to_string());
+        cache.private_key_path = Some(client_key.to_string_lossy().to_string());
+        cache.ca_path = Some(ca_path.to_string_lossy().to_string());
+        cache.server_certificate_path = Some(server_cert.to_string_lossy().to_string());
+        cache.server_private_key_path = Some(server_key.to_string_lossy().to_string());
+
+        let targets = rotation_targets(dir.path(), &cache).unwrap();
+        let rotated = RotatedCertificate {
+            certificate_pem: b"new-client-cert".to_vec(),
+            private_key_pem: b"new-client-key".to_vec(),
+            ca_pem: b"new-ca".to_vec(),
+            server_certificate_pem: Vec::new(),
+            server_private_key_pem: Vec::new(),
+        };
+        assert!(
+            !write_rotation_material(&targets, &rotated).await.unwrap(),
+            "an empty server half must not claim to have written one"
+        );
+        assert_eq!(std::fs::read(client_cert).unwrap(), b"new-client-cert");
+        assert_eq!(std::fs::read(server_cert).unwrap(), b"old");
+        assert_eq!(std::fs::read(server_key).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn server_identity_resolution_prefers_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.server_certificate_path = Some("/cached/server.crt".to_string());
+        cache.lock().await.server_private_key_path = Some("/cached/server.key".to_string());
+        let mut grpc = grpc_test_config();
+        grpc.cert_path = Some(dir.path().join("explicit.crt"));
+        grpc.key_path = Some(dir.path().join("explicit.key"));
+
+        let (cert, key) = resolve_server_identity_paths(&grpc, &cache).await.unwrap();
+        assert_eq!(cert, dir.path().join("explicit.crt"));
+        assert_eq!(key, dir.path().join("explicit.key"));
+    }
+
+    #[tokio::test]
+    async fn server_identity_resolution_uses_enrolled_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.server_certificate_path = Some(
+            dir.path()
+                .join("agent-server.crt")
+                .to_string_lossy()
+                .to_string(),
+        );
+        cache.lock().await.server_private_key_path = Some(
+            dir.path()
+                .join("agent-server.key")
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let (cert, key) = resolve_server_identity_paths(&grpc_test_config(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(cert, dir.path().join("agent-server.crt"));
+        assert_eq!(key, dir.path().join("agent-server.key"));
+    }
+
+    #[tokio::test]
+    async fn server_identity_resolution_rejects_client_only_cache() {
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.certificate_path = Some("/cached/agent.crt".to_string());
+            cache.private_key_path = Some("/cached/agent.key".to_string());
+            cache.ca_path = Some("/cached/ca.crt".to_string());
+        }
+
+        let err = resolve_server_identity_paths(&grpc_test_config(), &cache)
+            .await
+            .expect_err("a node-client credential must never serve the listener");
+        assert!(
+            err.contains("node-server identity"),
+            "error must name the node-server identity: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_identity_resolution_ignores_agent_tls_paths() {
+        // `[agent].tls_*` remains configured for the node-client channel, but
+        // it is not a listener fallback: with no `[agent.grpc]` pair and no
+        // adopted identity the listener must refuse to start.
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let agent_config = AgentConfig {
+            tls_cert_path: Some(PathBuf::from("/etc/chv/certs/agent-client.crt")),
+            tls_key_path: Some(PathBuf::from("/etc/chv/certs/agent-client.key")),
+            ..AgentConfig::default()
+        };
+        assert!(agent_config.tls_cert_path.is_some());
+        assert!(agent_config.tls_key_path.is_some());
+
+        let err = resolve_server_identity_paths(&grpc_test_config(), &cache)
+            .await
+            .expect_err("[agent].tls_* must not stand in for the node-server identity");
+        assert!(err.contains("node-server identity"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn server_identity_resolution_rejects_half_configured_pair() {
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let mut grpc = grpc_test_config();
+        grpc.cert_path = Some(PathBuf::from("/etc/chv/tls/server.crt"));
+
+        let err = resolve_server_identity_paths(&grpc, &cache)
+            .await
+            .expect_err("cert_path without key_path is a configuration error");
+        assert!(err.contains("key_path"), "{err}");
+    }
+
+    #[test]
+    fn needs_server_identity_adoption_requires_present_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("agent-server.crt");
+        let key = dir.path().join("agent-server.key");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+
+        let mut cache = NodeCache::new("node-1");
+        assert!(
+            !needs_server_identity_adoption(false, &cache),
+            "a node without a TCP listener needs no server identity"
+        );
+        assert!(
+            needs_server_identity_adoption(true, &cache),
+            "both paths missing must trigger adoption"
+        );
+        cache.server_certificate_path = Some(cert.to_string_lossy().to_string());
+        assert!(
+            needs_server_identity_adoption(true, &cache),
+            "a missing private-key path must trigger adoption"
+        );
+        cache.server_private_key_path = Some(key.to_string_lossy().to_string());
+        assert!(
+            !needs_server_identity_adoption(true, &cache),
+            "both files present must not trigger adoption"
+        );
+        std::fs::remove_file(&key).unwrap();
+        assert!(
+            needs_server_identity_adoption(true, &cache),
+            "a recorded path whose file is gone must trigger adoption"
+        );
     }
 }
