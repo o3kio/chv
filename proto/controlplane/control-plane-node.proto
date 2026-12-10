@@ -929,3 +929,120 @@ message ResolveInspectRequiredOperationRequest {
   // Required operator inspection evidence recorded in the journal.
   string note = 5;
 }
+
+// ---------------------------------------------------------------------------
+// Volume lease authority (D-CL1, E07.3/E07.4)
+// ---------------------------------------------------------------------------
+//
+// The control-plane database is the only arbiter. The agent asks the CP for a
+// grant, writes the export-side witness only after the commit, and compares
+// epochs. `GetVolumeLease` returns the live claim; an absent claim is reported
+// as an absent message (the volume is `free`), never invented as healthy.
+//
+// All RPCs are additive to `chv.controlplane.node.v1`; no existing message or
+// field changes.
+
+enum VolumeLeaseState {
+  VOLUME_LEASE_STATE_UNSPECIFIED = 0;
+  // Defined by the contract but never stored: absence of a live row is free.
+  VOLUME_LEASE_STATE_FREE = 1;
+  VOLUME_LEASE_STATE_HELD = 2;
+  VOLUME_LEASE_STATE_HANDOFF_PREPARED = 3;
+  VOLUME_LEASE_STATE_HANDOFF_ACTIVE = 4;
+  VOLUME_LEASE_STATE_FENCED = 5;
+  VOLUME_LEASE_STATE_SUSPECT = 6;
+}
+
+enum VolumeLeasePurpose {
+  VOLUME_LEASE_PURPOSE_UNSPECIFIED = 0;
+  VOLUME_LEASE_PURPOSE_WRITE = 1;
+  VOLUME_LEASE_PURPOSE_HANDOFF_PREPARE = 2;
+}
+
+message VolumeLease {
+  string volume_id = 1;
+  string owner_node_id = 2;
+  uint64 epoch = 3;
+  VolumeLeaseState state = 4;
+  string operation_id = 5;
+  VolumeLeasePurpose purpose = 6;
+  int64 acquired_unix_ms = 7;
+  int64 renewed_unix_ms = 8;
+  int64 expires_unix_ms = 9;
+  // Set only while state == HANDOFF_PREPARED. The destination has no write
+  // and no guest-execution authority until ActivateVolumeLease succeeds.
+  optional string handoff_destination_node_id = 10;
+  optional uint64 handoff_epoch = 11;
+}
+
+message AcquireVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+  VolumeLeasePurpose purpose = 5;
+}
+
+message AcquireVolumeLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message RenewVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  // The epoch the caller believes it holds. A mismatch is NFS_LEASE_STALE.
+  uint64 epoch = 4;
+}
+
+message RenewVolumeLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message ReleaseVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 epoch = 4;
+  // Operator/agent reason recorded on the released row.
+  string reason = 5;
+}
+
+message ReleaseVolumeLeaseResponse {
+  // Release is idempotent: a missing claim is success.
+  bool released = 1;
+}
+
+message ActivateVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  // Must be the ticket holder (the destination).
+  string destination_node_id = 2;
+  string volume_id = 3;
+  // Must equal the prepared handoff epoch.
+  uint64 epoch = 4;
+  // Positive evidence that the source is stopped. Activation is refused
+  // without it; there is no silent cutover.
+  bool source_confirmed_stopped = 5;
+}
+
+message ActivateVolumeLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message GetVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string volume_id = 2;
+}
+
+message GetVolumeLeaseResponse {
+  // Absent when the volume has no live claim (free).
+  VolumeLease lease = 1;
+}
+
+service VolumeLeaseService {
+  rpc AcquireVolumeLease(AcquireVolumeLeaseRequest) returns (AcquireVolumeLeaseResponse);
+  rpc RenewVolumeLease(RenewVolumeLeaseRequest) returns (RenewVolumeLeaseResponse);
+  rpc ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (ReleaseVolumeLeaseResponse);
+  rpc ActivateVolumeLease(ActivateVolumeLeaseRequest) returns (ActivateVolumeLeaseResponse);
+  rpc GetVolumeLease(GetVolumeLeaseRequest) returns (GetVolumeLeaseResponse);
+}

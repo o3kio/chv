@@ -7,8 +7,12 @@ use crate::monitoring_ingest::MonitoringIngestImplementation;
 use crate::peer_identity::PeerIdentityInterceptor;
 use crate::reconcile::ReconcileServiceImplementation;
 use crate::revocation::run_refresh_loop;
-use crate::server::{ENROLLMENT_SERVICE_PATH, LIFECYCLE_SERVICE_PATH, RECONCILE_SERVICE_PATH};
+use crate::server::{
+    ENROLLMENT_SERVICE_PATH, LIFECYCLE_SERVICE_PATH, RECONCILE_SERVICE_PATH,
+    VOLUME_LEASE_SERVICE_PATH,
+};
 use crate::telemetry::TelemetryServiceImplementation;
+use crate::volume_lease::VolumeLeaseServiceImplementation;
 use chv_controlplane_store::{AuditLogRepository, CertificateRevocationRepository, StorePool};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::net::SocketAddr;
@@ -81,9 +85,11 @@ pub struct ControlPlaneComponents {
     reconcile_service: ReconcileServiceImplementation,
     lifecycle_service: LifecycleServiceImplementation,
     monitoring_ingest_service: MonitoringIngestImplementation,
+    volume_lease_service: VolumeLeaseServiceImplementation,
 }
 
 impl ControlPlaneComponents {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store_pool: StorePool,
         enrollment_service: EnrollmentServiceImplementation,
@@ -92,6 +98,7 @@ impl ControlPlaneComponents {
         reconcile_service: ReconcileServiceImplementation,
         lifecycle_service: LifecycleServiceImplementation,
         monitoring_ingest_service: MonitoringIngestImplementation,
+        volume_lease_service: VolumeLeaseServiceImplementation,
     ) -> Self {
         Self {
             store_pool,
@@ -101,6 +108,7 @@ impl ControlPlaneComponents {
             reconcile_service,
             lifecycle_service,
             monitoring_ingest_service,
+            volume_lease_service,
         }
     }
 
@@ -130,6 +138,10 @@ impl ControlPlaneComponents {
 
     pub fn monitoring_ingest_service(&self) -> &MonitoringIngestImplementation {
         &self.monitoring_ingest_service
+    }
+
+    pub fn volume_lease_service(&self) -> &VolumeLeaseServiceImplementation {
+        &self.volume_lease_service
     }
 }
 
@@ -341,6 +353,14 @@ impl ControlPlaneService {
                 make_intercept(MONITORING_SERVICE_PATH),
             );
 
+        let volume_lease_server =
+            proto::volume_lease_service_server::VolumeLeaseServiceServer::with_interceptor(
+                crate::server::VolumeLeaseServer::new(Arc::new(
+                    self.components.volume_lease_service.clone(),
+                )),
+                make_intercept(VOLUME_LEASE_SERVICE_PATH),
+            );
+
         if self.runtime.tls_config().is_some() {
             info!(?addr, "starting gRPC server with TLS");
         } else {
@@ -387,6 +407,7 @@ impl ControlPlaneService {
             .add_service(reconcile_server)
             .add_service(lifecycle_server)
             .add_service(monitoring_server)
+            .add_service(volume_lease_server)
             .serve_with_shutdown(addr, async move {
                 let _ = shutdown_rx.changed().await;
             })

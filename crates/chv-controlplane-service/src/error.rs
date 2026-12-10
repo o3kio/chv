@@ -1,3 +1,14 @@
+/// gRPC code class for a storage lease refusal. Kept beside the error so the
+/// contract's `Conflict`/`StaleGeneration` mapping is explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseRefusalClass {
+    /// `NFS_LEASE_HELD`: another node holds a live claim (gRPC ALREADY_EXISTS).
+    Conflict,
+    /// `NFS_LEASE_STALE`/`NFS_LEASE_FENCED`/`NFS_LEASE_SUSPECT` and the
+    /// activation preconditions (gRPC FAILED_PRECONDITION).
+    FailedPrecondition,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControlPlaneServiceError {
     #[error("io error: {0}")]
@@ -55,6 +66,16 @@ pub enum ControlPlaneServiceError {
 
     #[error("stale generation: expected {expected}, received {received}")]
     StaleGeneration { expected: String, received: String },
+
+    /// A cluster storage lease refusal that must keep its contract code
+    /// (`NFS_LEASE_HELD`, `NFS_LEASE_STALE`, …) all the way to the gRPC
+    /// status message. `class` selects the gRPC code so the mapping cannot
+    /// drift from the contract table.
+    #[error("{message}")]
+    LeaseRefused {
+        message: String,
+        class: LeaseRefusalClass,
+    },
 
     /// The requested RPC is a node-scoped operator action and is not routed
     /// through the control plane (fail closed with a greppable message
@@ -122,6 +143,10 @@ impl From<ControlPlaneServiceError> for tonic::Status {
                     "stale generation: expected {expected}, received {received}"
                 ))
             }
+            ControlPlaneServiceError::LeaseRefused { message, class } => match class {
+                LeaseRefusalClass::Conflict => Status::already_exists(message),
+                LeaseRefusalClass::FailedPrecondition => Status::failed_precondition(message),
+            },
             ControlPlaneServiceError::Unsupported(msg) => Status::unimplemented(msg),
             ControlPlaneServiceError::NodeUnavailable(msg) => Status::unavailable(msg),
             ControlPlaneServiceError::Store(ref e) => {

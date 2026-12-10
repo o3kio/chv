@@ -6,6 +6,7 @@ use crate::peer_identity::{verify_peer_matches, InsecurePeer, PeerCertificateSer
 use crate::reconcile::ReconcileService;
 use crate::revocation::RevocationSnapshot;
 use crate::telemetry::TelemetryService;
+use crate::volume_lease::VolumeLeaseService;
 use chv_controlplane_store::{
     AuditLogInsert, AuditLogRepository, AuditOutboxInsert, AuditOutboxRepository,
     AUDIT_ANONYMOUS_ACTOR_ID, AUDIT_ANONYMOUS_ROLE, AUDIT_ANONYMOUS_USERNAME, AUDIT_OUTCOME_DENIED,
@@ -22,6 +23,7 @@ use tracing::Instrument;
 pub(crate) const LIFECYCLE_SERVICE_PATH: &str = "chv.controlplane.node.v1.LifecycleService";
 pub(crate) const ENROLLMENT_SERVICE_PATH: &str = "chv.controlplane.node.v1.EnrollmentService";
 pub(crate) const RECONCILE_SERVICE_PATH: &str = "chv.controlplane.node.v1.ReconcileService";
+pub(crate) const VOLUME_LEASE_SERVICE_PATH: &str = "chv.controlplane.node.v1.VolumeLeaseService";
 
 /// Bound the stored identifier fields (same limits as the BFF trail) so a
 /// hostile request cannot inflate audit rows.
@@ -949,6 +951,106 @@ impl proto::inventory_service_server::InventoryService for InventoryServer {
                 tracing::warn!(error = %e, "report_service_versions failed");
                 tonic::Status::from(e)
             })?;
+        Ok(Response::new(resp))
+    }
+}
+
+/// Thin gRPC adapter for the volume lease authority. There is no operator
+/// audit wrapper here on purpose: lease acquisition/renewal is the agent's
+/// high-frequency authority path, and the store row is the durable evidence.
+/// Peer identity is mandatory for acquire/renew/release/activate.
+pub struct VolumeLeaseServer {
+    service: Arc<dyn VolumeLeaseService>,
+}
+
+impl VolumeLeaseServer {
+    pub fn new(service: Arc<dyn VolumeLeaseService>) -> Self {
+        Self { service }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::volume_lease_service_server::VolumeLeaseService for VolumeLeaseServer {
+    async fn acquire_volume_lease(
+        &self,
+        request: Request<proto::AcquireVolumeLeaseRequest>,
+    ) -> Result<Response<proto::AcquireVolumeLeaseResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let asserted = request.get_ref().node_id.clone();
+        enforce_peer_node_id(&request, &asserted, "acquire_volume_lease")?;
+        let _span = tracing::info_span!("acquire_volume_lease", %op_id);
+        let resp = self
+            .service
+            .acquire_volume_lease(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn renew_volume_lease(
+        &self,
+        request: Request<proto::RenewVolumeLeaseRequest>,
+    ) -> Result<Response<proto::RenewVolumeLeaseResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let asserted = request.get_ref().node_id.clone();
+        enforce_peer_node_id(&request, &asserted, "renew_volume_lease")?;
+        let _span = tracing::info_span!("renew_volume_lease", %op_id);
+        let resp = self
+            .service
+            .renew_volume_lease(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn release_volume_lease(
+        &self,
+        request: Request<proto::ReleaseVolumeLeaseRequest>,
+    ) -> Result<Response<proto::ReleaseVolumeLeaseResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let asserted = request.get_ref().node_id.clone();
+        enforce_peer_node_id(&request, &asserted, "release_volume_lease")?;
+        let _span = tracing::info_span!("release_volume_lease", %op_id);
+        let resp = self
+            .service
+            .release_volume_lease(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn activate_volume_lease(
+        &self,
+        request: Request<proto::ActivateVolumeLeaseRequest>,
+    ) -> Result<Response<proto::ActivateVolumeLeaseResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let asserted = request.get_ref().destination_node_id.clone();
+        enforce_peer_node_id(&request, &asserted, "activate_volume_lease")?;
+        let _span = tracing::info_span!("activate_volume_lease", %op_id);
+        let resp = self
+            .service
+            .activate_volume_lease(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn get_volume_lease(
+        &self,
+        request: Request<proto::GetVolumeLeaseRequest>,
+    ) -> Result<Response<proto::GetVolumeLeaseResponse>, Status> {
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let _span = tracing::info_span!("get_volume_lease", %op_id);
+        let resp = self
+            .service
+            .get_volume_lease(request.into_inner())
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)?;
         Ok(Response::new(resp))
     }
 }
