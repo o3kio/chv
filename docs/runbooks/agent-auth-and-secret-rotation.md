@@ -25,8 +25,14 @@ today; that is future ADR-029 (multi-host) work. A compromised token is
 therefore valid against every agent that control plane serves — this split
 does not provide per-node containment.
 
-Remote (multi-host) mTLS dispatch is design-only in ADR-029; there is no TCP
-agent listener. See `docs/specs/adr/002-control-plane-boundary.md`.
+Remote (multi-host) dispatch is mTLS over TCP (ADR-029, E01). The agent's TCP
+listener verifies the control plane's client certificate against a dedicated
+control-plane client CA and accepts only the configured
+`[agent.grpc].allowed_client_identity`, while the control plane verifies the
+node's server certificate against the node CA with `server_name = node_id`.
+The shared bearer token is still presented, so it remains a second factor, not
+the only one. Deployment steps and the three-CA model are in
+[`multi-host-pki.md`](multi-host-pki.md).
 
 `[security] allow_insecure_agent_auth = true` disables both checks. It is
 accepted only when `[security] production = false`, requires a `dev`-feature

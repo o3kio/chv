@@ -1,0 +1,226 @@
+# E01 — multi-host transport
+
+**Status:** 5-node nested-KVM lane executed; 3-node lane is the first three of
+the same five nodes. **Nested KVM, not bare metal**, so this is not
+`MULTI-HOST-VERIFIED` and makes no qualification claim (E13 owns that).
+**Program:** `cluster-1.0`
+**Epic:** [E01](../../plans/epics/cluster-1.0/E01-multi-host-transport.md)
+**Capability claim:** none. Live migration and shared storage are E07/E09.
+
+## Environment
+
+| Field | Value |
+|---|---|
+| Source | `feat/e01-transport`, commit `f891a79f` plus the E01.5b fixes on this branch |
+| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` from that source |
+| Host | Linux KVM host, nested `svm` exposed to the guests |
+| Control plane | host `192.168.122.1:8443` (mTLS), HTTP `127.0.0.1:8088`, metrics `127.0.0.1:9113`, SQLite |
+| Nodes | `chv-c` `192.168.122.13`, `chv-d` `.14`, `chv-e` `.15`, `chv-f` `.16`, `chv-g` `.17` — 1 vCPU, 1 GiB each, cloud image, Ubuntu |
+| PKI | three CAs from [`scripts/gen-multi-host-pki.sh`](../../../scripts/gen-multi-host-pki.sh); one bootstrap client credential per node from [`scripts/gen-node-bootstrap-cert.sh`](../../../scripts/gen-node-bootstrap-cert.sh) |
+| Topology | `deployment.topology = "multi-host"`, `[agent_transport].mode = "tcp"`, agents bound `0.0.0.0:9443` (or `:9444` for the endpoint-change case) |
+| Not used | NFS/shared storage, VXLAN, Cloud Hypervisor guests — E01 exercises enrollment and dispatch only |
+
+The five guests are independent kernels under nested KVM. This is a real
+network path (separate virtual NICs on `virbr0`), not five processes on one
+kernel, but it is still a lab, not qualified hardware.
+
+## 1. Enrollment and inventory
+
+Control-plane PKI/config used (secrets elided):
+
+```toml
+deployment.topology = "multi-host"
+[tls]
+server_cert_path = "/tmp/opencode/e01/out/cp-server.crt"
+server_key_path  = "/tmp/opencode/e01/out/cp-server.key"
+client_ca_path   = "/tmp/opencode/e01/out/node-ca.crt"   # verifies node client certs
+ca_cert_path     = "/tmp/opencode/e01/out/node-ca.crt"
+ca_key_path      = "/tmp/opencode/e01/out/node-ca.key"
+[agent_transport]
+mode = "tcp"
+[agent_transport.tls]
+client_cert_path = "/tmp/opencode/e01/out/cp-client.crt"
+client_key_path  = "/tmp/opencode/e01/out/cp-client.key"
+ca_cert_path     = "/tmp/opencode/e01/out/node-ca.crt"
+```
+
+Per node:
+
+```bash
+scripts/gen-node-bootstrap-cert.sh /tmp/opencode/e01/out "$NODE" /tmp/opencode/e01/out/nodes
+# install agent.toml (control_plane_addr, control_plane_ca_cert_path,
+# tls_cert_path/tls_key_path = bootstrap pair, [agent.grpc] advertise_addr/port)
+# insert the one-time token hash into bootstrap_tokens, install it as /etc/chv/bootstrap.token
+systemctl enable --now chv-agent
+```
+
+Captured after all five enrolled (`2026-12-10T13:39:07Z`):
+
+```
+node_id  agent_transport  endpoint             agent_endpoint_generation  certificate_serial  server_certificate_serial
+chv-c    tcp              192.168.122.13:9443  2                          ac770735            f6410904
+chv-d    tcp              192.168.122.14:9443  1                          11d89d67            c4f2d1bf
+chv-e    tcp              192.168.122.15:9443  1                          34d48af1            b02fbb35
+chv-f    tcp              192.168.122.16:9443  1                          0a0597b6            e3297ac2
+chv-g    tcp              192.168.122.17:9443  1                          87375bad            df6af607
+```
+
+`chvctl node list` (BFF `POST /v1/nodes`) reported all five
+`TenantReady`, `Healthy`, `schedulable=true`, with CPU/memory consumed from the
+reported inventory (`1 vCPU`, `960.5 MiB`). `chv-c` shows generation `2`
+because its first enrollment attempt predated the lab's `runtime_dir` fix and
+was re-enrolled once; the four later nodes start at `1`.
+
+**3-node lane:** the `chv-c`/`chv-d`/`chv-e` rows are the 3-node lane; the
+remaining rows extend the identical scenario to five nodes.
+
+## 2. Certificate rotation
+
+Both node identities rotate in one `RotateNodeCertificate` call. To exercise it
+without waiting 12 h, the node's `last_certificate_rotation_unix_ms` was aged
+and the agent restarted:
+
+```bash
+# on the node
+python3 - <<'PY'
+import json
+p = "/var/lib/chv/agent/cache.json"
+d = json.load(open(p))
+d["last_certificate_rotation_unix_ms"] = 1
+json.dump(d, open(p, "w"))
+PY
+systemctl restart chv-agent
+```
+
+Captured for `chv-g` (`2026-12-10T13:56:14Z` → `13:56:41Z`):
+
+```
+before  CP: certificate_serial=a8e2cb83 server_certificate_serial=f334dd87
+        node: client_serial=6138653263623833 server_serial=6633333464643837
+              mtime=2026-12-10 13:39:43 +0000
+after   CP: certificate_serial=ec6aa02b server_certificate_serial=e0ab57de
+        node: client_serial=6563366161303262 server_serial=6530616235376465
+              mtime=2026-12-10 13:56:15 +0000
+```
+
+The node serial hex is the ASCII of the CP's serial (`65 63 36 ...` =
+`ec6aa02b`), so the two views name the same certificate. The listener kept
+serving across the rotation tick; no reconnect gap was observed.
+
+## 3. Revocation and refused reconnect
+
+`chvctl node revoke-certificate chv-f --reason "E01 lane revocation evidence"`
+denylisted `0a0597b6` (`node_certificate_revocations`, revoked_by `admin`). The
+agent was restarted against its still-valid TLS session:
+
+```
+chv_agent_core::control_plane: ... error=control plane unavailable:
+  code: 'The request does not have valid authentication credentials',
+  message: "peer certificate is revoked"
+chv_controlplane_service::peer_identity: rejecting request: peer certificate
+  serial is revoked peer_node_id=chv-f certificate_serial=0a0597b6
+audit: interceptor denial audit row recorded ... status=401 reason="revoked"
+```
+
+Every RPC was refused for the life of the test: the denylist is enforced per
+request, so an already-established TLS channel does not bypass it. Re-enrolling
+with a fresh bootstrap token produced a new serial (`57a7ba41`) and the node
+returned to `TenantReady`; the old denylist row remains.
+
+## 4. Endpoint-generation eviction
+
+`chv-g` was moved from port `9443` to `9444` (`[agent.grpc] bind`/`port`),
+restarted, and the CP converged on the next 30 s inventory report:
+
+```
+before  192.168.122.17|9443|1
+after   192.168.122.17|9444|2      (exactly +1)
+node    LISTEN 0 128 0.0.0.0:9444
+        listener configured ... port=9444
+```
+
+The generation is the pool key (`(node_id, endpoint_generation)`); the changed
+advertisement evicts the old channel. The generation did **not** bump on a
+plain reboot with an unchanged advertisement (`chv-e` stayed at `1`), which is
+the intended fence: only re-enrollment or an address/port change moves it.
+Unit coverage for pool eviction lives in E01.4
+(`cargo test -p chv-controlplane-service node_client::`).
+
+## 5. Control-plane restart mid-session
+
+The CP was killed and restarted while all five agents stayed up:
+
+```
+13:42:17  CP list: all five TenantReady/Healthy
+13:42:21  chv-controlplane starting (version 0.4.0, commit f891a79f)
+13:42:35  starting gRPC server with TLS addr=192.168.122.1:8443
+13:42:35  chv-c: connected to control plane; connectivity restored
+13:43:22  all five TenantReady/Healthy, last_seen within 3 s
+```
+
+Endpoint generations survived the restart unchanged. No agent re-enrolled and
+no duplicates appeared.
+
+## 6. One-node partition (5-node lane)
+
+`chv-e` was cut off from `192.168.122.1:8443` at the node (`iptables` OUTPUT
+drop for that TCP port only; the agent was not restarted). Operator-visible
+state came from `POST /v1/nodes` (`health`, `placement.derived_health`,
+`schedulable`, `placement.evidence_age_seconds`):
+
+```
+13:54:46  t+5s   agent_health=Healthy derived=healthy     schedulable=True  evidence_age=6s  cluster[healthy=5]
+13:54:56  t+15s  agent_health=Healthy derived=suspect     schedulable=False evidence_age=16s cluster[healthy=4 suspect=1]
+13:55:11  t+30s  agent_health=Healthy derived=unreachable schedulable=False evidence_age=31s cluster[healthy=4 unreachable=1]
+13:55:31  partition lifted
+13:55:42  r+10s  agent_health=Healthy derived=healthy     schedulable=True  evidence_age=3s  cluster[healthy=5]
+```
+
+This is the D-CL3 timeline with strict `>` boundaries: suspect between 15 s and
+30 s, unreachable after 30 s. The other four nodes never flipped, and `chv-e`
+recovered without re-enrollment, so there was no cross-node identity confusion.
+
+**Observed contract gap (not fixed here):** the top-level `health` field stayed
+`Healthy` throughout because it projects the agent's last *declared*
+`health_status`, not the derived value. The authoritative
+`placement.derived_health` and `schedulable` moved correctly, but the WebUI
+nodes list filters on `health`, so an unreachable node can still render as
+healthy. This belongs with the E05/BFF follow-up (derive `health` via
+`contract_health()` and teach the UI `unreachable`/`degraded`).
+
+## 7. Node reboot
+
+`chv-e` was hard-rebooted twice. The first boot exposed a packaging defect:
+`/run/chv` is recreated root-owned, the unprivileged agent could not create
+`/run/chv/stord`, `/run/chv/nwd`, or `/run/netns`, both sidecars failed with
+`EACCES`, and the node stayed `Failed`. Fixed on this branch in
+`packaging/systemd/chv-agent.service` (and the standalone copy) with an
+`ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv
+/run/chv/stord /run/chv/nwd /run/netns`. After reinstalling the unit, a second
+hard reboot produced:
+
+```
+up 0 minutes
+active
+drwxrwxr-x chv chv /run/chv/nwd
+drwxrwxr-x chv chv /run/chv/stord
+drwxrwxr-x chv chv /run/netns
+chv-e  Healthy  TenantReady  last_seen 2026-12-10T13:51:11Z
+```
+
+## Not run
+
+| Item | Owner |
+|---|---|
+| Bare-metal 3-node / 5-node qualification | E13 |
+| Partition that also breaks the CP↔BFF path; network-layer isolation with a switch/ACL | E03/E13 |
+| 40–100 VM scale, soak, chaos | E13 |
+| NFS shared storage and live migration | E07, E09 |
+| Certificate rotation under load (in-flight RPC race) | E10 |
+
+## Follow-ups
+
+- BFF `health` projection vs `placement.derived_health` (see §6).
+- E01.5b `connect_with_tls` fix: a configured trust anchor now always builds
+  TLS; a half-configured client identity is refused instead of silently
+  dialling without a certificate.
