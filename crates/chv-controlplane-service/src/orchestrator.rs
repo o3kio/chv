@@ -5,8 +5,9 @@ use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
 use crate::overlay::OverlayManager;
 use chv_controlplane_store::{
-    HypervisorSettingsRepository, HypervisorSettingsRow, NfsMountRepository, NodeRepository,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, StorePool,
+    destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
+    HypervisorSettingsRow, NfsMountRepository, NodeRepository, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, StorePool, VolumeLeaseRepository,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -1666,6 +1667,61 @@ impl Orchestrator {
             // stays on the retry curve while an operator fixes a
             // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                // D-CL1 / contract §4 rule 10 defense in depth: the BFF
+                // accept gate read `volume_lease` in its own transaction, but
+                // a lease can be re-acquired between accept and this dispatch
+                // (a stale or racing open). Re-read the live row immediately
+                // before the destroy carrier and refuse a live, unexpired
+                // claim. Returning the refusal here (before the agent RPC)
+                // keeps the existing retry shape: `tick` treats it like any
+                // other pre-ack dispatch failure, schedules `RetryPending`
+                // with backoff, and the operation stays on the curve while
+                // the holder releases. `fenced`/`suspect`/handoff rows refuse
+                // regardless of expiry; only an expired `held` row clears,
+                // and the reliance is logged. No other arm checks leases.
+                let volume_id =
+                    ResourceId::new(row.resource_id.clone()).map_err(|e| ChvError::Internal {
+                        reason: format!("invalid volume id {}: {e}", row.resource_id),
+                    })?;
+                let live_lease = VolumeLeaseRepository::new(self.pool.clone())
+                    .get(&volume_id)
+                    .await
+                    .map_err(|e| ChvError::BackendUnavailable {
+                        backend: "controlplane-store".to_string(),
+                        reason: format!(
+                            "volume lease re-check for delete of {} failed: {e}",
+                            row.resource_id
+                        ),
+                    })?;
+                if let Some(lease) = live_lease {
+                    match destroy_lease_gate(
+                        &row.resource_id,
+                        Some(DestroyLeaseRow::from(&lease)),
+                        now_unix_ms(),
+                    ) {
+                        Ok(DestroyLeaseClearance::Expired) => {
+                            warn!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                "live volume lease expired; dispatching the destroy per contract rule 10"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(refusal) => {
+                            warn!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                code = refusal.code,
+                                "refusing DeleteVolume dispatch under a live volume lease"
+                            );
+                            return Err(ChvError::LeaseRefused {
+                                code: refusal.code.to_string(),
+                                volume_id: row.resource_id.clone(),
+                                message: refusal.message,
+                            });
+                        }
+                    }
+                }
                 let nfs_spec = self
                     .nfs_dispatch_spec(node_id, row, "volume delete dispatch", None, |reason| {
                         ChvError::BackendUnavailable {
@@ -6351,6 +6407,87 @@ mod tests {
         assert!(
             agent.delete_calls.lock().unwrap().is_empty(),
             "no RPC may reach the agent without fresh NFS facts"
+        );
+    }
+
+    /// D-CL1 / contract §4 rule 10 (the dispatch half): a live, unexpired
+    /// `volume_lease` row re-read at dispatch refuses the destroy before any
+    /// agent RPC. The refusal is the existing retryable shape — the tick
+    /// schedules `RetryPending` and keeps the `NFS_LEASE_HELD` code — so the
+    /// operation waits for the holder to release instead of terminalising.
+    #[tokio::test]
+    async fn delete_volume_dispatch_refuses_a_live_lease_before_the_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-lease").await;
+        seed_node(&pool, "node-holder").await;
+        seed_volume(&pool, "vol-dl-lease", "node-dl-lease").await;
+        seed_accepted_op(
+            &pool,
+            "op-dl-lease",
+            "Volume",
+            "vol-dl-lease",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO volume_lease \
+             (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+              acquired_unix_ms, renewed_unix_ms, expires_unix_ms) \
+             VALUES ('vol-dl-lease', 'node-holder', 9, 'held', 'op-holder', 'write', 0, 0, ?)",
+        )
+        .bind(chv_common::now_unix_ms() + 60_000)
+        .execute(&pool)
+        .await
+        .expect("seed live volume lease");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-lease", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, _, error_message, retry_count, _, _) = op_row(&pool, "op-dl-lease").await;
+        assert_eq!(
+            status, "RetryPending",
+            "a live-lease refusal must retry, not terminalise"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_LEASE_HELD"),
+            "the refusal must carry the contract code: {error_message:?}"
+        );
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "no destroy RPC may reach the agent under a live lease"
         );
     }
 
