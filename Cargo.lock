@@ -1614,6 +1614,7 @@ dependencies = [
  "async-trait",
  "chv-common",
  "chv-errors",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

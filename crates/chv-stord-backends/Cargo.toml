@@ -9,6 +9,7 @@ publish = false
 chv-common = { path = "../chv-common" }
 chv-errors = { path = "../chv-errors" }
 async-trait = { workspace = true }
+libc = "0.2"
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
