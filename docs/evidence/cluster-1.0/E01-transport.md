@@ -2,7 +2,10 @@
 
 **Status:** 5-node nested-KVM lane executed; 3-node lane is the first three of
 the same five nodes. **Nested KVM, not bare metal**, so this is not
-`MULTI-HOST-VERIFIED` and makes no qualification claim (E13 owns that).
+`MULTI-HOST-VERIFIED` and makes no qualification claim (E13 owns that). The
+historical `f891a79f` capture below is retained; a **final-head re-capture at
+`06746ece`** is recorded in its own section and supersedes the
+contract-test-only status for the behaviours it exercises.
 **Program:** `cluster-1.0`
 **Epic:** [E01](../../plans/epics/cluster-1.0/E01-multi-host-transport.md)
 **Capability claim:** none. Live migration and shared storage are E07/E09.
@@ -11,8 +14,8 @@ the same five nodes. **Nested KVM, not bare metal**, so this is not
 
 | Field | Value |
 |---|---|
-| Source | `feat/e01-transport` at commit `f891a79f` — the exact binaries the lane ran. Later review fixes on the same branch (rotation reload, dual-identity and issued-serial-history containment, presented-leaf denylist, PKI startup checks) are named per section as **contract-test evidence**, not as a re-captured lane |
-| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` built from that commit |
+| Source | Historical capture: `feat/e01-transport` at commit `f891a79f`. Final-head re-capture: `fix/e01-enrollment-generation` at commit `06746ece` (clean, pushed PR head), §[Final-head re-capture](#final-head-re-capture--06746ece) |
+| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`; the historical rows used `f891a79f`, the final-head section used `06746ece` (`CARGO_PROFILE_DEV_DEBUG=0`) |
 | Host | Linux KVM host, nested `svm` exposed to the guests |
 | Control plane | host `192.168.122.1:8443` (mTLS), HTTP `127.0.0.1:8088`, metrics `127.0.0.1:9113`, SQLite |
 | Nodes | `chv-c` `192.168.122.13`, `chv-d` `.14`, `chv-e` `.15`, `chv-f` `.16`, `chv-g` `.17` — 1 vCPU, 1 GiB each, cloud image, Ubuntu |
@@ -491,6 +494,214 @@ Corrected on this branch by splitting the directive: `/run/chv/stord` and
 the qual leg's `/run/netns 770 root:chv` assertion. Not re-captured on the lab:
 the node contract (`Healthy`, `TenantReady`) is unchanged by the ownership fix.
 
+## Final-head re-capture — `06746ece`
+
+The historical capture above used `f891a79f`. This section re-ran the affected
+lane steps against the clean pushed PR head so the behaviours that were only
+contract-test evidence are observed on real hosts at the exact reviewed code.
+It is the same **nested-KVM** five-node lab, so it remains not
+`MULTI-HOST-VERIFIED` and makes no bare-metal or 3/5-node qualification claim.
+
+| Field | Value |
+|---|---|
+| Source | `fix/e01-enrollment-generation` at `06746ece`, clean worktree, unpushed re-capture |
+| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` built with `CARGO_PROFILE_DEV_DEBUG=0`; all report `0.4.0 (commit 06746ece, build 2026-12-10, channel stable)` |
+| Control plane | restarted from the `06746ece` tree; `192.168.122.1:8443` mTLS, BFF `127.0.0.1:8088` |
+| Nodes | the same `chv-c`…`chv-g` guests, `.13`…`.17` |
+| Capture window | `2026-12-10T19:47Z`–`20:14Z` |
+| Scope | no workspace test suite was run in this pass; the contract tests named above remain the code-level proof |
+
+| Re-captured step | Result |
+|---|---|
+| CP restart on `06746ece`; dispatch client identity validated; migrations 75–78 | **Pass** |
+| Five agents upgraded in place, no re-enrollment | **Pass** |
+| `CreateVm` + second RPC on one pooled channel | **Pass** (dispatch/pooling only; placeholder image) |
+| In-process rotation with a stable PID, `current`/`previous` generations | **Pass** |
+| Explicit `[agent.grpc]` `cert_path`/`key_path` refused | **Pass** |
+| Default revocation, immediate BFF freshness, full issued-serial denylist, refused re-dial | **Pass**, with the pre-0078 history residual below |
+| `chv-f` re-enrollment with new client/server serials | **Pass** (fresh material; supersede path still contract-test evidence) |
+| CP `SIGKILL` and restart with five agents up | **Pass** |
+
+### R1. CP startup, identity validation, migrations
+
+The CP started from `/root/chv-e01-fix` and logged the exact dispatch client
+subject requirement:
+
+```
+validated the [agent_transport.tls] dispatch client identity
+  common_name=Some("chv-controlplane-client")
+  dns_sans=["chv-controlplane-client"]
+```
+
+`_sqlx_migrations` shows 75 (`node transport endpoints`), 76 (`node server
+certificate`), 77 (`node previous certificate serials`), and 78 (`node
+certificate issued serials`) applied. The 0078 backfill recorded exactly the
+active client/server pair per node. The predecessor columns were empty on this
+lab, so no older generation could be backfilled — the same residual boundary
+the contract tests pin.
+
+### R2. In-place agent upgrade without re-enrollment
+
+All five agents were stopped, replaced with the `06746ece` binaries, and
+started again. Every node returned `TenantReady`/`Healthy`/`schedulable=true`
+with its serials and `agent_endpoint_generation` unchanged:
+
+```
+chv-c  gen 4  ede8b45b/d775e675      chv-d  gen 1  0cf5d353/d40e30b5
+chv-e  gen 1  1885856f/a4489884      chv-f  gen 3  4ee6bdd6/f311ae8d
+chv-g  gen 1  7e2057c6/ff705f2c
+```
+
+The five presented node-server leaves decoded to `d775e675`, `d40e30b5`,
+`a4489884`, `f311ae8d`, `ff705f2c`, matching the CP rows. The pre-upgrade
+legacy flat layout was retained (`cache.json` still held the flat paths and
+`identity/` was absent), which is the intended compatibility path; no agent
+enrolled again.
+
+### R3. Dispatch and pooled-channel reuse
+
+A `CreateVm` for `e01-h-c` on `chv-e` succeeded, then a `DeleteVm` of the same
+VM succeeded over the **same** TCP 5-tuple:
+
+```
+after CreateVm and after DeleteVm:
+ESTAB 192.168.122.1:60354 -> 192.168.122.15:9443
+      users:(("chv-controlplan",pid=471707,fd=47))
+```
+
+Both operations reached `Succeeded` in 2–3 s. The image was an 8 MiB
+placeholder created only to pass the CP-side `image_ref` existence gate; it was
+not installed on the node and the VM was deleted immediately, so this proves
+dispatch and channel reuse, not guest boot from a real image.
+
+### R4. In-process rotation at a stable PID
+
+`chv-g`'s rotation clock was aged and the agent restarted once to force the
+rotation tick (editing `cache.json` under a running agent is overwritten). The
+identity swap itself then happened in-process, with the PID unchanged:
+
+```
+20:05:04  served=ff705f2c  CP=7e2057c6/ff705f2c  gen=1  pid=6946
+20:05:10  served=76304950  CP=22b1dbc8/76304950  gen=2  pid=6946
+```
+
+A second forced tick (again one restart, then an in-process swap) advanced the
+generation again and recorded the predecessor:
+
+```
+20:08:31  served=76304950  CP=22b1dbc8/76304950  gen=2  pid=9339
+20:08:37  served=ea28a135  CP=346ac1d7/ea28a135  gen=3  pid=9339
+          current=g1796933314158-cd374580cb13
+          previous=g1796933107129-43105d2c2234
+```
+
+`current` decoded to `346ac1d7`/`ea28a135` and `previous` to
+`22b1dbc8`/`76304950`. The agent logged `published a complete rotated identity
+generation`, `listener reloaded its node-server identity`, and `drained the
+previous node-server identity`. The PID was constant across each swap, which is
+the stable-process claim; only the served identity and the CP generation moved.
+
+### R5. Explicit listener identity override refused
+
+On `chv-d`, adding `cert_path`/`key_path` under `[agent.grpc]` and restarting
+made the unit exit immediately:
+
+```
+Error: ExplicitListenerIdentityOverride
+Main process exited, code=exited, status=1/FAILURE
+```
+
+This is the startup refusal that prevents an operator-supplied pair from
+bypassing managed rotation and default dual revocation. Restoring the file via
+`mv` changed its ownership/mode (`PermissionDenied` on the next start), so the
+lab corrected it to `root:chv 0640` before the final restart. That second
+failure was a lab procedure error, not a product path.
+
+### R6. Revocation, BFF freshness, full denylist, refused re-dial
+
+`POST /v1/nodes/revoke-certificate` for `chv-f` without a serial revoked the
+whole recorded lineage in one call:
+
+```
+newly_revoked_serials = ["4ee6bdd6","f311ae8d"]
+```
+
+The very next `POST /v1/nodes` read, in the same second, reported:
+
+```
+chv-f state=TenantReady health=healthy schedulable=False
+      identity_revoked=True placement.schedulable=False
+```
+
+so there was no cached `Healthy`/`schedulable: true` window. The union of
+`node_certificate_issued_serials` and `node_certificate_revocations` had
+`issued_not_denied = 0`: every issued serial on record was denied, including
+the legacy `02ea3005`/`9bebaff8`/`6cda1e36`/`ace9c0e2` rows that predate 0078.
+That pre-0078 history is present here only because it was written during the
+earlier lane; a fresh upgrade still backfills only the current/predecessor
+pair, so serials displaced by two or more rotations before the upgrade remain
+the named residual exposure.
+
+The pooled channel to `chv-f` stayed open after the revoke and was not reused:
+a `DeleteVm` targeted at the revoked node failed **before dialling** with
+`NODE_IDENTITY_REVOKED`, and the 5-tuple was unchanged before and after. The
+agent's own reconnects were rejected at the peer-identity interceptor:
+
+```
+rejecting request: peer certificate serial is revoked
+  peer_node_id=chv-f certificate_serial=4ee6bdd6
+```
+
+### R7. `chv-f` re-enrollment
+
+After wiping the old flat material and installing a fresh one-time token,
+`chv-f` enrolled without operator-supplied certificates:
+
+```
+before  4ee6bdd6/f311ae8d  gen 3
+after   0fc13664/06a74774  gen 4
+```
+
+The agent published a new generation (`identity/current` →
+`g1796933587101-d069d1ceeb2a`), served `06a74774` at the TLS listener, and
+retained it across an immediate agent restart. The old serials `4ee6bdd6` and
+`f311ae8d` remain denied; the new pair is not. The BFF returned
+`identity_revoked=false`, `schedulable=true`, `TenantReady`.
+
+Because the old material was removed first, this lane proves fresh
+re-enrollment after containment, not the atomic *supersede* of an existing
+generation. That supersede/`identity/previous` path remains covered by the
+contract tests above.
+
+### R8. CP `SIGKILL` with agents up
+
+The CP was killed with `SIGKILL` (old PID `471707`) and restarted from the
+`06746ece` tree as PID `539780`. It served HTTP again after 11 s; all five
+agents reconnected between 20:13:51Z and 20:13:54Z:
+
+```
+chv-c: connected to control plane; connectivity restored
+...
+all five TenantReady/healthy/schedulable=true
+```
+
+`chv-f` alone was briefly `degraded`/`schedulable=false` at 20:13:52Z and was
+healthy again at 20:13:56Z; this was its reconnect window, not a re-enrollment.
+Endpoint generations and serials were unchanged, node rows were still
+`5 / 5` distinct ids, and no agent re-enrolled.
+
+### Lab incidents (not product findings)
+
+- The first `CreateVm` attempt failed because the CP-side `image_ref` path did
+  not exist and `chv-d` had no free vCPU (an orphan lab VM held its only
+  vCPU). It was retried on `chv-e` with the placeholder above.
+- During the first CP start, SQLite returned code 522 `disk I/O error` after
+  the lab DB backup flow left the CP holding deleted `-wal`/`-shm` file
+  descriptors. The CP was restarted; `integrity_check` returned `ok`, the WAL
+  then grew normally, and a read-write CLI query did not reproduce the
+  deletion. This was an operator-side sidecar artifact, not linked to the
+  `06746ece` code path.
+
 ## Not run
 
 | Item | Owner |
@@ -500,6 +711,9 @@ the node contract (`Healthy`, `TenantReady`) is unchanged by the ownership fix.
 | 40–100 VM scale, soak, chaos | E13 |
 | NFS shared storage and live migration | E07, E09 |
 | Certificate rotation under load (in-flight RPC race) | E10 |
+| Workspace/contract test suite in the final-head pass | CI (the suite named per section above was not re-run here) |
+| Guest boot from a real image (the final-head dispatch used a placeholder absent on the node) | E02/E13 |
+| Re-enrollment supersede over an existing managed generation (final-head wiped old material first) | E01 follow-up |
 
 ## Follow-ups
 
