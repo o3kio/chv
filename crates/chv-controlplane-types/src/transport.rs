@@ -69,7 +69,8 @@ pub enum NodeEndpoint {
         path: PathBuf,
     },
     Tcp {
-        /// Unicast host or IP the control plane dials.
+        /// Unicast IP address literal the control plane dials (never a
+        /// hostname; ADR-029 §4).
         host: String,
         port: u16,
         /// TLS server name; the node id (ADR-029 §4).

@@ -62,10 +62,10 @@ WHERE nodes.removed_at IS NULL
 "#;
 
 /// Atomically persist a learned endpoint from inventory and advance the
-/// generation only when the dial triple actually changed. `IS NOT` is
-/// SQLite's NULL-safe distinctness check, so a first advertisement still
-/// compares correctly. `agent_advertise_addr` is deliberately not part of the
-/// fence: it is reported state, not the dial target (ADR-029 §4).
+/// generation only when the advertised endpoint changed. `IS NOT` is SQLite's
+/// NULL-safe distinctness check, so a first advertisement still compares
+/// correctly. A changed `agent_advertise_addr` is an address change and must
+/// fence pooled clients (ADR-029 §4).
 const UPDATE_NODE_ENDPOINT_SQL: &str = r#"
 UPDATE nodes SET
     agent_transport = $2,
@@ -76,6 +76,7 @@ UPDATE nodes SET
         WHEN agent_transport IS NOT $2
           OR agent_grpc_address IS NOT $3
           OR agent_grpc_port IS NOT $4
+          OR agent_advertise_addr IS NOT $5
         THEN 1
         ELSE 0
     END,
@@ -1530,23 +1531,35 @@ pub struct NodeTransportRecord {
 }
 
 impl NodeTransportRecord {
-    /// The transport dispatch should use. A row without a complete TCP
-    /// advertisement resolves to Unix, so existing single-host nodes behave
-    /// exactly as before (ADR-029 I6). Resolution never consults `node_id` or
-    /// the Unix socket pattern (I4).
-    pub fn resolved_transport(&self) -> NodeTransport {
-        let has_address = self
-            .agent_grpc_address
-            .as_deref()
-            .is_some_and(|address| !address.trim().is_empty());
-        let has_port = self
-            .agent_grpc_port
-            .is_some_and(|port| (1..=i64::from(u16::MAX)).contains(&port));
-        if self.agent_transport == NodeTransport::Tcp.as_str() && has_address && has_port {
-            NodeTransport::Tcp
-        } else {
-            NodeTransport::Unix
+    /// The persisted transport. An unknown value fails closed: silently
+    /// relabelling a remote node as local is the wrong-node dispatch hazard
+    /// ADR-029 §5 forbids. A `tcp` row stays `tcp` even when its endpoint is
+    /// incomplete — callers must consult [`Self::tcp_endpoint`] and refuse to
+    /// dispatch rather than fall back to a Unix path.
+    pub fn resolved_transport(&self) -> Result<NodeTransport, StoreError> {
+        self.agent_transport.parse::<NodeTransport>().map_err(|_| {
+            StoreError::InvalidConfiguration {
+                reason: format!(
+                    "node {} has unknown agent_transport {:?}",
+                    self.node_id, self.agent_transport
+                ),
+            }
+        })
+    }
+
+    /// The complete TCP dial pair, or `None` when the persisted advertisement
+    /// is partial or malformed. A `tcp` row with `None` is a misconfigured
+    /// node, never a Unix endpoint.
+    pub fn tcp_endpoint(&self) -> Option<(&str, u16)> {
+        let address = self.agent_grpc_address.as_deref()?.trim();
+        if address.is_empty() {
+            return None;
         }
+        let port = self.agent_grpc_port?;
+        if !(1..=i64::from(u16::MAX)).contains(&port) {
+            return None;
+        }
+        Some((address, u16::try_from(port).ok()?))
     }
 }
 

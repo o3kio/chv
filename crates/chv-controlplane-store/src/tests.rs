@@ -4613,7 +4613,7 @@ async fn node_transport_defaults_to_unix_and_generation_one() {
     assert_eq!(record.agent_grpc_port, None);
     assert_eq!(record.agent_advertise_addr, None);
     assert_eq!(record.agent_endpoint_generation, 1);
-    assert_eq!(record.resolved_transport(), NodeTransport::Unix);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Unix);
 }
 
 #[tokio::test]
@@ -4640,7 +4640,7 @@ async fn first_tcp_advertisement_persists_endpoint_without_bumping_generation() 
         Some("192.168.10.20")
     );
     assert_eq!(record.agent_endpoint_generation, 1);
-    assert_eq!(record.resolved_transport(), NodeTransport::Tcp);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Tcp);
 }
 
 #[tokio::test]
@@ -4771,7 +4771,112 @@ async fn unix_node_generation_unchanged_by_unrelated_inventory_updates() {
     let record = repo.get_node_transport(&node_id).await.unwrap();
     assert_eq!(record.agent_transport, "unix");
     assert_eq!(record.agent_endpoint_generation, 1);
-    assert_eq!(record.resolved_transport(), NodeTransport::Unix);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Unix);
     assert_eq!(record.agent_grpc_address, None);
     assert_eq!(record.agent_grpc_port, None);
+}
+
+#[tokio::test]
+async fn changing_only_the_advertise_addr_bumps_generation_by_exactly_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-advertise-change").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.21"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.21")
+    );
+    assert_eq!(
+        record.agent_endpoint_generation, 2,
+        "a changed advertise address must fence the pooled client (ADR-029 §4)"
+    );
+}
+
+#[test]
+fn tcp_row_is_never_reported_as_unix() {
+    let record = NodeTransportRecord {
+        node_id: "node-partial-tcp".into(),
+        agent_transport: NodeTransport::Tcp.as_str().into(),
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
+        agent_endpoint_generation: 1,
+    };
+
+    assert_eq!(
+        record.resolved_transport().unwrap(),
+        NodeTransport::Tcp,
+        "a persisted tcp row must never be relabelled as the local Unix transport"
+    );
+    assert_eq!(
+        record.tcp_endpoint(),
+        None,
+        "an incomplete TCP endpoint must be explicit, not a Unix fallback"
+    );
+}
+
+#[test]
+fn unknown_transport_fails_closed() {
+    let record = NodeTransportRecord {
+        node_id: "node-unknown-transport".into(),
+        agent_transport: "quic".into(),
+        agent_grpc_address: Some("192.168.10.20".into()),
+        agent_grpc_port: Some(9443),
+        agent_advertise_addr: Some("192.168.10.20".into()),
+        agent_endpoint_generation: 1,
+    };
+
+    assert!(matches!(
+        record.resolved_transport(),
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+}
+
+#[test]
+fn tcp_endpoint_requires_both_parts_and_a_valid_port() {
+    let complete = NodeTransportRecord {
+        node_id: "node-complete-tcp".into(),
+        agent_transport: NodeTransport::Tcp.as_str().into(),
+        agent_grpc_address: Some("192.168.10.20".into()),
+        agent_grpc_port: Some(9443),
+        agent_advertise_addr: Some("192.168.10.20".into()),
+        agent_endpoint_generation: 1,
+    };
+    assert_eq!(complete.tcp_endpoint(), Some(("192.168.10.20", 9443)));
+
+    for (address, port) in [
+        (None, Some(9443)),
+        (Some("192.168.10.20".to_string()), None),
+        (Some("192.168.10.20".to_string()), Some(0)),
+        (Some("   ".to_string()), Some(9443)),
+        (Some("192.168.10.20".to_string()), Some(70_000)),
+    ] {
+        let incomplete = NodeTransportRecord {
+            agent_grpc_address: address,
+            agent_grpc_port: port,
+            ..complete.clone()
+        };
+        assert_eq!(incomplete.tcp_endpoint(), None);
+    }
 }
