@@ -31,6 +31,18 @@ pub struct RotatedCertificate {
     pub server_private_key_pem: Vec<u8>,
 }
 
+/// Whether the enrollment dial must speak TLS. A trust anchor or a client
+/// identity is enough: the CA-only case is a real configuration (the
+/// enrollment bootstrap credential is optional, but server verification is
+/// not), and dropping to plaintext there would silently skip it.
+fn tls_requested(
+    tls_cert_path: Option<&std::path::Path>,
+    tls_key_path: Option<&std::path::Path>,
+    ca_cert_path: Option<&std::path::Path>,
+) -> bool {
+    tls_cert_path.is_some() || tls_key_path.is_some() || ca_cert_path.is_some()
+}
+
 impl EnrollmentClient {
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, ChvError> {
         Self::connect_with_tls(endpoint, None, None, None).await
@@ -51,19 +63,30 @@ impl EnrollmentClient {
             }
         })?;
 
-        if let (Some(cert), Some(key)) = (tls_cert_path, tls_key_path) {
-            let cert_pem = tokio::fs::read(cert).await.map_err(|e| ChvError::Io {
-                path: cert.to_string_lossy().to_string(),
-                source: e,
-            })?;
-            let key_pem = tokio::fs::read(key).await.map_err(|e| ChvError::Io {
-                path: key.to_string_lossy().to_string(),
-                source: e,
-            })?;
-            let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-            let mut tls = tonic::transport::ClientTlsConfig::new()
-                .domain_name(server_name)
-                .identity(identity);
+        // A configured trust anchor alone still has to *use* TLS: the CA is
+        // what verifies the control-plane server certificate, and a client
+        // without an identity is a valid TLS client. Only the historical
+        // no-TLS single-host call (`connect`) has neither.
+        if tls_requested(tls_cert_path, tls_key_path, ca_cert_path) {
+            let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(server_name);
+            if let (Some(cert), Some(key)) = (tls_cert_path, tls_key_path) {
+                let cert_pem = tokio::fs::read(cert).await.map_err(|e| ChvError::Io {
+                    path: cert.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+                let key_pem = tokio::fs::read(key).await.map_err(|e| ChvError::Io {
+                    path: key.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+                tls = tls.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
+            } else if tls_cert_path.is_some() || tls_key_path.is_some() {
+                // A half-configured identity would silently connect without a
+                // client certificate and turn into an unauthenticated dial.
+                return Err(ChvError::InvalidArgument {
+                    field: "enrollment_tls".to_string(),
+                    reason: "tls_cert_path and tls_key_path must be set together".to_string(),
+                });
+            }
             if let Some(ca) = ca_cert_path {
                 let ca_pem = tokio::fs::read(ca).await.map_err(|e| ChvError::Io {
                     path: ca.to_string_lossy().to_string(),
@@ -204,6 +227,37 @@ mod tests {
     use std::net::SocketAddr;
     use tokio::sync::oneshot;
     use tonic::{Request, Response, Status};
+
+    /// E01.5b regression: a CA-only enrollment dial must still configure TLS.
+    /// Before this fix only a client cert+key entered the TLS branch, so a
+    /// node with a trust anchor but no bootstrap identity connected in
+    /// plaintext and the server certificate was never verified.
+    #[test]
+    fn a_configured_ca_alone_requests_tls() {
+        let ca = std::path::Path::new("/etc/chv/pki/cp-server-ca.crt");
+        assert!(tls_requested(None, None, Some(ca)));
+        assert!(tls_requested(Some(ca), Some(ca), None));
+        assert!(!tls_requested(None, None, None));
+    }
+
+    /// A half-configured identity is refused before dialling; silently
+    /// proceeding would turn the enrollment into an unauthenticated call.
+    #[tokio::test]
+    async fn half_configured_client_identity_is_refused() {
+        let error = EnrollmentClient::connect_with_tls(
+            "https://127.0.0.1:1",
+            Some(std::path::Path::new("/nonexistent/agent.crt")),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("a cert without a key must be refused");
+        match error {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "enrollment_tls"),
+            other => panic!("expected InvalidArgument(enrollment_tls), got {other:?}"),
+        }
+    }
 
     struct MockEnrollmentService;
 
