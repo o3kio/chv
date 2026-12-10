@@ -110,6 +110,7 @@ E07.1c inventory notes:
 | Code | Condition | Mapping |
 |---|---|---|
 | `NFS_EXPORT_UNMOUNTED` | Path not a mountpoint or export gone | `Unavailable`, 503 |
+| `NFS_FACTS_STALE` | No mount report, report older than the inventory bound, future-skewed, or the class is no longer advertised | `Unavailable`, 503 |
 | `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs across hosts | `Conflict`, 409 |
 | `NFS_LEASE_HELD` | Another node holds a live lease | `Conflict`, 409 |
 | `NFS_LEASE_STALE` | Recorded epoch behind the CP grant | `StaleGeneration`, 409 |

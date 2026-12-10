@@ -809,7 +809,7 @@ impl NodeClient {
     /// the class through the documented #511 `backend_class` wire-key
     /// seam (NULL = local = no key materialized).
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_volume(
+    pub(crate) async fn create_volume(
         &mut self,
         node_id: &str,
         volume_id: &str,
@@ -818,6 +818,7 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         backend_class: Option<&str>,
+        nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CreateVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -834,7 +835,7 @@ impl NodeClient {
                 // attach-at-create); the field is part of the shared
                 // mutation-spec shape, unused here.
                 vm_id: String::new(),
-                volume_spec_json: volume_create_spec_json(size_bytes, backend_class),
+                volume_spec_json: volume_create_spec_json(size_bytes, backend_class, nfs),
             }),
         };
         let method = "create_volume";
@@ -1864,12 +1865,23 @@ pub(crate) fn volume_attach_spec_json(
     serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
 }
 
+/// The export identity a standalone `nfs`-class create dispatch carries.
+/// Serializes as the agent's `nfs` block (`mount_path`, `fsid`,
+/// `image_type`, `migratable`); the agent derives the locator itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NfsSpec {
+    pub mount_path: String,
+    pub fsid: String,
+    pub image_type: String,
+    pub migratable: bool,
+}
+
 /// Build the `CreateVolume` RPC's `volume_spec_json` payload (#513 PR 1,
 /// DP2/DP3 — the dispatch-carrier producer; the agent half of the pin is
 /// `create_volume_parses_the_cp_spec_json_shape` in chv-agent-core).
 ///
 /// The agent's create handler parses `size_bytes` and `backend_class`
-/// out of this JSON. The two keys are the whole contract:
+/// out of this JSON. The keys are the whole contract:
 ///
 /// - **`size_bytes` is always present** — the load-bearing #513
 ///   finding: the local backend's create-on-open only provisions on a
@@ -1882,16 +1894,30 @@ pub(crate) fn volume_attach_spec_json(
 ///   wire-key seam: the CP-side store name is `storage_class`, the
 ///   agent-bound key is `backend_class`); the agent's absent-field
 ///   default resolves local.
-pub(crate) fn volume_create_spec_json(size_bytes: u64, storage_class: Option<&str>) -> Vec<u8> {
-    match storage_class {
-        Some(class) => serde_json::to_vec(
-            &(serde_json::json!({ "backend_class": class, "size_bytes": size_bytes })),
-        )
-        .unwrap_or_default(),
-        None => {
-            serde_json::to_vec(&serde_json::json!({ "size_bytes": size_bytes })).unwrap_or_default()
+/// - **`nfs` → an extra `nfs` block** — E07.2b carries the operator-
+///   validated export identity so the agent can derive
+///   `{mount_path}/{volume_id}.img` and its locator options. Every other
+///   class omits the key and stays byte-identical to the pre-E07 payload.
+pub(crate) fn volume_create_spec_json(
+    size_bytes: u64,
+    storage_class: Option<&str>,
+    nfs: Option<&NfsSpec>,
+) -> Vec<u8> {
+    let mut payload = serde_json::Map::new();
+    if let Some(class) = storage_class {
+        payload.insert("backend_class".to_string(), serde_json::json!(class));
+    }
+    if let Some(nfs) = nfs {
+        // Infallible for this field set; a serialization failure would
+        // only drop the block, which the agent then refuses (fail closed).
+        if let Ok(value) = serde_json::to_value(nfs) {
+            payload.insert("nfs".to_string(), value);
         }
     }
+    payload.insert("size_bytes".to_string(), serde_json::json!(size_bytes));
+    // Infallible for these value types; an empty fallback would merely
+    // mean the agent's default path.
+    serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
 }
 
 fn now_iso() -> String {
@@ -1905,6 +1931,7 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata, with_timeout,
+        NfsSpec,
     };
     use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
     use std::sync::Arc;
@@ -2059,14 +2086,25 @@ mod tests {
     #[test]
     fn volume_create_spec_json_carries_size_and_only_the_class_key() {
         assert_eq!(
-            volume_create_spec_json(1073741824, None),
+            volume_create_spec_json(1073741824, None, None),
             br#"{"size_bytes":1073741824}"#.to_vec(),
             "a NULL-class create carries exactly the size key — no backend_class, no materialized \"local\""
         );
         assert_eq!(
-            volume_create_spec_json(1073741824, Some("lvm")),
+            volume_create_spec_json(1073741824, Some("lvm"), None),
             br#"{"backend_class":"lvm","size_bytes":1073741824}"#.to_vec(),
             "a class-carrying create adds exactly the backend_class key"
+        );
+        let nfs = NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "raw".into(),
+            migratable: true,
+        };
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("nfs"), Some(&nfs)),
+            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"},"size_bytes":1073741824}"#.to_vec(),
+            "an nfs create carries the export identity and its format"
         );
         // The attach producer's embedded legs are unchanged beside the
         // new one (re-pinned here so the #533 change cannot drift them).

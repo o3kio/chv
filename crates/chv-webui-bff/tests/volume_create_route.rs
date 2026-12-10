@@ -38,8 +38,8 @@ use chv_common::SystemClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, TopologyRepository,
 };
 use chv_webui_bff::auth::Claims;
 use chv_webui_bff::mutations::MutationService;
@@ -252,6 +252,31 @@ async fn seed_node_inventory(
     .execute(&state.pool)
     .await
     .expect("seed node inventory");
+}
+
+/// Seed the fresh `nfs` mount facts an eligible node reports (E07.2b).
+async fn seed_fresh_nfs_facts(state: &AppState, node_id: &str) {
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new(node_id).unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1_099_511_627_776,
+            available_bytes: 824_633_720_832,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed nfs facts");
 }
 
 /// Count the rows a create would have journaled — every table the
@@ -839,6 +864,95 @@ async fn rejects_seed_image_ref() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// E07.2b: the nfs placement gate (fresh, eligible, advertised facts)
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rejects_nfs_volume_without_facts_with_503_and_zero_journaling() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-miss","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(
+        body["code"].as_str(),
+        Some("NFS_FACTS_STALE"),
+        "the refusal must keep its greppable code: {body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no NFS mount report")),
+        "the refusal must say the facts are missing: {body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn accepts_nfs_volume_with_fresh_facts() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-ok","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (Option<String>,) =
+        sqlx::query_as("SELECT storage_class FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0.as_deref(), Some("nfs"));
+}
+
+#[tokio::test]
+async fn rejects_nfs_volume_owned_by_volvisor_with_400_and_zero_journaling() {
+    // ADR-031 §2: nfs volumes are `legacy-stord`. A request naming
+    // `storage_owner = volvisor` must be a client error, never silently
+    // re-routed to the legacy path.
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-owned","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","storage_owner":"volvisor"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("legacy-stord")),
+        "the refusal must name the fixed owner: {body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn accepts_nfs_volume_naming_the_legacy_stord_owner() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-stord","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","storage_owner":"legacy-stord"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // E07.2b: image format and migratability (ADR-031 §3)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -887,7 +1001,8 @@ async fn defaults_image_type_raw_and_migratable_true() {
 #[tokio::test]
 async fn accepts_qcow2_non_migratable_and_persists_it() {
     let state = build_state().await;
-    seed_node(&state, "n-1").await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
 
     // qcow2 + migratable=false is allowed, including on the nfs class
     // (ADR-031 §3) — do not refuse it.

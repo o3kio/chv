@@ -5,6 +5,24 @@ use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
+/// Map the store's `nfs` placement refusal (`NFS_FACTS_STALE: …` /
+/// `NFS_EXPORT_UNMOUNTED: …`) to the documented 503 carrier, preserving
+/// the greppable code. Never a 400: the request was valid; the node's
+/// storage facts are what make it unsatisfiable (ADR-031 §1.1).
+pub(crate) fn nfs_placement_error(reason: String) -> BffError {
+    let code = reason
+        .split(':')
+        .next()
+        .unwrap_or("NFS_FACTS_STALE")
+        .trim()
+        .to_string();
+    BffError::ClusterApi {
+        status: 503,
+        code,
+        message: reason,
+    }
+}
+
 pub async fn list_volumes(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -377,6 +395,27 @@ pub async fn create_volume(
         }
     };
 
+    // ADR-031 §2: an `nfs` volume is owned by `legacy-stord`. The owner
+    // is authoritative and is never inferred from the class, but the
+    // class and owner are both fixed here, so a request that names `nfs`
+    // with any other owner (`storage_owner = volvisor`) is a client
+    // error — never a silent re-route to the legacy path. Absent or
+    // blank `storage_owner` means the fixed pair (legacy-stord).
+    if storage_class.as_deref() == Some("nfs") {
+        if let Some(owner) = payload.get("storage_owner") {
+            let owner = owner
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("storage_owner must be a string".into()))?;
+            let owner = owner.trim();
+            if !owner.is_empty() && owner != "legacy-stord" {
+                return Err(BffError::BadRequest(format!(
+                    "storage_owner '{owner}' cannot own an nfs volume: nfs volumes are \
+                     legacy-stord, and the pair is never silently re-routed"
+                )));
+            }
+        }
+    }
+
     // E07.2b: image format and migratability (ADR-031 §3). The same
     // `raw|qcow2` vocabulary stord's `NfsLocatorSpec` validates. Absent,
     // null, or blank `image_type` defaults to raw; absent/null
@@ -436,6 +475,20 @@ pub async fn create_volume(
         {
             tracing::warn!(%node_id, class = ?storage_class, "create_volume: rejecting storage class the node does not offer");
             return Err(BffError::BadRequest(reason));
+        }
+
+        // E07.2b: an explicit `nfs` class additionally requires fresh,
+        // eligible, and still-advertised export facts. Fail closed (503)
+        // BEFORE the transaction so a rejection journals nothing.
+        if storage_class.as_deref() == Some("nfs") {
+            if let Some(reason) = state
+                .node_repo
+                .node_nfs_placement_rejection(&node, "volume create")
+                .await?
+            {
+                tracing::warn!(%node_id, "create_volume: rejecting nfs placement without eligible facts");
+                return Err(nfs_placement_error(reason));
+            }
         }
 
         // DP7 (#378 mirror): reject at accept on core-managed nodes —

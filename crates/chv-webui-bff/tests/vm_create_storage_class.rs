@@ -35,8 +35,8 @@ use chv_common::SystemClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, TopologyRepository,
 };
 use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
@@ -265,6 +265,31 @@ async fn seed_node_with_storage_classes(state: &AppState, node_id: &str, classes
     .execute(&state.pool)
     .await
     .expect("seed node inventory");
+}
+
+/// Seed the fresh `nfs` mount facts an eligible node reports (E07.2b).
+async fn seed_fresh_nfs_facts(state: &AppState, node_id: &str) {
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new(node_id).unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1_099_511_627_776,
+            available_bytes: 824_633_720_832,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed nfs facts");
 }
 
 /// Count the rows a create would have journaled — every table the
@@ -562,6 +587,45 @@ async fn vm_create_rejects_classless_disk_on_lvm_only_node() {
         "the rejection must name the defaulted class: {body}"
     );
     assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn vm_create_rejects_nfs_without_facts_with_503_and_zero_journaling() {
+    // E07.2b: the node advertises `nfs`, so placement accepts it; the
+    // fail-closed fact gate then refuses because no mount report exists.
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_storage_classes(&state, "n-nfs", &["nfs"]).await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-nfs-miss","node_id":"n-nfs","image_ref":"/tmp/x.img","storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"].as_str(), Some("NFS_FACTS_STALE"), "{body}");
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn vm_create_accepts_nfs_with_fresh_facts() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_storage_classes(&state, "n-nfs", &["nfs"]).await;
+    seed_fresh_nfs_facts(&state, "n-nfs").await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-nfs-ok","node_id":"n-nfs","image_ref":"/tmp/x.img","storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        volume_class(&state, "vm-nfs-ok").await.as_deref(),
+        Some("nfs")
+    );
 }
 
 #[tokio::test]

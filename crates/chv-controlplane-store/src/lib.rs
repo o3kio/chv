@@ -93,7 +93,7 @@ pub use network_exposures::NetworkExposureInput;
 pub use networks::{NetworkRepository, NetworkRow};
 pub use nfs_mounts::{
     NfsMountInput, NfsMountRecord, NfsMountRepository, NfsMountStatus, UnknownNfsMountStatus,
-    NFS_MOUNT_FUTURE_SKEW_MS,
+    NFS_MOUNT_FUTURE_SKEW_MS, NFS_MOUNT_STALE_AFTER_MS,
 };
 pub use nodes::{
     NodeBootstrapResultInput, NodeDrainIntentInput, NodeInventoryInput, NodeLifecycleRow,

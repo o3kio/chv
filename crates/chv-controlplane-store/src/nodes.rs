@@ -1,4 +1,5 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
+use crate::nfs_mounts::{NfsMountRepository, NFS_MOUNT_STALE_AFTER_MS};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
 
@@ -668,11 +669,19 @@ impl NodeRepository {
     /// like [`get_authority_mode`]'s `None` (the agent-side open remains
     /// the enforcement boundary).
     pub async fn get_storage_classes(&self, node_id: &NodeId) -> Result<Vec<String>, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::get_storage_classes_on(&mut conn, node_id).await
+    }
+
+    async fn get_storage_classes_on(
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &NodeId,
+    ) -> Result<Vec<String>, StoreError> {
         let blob = sqlx::query_scalar::<_, Option<String>>(
             "SELECT storage_classes FROM node_inventory WHERE node_id = ?",
         )
         .bind(node_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         Ok(blob
             .flatten()
@@ -722,6 +731,74 @@ impl NodeRepository {
                 Some(true) | None => None,
             },
         )
+    }
+
+    /// E07.2b: the `nfs`-class placement gate. `None` = the node may host
+    /// an `nfs` volume now; `Some(reason)` = refuse with a greppable code
+    /// prefix (`NFS_FACTS_STALE` / `NFS_EXPORT_UNMOUNTED`).
+    ///
+    /// Deliberately FAIL-CLOSED — the opposite of
+    /// [`Self::node_storage_class_rejection`]'s `None => allow`. An
+    /// `nfs` volume on a node whose mount facts are missing, stale,
+    /// ineligible, or no longer advertised would silently become a
+    /// directory on the root filesystem (ADR-031 §1.1/§2), so every
+    /// unknown is a refusal.
+    pub async fn node_nfs_placement_rejection(
+        &self,
+        node_id: &NodeId,
+        surface: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::node_nfs_placement_rejection_on(&mut conn, node_id, surface).await
+    }
+
+    /// [`Self::node_nfs_placement_rejection`] on an existing connection,
+    /// so a caller inside a `BEGIN IMMEDIATE` transaction (the BFF create
+    /// routes) reads the facts on that same connection rather than
+    /// deadlocking a one-connection pool. The decision is identical.
+    pub async fn node_nfs_placement_rejection_on(
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &NodeId,
+        surface: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let now_ms = chv_common::now_unix_ms();
+        let Some(record) = NfsMountRepository::get_on(conn, node_id).await? else {
+            return Ok(Some(format!(
+                "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
+            )));
+        };
+        if !record.is_fresh(now_ms, NFS_MOUNT_STALE_AFTER_MS) {
+            let age = if record.validated_unix_ms > now_ms {
+                format!(
+                    "timestamp is {} ms in the future",
+                    record.validated_unix_ms - now_ms
+                )
+            } else {
+                format!(
+                    "last validated {} ms ago",
+                    now_ms - record.validated_unix_ms
+                )
+            };
+            return Ok(Some(format!(
+                "NFS_FACTS_STALE: node {node_id} NFS facts are stale for {surface}: {age} (bound {NFS_MOUNT_STALE_AFTER_MS} ms)"
+            )));
+        }
+        if !record.is_eligible() {
+            return Ok(Some(format!(
+                "NFS_EXPORT_UNMOUNTED: node {node_id} NFS export is not usable for {surface}: status={} writable={} sparse_capable={}",
+                record.status.as_str(),
+                record.writable,
+                record.sparse_capable,
+            )));
+        }
+        let advertised = Self::get_storage_classes_on(conn, node_id).await?;
+        if !advertised.iter().any(|class| class == "nfs") {
+            return Ok(Some(format!(
+                "NFS_FACTS_STALE: node {node_id} does not advertise storage class nfs for {surface} (advertised: {})",
+                advertised.join(", ")
+            )));
+        }
+        Ok(None)
     }
 
     /// Append a version-history row.

@@ -10,7 +10,7 @@ use crate::router::AppState;
 use crate::BffError;
 use chv_common::hypervisor::HypervisorOverrides;
 use chv_controlplane_store::{
-    PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
+    NodeRepository, PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -827,6 +827,22 @@ pub async fn create_vm(
     record_placement_decision(placement.policy);
     let node_id = placement.chosen_node_id.clone();
     tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
+
+    // E07.2b: an `nfs` boot disk additionally requires fresh, eligible,
+    // and still-advertised export facts on the node placement chose. The
+    // gate reads on the transaction's own connection (the BFF test pool
+    // is one connection). A refusal rolls the transaction back before any
+    // row is written.
+    if storage_class.as_deref() == Some("nfs") {
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+            .map_err(|e| BffError::Internal(format!("invalid placement node id: {e}")))?;
+        if let Some(reason) =
+            NodeRepository::node_nfs_placement_rejection_on(&mut tx, &node, "vm create").await?
+        {
+            tracing::warn!(%node_id, "create_vm: rejecting nfs placement without eligible facts");
+            return Err(super::volumes::nfs_placement_error(reason));
+        }
+    }
 
     // Insert VM. `placement_generation` starts at 1: this insert is the VM's
     // first placement commit, and later moves fence on the stored value.

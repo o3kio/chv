@@ -17,6 +17,15 @@ use crate::{StoreError, StorePool};
 /// future is stale, never fresh.
 pub const NFS_MOUNT_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
 
+/// The freshness bound the `nfs`-class placement gate enforces, in
+/// milliseconds. It is the E05 inventory staleness bound
+/// ([`chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS`])
+/// expressed in the unit [`NfsMountRecord::is_fresh`] takes, so a
+/// placement decision can never trust facts that outlived the inventory
+/// report which carried them.
+pub const NFS_MOUNT_STALE_AFTER_MS: i64 =
+    chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS * 1000;
+
 /// Typed `node_nfs_mounts.status` value. Mirrors the proto
 /// `NfsMountStatus`; an unknown proto integer is mapped to `Unspecified` by
 /// the service (fail open for inventory, fail closed for eligibility).
@@ -278,6 +287,21 @@ impl NfsMountRepository {
         let record = sqlx::query_as::<_, NfsMountRecord>(SELECT_NFS_MOUNT_SQL)
             .bind(node_id.as_str())
             .fetch_optional(&self.pool)
+            .await?;
+        Ok(record)
+    }
+
+    /// Read facts on an existing connection. The placement gate uses this
+    /// form so a caller already holding a `BEGIN IMMEDIATE` transaction
+    /// (the BFF's create routes) can read the facts on that same
+    /// connection instead of deadlocking a single-connection pool.
+    pub async fn get_on(
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &NodeId,
+    ) -> Result<Option<NfsMountRecord>, StoreError> {
+        let record = sqlx::query_as::<_, NfsMountRecord>(SELECT_NFS_MOUNT_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&mut *conn)
             .await?;
         Ok(record)
     }
@@ -578,5 +602,172 @@ mod tests {
             .expect("get")
             .expect("row")
             .is_eligible());
+    }
+
+    /// E07.2b: seed an inventory row advertising `classes` (`None` = no
+    /// inventory row at all — a node that never reported).
+    async fn node_with_classes(
+        pool: &StorePool,
+        node_id: &str,
+        classes: Option<&[&str]>,
+    ) -> NodeId {
+        let node_id = live_node(pool, node_id).await;
+        if let Some(classes) = classes {
+            sqlx::query(
+                "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+                 VALUES (?, 'x86_64', 1, 1024, ?)",
+            )
+            .bind(node_id.as_str())
+            .bind(serde_json::to_string(classes).unwrap())
+            .execute(pool)
+            .await
+            .expect("seed inventory");
+        }
+        node_id
+    }
+
+    fn fresh_fact(node_id: NodeId) -> NfsMountInput {
+        let mut fact = input(node_id);
+        fact.validated_unix_ms = chv_common::now_unix_ms();
+        fact
+    }
+
+    #[tokio::test]
+    async fn placement_gate_refuses_missing_stale_and_future_facts() {
+        let db = TestDb::new().await;
+        let repo = NodeRepository::new(db.pool.clone());
+        let mounts = NfsMountRepository::new(db.pool.clone());
+
+        // No facts row at all.
+        let none = node_with_classes(&db.pool, "gate-none", Some(&["nfs"])).await;
+        let reason = repo
+            .node_nfs_placement_rejection(&none, "test")
+            .await
+            .expect("gate")
+            .expect("no facts must refuse");
+        assert!(
+            reason.starts_with("NFS_FACTS_STALE:") && reason.contains("no NFS mount report"),
+            "{reason}"
+        );
+
+        // Older than the shared bound.
+        let stale = node_with_classes(&db.pool, "gate-stale", Some(&["nfs"])).await;
+        let mut fact = fresh_fact(stale.clone());
+        fact.validated_unix_ms = chv_common::now_unix_ms() - NFS_MOUNT_STALE_AFTER_MS - 1_000;
+        mounts.upsert(&fact).await.expect("upsert stale facts");
+        let reason = repo
+            .node_nfs_placement_rejection(&stale, "test")
+            .await
+            .expect("gate")
+            .expect("stale facts must refuse");
+        assert!(
+            reason.starts_with("NFS_FACTS_STALE:") && reason.contains("stale"),
+            "{reason}"
+        );
+
+        // Beyond the tolerated future skew.
+        let future = node_with_classes(&db.pool, "gate-future", Some(&["nfs"])).await;
+        let mut fact = fresh_fact(future.clone());
+        fact.validated_unix_ms = chv_common::now_unix_ms() + NFS_MOUNT_FUTURE_SKEW_MS + 1_000;
+        mounts.upsert(&fact).await.expect("upsert future facts");
+        let reason = repo
+            .node_nfs_placement_rejection(&future, "test")
+            .await
+            .expect("gate")
+            .expect("future-skewed facts must refuse");
+        assert!(
+            reason.starts_with("NFS_FACTS_STALE:") && reason.contains("future"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn placement_gate_refuses_ineligible_exports() {
+        let db = TestDb::new().await;
+        let repo = NodeRepository::new(db.pool.clone());
+        let mounts = NfsMountRepository::new(db.pool.clone());
+
+        for (node, mutate, expected) in [
+            (
+                "gate-status",
+                (|f: &mut NfsMountInput| f.status = NfsMountStatus::Unmounted)
+                    as fn(&mut NfsMountInput),
+                "status=unmounted",
+            ),
+            (
+                "gate-writable",
+                |f: &mut NfsMountInput| f.writable = false,
+                "writable=false",
+            ),
+            (
+                "gate-sparse",
+                |f: &mut NfsMountInput| f.sparse_capable = false,
+                "sparse_capable=false",
+            ),
+        ] {
+            let node_id = node_with_classes(&db.pool, node, Some(&["nfs"])).await;
+            let mut fact = fresh_fact(node_id.clone());
+            mutate(&mut fact);
+            mounts.upsert(&fact).await.expect("upsert ineligible facts");
+            let reason = repo
+                .node_nfs_placement_rejection(&node_id, "test")
+                .await
+                .expect("gate")
+                .expect("ineligible export must refuse");
+            assert!(
+                reason.starts_with("NFS_EXPORT_UNMOUNTED:") && reason.contains(expected),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn placement_gate_requires_the_class_to_be_advertised_and_accepts_a_fresh_export() {
+        let db = TestDb::new().await;
+        let repo = NodeRepository::new(db.pool.clone());
+        let mounts = NfsMountRepository::new(db.pool.clone());
+
+        // Fresh and eligible, but the node does not advertise `nfs`.
+        let unadvertised = node_with_classes(&db.pool, "gate-unadvertised", Some(&["local"])).await;
+        mounts
+            .upsert(&fresh_fact(unadvertised.clone()))
+            .await
+            .expect("upsert facts");
+        let reason = repo
+            .node_nfs_placement_rejection(&unadvertised, "test")
+            .await
+            .expect("gate")
+            .expect("unadvertised class must refuse");
+        assert!(
+            reason.starts_with("NFS_FACTS_STALE:") && reason.contains("does not advertise"),
+            "{reason}"
+        );
+
+        // Never reported classes is also a refusal (fail closed).
+        let unreported = node_with_classes(&db.pool, "gate-unreported", None).await;
+        mounts
+            .upsert(&fresh_fact(unreported.clone()))
+            .await
+            .expect("upsert facts");
+        let reason = repo
+            .node_nfs_placement_rejection(&unreported, "test")
+            .await
+            .expect("gate")
+            .expect("never-reported classes must refuse");
+        assert!(reason.starts_with("NFS_FACTS_STALE:"), "{reason}");
+
+        // Fresh + eligible + advertised accepts.
+        let good = node_with_classes(&db.pool, "gate-good", Some(&["nfs"])).await;
+        mounts
+            .upsert(&fresh_fact(good.clone()))
+            .await
+            .expect("upsert facts");
+        assert_eq!(
+            repo.node_nfs_placement_rejection(&good, "test")
+                .await
+                .expect("gate"),
+            None
+        );
     }
 }

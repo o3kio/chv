@@ -6821,6 +6821,73 @@ async fn create_vm_rejects_disk_class_the_node_does_not_offer() {
     assert_dp4_rejection_journaled_nothing(&pool, "vm-dp4-1", "vol-dp4-a").await;
 }
 
+/// E07.2b: seed the `nfs` mount facts an eligible node reports.
+async fn seed_fresh_nfs_facts(pool: &StorePool, node: &str) {
+    NfsMountRepository::new(pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: NodeId::new(node).unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1_099_511_627_776,
+            available_bytes: 824_633_720_832,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed nfs facts");
+}
+
+#[tokio::test]
+async fn create_vm_nfs_disk_without_facts_returns_503_and_journals_nothing() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-nfs", &["nfs"]).await;
+    let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-miss","backend_class":"nfs"}]}"#;
+
+    let result = service
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-miss", spec))
+        .await;
+    match result {
+        Err(ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!(status, 503, "NFS fact refusals are Unavailable, not 400");
+            assert_eq!(code, "NFS_FACTS_STALE");
+            assert!(message.contains("no NFS mount report"), "got: {message}");
+        }
+        other => panic!("expected 503 NFS_FACTS_STALE, got {other:?}"),
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "a fact refusal must not journal an operation");
+}
+
+#[tokio::test]
+async fn create_vm_nfs_disk_with_fresh_facts_is_accepted() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-nfs", &["nfs"]).await;
+    seed_fresh_nfs_facts(&pool, "node-nfs").await;
+    let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-ok","backend_class":"nfs"}]}"#;
+
+    let ack = service
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-ok", spec))
+        .await
+        .expect("fresh eligible facts must accept");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+}
+
 #[tokio::test]
 async fn create_vm_rejects_classless_disk_on_lvm_only_node() {
     // NULL = local (B1) at accept time too: an LVM-only node cannot
