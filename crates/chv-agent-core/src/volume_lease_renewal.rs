@@ -19,28 +19,39 @@
 //! * **Self-pause, never release.** When renewal definitively loses authority
 //!   (`NFS_LEASE_STALE`/`FENCED`/`SUSPECT`) or has not succeeded for longer
 //!   than [`LEASE_TTL_MS`] (`t_self_pause`), every VM the cache records as
-//!   attached to that volume is paused through the local Cloud Hypervisor
-//!   API. The lease is deliberately **not** released: this node may still
-//!   have the disk open, so handing authority away would be the unsafe
-//!   direction. A definitively lost lease is never retried.
-//! * **Expiry alone never transfers authority.** The worker only pauses local
-//!   writers; it never grants, steals, or releases on another holder's behalf.
+//!   attached to that volume is enforced through the local Cloud Hypervisor
+//!   API: pause, then a hard stop after [`LEASE_PAUSE_CONFIRM_TIMEOUT`], then a
+//!   `write_unfenced` report after [`LEASE_STOP_CONFIRM_TIMEOUT`] (D-CL1 rule
+//!   3). The lease is deliberately **not** released: this node may still have
+//!   the disk open, so handing authority away would be the unsafe direction. A
+//!   definitively lost lease is never retried.
+//! * **Expiry alone never transfers authority.** The worker only pauses/stops
+//!   local writers; it never grants, steals, or releases on another holder's
+//!   behalf.
 //!
-//! Pause is idempotent: a VM that is already paused/stopped is a no-op, not an
-//! error, and this path never stops or deletes a VM. Every enforcement action
-//! logs at `warn` with the stable [`NFS_LEASE_SELF_PAUSED_MARKER`] marker so
-//! operators can alert on it.
+//! Enforcement is per VM and per episode. A VM confirmed paused/stopped in the
+//! current episode is not touched again; a VM attached after the episode began
+//! is enforced. A successful renewal ends the episode (clearing the confirmed
+//! and unfenced sets) unless an enforcement job is still in flight, so recovery
+//! followed by a new failure can pause again. Epoch changes reset the episode.
+//!
+//! Every enforcement action logs at `warn` with the stable
+//! [`NFS_LEASE_SELF_PAUSED_MARKER`] marker. The final pause+stop failure also
+//! logs the stable `NFS_WRITE_UNFENCED:` marker and calls
+//! [`VolumeLeaseManager::report_write_unfenced`], which closes the CP row as
+//! `suspect`. The renewal tick never waits for the 10 s + 10 s ladder: it hands
+//! a job to a dedicated supervised enforcement worker.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_hypervisor_api::HypervisorAdapter;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
 
-use crate::cache::LeaseRecordHint;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
     is_definitive_lease_loss, VolumeLeaseManager, REASON_PENDING_RELEASE_RETRY,
@@ -52,11 +63,24 @@ pub const LEASE_TTL_MS: i64 = 30_000;
 /// Renewal cadence: TTL/3, i.e. every 10 s for the 30 s TTL.
 pub const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
+/// D-CL1 rule 3: a pause must be confirmed within this window before the agent
+/// falls back to a hard stop.
+pub const LEASE_PAUSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// D-CL1 rule 3: a stop must be confirmed within this window before the agent
+/// reports `write_unfenced`. The ladder (10 s pause + 10 s stop) runs in the
+/// dedicated enforcement worker, never inside this 5 s renewal tick budget.
+pub const LEASE_STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Stable, greppable marker for every local self-pause enforcement action.
 pub const NFS_LEASE_SELF_PAUSED_MARKER: &str = "NFS_LEASE_SELF_PAUSED:";
 
-/// A single renewal tick must finish well inside the cadence; a hung CP RPC or
-/// pauser is abandoned so the supervisor can keep ticking.
+/// Stable marker for the final "neither pause nor stop was confirmed" report.
+pub const NFS_WRITE_UNFENCED_MARKER: &str = "NFS_WRITE_UNFENCED:";
+
+/// A single renewal tick must finish well inside the cadence; a hung CP RPC is
+/// abandoned so the supervisor can keep ticking. Enforcement does **not** run
+/// under this budget.
 const LEASE_TICK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of pausing one VM for lease enforcement.
@@ -68,13 +92,18 @@ pub enum LeasePauseOutcome {
     AlreadyNotRunning,
 }
 
-/// Local VM pause surface used by the renewal worker.
+/// Local VM pause/stop surface used by the renewal worker.
 ///
 /// A trait keeps agent-core tests free of a live Cloud Hypervisor and makes
 /// the "already paused is a no-op" rule explicit.
 #[async_trait]
 pub trait LeaseVmPauser: Send + Sync {
     async fn pause_for_lease_loss(&self, vm_id: &str) -> Result<LeasePauseOutcome, ChvError>;
+
+    /// D-CL1 hard-stop fallback after an unconfirmed pause. This is **not** a
+    /// user/delete stop: it is invoked only by lease-loss enforcement, must
+    /// never release the lease, and must never call the user stop/delete path.
+    async fn stop_for_lease_loss(&self, vm_id: &str) -> Result<(), ChvError>;
 }
 
 #[async_trait]
@@ -90,6 +119,18 @@ impl LeaseVmPauser for VmRuntime {
             // idempotent here rather than an error.
             Ok(_) => Ok(LeasePauseOutcome::AlreadyNotRunning),
             Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyNotRunning),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn stop_for_lease_loss(&self, vm_id: &str) -> Result<(), ChvError> {
+        // D-CL1 rule 3 hard-stop fallback, not a user stop: force-stop the
+        // local VMM under the distinct `lease-unfenced` operation id. It does
+        // not detach/close/release the lease; an absent VM is already stopped
+        // and counts as success.
+        match self.stop_vm(vm_id, true, Some("lease-unfenced")).await {
+            Ok(()) => Ok(()),
+            Err(ChvError::NotFound { .. }) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -124,9 +165,27 @@ impl LeaseVmPauser for AdapterLeasePauser {
             Err(error) => Err(error),
         }
     }
+
+    async fn stop_for_lease_loss(&self, vm_id: &str) -> Result<(), ChvError> {
+        // D-CL1 rule 3 hard-stop fallback, not a user stop: force-stop the
+        // local VMM under the distinct `lease-unfenced` operation id. It does
+        // not detach/close/release the lease; an absent VM is already stopped
+        // and counts as success.
+        match self
+            .adapter
+            .stop_vm(vm_id, true, Some("lease-unfenced"))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(ChvError::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
-/// Per-volume renewal bookkeeping. The map is keyed by volume id.
+/// Per-volume renewal bookkeeping. The map is keyed by volume id. Enforcement
+/// progress lives in [`EnforcementBook`] so the async worker can update it
+/// without racing the tick's renewal-state write-back.
 #[derive(Debug, Default, Clone)]
 struct VolumeRenewalState {
     /// Epoch this state belongs to. A new grant/epoch resets the episode so a
@@ -135,9 +194,8 @@ struct VolumeRenewalState {
     /// First failed renewal since the last success; drives `t_self_pause`.
     first_failure_unix_ms: Option<i64>,
     /// Definitive loss observed: stop renewing this volume, keep the hint.
+    /// Enforcement is still retried for unattested/unfenced VMs.
     lost: bool,
-    /// Self-pause already triggered, so an enforcement tick logs/pauses once.
-    self_paused: bool,
 }
 
 /// What one deterministic tick did. Tests drive [`VolumeLeaseRenewer::tick`]
@@ -150,34 +208,536 @@ pub struct RenewalTickReport {
     pub failed: usize,
     /// Volumes that lost authority definitively.
     pub lost: Vec<String>,
-    /// VM ids paused (or found already not running) by this tick.
-    pub self_paused: Vec<String>,
     /// Volumes skipped because a definitive loss was already recorded.
     pub skipped_lost: usize,
     /// Orphaned cached leases (no live open) released instead of renewed.
     pub released_orphaned: usize,
     /// Orphaned cached leases whose release failed; retried next tick.
     pub release_failed: usize,
+    /// Volumes for which this tick handed an enforcement job to the worker.
+    /// The pause/stop/report ladder itself runs asynchronously.
+    pub enforcement_dispatched: Vec<String>,
+    /// Renewal results discarded because the cached epoch changed while the
+    /// RPC was in flight (a release + new grant superseded this result).
+    pub stale_discarded: usize,
+}
+
+/// One enforcement request. The worker re-validates the epoch before touching
+/// any VM, so a job queued behind another volume's ladder cannot act under a
+/// stale grant.
+#[derive(Debug, Clone)]
+struct EnforcementJob {
+    volume_id: String,
+    epoch: u64,
+    reason: &'static str,
+    token: u64,
+}
+
+/// Per-volume enforcement progress for the current epoch.
+///
+/// `in_flight` serializes jobs for one volume: a new epoch never runs a second
+/// job while the old epoch's ladder is still unwinding. `clear_when_idle` lets
+/// a successful renewal clear the episode only after that job finishes, so the
+/// job is never clobbered mid-flight.
+#[derive(Debug, Default)]
+struct VolumeEnforcement {
+    epoch: u64,
+    /// VMs confirmed paused/stopped in this episode.
+    confirmed_vms: HashSet<String>,
+    /// VMs where neither pause nor stop was confirmed; retried next tick.
+    unfenced_vms: HashSet<String>,
+    /// Token of the job currently running for this volume, if any.
+    in_flight: Option<u64>,
+    /// A renewal succeeded while a job was in flight; clear the per-VM sets
+    /// when that job finishes.
+    clear_when_idle: bool,
+    next_token: u64,
+}
+
+#[derive(Debug, Default)]
+struct EnforcementBook {
+    volumes: HashMap<String, VolumeEnforcement>,
+}
+
+impl EnforcementBook {
+    /// Return the state for `(volume, epoch)`, resetting the per-VM sets on an
+    /// epoch change. The in-flight token is preserved: the old epoch's job may
+    /// still be unwinding, and a second job must never pause/stop a VM
+    /// concurrently.
+    fn state_for(&mut self, volume_id: &str, epoch: u64) -> &mut VolumeEnforcement {
+        let state = self.volumes.entry(volume_id.to_string()).or_default();
+        if state.epoch != epoch {
+            let next_token = state.next_token;
+            let in_flight = state.in_flight;
+            *state = VolumeEnforcement {
+                epoch,
+                in_flight,
+                next_token,
+                ..VolumeEnforcement::default()
+            };
+        }
+        state
+    }
+
+    fn confirmed(&self, volume_id: &str, epoch: u64, vm_id: &str) -> bool {
+        self.volumes
+            .get(volume_id)
+            .is_some_and(|state| state.epoch == epoch && state.confirmed_vms.contains(vm_id))
+    }
+
+    fn mark_confirmed(&mut self, volume_id: &str, epoch: u64, vm_id: &str) {
+        let Some(state) = self.volumes.get_mut(volume_id) else {
+            return;
+        };
+        if state.epoch != epoch {
+            return;
+        }
+        state.unfenced_vms.remove(vm_id);
+        state.confirmed_vms.insert(vm_id.to_string());
+    }
+
+    fn mark_unfenced(&mut self, volume_id: &str, epoch: u64, vm_id: &str) {
+        let Some(state) = self.volumes.get_mut(volume_id) else {
+            return;
+        };
+        if state.epoch != epoch {
+            return;
+        }
+        state.unfenced_vms.insert(vm_id.to_string());
+    }
+
+    fn episode_succeeded(&mut self, volume_id: &str, epoch: u64) {
+        let Some(state) = self.volumes.get_mut(volume_id) else {
+            return;
+        };
+        if state.epoch != epoch {
+            return;
+        }
+        if state.in_flight.is_some() {
+            state.clear_when_idle = true;
+        } else {
+            state.confirmed_vms.clear();
+            state.unfenced_vms.clear();
+        }
+    }
+
+    fn finish_job(&mut self, volume_id: &str, token: u64) {
+        let Some(state) = self.volumes.get_mut(volume_id) else {
+            return;
+        };
+        if state.in_flight != Some(token) {
+            return;
+        }
+        state.in_flight = None;
+        if state.clear_when_idle {
+            state.confirmed_vms.clear();
+            state.unfenced_vms.clear();
+            state.clear_when_idle = false;
+        }
+    }
+}
+
+fn lock_book(book: &StdMutex<EnforcementBook>) -> std::sync::MutexGuard<'_, EnforcementBook> {
+    book.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Dispatches enforcement jobs to the dedicated worker. Dropping the renewer
+/// aborts the worker (and, through its `JoinSet`, any in-flight job).
+struct LeaseEnforcer {
+    sender: mpsc::UnboundedSender<EnforcementJob>,
+    book: Arc<StdMutex<EnforcementBook>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl LeaseEnforcer {
+    fn new(manager: VolumeLeaseManager, pauser: Arc<dyn LeaseVmPauser>) -> Self {
+        let book = Arc::new(StdMutex::new(EnforcementBook::default()));
+        let (sender, worker) = spawn_enforcement_worker(manager, pauser, book.clone());
+        Self {
+            sender,
+            book,
+            worker,
+        }
+    }
+
+    /// Hand one enforcement job to the worker if this volume has no job in
+    /// flight. Returns whether a job was dispatched.
+    fn dispatch(&self, volume_id: &str, epoch: u64, reason: &'static str) -> bool {
+        let token = {
+            let mut book = lock_book(&self.book);
+            let state = book.state_for(volume_id, epoch);
+            if state.in_flight.is_some() {
+                return false;
+            }
+            state.next_token += 1;
+            let token = state.next_token;
+            state.in_flight = Some(token);
+            token
+        };
+        if self
+            .sender
+            .send(EnforcementJob {
+                volume_id: volume_id.to_string(),
+                epoch,
+                reason,
+                token,
+            })
+            .is_err()
+        {
+            lock_book(&self.book).finish_job(volume_id, token);
+            tracing::error!(
+                volume_id,
+                epoch,
+                "volume lease enforcement worker is gone; could not dispatch"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn episode_succeeded(&self, volume_id: &str, epoch: u64) {
+        lock_book(&self.book).episode_succeeded(volume_id, epoch);
+    }
+}
+
+impl Drop for LeaseEnforcer {
+    fn drop(&mut self) {
+        // Ties the enforcement worker's lifetime to the renewal supervisor's
+        // renewer. A dropped supervisor cannot leave the worker running.
+        self.worker.abort();
+    }
+}
+
+/// Aborts the enforcement worker when the renewal supervisor task is dropped
+/// or aborted. A tick child spawned by the supervisor holds a clone of the
+/// renewer `Arc`, so the renewer's own `Drop` may run only after that child
+/// finishes; this guard lives in the supervisor task itself, so an external
+/// abort stops enforcement immediately even mid-tick.
+struct EnforcementWorkerAbort(tokio::task::AbortHandle);
+
+impl Drop for EnforcementWorkerAbort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct EnforcementJobGuard {
+    book: Arc<StdMutex<EnforcementBook>>,
+    volume_id: String,
+    token: u64,
+}
+
+impl Drop for EnforcementJobGuard {
+    fn drop(&mut self) {
+        // Runs on normal completion, panic unwind, and task abort, so a
+        // panicked/aborted job can never leave a volume permanently in flight.
+        lock_book(&self.book).finish_job(&self.volume_id, self.token);
+    }
+}
+
+/// Spawn the supervised enforcement worker. The worker owns a `JoinSet` so one
+/// volume's 10 s + 10 s ladder never blocks another volume's job, and a panic
+/// is observed without ending the supervisor.
+fn spawn_enforcement_worker(
+    manager: VolumeLeaseManager,
+    pauser: Arc<dyn LeaseVmPauser>,
+    book: Arc<StdMutex<EnforcementBook>>,
+) -> (
+    mpsc::UnboundedSender<EnforcementJob>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<EnforcementJob>();
+    let worker = tokio::spawn(async move {
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! {
+                maybe_job = receiver.recv() => match maybe_job {
+                    Some(job) => {
+                        jobs.spawn(run_enforcement_job(
+                            manager.clone(),
+                            pauser.clone(),
+                            book.clone(),
+                            job,
+                        ));
+                    }
+                    None => break,
+                },
+                joined = jobs.join_next(), if !jobs.is_empty() => {
+                    if let Some(Err(error)) = joined {
+                        if error.is_panic() {
+                            tracing::error!(
+                                error = %error,
+                                "volume lease enforcement job panicked; supervisor continues"
+                            );
+                        } else {
+                            tracing::warn!(
+                                error = %error,
+                                "volume lease enforcement job was cancelled; supervisor continues"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        jobs.shutdown().await;
+    });
+    (sender, worker)
+}
+
+/// A job only acts while the cached hint still names its epoch and this
+/// process still has a confirmed live open at that epoch. A release followed by
+/// a newer grant during the await invalidates the job instead of pausing a VM
+/// that is healthy under the new epoch.
+async fn enforcement_epoch_is_current(manager: &VolumeLeaseManager, job: &EnforcementJob) -> bool {
+    manager.cached_epoch(&job.volume_id).await == Some(job.epoch)
+        && manager.current_open_epoch(&job.volume_id) == Some(job.epoch)
+}
+
+async fn run_enforcement_job(
+    manager: VolumeLeaseManager,
+    pauser: Arc<dyn LeaseVmPauser>,
+    book: Arc<StdMutex<EnforcementBook>>,
+    job: EnforcementJob,
+) {
+    let _guard = EnforcementJobGuard {
+        book: book.clone(),
+        volume_id: job.volume_id.clone(),
+        token: job.token,
+    };
+    if !enforcement_epoch_is_current(&manager, &job).await {
+        tracing::debug!(
+            volume_id = %job.volume_id,
+            epoch = job.epoch,
+            reason = job.reason,
+            "discarding enforcement job: the volume epoch changed before it started"
+        );
+        return;
+    }
+    let vms = manager.attached_vms(&job.volume_id).await;
+    for vm_id in vms {
+        if lock_book(&book).confirmed(&job.volume_id, job.epoch, &vm_id) {
+            continue;
+        }
+        // Re-check immediately before touching each VM: the epoch can change
+        // while this job waits behind another VM's pause/stop ladder.
+        if !enforcement_epoch_is_current(&manager, &job).await {
+            tracing::debug!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                "discarding enforcement action: the volume epoch changed while the job was running"
+            );
+            return;
+        }
+        enforce_one_vm(&manager, &pauser, &book, &job, &vm_id).await;
+    }
+}
+
+async fn enforce_one_vm(
+    manager: &VolumeLeaseManager,
+    pauser: &Arc<dyn LeaseVmPauser>,
+    book: &Arc<StdMutex<EnforcementBook>>,
+    job: &EnforcementJob,
+    vm_id: &str,
+) {
+    let pause = tokio::time::timeout(
+        LEASE_PAUSE_CONFIRM_TIMEOUT,
+        pauser.pause_for_lease_loss(vm_id),
+    )
+    .await;
+    match pause {
+        Ok(Ok(LeasePauseOutcome::Paused)) => {
+            lock_book(book).mark_confirmed(&job.volume_id, job.epoch, vm_id);
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                "{} paused vm {vm_id} on volume {} at epoch {} after lease enforcement ({})",
+                NFS_LEASE_SELF_PAUSED_MARKER,
+                job.volume_id,
+                job.epoch,
+                job.reason
+            );
+        }
+        Ok(Ok(LeasePauseOutcome::AlreadyNotRunning)) => {
+            lock_book(book).mark_confirmed(&job.volume_id, job.epoch, vm_id);
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                "{} vm {vm_id} on volume {} at epoch {} was already paused/stopped ({}); no action",
+                NFS_LEASE_SELF_PAUSED_MARKER,
+                job.volume_id,
+                job.epoch,
+                job.reason
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                error = %error,
+                "failed to pause vm {vm_id} on volume {} at epoch {}; trying the D-CL1 hard stop fallback",
+                job.volume_id,
+                job.epoch
+            );
+            stop_after_unconfirmed_pause(
+                manager,
+                pauser,
+                book,
+                job,
+                vm_id,
+                &format!("pause failed: {error}"),
+            )
+            .await;
+        }
+        Err(_) => {
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                timeout_ms = LEASE_PAUSE_CONFIRM_TIMEOUT.as_millis() as u64,
+                "pause of vm {vm_id} on volume {} at epoch {} was not confirmed; trying the D-CL1 hard stop fallback",
+                job.volume_id,
+                job.epoch
+            );
+            stop_after_unconfirmed_pause(
+                manager,
+                pauser,
+                book,
+                job,
+                vm_id,
+                "pause was not confirmed within 10 s",
+            )
+            .await;
+        }
+    }
+}
+
+async fn stop_after_unconfirmed_pause(
+    manager: &VolumeLeaseManager,
+    pauser: &Arc<dyn LeaseVmPauser>,
+    book: &Arc<StdMutex<EnforcementBook>>,
+    job: &EnforcementJob,
+    vm_id: &str,
+    pause_detail: &str,
+) {
+    if !enforcement_epoch_is_current(manager, job).await {
+        return;
+    }
+    let stop = tokio::time::timeout(
+        LEASE_STOP_CONFIRM_TIMEOUT,
+        pauser.stop_for_lease_loss(vm_id),
+    )
+    .await;
+    match stop {
+        Ok(Ok(())) => {
+            lock_book(book).mark_confirmed(&job.volume_id, job.epoch, vm_id);
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                detail = pause_detail,
+                "{} stopped vm {vm_id} on volume {} at epoch {} after pause was not confirmed (D-CL1 hard-stop fallback, not a user stop)",
+                NFS_LEASE_SELF_PAUSED_MARKER,
+                job.volume_id,
+                job.epoch
+            );
+        }
+        Ok(Err(error)) => {
+            report_unfenced(
+                manager,
+                book,
+                job,
+                vm_id,
+                &format!("{pause_detail}; stop failed: {error}"),
+            )
+            .await;
+        }
+        Err(_) => {
+            report_unfenced(
+                manager,
+                book,
+                job,
+                vm_id,
+                &format!(
+                    "{pause_detail}; stop was not confirmed within {} s",
+                    LEASE_STOP_CONFIRM_TIMEOUT.as_secs()
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+async fn report_unfenced(
+    manager: &VolumeLeaseManager,
+    book: &Arc<StdMutex<EnforcementBook>>,
+    job: &EnforcementJob,
+    vm_id: &str,
+    detail: &str,
+) {
+    // The epoch may have changed while the stop was awaited. The new epoch
+    // owns its own state; reporting the old one would be stale.
+    if !enforcement_epoch_is_current(manager, job).await {
+        return;
+    }
+    lock_book(book).mark_unfenced(&job.volume_id, job.epoch, vm_id);
+    tracing::warn!(
+        volume_id = %job.volume_id,
+        epoch = job.epoch,
+        vm = %vm_id,
+        reason = job.reason,
+        detail,
+        marker = NFS_WRITE_UNFENCED_MARKER,
+        "{} vm {vm_id} on volume {} at epoch {} could neither be paused nor stopped ({detail}); reporting write_unfenced",
+        NFS_WRITE_UNFENCED_MARKER,
+        job.volume_id,
+        job.epoch
+    );
+    let reported = manager
+        .report_write_unfenced(&job.volume_id, job.epoch, detail)
+        .await;
+    if !reported {
+        // The CP is unreachable. Keep the VM in `unfenced_vms`: the next tick
+        // retries the ladder and the idempotent report.
+        tracing::warn!(
+            volume_id = %job.volume_id,
+            epoch = job.epoch,
+            vm = %vm_id,
+            marker = NFS_WRITE_UNFENCED_MARKER,
+            "{} write_unfenced report delivery failed; vm {vm_id} stays unfenced and is retried on the next tick",
+            NFS_WRITE_UNFENCED_MARKER
+        );
+    }
 }
 
 /// The renewal worker's state: the lease manager plus a local pause surface.
 pub struct VolumeLeaseRenewer {
     manager: VolumeLeaseManager,
-    pauser: Arc<dyn LeaseVmPauser>,
     state: HashMap<String, VolumeRenewalState>,
+    enforcer: LeaseEnforcer,
 }
 
 impl VolumeLeaseRenewer {
     pub fn new(manager: VolumeLeaseManager, pauser: Arc<dyn LeaseVmPauser>) -> Self {
+        let enforcer = LeaseEnforcer::new(manager.clone(), pauser);
         Self {
             manager,
-            pauser,
             state: HashMap::new(),
+            enforcer,
         }
     }
 
     /// Renew every cached `nfs` lease once. `now_unix_ms` is passed in so tests
-    /// can advance time without sleeping.
+    /// can advance time without sleeping. Enforcement is dispatched to the
+    /// dedicated worker and never awaited here, so the tick stays bounded.
     pub async fn tick(&mut self, now_unix_ms: i64) -> RenewalTickReport {
         let mut report = RenewalTickReport::default();
         for (volume_id, hint) in self.manager.cached_leases().await {
@@ -226,9 +786,8 @@ impl VolumeLeaseRenewer {
             // a tick that exceeds `LEASE_TICK_TIMEOUT`; if this future is
             // dropped mid-await, the stored state must be exactly what it was
             // before the tick, so an interrupted failure episode keeps its
-            // `first_failure_unix_ms` and an interrupted self-pause stays
-            // unhandled (and is retried next tick). The updated snapshot is
-            // written back only after this volume's tick finishes.
+            // `first_failure_unix_ms`. The updated snapshot is written back
+            // only after this volume's tick finishes.
             let mut state = self.state.get(&volume_id).cloned().unwrap_or_default();
             if state.lease_epoch != hint.epoch {
                 // A different grant (release then re-acquire) is a new
@@ -241,13 +800,34 @@ impl VolumeLeaseRenewer {
             }
             if state.lost {
                 report.skipped_lost += 1;
+                // Do not renew a definitively lost lease, but keep retrying
+                // enforcement for VMs that are not confirmed fenced (for
+                // example a failed write_unfenced report). Confirmed VMs are
+                // skipped by the worker.
+                self.dispatch_enforcement(&volume_id, hint.epoch, "authority_lost", &mut report);
                 self.state.insert(volume_id, state);
                 continue;
             }
 
-            match self.manager.renew(&volume_id, hint.epoch).await {
+            let renewal = self.manager.renew(&volume_id, hint.epoch).await;
+            // Finding 5: the grant may have been released and a new epoch
+            // granted while the RPC was in flight. Never write lost/episode
+            // state or pause under the old epoch; the new epoch owns it.
+            let current_epoch = self.manager.cached_epoch(&volume_id).await;
+            if current_epoch != Some(hint.epoch) {
+                report.stale_discarded += 1;
+                tracing::info!(
+                    volume_id,
+                    epoch = hint.epoch,
+                    current_epoch = ?current_epoch,
+                    "discarded a stale volume lease renewal result; the volume epoch changed during the RPC"
+                );
+                continue;
+            }
+            match renewal {
                 Ok(lease) => {
                     state.first_failure_unix_ms = None;
+                    self.enforcer.episode_succeeded(&volume_id, hint.epoch);
                     report.renewed += 1;
                     tracing::debug!(
                         volume_id,
@@ -266,15 +846,12 @@ impl VolumeLeaseRenewer {
                         error = %error,
                         "volume lease authority lost; not renewing or releasing it"
                     );
-                    self.self_pause(
+                    self.dispatch_enforcement(
                         &volume_id,
-                        &hint,
+                        hint.epoch,
                         "authority_lost",
-                        &error,
-                        &mut state,
                         &mut report,
-                    )
-                    .await;
+                    );
                 }
                 Err(error) => {
                     let first = *state.first_failure_unix_ms.get_or_insert(now_unix_ms);
@@ -287,15 +864,12 @@ impl VolumeLeaseRenewer {
                         "volume lease renewal failed; retrying (authority not proven lost)"
                     );
                     if now_unix_ms.saturating_sub(first) >= LEASE_TTL_MS {
-                        self.self_pause(
+                        self.dispatch_enforcement(
                             &volume_id,
-                            &hint,
+                            hint.epoch,
                             "renewal_failed",
-                            &error,
-                            &mut state,
                             &mut report,
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -304,85 +878,16 @@ impl VolumeLeaseRenewer {
         report
     }
 
-    /// Pause every VM the cache records as attached to `volume_id`. Idempotent
-    /// per volume: a later tick does not repeat the action. Never releases the
-    /// lease, never stops/deletes the VM.
-    async fn self_pause(
+    fn dispatch_enforcement(
         &self,
         volume_id: &str,
-        hint: &LeaseRecordHint,
-        reason: &str,
-        error: &ChvError,
-        state: &mut VolumeRenewalState,
+        epoch: u64,
+        reason: &'static str,
         report: &mut RenewalTickReport,
     ) {
-        if state.self_paused {
-            return;
+        if self.enforcer.dispatch(volume_id, epoch, reason) {
+            report.enforcement_dispatched.push(volume_id.to_string());
         }
-        let vms = self.manager.attached_vms(volume_id).await;
-        if vms.is_empty() {
-            tracing::debug!(
-                volume_id,
-                epoch = hint.epoch,
-                reason,
-                error = %error,
-                "volume lease enforcement triggered but no VM is attached; keeping the lease"
-            );
-            state.self_paused = true;
-            return;
-        }
-        let mut all_confirmed = true;
-        for vm_id in vms {
-            match self.pauser.pause_for_lease_loss(&vm_id).await {
-                Ok(LeasePauseOutcome::Paused) => {
-                    report.self_paused.push(vm_id.clone());
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        vm = %vm_id,
-                        reason,
-                        error = %error,
-                        "{} paused vm {vm_id} on volume {volume_id} at epoch {} after failed renewal ({reason})",
-                        NFS_LEASE_SELF_PAUSED_MARKER,
-                        hint.epoch
-                    );
-                }
-                Ok(LeasePauseOutcome::AlreadyNotRunning) => {
-                    report.self_paused.push(vm_id.clone());
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        vm = %vm_id,
-                        reason,
-                        error = %error,
-                        "{} vm {vm_id} on volume {volume_id} at epoch {} was already paused/stopped ({reason}); no action",
-                        NFS_LEASE_SELF_PAUSED_MARKER,
-                        hint.epoch
-                    );
-                }
-                Err(pause_error) => {
-                    // D-CL1 would stop the VM if pause cannot be confirmed.
-                    // This slice deliberately does not stop/delete; it logs
-                    // loudly, leaves the VM for the stop/ascertain slice, and
-                    // retries the pause on the next tick.
-                    all_confirmed = false;
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        vm = %vm_id,
-                        reason,
-                        error = %pause_error,
-                        "{} failed to pause vm {vm_id} on volume {volume_id} at epoch {} after failed renewal ({reason}); lease kept, vm not stopped",
-                        NFS_LEASE_SELF_PAUSED_MARKER,
-                        hint.epoch
-                    );
-                }
-            }
-        }
-        // A volume with no attached VM counts as handled for this enforcement
-        // episode. A pause error leaves the episode open so the next tick
-        // retries; the lease hint is retained in either case.
-        state.self_paused = all_confirmed;
     }
 }
 
@@ -411,8 +916,11 @@ fn spawn_volume_lease_renewal_with_clock<F>(
 where
     F: Fn() -> i64 + Send + 'static,
 {
-    let renewer = Arc::new(Mutex::new(VolumeLeaseRenewer::new(manager, pauser)));
+    let renewer = VolumeLeaseRenewer::new(manager, pauser);
+    let enforcement_abort = renewer.enforcer.worker.abort_handle();
+    let renewer = Arc::new(Mutex::new(renewer));
     tokio::spawn(async move {
+        let _enforcement_worker = EnforcementWorkerAbort(enforcement_abort);
         let mut interval = tokio::time::interval(LEASE_RENEW_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tracing::info!(
@@ -463,7 +971,7 @@ mod tests {
 
     use control_plane_node_api::control_plane_node_api as proto;
 
-    use crate::cache::NodeCache;
+    use crate::cache::{LeaseRecordHint, NodeCache};
     use crate::volume_lease_client::{LeaseWitnessReleaser, VolumeLeaseAuthority};
 
     #[derive(Clone, Debug)]
@@ -474,6 +982,10 @@ mod tests {
         /// Never completes; used to model a hung RPC/tick that the supervisor
         /// aborts after `LEASE_TICK_TIMEOUT`.
         Hang,
+        /// Blocks on the authority's gate, then applies the inner outcome.
+        /// Used to hold a renewal for epoch E in flight while E is released
+        /// and E+1 is granted.
+        AwaitThen(Box<RenewOutcome>),
     }
 
     struct MockAuthority {
@@ -482,6 +994,8 @@ mod tests {
         acquire_epoch: AtomicU64,
         releases: StdMutex<Vec<(String, u64, String)>>,
         release_error: StdMutex<Option<ChvError>>,
+        reports: StdMutex<Vec<(String, u64, String, String)>>,
+        renew_gate: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl MockAuthority {
@@ -492,7 +1006,19 @@ mod tests {
                 acquire_epoch: AtomicU64::new(7),
                 releases: StdMutex::new(Vec::new()),
                 release_error: StdMutex::new(None),
+                reports: StdMutex::new(Vec::new()),
+                renew_gate: StdMutex::new(None),
             }
+        }
+
+        fn install_gate(&self) -> Arc<tokio::sync::Notify> {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            *self.renew_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn reports(&self) -> Vec<(String, u64, String, String)> {
+            self.reports.lock().unwrap().clone()
         }
 
         fn push(&self, volume_id: &str, outcome: RenewOutcome) {
@@ -548,6 +1074,16 @@ mod tests {
                 .get_mut(volume_id)
                 .and_then(|queue| queue.pop_front())
                 .unwrap_or(RenewOutcome::Ok(1_700_000_030_000));
+            let outcome = match outcome {
+                RenewOutcome::AwaitThen(inner) => {
+                    let gate = self.renew_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    *inner
+                }
+                other => other,
+            };
             match outcome {
                 RenewOutcome::Ok(expires_unix_ms) => {
                     Ok(lease(volume_id, node_id, epoch, expires_unix_ms))
@@ -563,6 +1099,7 @@ mod tests {
                 RenewOutcome::Hang => {
                     std::future::pending::<Result<proto::VolumeLease, ChvError>>().await
                 }
+                RenewOutcome::AwaitThen(_) => unreachable!("nested renewal gate"),
             }
         }
 
@@ -590,12 +1127,18 @@ mod tests {
         async fn report_volume_lease_violation(
             &self,
             _node_id: &str,
-            _volume_id: &str,
-            _epoch: u64,
-            _kind: &str,
-            _reason: &str,
+            volume_id: &str,
+            epoch: u64,
+            kind: &str,
+            reason: &str,
         ) -> Result<bool, ChvError> {
-            unreachable!("renewal tests never report a violation")
+            self.reports.lock().unwrap().push((
+                volume_id.to_string(),
+                epoch,
+                kind.to_string(),
+                reason.to_string(),
+            ));
+            Ok(true)
         }
     }
 
@@ -628,6 +1171,10 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         fail: StdMutex<Option<ChvError>>,
         hang: StdMutex<bool>,
+        stop_calls: StdMutex<Vec<String>>,
+        stop_fail: StdMutex<Option<ChvError>>,
+        stop_hang: StdMutex<bool>,
+        hang_dropped: StdMutex<Vec<String>>,
     }
 
     impl MockPauser {
@@ -637,11 +1184,23 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 fail: StdMutex::new(None),
                 hang: StdMutex::new(false),
+                stop_calls: StdMutex::new(Vec::new()),
+                stop_fail: StdMutex::new(None),
+                stop_hang: StdMutex::new(false),
+                hang_dropped: StdMutex::new(Vec::new()),
             }
         }
 
         fn set_hang(&self, hang: bool) {
             *self.hang.lock().unwrap() = hang;
+        }
+
+        fn set_stop_hang(&self, hang: bool) {
+            *self.stop_hang.lock().unwrap() = hang;
+        }
+
+        fn set_stop_fail(&self, error: ChvError) {
+            *self.stop_fail.lock().unwrap() = Some(error);
         }
 
         fn set(&self, vm_id: &str, outcome: LeasePauseOutcome) {
@@ -654,6 +1213,38 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+
+        fn stop_calls(&self) -> Vec<String> {
+            self.stop_calls.lock().unwrap().clone()
+        }
+
+        fn hang_dropped(&self) -> Vec<String> {
+            self.hang_dropped.lock().unwrap().clone()
+        }
+    }
+
+    /// A never-ready pause future that records when it is dropped, so a test
+    /// can observe that aborting the supervisor tore down the in-flight job.
+    struct DroppingHang<'a> {
+        dropped: &'a StdMutex<Vec<String>>,
+        vm_id: String,
+    }
+
+    impl std::future::Future for DroppingHang<'_> {
+        type Output = Result<LeasePauseOutcome, ChvError>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for DroppingHang<'_> {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.vm_id.clone());
+        }
     }
 
     #[async_trait]
@@ -661,7 +1252,11 @@ mod tests {
         async fn pause_for_lease_loss(&self, vm_id: &str) -> Result<LeasePauseOutcome, ChvError> {
             self.calls.lock().unwrap().push(vm_id.to_string());
             if *self.hang.lock().unwrap() {
-                return std::future::pending::<Result<LeasePauseOutcome, ChvError>>().await;
+                return DroppingHang {
+                    dropped: &self.hang_dropped,
+                    vm_id: vm_id.to_string(),
+                }
+                .await;
             }
             if let Some(error) = self.fail.lock().unwrap().take() {
                 return Err(error);
@@ -673,6 +1268,17 @@ mod tests {
                 .get(vm_id)
                 .copied()
                 .unwrap_or(LeasePauseOutcome::Paused))
+        }
+
+        async fn stop_for_lease_loss(&self, vm_id: &str) -> Result<(), ChvError> {
+            self.stop_calls.lock().unwrap().push(vm_id.to_string());
+            if *self.stop_hang.lock().unwrap() {
+                return std::future::pending::<Result<(), ChvError>>().await;
+            }
+            if let Some(error) = self.stop_fail.lock().unwrap().take() {
+                return Err(error);
+            }
+            Ok(())
         }
     }
 
@@ -819,6 +1425,49 @@ mod tests {
             .observe_vm_attachment(vm_id, &[volume_id.to_string()], &[]);
     }
 
+    /// Create the local confirmed live open the enforcement path requires.
+    /// Tests that only need a cached hint still use `put_hint`.
+    async fn grant_live(renewer: &VolumeLeaseRenewer, volume_id: &str) -> u64 {
+        renewer
+            .manager
+            .grant_for_open(
+                volume_id,
+                "nfs",
+                &format!("/mnt/chv-shared/{volume_id}.img"),
+                "op-open",
+                false,
+            )
+            .await
+            .expect("acquire")
+            .expect("nfs grant")
+            .lease_epoch
+    }
+
+    fn enforcement_in_flight(renewer: &VolumeLeaseRenewer, volume_id: &str) -> bool {
+        lock_book(&renewer.enforcer.book)
+            .volumes
+            .get(volume_id)
+            .is_some_and(|state| state.in_flight.is_some())
+    }
+
+    fn enforcement_confirmed(renewer: &VolumeLeaseRenewer, volume_id: &str, vm_id: &str) -> bool {
+        lock_book(&renewer.enforcer.book)
+            .volumes
+            .get(volume_id)
+            .is_some_and(|state| state.confirmed_vms.contains(vm_id))
+    }
+
+    fn enforcement_unfenced(renewer: &VolumeLeaseRenewer, volume_id: &str, vm_id: &str) -> bool {
+        lock_book(&renewer.enforcer.book)
+            .volumes
+            .get(volume_id)
+            .is_some_and(|state| state.unfenced_vms.contains(vm_id))
+    }
+
+    async fn wait_enforcement_idle(renewer: &VolumeLeaseRenewer, volume_id: &str) {
+        yield_until(|| !enforcement_in_flight(renewer, volume_id)).await;
+    }
+
     #[tokio::test]
     async fn successful_renewal_extends_expiry_and_persists() {
         let dir = tempfile::tempdir().unwrap();
@@ -874,6 +1523,7 @@ mod tests {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
         authority.push("vol-1", RenewOutcome::Unavailable);
         authority.push("vol-1", RenewOutcome::Unavailable);
         authority.push("vol-1", RenewOutcome::Unavailable);
@@ -884,7 +1534,10 @@ mod tests {
         assert!(pauser.calls().is_empty());
 
         let second = renewer.tick(start + LEASE_TTL_MS + 1).await;
-        assert_eq!(second.self_paused, vec!["vm-1".to_string()]);
+        assert_eq!(second.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert!(enforcement_confirmed(&renewer, "vol-1", "vm-1"));
         assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
         assert!(
             cache.lock().await.volume_leases.contains_key("vol-1"),
@@ -900,9 +1553,10 @@ mod tests {
         assert_eq!(marker.field("reason"), Some("renewal_failed"));
 
         // The enforcement episode is recorded once; a later tick does not
-        // pause the same VM again.
+        // pause the same VM again (the worker skips a confirmed VM).
         let third = renewer.tick(start + LEASE_TTL_MS + 2).await;
-        assert!(third.self_paused.is_empty());
+        assert_eq!(third.enforcement_dispatched, vec!["vol-1".to_string()]);
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
         assert_eq!(
             authority.call_count(),
@@ -916,16 +1570,20 @@ mod tests {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
         authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
 
         let report = renewer.tick(10_000).await;
         assert_eq!(report.lost, vec!["vol-1".to_string()]);
-        assert_eq!(report.self_paused, vec!["vm-1".to_string()]);
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
         assert_eq!(authority.call_count(), 1);
 
         let later = renewer.tick(10_001).await;
         assert_eq!(later.skipped_lost, 1);
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(
             authority.call_count(),
             1,
@@ -942,12 +1600,14 @@ mod tests {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
         pauser.set("vm-1", LeasePauseOutcome::AlreadyNotRunning);
         authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_SUSPECT"));
 
         let first = renewer.tick(2).await;
         assert_eq!(first.lost, vec!["vol-1".to_string()]);
-        assert_eq!(first.self_paused, vec!["vm-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
         assert!(
             logs.warnings()
@@ -958,7 +1618,7 @@ mod tests {
 
         let second = renewer.tick(3).await;
         assert_eq!(second.skipped_lost, 1);
-        assert!(second.self_paused.is_empty());
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(
             pauser.calls(),
             vec!["vm-1".to_string()],
@@ -970,11 +1630,13 @@ mod tests {
     async fn volume_without_an_attached_vm_pauses_nothing() {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        grant_live(&renewer, "vol-1").await;
         authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_FENCED"));
 
         let report = renewer.tick(1).await;
         assert_eq!(report.lost, vec!["vol-1".to_string()]);
-        assert!(report.self_paused.is_empty());
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert!(pauser.calls().is_empty());
         assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
     }
@@ -1025,11 +1687,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_pauser_stops_a_vm_for_lease_loss() {
+        // The D-CL1 hard-stop fallback must use the adapter's stop path, not
+        // the user stop/delete path, and an absent VM is already stopped.
+        let adapter = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        adapter.seed_vm("vm-1", "Running");
+        let pauser = AdapterLeasePauser::new(adapter.clone());
+
+        pauser.stop_for_lease_loss("vm-1").await.unwrap();
+        assert_eq!(
+            adapter.vm_info("vm-1").await.unwrap().state,
+            "Stopped",
+            "the lease hard stop stops the local VMM"
+        );
+        pauser
+            .stop_for_lease_loss("vm-absent")
+            .await
+            .expect("an absent VM is already stopped");
+    }
+
+    #[tokio::test]
     async fn one_volumes_failure_does_not_stop_the_others() {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         put_hint(&cache, "vol-2", hint("vol-2", 8, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
         authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
         authority.push("vol-2", RenewOutcome::Ok(1_700_000_123_000));
 
@@ -1040,6 +1723,8 @@ mod tests {
             authority.volumes(),
             vec!["vol-1".to_string(), "vol-2".to_string()]
         );
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
         assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
         assert_eq!(
             cache
@@ -1171,69 +1856,48 @@ mod tests {
             "the aborted tick must preserve the original failure instant"
         );
         assert!(!state.lost);
-        assert!(!state.self_paused);
         assert_eq!(state.lease_epoch, 7);
     }
 
-    #[tokio::test]
-    async fn aborted_self_pause_stays_unhandled_and_is_retried() {
-        // A pause interrupted mid-way must not be recorded as handled: the next
-        // tick retries it. A completed pause *is* recorded and is not repeated.
-        let (authority, pauser, cache, renewer) = fixture(None).await;
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_enforcement_is_not_clobbered_by_a_successful_renewal() {
+        // A successful renewal ends the episode, but it must not clear the
+        // per-VM sets out from under a running job. The job keeps its ladder;
+        // the deferred clear runs when the job finishes.
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
-        for _ in 0..4 {
-            authority.push("vol-1", RenewOutcome::Unavailable);
-        }
+        grant_live(&renewer, "vol-1").await;
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Ok(1_700_000_030_000));
 
-        let renewer = Arc::new(Mutex::new(renewer));
-        let first = renewer.lock().await.tick(1_000).await;
-        assert_eq!(first.failed, 1);
+        assert_eq!(renewer.tick(1_000).await.failed, 1);
         pauser.set_hang(true);
-
         let threshold = 1_000 + LEASE_TTL_MS + 1;
-        let tick = {
-            let renewer = renewer.clone();
-            tokio::spawn(async move { renewer.lock().await.tick(threshold).await })
-        };
+        let dispatched = renewer.tick(threshold).await;
+        assert_eq!(dispatched.enforcement_dispatched, vec!["vol-1".to_string()]);
         yield_until(|| pauser.calls().len() == 1).await;
-        tick.abort();
-        let _ = tick.await;
+        assert!(enforcement_in_flight(&renewer, "vol-1"));
 
-        {
-            let guard = renewer.lock().await;
-            let state = guard.state.get("vol-1").expect("episode state survives");
-            assert_eq!(
-                state.first_failure_unix_ms,
-                Some(1_000),
-                "an aborted pause must not reset the episode"
-            );
-            assert!(
-                !state.self_paused,
-                "an interrupted self-pause must remain unhandled"
-            );
-        }
-
-        pauser.set_hang(false);
-        let retry = renewer.lock().await.tick(1_000 + LEASE_TTL_MS + 2).await;
-        assert_eq!(retry.self_paused, vec!["vm-1".to_string()]);
-        assert_eq!(
-            pauser.calls(),
-            vec!["vm-1".to_string(), "vm-1".to_string()],
-            "the next tick retries the interrupted pause"
+        // Recovery while the pause is still hanging.
+        let success = renewer.tick(threshold + 1).await;
+        assert_eq!(success.renewed, 1);
+        assert!(
+            enforcement_in_flight(&renewer, "vol-1"),
+            "a successful renewal must not finish the in-flight job early"
         );
-        {
-            let guard = renewer.lock().await;
-            let state = guard.state.get("vol-1").expect("episode state");
-            assert!(state.self_paused, "a completed pause is marked handled");
-        }
+        assert!(!enforcement_confirmed(&renewer, "vol-1", "vm-1"));
 
-        let later = renewer.lock().await.tick(1_000 + LEASE_TTL_MS + 3).await;
-        assert!(later.self_paused.is_empty());
-        assert_eq!(
-            pauser.calls().len(),
-            2,
-            "a handled pause is not repeated on the next tick"
+        // The hung pause now times out; the stop fallback succeeds and the
+        // completed job applies the deferred episode clear.
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert_eq!(pauser.stop_calls(), vec!["vm-1".to_string()]);
+        assert!(
+            !enforcement_confirmed(&renewer, "vol-1", "vm-1"),
+            "the successful renewal cleared the episode once the job finished"
         );
     }
 
@@ -1256,6 +1920,17 @@ mod tests {
         );
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
+        manager
+            .grant_for_open(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                "op-open",
+                false,
+            )
+            .await
+            .expect("acquire")
+            .expect("nfs grant");
         for outcome in [
             RenewOutcome::Unavailable,
             RenewOutcome::Hang,
@@ -1307,5 +1982,287 @@ mod tests {
             "the self-pause is recorded once"
         );
         handle.abort();
+    }
+
+    /// Review finding 4 / supervision: aborting the renewal supervisor must
+    /// abort the enforcement worker even though the supervisor's hanging tick
+    /// child still holds a renewer `Arc`. Without the supervisor-owned abort
+    /// guard the worker would outlive the supervisor and later run the stop
+    /// ladder.
+    #[tokio::test(start_paused = true)]
+    async fn aborting_the_supervisor_aborts_the_enforcement_worker_mid_job() {
+        let (authority, pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        let manager = renewer.manager.clone();
+        grant_live(&renewer, "vol-1").await;
+        drop(renewer);
+
+        // Tick 1 records an unknown failure at wall t=1000. Tick 2's renewal
+        // is held until wall t=31 s and then dispatches enforcement at paused
+        // t=13 s, so its pause deadline is t=23 s. Tick 3 at t=20 s hangs in
+        // renewal and keeps the renewer `Arc` alive; aborting the supervisor
+        // then must stop the worker before its t=23 s deadline.
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push(
+            "vol-1",
+            RenewOutcome::AwaitThen(Box::new(RenewOutcome::Unavailable)),
+        );
+        authority.push("vol-1", RenewOutcome::Hang);
+        let gate = authority.install_gate();
+        pauser.set_hang(true);
+
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let worker_clock = clock.clone();
+        let handle = spawn_volume_lease_renewal_with_clock(manager, pauser.clone(), move || {
+            worker_clock.load(Ordering::SeqCst)
+        });
+
+        // Tick 1.
+        yield_until(|| authority.call_count() == 1).await;
+
+        // Tick 2 starts at t=10 s; hold its renewal until t=13 s (inside the
+        // supervisor's 5 s tick budget).
+        clock.store(31_000, Ordering::SeqCst);
+        tokio::time::advance(LEASE_RENEW_INTERVAL).await;
+        yield_until(|| authority.call_count() == 2).await;
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        gate.notify_one();
+        yield_until(|| pauser.calls().len() == 1).await;
+
+        // Tick 3 starts at t=20 s and hangs inside renewal, holding the Arc.
+        tokio::time::advance(std::time::Duration::from_secs(7)).await;
+        yield_until(|| authority.call_count() == 3).await;
+
+        handle.abort();
+        yield_until(|| pauser.hang_dropped().contains(&"vm-1".to_string())).await;
+
+        // A stopped worker cannot later run the stop fallback for the dropped
+        // job, even though paused time advances past the pause deadline.
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            pauser.stop_calls().is_empty(),
+            "an aborted supervisor must not leave the enforcement worker running"
+        );
+    }
+
+    /// Review finding 5: a renewal result for epoch E must be discarded when
+    /// E was released and E+1 granted while the RPC was in flight. Acting on
+    /// the stale error would record a loss (or pause a VM) under authority the
+    /// process no longer holds.
+    #[tokio::test]
+    async fn renewal_result_is_discarded_when_the_epoch_changes_in_flight() {
+        let (authority, pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        let manager = renewer.manager.clone();
+        assert_eq!(grant_live(&renewer, "vol-1").await, 7);
+
+        let gate = authority.install_gate();
+        authority.push(
+            "vol-1",
+            RenewOutcome::AwaitThen(Box::new(RenewOutcome::Code("NFS_LEASE_STALE"))),
+        );
+
+        let renewer = Arc::new(Mutex::new(renewer));
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move { renewer.lock().await.tick(1_000).await })
+        };
+        yield_until(|| authority.call_count() == 1).await;
+
+        // Release epoch 7 and acquire 8 while the renewal for 7 is blocked.
+        manager
+            .release("vol-1", "vm_delete")
+            .await
+            .expect("confirmed close releases epoch 7");
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        let new_epoch = manager
+            .grant_for_open(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                "op-open",
+                false,
+            )
+            .await
+            .expect("acquire")
+            .expect("nfs grant")
+            .lease_epoch;
+        assert_eq!(new_epoch, 8);
+        gate.notify_one();
+
+        let report = tick.await.expect("tick completes");
+        assert_eq!(
+            report.stale_discarded, 1,
+            "the epoch-7 renewal result must be discarded"
+        );
+        assert_eq!(
+            report.lost,
+            Vec::<String>::new(),
+            "a stale definitive loss must not be recorded"
+        );
+        assert_eq!(report.failed, 0);
+        assert!(
+            report.enforcement_dispatched.is_empty(),
+            "no enforcement may be dispatched for the superseded epoch"
+        );
+        {
+            let guard = renewer.lock().await;
+            assert!(
+                !guard.state.contains_key("vol-1"),
+                "stale episode state must not be written for the old epoch"
+            );
+        }
+        assert_eq!(manager.cached_epoch("vol-1").await, Some(8));
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(
+            pauser.calls().is_empty(),
+            "the VM is healthy under the new epoch and must not be paused"
+        );
+    }
+
+    /// Review finding 3: a successful renewal ends the enforcement episode, so
+    /// a later failure must pause again. The old single `self_paused` flag
+    /// suppressed every later episode for the lifetime of the grant.
+    #[tokio::test]
+    async fn a_successful_renewal_ends_the_episode_so_a_new_failure_pauses_again() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+
+        let start = 10_000;
+        for outcome in [
+            RenewOutcome::Unavailable,
+            RenewOutcome::Unavailable,
+            RenewOutcome::Ok(1_700_000_030_000),
+            RenewOutcome::Unavailable,
+            RenewOutcome::Unavailable,
+        ] {
+            authority.push("vol-1", outcome);
+        }
+
+        assert_eq!(renewer.tick(start).await.failed, 1);
+        let first_threshold = start + LEASE_TTL_MS + 1;
+        assert_eq!(
+            renewer.tick(first_threshold).await.enforcement_dispatched,
+            vec!["vol-1".to_string()]
+        );
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert!(enforcement_confirmed(&renewer, "vol-1", "vm-1"));
+
+        // Recovery clears the episode.
+        let recovered = renewer.tick(first_threshold + 1).await;
+        assert_eq!(recovered.renewed, 1);
+        assert!(
+            !enforcement_confirmed(&renewer, "vol-1", "vm-1"),
+            "a successful renewal ends the paused episode"
+        );
+
+        // A fresh failure must start a new episode and pause again.
+        assert_eq!(renewer.tick(first_threshold + 2).await.failed, 1);
+        let second_threshold = first_threshold + 2 + LEASE_TTL_MS + 1;
+        assert_eq!(
+            renewer.tick(second_threshold).await.enforcement_dispatched,
+            vec!["vol-1".to_string()]
+        );
+        yield_until(|| pauser.calls().len() == 2).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert!(enforcement_confirmed(&renewer, "vol-1", "vm-1"));
+        assert_eq!(
+            pauser.calls(),
+            vec!["vm-1".to_string(), "vm-1".to_string()],
+            "the second episode pauses the VM again"
+        );
+    }
+
+    /// Review finding 4 (agent half): an unconfirmed pause falls back to the
+    /// D-CL1 hard stop. A confirmed stop counts as fenced.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_pause_falls_back_to_a_stop() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        pauser.set_hang(true);
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(1).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        assert_eq!(pauser.stop_calls(), vec!["vm-1".to_string()]);
+        assert!(enforcement_confirmed(&renewer, "vol-1", "vm-1"));
+        assert!(
+            !enforcement_unfenced(&renewer, "vol-1", "vm-1"),
+            "a confirmed stop is fenced, not unfenced"
+        );
+        assert!(authority.reports().is_empty());
+    }
+
+    /// Review finding 4 (agent half): when neither pause nor stop is
+    /// confirmed the worker reports `write_unfenced` and keeps the VM in the
+    /// retry set. The next tick retries the ladder and the idempotent report.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_pause_and_stop_reports_write_unfenced_and_retries() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        pauser.set_hang(true);
+        pauser.set_stop_fail(ChvError::Internal {
+            reason: "vmm gone".to_string(),
+        });
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(1).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        assert!(
+            enforcement_unfenced(&renewer, "vol-1", "vm-1"),
+            "a failed stop leaves the VM unfenced and retryable"
+        );
+        assert!(!enforcement_confirmed(&renewer, "vol-1", "vm-1"));
+        let reports = authority.reports();
+        assert_eq!(reports.len(), 1, "write_unfenced is reported once");
+        assert_eq!(reports[0].0, "vol-1");
+        assert_eq!(reports[0].1, 7);
+        assert_eq!(
+            reports[0].2,
+            crate::volume_lease_client::VIOLATION_WRITE_UNFENCED
+        );
+        assert!(reports[0].3.contains("stop failed"), "{}", reports[0].3);
+
+        // The next tick (the lease is definitively lost) retries the ladder
+        // and the report rather than forgetting the unfenced VM. This time the
+        // stop hangs too, covering the stop-timeout branch.
+        pauser.set_stop_hang(true);
+        let retry = renewer.tick(2).await;
+        assert_eq!(retry.skipped_lost, 1);
+        assert_eq!(retry.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 2).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 2).await;
+        tokio::time::advance(LEASE_STOP_CONFIRM_TIMEOUT).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert_eq!(
+            pauser.stop_calls(),
+            vec!["vm-1".to_string(), "vm-1".to_string()],
+            "the unfenced VM is retried on the next tick"
+        );
+        assert_eq!(authority.reports().len(), 2);
     }
 }

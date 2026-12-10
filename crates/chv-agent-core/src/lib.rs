@@ -61,5 +61,5 @@ pub use volume_lease_client::{
 pub use volume_lease_renewal::{
     spawn_volume_lease_renewal, AdapterLeasePauser, LeasePauseOutcome, LeaseVmPauser,
     RenewalTickReport, VolumeLeaseRenewer, LEASE_RENEW_INTERVAL, LEASE_TTL_MS,
-    NFS_LEASE_SELF_PAUSED_MARKER,
+    NFS_LEASE_SELF_PAUSED_MARKER, NFS_WRITE_UNFENCED_MARKER,
 };
