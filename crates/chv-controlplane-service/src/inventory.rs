@@ -2,7 +2,7 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_controlplane_store::{
     NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
-    NodeVersionInput, VtepRepository,
+    NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
 };
 use chv_controlplane_types::domain::NodeId;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -103,8 +103,7 @@ pub(crate) fn nfs_mount_status(mode: i32) -> NfsMountStatus {
 /// Clamp an absurdly-future probe timestamp (clock skew) to now. The
 /// inventory report still succeeds; the original `detail` is preserved.
 fn clamp_validated_unix_ms(reported_unix_ms: i64, now_ms: i64) -> i64 {
-    const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
-    if reported_unix_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+    if reported_unix_ms > now_ms.saturating_add(NFS_MOUNT_FUTURE_SKEW_MS) {
         now_ms
     } else {
         reported_unix_ms

@@ -1214,6 +1214,16 @@ impl NodeRepository {
             .execute(&mut *tx)
             .await?;
 
+        // Removal withdraws storage facts: a removed node offers no classes.
+        // Node removal tombstones (`UPDATE nodes SET removed_at = ...`) and
+        // never hard-deletes the row, so the `node_nfs_mounts` FK
+        // ON DELETE CASCADE does not fire. Delete explicitly in the same
+        // transaction so facts can never outlive removal.
+        sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+
         let removed_at: String = sqlx::query_scalar(
             "SELECT removed_at FROM nodes WHERE node_id = ? AND removed_at IS NOT NULL",
         )

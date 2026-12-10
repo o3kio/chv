@@ -12,6 +12,11 @@ use chv_controlplane_types::domain::NodeId;
 
 use crate::{StoreError, StorePool};
 
+/// Tolerated future clock skew for `validated_unix_ms`, matching the
+/// inventory ingest clamp. A row timestamped further than this into the
+/// future is stale, never fresh.
+pub const NFS_MOUNT_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
+
 /// Typed `node_nfs_mounts.status` value. Mirrors the proto
 /// `NfsMountStatus`; an unknown proto integer is mapped to `Unspecified` by
 /// the service (fail open for inventory, fail closed for eligibility).
@@ -134,8 +139,13 @@ pub struct NfsMountRecord {
 impl NfsMountRecord {
     /// Freshness against a caller-supplied bound. A validated timestamp equal
     /// to the bound is fresh; anything older is stale. A timestamp in the
-    /// future (clock skew clamped by the service) is treated as fresh.
+    /// near future (within [`NFS_MOUNT_FUTURE_SKEW_MS`], the same 5-minute
+    /// tolerance the inventory ingest clamp uses) is treated as fresh, but a
+    /// row further in the future is stale rather than fresh forever.
     pub fn is_fresh(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        if self.validated_unix_ms > now_ms.saturating_add(NFS_MOUNT_FUTURE_SKEW_MS) {
+            return false;
+        }
         now_ms.saturating_sub(self.validated_unix_ms) <= max_age_ms
     }
 
@@ -186,6 +196,13 @@ ON CONFLICT (node_id) DO UPDATE SET
     status = excluded.status,
     detail = excluded.detail,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+-- Race guard: the SELECT above and the conflict resolution are two steps.
+-- If a tombstone commits between them, the DO UPDATE must also refuse to
+-- write; zero rows affected is reported as StoreError::NotFound.
+WHERE EXISTS (
+    SELECT 1 FROM nodes
+    WHERE nodes.node_id = excluded.node_id AND nodes.removed_at IS NULL
+)
 "#;
 
 const SELECT_NFS_MOUNT_SQL: &str = r#"
@@ -279,7 +296,7 @@ impl NfsMountRepository {
 mod tests {
     use super::*;
     use crate::test_util::TestDb;
-    use crate::{NodeRepository, NodeUpsertInput};
+    use crate::{NodeRemovalInput, NodeRepository, NodeUpsertInput};
 
     async fn live_node(pool: &StorePool, node_id: &str) -> NodeId {
         let node_id = NodeId::new(node_id).expect("valid node id");
@@ -317,6 +334,28 @@ mod tests {
             validated_unix_ms: 1_700_000_000_000,
             status: NfsMountStatus::Ok,
             detail: None,
+        }
+    }
+
+    fn record_at(validated_unix_ms: i64) -> NfsMountRecord {
+        NfsMountRecord {
+            node_id: "node-nfs-record".into(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: None,
+            writable: true,
+            sparse_capable: true,
+            uid: None,
+            gid: None,
+            capacity_bytes: 1,
+            available_bytes: 1,
+            validated_unix_ms,
+            status: NfsMountStatus::Ok,
+            detail: None,
+            updated_at: "2026-12-10T00:00:00Z".into(),
         }
     }
 
@@ -366,14 +405,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_refuses_tombstoned_node_and_cascades_existing_row() {
+    async fn upsert_refuses_tombstoned_node() {
         let db = TestDb::new().await;
         let node_id = live_node(&db.pool, "node-nfs-tomb").await;
         let repo = NfsMountRepository::new(db.pool.clone());
         repo.upsert(&input(node_id.clone())).await.expect("upsert");
 
-        // Tombstoning is also the ON DELETE CASCADE path in production; here
-        // the row still exists but the write guard must refuse it.
+        // Removal tombstones the node row; the write guard must refuse the
+        // row even though the facts row still exists at this point.
         sqlx::query(
             "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
              membership_state = 'removed' WHERE node_id = ?",
@@ -387,6 +426,42 @@ mod tests {
             .upsert(&input(node_id.clone()))
             .await
             .expect_err("tombstoned node must be refused");
+        assert!(matches!(error, StoreError::NotFound { entity: "node", .. }));
+    }
+
+    #[tokio::test]
+    async fn tombstoning_node_withdraws_facts() {
+        let db = TestDb::new().await;
+        let node_id = live_node(&db.pool, "node-nfs-remove").await;
+        let repo = NfsMountRepository::new(db.pool.clone());
+        let fact = input(node_id.clone());
+        repo.upsert(&fact).await.expect("upsert");
+
+        // Production removal path: tombstone_node must delete the facts in
+        // the same transaction (the node row is never hard-deleted, so the
+        // FK cascade cannot fire).
+        NodeRepository::new(db.pool.clone())
+            .tombstone_node(
+                &NodeRemovalInput {
+                    node_id: node_id.clone(),
+                    operation_id: "op-nfs-remove".into(),
+                    reason: "decommission".into(),
+                    removed_by: Some("admin".into()),
+                    removed_unix_ms: 3_000,
+                },
+                None,
+            )
+            .await
+            .expect("tombstone node");
+
+        assert!(
+            repo.get(&node_id).await.expect("get").is_none(),
+            "removal must withdraw NFS facts"
+        );
+        let error = repo
+            .upsert(&fact)
+            .await
+            .expect_err("facts must not be re-created for a removed node");
         assert!(matches!(error, StoreError::NotFound { entity: "node", .. }));
     }
 
@@ -428,6 +503,28 @@ mod tests {
         assert!(
             record.is_fresh(now - 1_000, 45_000),
             "future timestamps are treated as fresh"
+        );
+    }
+
+    #[test]
+    fn freshness_rejects_unbounded_future_rows() {
+        let now = 1_700_000_000_000;
+        let at_skew_bound = record_at(now + NFS_MOUNT_FUTURE_SKEW_MS);
+        assert!(
+            at_skew_bound.is_fresh(now, 45_000),
+            "exactly at the tolerated skew is fresh"
+        );
+
+        let one_ms_beyond = record_at(now + NFS_MOUNT_FUTURE_SKEW_MS + 1);
+        assert!(
+            !one_ms_beyond.is_fresh(now, 45_000),
+            "one ms beyond the tolerated skew is stale"
+        );
+
+        let year_ahead = record_at(now + 365 * 24 * 60 * 60 * 1000);
+        assert!(
+            !year_ahead.is_fresh(now, 45_000),
+            "a far-future row must never be fresh"
         );
     }
 

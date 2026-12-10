@@ -5,7 +5,11 @@
 -- NfsMountStatus spelling; `validated_unix_ms` is the agent probe time and
 -- freshness is derived by the caller against the E05 45 s inventory bound.
 --
--- ON DELETE CASCADE: node tombstoning removes the facts with the node.
+-- FK ON DELETE CASCADE only covers a hard delete of the node row, which
+-- node removal does not perform today (removal tombstones with UPDATE).
+-- `NodeRepository::tombstone_node` therefore deletes the node's facts row
+-- explicitly in the same transaction, so a removed node never keeps
+-- eligible-looking storage facts.
 
 CREATE TABLE IF NOT EXISTS node_nfs_mounts (
     node_id TEXT PRIMARY KEY REFERENCES nodes (node_id) ON DELETE CASCADE,
