@@ -20,6 +20,7 @@ mod migrations;
 mod monitoring_agents;
 mod network_exposures;
 mod networks;
+mod nfs_mounts;
 mod nodes;
 mod notification_outbox;
 mod observed_state;
@@ -90,6 +91,9 @@ pub use monitoring_agents::{
 };
 pub use network_exposures::NetworkExposureInput;
 pub use networks::{NetworkRepository, NetworkRow};
+pub use nfs_mounts::{
+    NfsMountInput, NfsMountRecord, NfsMountRepository, NfsMountStatus, UnknownNfsMountStatus,
+};
 pub use nodes::{
     NodeBootstrapResultInput, NodeDrainIntentInput, NodeInventoryInput, NodeLifecycleRow,
     NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,

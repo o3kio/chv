@@ -48,6 +48,50 @@ message NodeInventory {
   // (pre-field agents); consumers must fail OPEN on it — the agent's
   // fail-closed dispatch remains the enforcement boundary.
   AuthorityMode authority_mode = 13;
+  // Operator-provided NFS mount facts for the interim `nfs` class
+  // (ADR-031 §1.1, E07). Absent means "not reported / class not offered";
+  // the control plane deletes any previously persisted row so stale facts
+  // never outlive the report that withdrew them. 16 is reserved by the E01
+  // transport branch.
+  NfsMountFacts nfs_mount = 17;
+}
+
+// Validation status of an operator-provided NFS mount (E07 §8). The probe
+// reports one of these; UNSPECIFIED means an old/unknown reporter and is
+// never eligible for placement.
+enum NfsMountStatus {
+  NFS_MOUNT_STATUS_UNSPECIFIED = 0;
+  NFS_MOUNT_STATUS_OK = 1;
+  NFS_MOUNT_STATUS_UNMOUNTED = 2;
+  NFS_MOUNT_STATUS_WRONG_FSTYPE = 3;
+  NFS_MOUNT_STATUS_VERSION_UNSUPPORTED = 4;
+  NFS_MOUNT_STATUS_SOFT_MOUNT = 5;
+  NFS_MOUNT_STATUS_READ_ONLY = 6;
+  NFS_MOUNT_STATUS_SPARSE_UNSUPPORTED = 7;
+  NFS_MOUNT_STATUS_PROBE_HUNG = 8;
+  NFS_MOUNT_STATUS_PROBE_IO = 9;
+}
+
+// Facts from the agent's NFS mount probe. Every field is best-effort; on
+// failure the fields gathered before the error are still reported and
+// `status` carries the typed error.
+message NfsMountFacts {
+  string mount_path = 1;
+  // Normalized `server:/export` exactly as the kernel reports it.
+  string export_source = 2;
+  string fsid = 3;
+  string fstype = 4;
+  string version = 5;
+  string options = 6;
+  bool writable = 7;
+  bool sparse_capable = 8;
+  optional uint32 uid = 9;
+  optional uint32 gid = 10;
+  uint64 capacity_bytes = 11;
+  uint64 available_bytes = 12;
+  int64 validated_unix_ms = 13;
+  NfsMountStatus status = 14;
+  string detail = 15;
 }
 
 // Who owns lifecycle mutation authority on a node. Mirrors the agent

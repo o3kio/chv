@@ -131,6 +131,7 @@ impl InventoryReporter {
             wireguard_public_key: fabric.wireguard_public_key,
             underlay_mtu: fabric.underlay_mtu,
             authority_mode: authority_mode_proto(self.authority_mode.clone()).into(),
+            nfs_mount: None,
         }
     }
 

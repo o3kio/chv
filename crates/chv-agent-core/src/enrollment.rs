@@ -283,6 +283,7 @@ mod tests {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            nfs_mount: None,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

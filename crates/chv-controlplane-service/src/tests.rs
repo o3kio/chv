@@ -1240,6 +1240,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -1318,6 +1319,7 @@ async fn report_service_versions_refreshes_the_node_row_agent_version() {
     let service = InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     InventoryService::report_service_versions(
         &service,
@@ -1413,6 +1415,7 @@ async fn test_enrollment_registers_fabric_identity() {
             wireguard_public_key: "pub-key-material-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -1452,6 +1455,7 @@ async fn test_enrollment_registers_fabric_identity() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     crate::inventory::InventoryService::report_node_inventory(
         &inventory_service,
@@ -1477,6 +1481,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 wireguard_public_key: "pub-key-rotated".into(),
                 underlay_mtu: 0,
                 authority_mode: Default::default(),
+                nfs_mount: None,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -1544,6 +1549,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             wireguard_public_key: "pub-key-ep-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -1639,6 +1645,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             wireguard_public_key: "pub-key-v6-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -1706,6 +1713,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             wireguard_public_key: "pub-key-pin-base64".into(),
             underlay_mtu: 1500,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -1730,6 +1738,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     crate::inventory::InventoryService::report_node_inventory(
         &inventory_service,
@@ -1755,6 +1764,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 wireguard_public_key: "pub-key-rotated".into(),
                 underlay_mtu: 1500,
                 authority_mode: Default::default(),
+                nfs_mount: None,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -2222,6 +2232,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -6958,6 +6969,7 @@ async fn report_node_inventory_persists_authority_mode() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
 
     let report = |node: &str, mode: i32| proto::ReportNodeInventoryRequest {
@@ -6982,6 +6994,7 @@ async fn report_node_inventory_persists_authority_mode() {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: mode,
+            nfs_mount: None,
         }),
     };
 
@@ -7073,6 +7086,325 @@ async fn report_node_inventory_persists_authority_mode() {
             .unwrap()
             .as_deref(),
         Some("legacy")
+    );
+}
+
+// ── E07.1b: inventory reports persist NFS mount facts ─────────────────
+
+fn nfs_test_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn nfs_test_facts(status: proto::NfsMountStatus) -> proto::NfsMountFacts {
+    proto::NfsMountFacts {
+        mount_path: "/mnt/chv-shared".into(),
+        export_source: "10.0.0.5:/export/chv".into(),
+        fsid: "00000000000000ab".into(),
+        fstype: "nfs4".into(),
+        version: "4.1".into(),
+        options: "rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into(),
+        writable: true,
+        sparse_capable: true,
+        uid: Some(9_001),
+        gid: Some(9_002),
+        capacity_bytes: 1_099_511_627_776,
+        available_bytes: 824_633_720_832,
+        validated_unix_ms: 1_700_000_000_000,
+        status: status as i32,
+        detail: String::new(),
+    }
+}
+
+fn nfs_inventory_report(
+    node: &str,
+    nfs_mount: Option<proto::NfsMountFacts>,
+) -> proto::ReportNodeInventoryRequest {
+    proto::ReportNodeInventoryRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: format!("op-{node}"),
+            requested_by: "test".into(),
+            target_node_id: node.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1_000,
+        }),
+        inventory: Some(proto::NodeInventory {
+            node_id: node.into(),
+            hostname: "host-nfs".into(),
+            architecture: "x86_64".into(),
+            cpu_threads: 2,
+            memory_bytes: 1024,
+            storage_classes: vec![],
+            network_capabilities: vec![],
+            hypervisor_capabilities: vec![],
+            labels: std::collections::HashMap::new(),
+            vtep_ip: String::new(),
+            wireguard_public_key: String::new(),
+            underlay_mtu: 0,
+            authority_mode: Default::default(),
+            nfs_mount,
+        }),
+    }
+}
+
+fn nfs_test_service(pool: StorePool) -> crate::inventory::InventoryServiceImplementation {
+    crate::inventory::InventoryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool),
+    )
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_nfs_mount_facts() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-healthy").unwrap();
+    let facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+
+    let ack = crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-healthy", Some(facts.clone())),
+        None,
+    )
+    .await
+    .expect("healthy NFS report must succeed");
+    assert_eq!(ack.result.expect("ack result").status, "ok");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("facts row must be persisted");
+
+    assert_eq!(record.mount_path, facts.mount_path);
+    assert_eq!(record.export_source, facts.export_source);
+    assert_eq!(record.fsid, facts.fsid);
+    assert_eq!(record.fstype, facts.fstype);
+    assert_eq!(record.version, facts.version);
+    assert_eq!(record.options.as_deref(), Some(facts.options.as_str()));
+    assert!(record.writable);
+    assert!(record.sparse_capable);
+    assert_eq!(record.uid, Some(9_001));
+    assert_eq!(record.gid, Some(9_002));
+    assert_eq!(record.capacity_bytes, 1_099_511_627_776);
+    assert_eq!(record.available_bytes, 824_633_720_832);
+    assert_eq!(record.validated_unix_ms, facts.validated_unix_ms);
+    assert_eq!(record.status, NfsMountStatus::Ok);
+    assert!(record.detail.is_none());
+    assert!(record.is_eligible());
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_unmounted_status_as_ineligible() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-unmounted").unwrap();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Unmounted);
+    facts.writable = false;
+    facts.sparse_capable = false;
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-unmounted", Some(facts)),
+        None,
+    )
+    .await
+    .expect("an unmounted export is a valid report, not a rejected one");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(record.status, NfsMountStatus::Unmounted);
+    assert!(!record.is_eligible());
+}
+
+#[tokio::test]
+async fn absent_nfs_mount_deletes_previously_persisted_facts() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-withdraw").unwrap();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report(
+            "node-nfs-withdraw",
+            Some(nfs_test_facts(proto::NfsMountStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect("initial report");
+    assert!(NfsMountRepository::new(pool.clone())
+        .get(&node_id)
+        .await
+        .expect("get")
+        .is_some());
+
+    // The node stopped reporting NFS (class disabled or withdrawn): the
+    // facts row must not outlive the report.
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-withdraw", None),
+        None,
+    )
+    .await
+    .expect("withdrawing report must succeed");
+    assert!(NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .is_none());
+}
+
+#[tokio::test]
+async fn unknown_nfs_status_ingests_as_unspecified_and_ineligible() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-unknown-status").unwrap();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+    // A future status integer this control plane does not know.
+    facts.status = 99;
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-unknown-status", Some(facts)),
+        None,
+    )
+    .await
+    .expect("unknown status must not reject the whole report");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(record.status, NfsMountStatus::Unspecified);
+    assert!(!record.is_eligible());
+}
+
+#[tokio::test]
+async fn tombstoned_node_facts_are_not_written() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = NodeId::new("node-nfs-tombstoned").unwrap();
+    NodeRepository::new(pool.clone())
+        .upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host-nfs-tombstoned".into(),
+            display_name: "node-nfs-tombstoned".into(),
+            certificate_serial: None,
+            agent_version: None,
+            control_plane_version: None,
+            enrolled_unix_ms: 1_000,
+            last_seen_unix_ms: 2_000,
+        })
+        .await
+        .expect("insert node");
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed' WHERE node_id = ?",
+    )
+    .bind(node_id.as_str())
+    .execute(&pool)
+    .await
+    .expect("tombstone node");
+
+    let service = nfs_test_service(pool.clone());
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report(
+            "node-nfs-tombstoned",
+            Some(nfs_test_facts(proto::NfsMountStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect_err("the existing tombstone gate must reject the report");
+
+    assert!(
+        NfsMountRepository::new(pool)
+            .get(&node_id)
+            .await
+            .expect("get")
+            .is_none(),
+        "facts must not be written for a tombstoned node"
+    );
+}
+
+#[tokio::test]
+async fn nfs_freshness_uses_the_callers_boundary() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-fresh").unwrap();
+    let repo = NfsMountRepository::new(pool);
+
+    for (validated, expect_fresh) in [
+        (nfs_test_now_ms() - 44_000, true),
+        (nfs_test_now_ms() - 46_000, false),
+    ] {
+        let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+        facts.validated_unix_ms = validated;
+        crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            nfs_inventory_report("node-nfs-fresh", Some(facts)),
+            None,
+        )
+        .await
+        .expect("report");
+
+        let record = repo.get(&node_id).await.expect("get").expect("row");
+        assert_eq!(
+            record.is_fresh(nfs_test_now_ms(), 45_000),
+            expect_fresh,
+            "validated {} ms ago at a 45 s bound",
+            nfs_test_now_ms() - validated
+        );
+    }
+}
+
+#[tokio::test]
+async fn absurdly_future_nfs_timestamp_is_clamped_to_now() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-future").unwrap();
+    let before = nfs_test_now_ms();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+    facts.validated_unix_ms = before + 10 * 60 * 1000;
+    facts.detail = "clock skew acknowledged".into();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-future", Some(facts)),
+        None,
+    )
+    .await
+    .expect("a skewed timestamp must not reject the report");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert!(
+        record.validated_unix_ms <= nfs_test_now_ms(),
+        "future timestamp must be clamped to now, got {}",
+        record.validated_unix_ms
+    );
+    assert_eq!(
+        record.detail.as_deref(),
+        Some("clock skew acknowledged"),
+        "clamping must not rewrite detail"
     );
 }
 

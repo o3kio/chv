@@ -1,7 +1,8 @@
 use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_controlplane_store::{
-    NodeInventoryInput, NodeRepository, NodeVersionInput, VtepRepository,
+    NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
+    NodeVersionInput, VtepRepository,
 };
 use chv_controlplane_types::domain::NodeId;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -32,13 +33,19 @@ pub trait InventoryService: Send + Sync {
 pub struct InventoryServiceImplementation {
     node_repo: NodeRepository,
     vtep_repo: VtepRepository,
+    nfs_mount_repo: NfsMountRepository,
 }
 
 impl InventoryServiceImplementation {
-    pub fn new(node_repo: NodeRepository, vtep_repo: VtepRepository) -> Self {
+    pub fn new(
+        node_repo: NodeRepository,
+        vtep_repo: VtepRepository,
+        nfs_mount_repo: NfsMountRepository,
+    ) -> Self {
         Self {
             node_repo,
             vtep_repo,
+            nfs_mount_repo,
         }
     }
 
@@ -71,6 +78,48 @@ pub(crate) fn authority_mode_text(mode: i32) -> Option<String> {
             Some(chv_controlplane_store::AUTHORITY_MODE_CORE_NATIVE.into())
         }
         _ => None,
+    }
+}
+
+/// Map a reported proto status onto the store enum. An unknown enum integer
+/// (newer agent than this control plane, or corrupt input) persists as
+/// `Unspecified`: inventory ingestion fails open, while `is_eligible()`
+/// fails closed because only `Ok` is eligible.
+pub(crate) fn nfs_mount_status(mode: i32) -> NfsMountStatus {
+    match proto::NfsMountStatus::try_from(mode) {
+        Ok(proto::NfsMountStatus::Ok) => NfsMountStatus::Ok,
+        Ok(proto::NfsMountStatus::Unmounted) => NfsMountStatus::Unmounted,
+        Ok(proto::NfsMountStatus::WrongFstype) => NfsMountStatus::WrongFstype,
+        Ok(proto::NfsMountStatus::VersionUnsupported) => NfsMountStatus::VersionUnsupported,
+        Ok(proto::NfsMountStatus::SoftMount) => NfsMountStatus::SoftMount,
+        Ok(proto::NfsMountStatus::ReadOnly) => NfsMountStatus::ReadOnly,
+        Ok(proto::NfsMountStatus::SparseUnsupported) => NfsMountStatus::SparseUnsupported,
+        Ok(proto::NfsMountStatus::ProbeHung) => NfsMountStatus::ProbeHung,
+        Ok(proto::NfsMountStatus::ProbeIo) => NfsMountStatus::ProbeIo,
+        Ok(proto::NfsMountStatus::Unspecified) | Err(_) => NfsMountStatus::Unspecified,
+    }
+}
+
+/// Clamp an absurdly-future probe timestamp (clock skew) to now. The
+/// inventory report still succeeds; the original `detail` is preserved.
+fn clamp_validated_unix_ms(reported_unix_ms: i64, now_ms: i64) -> i64 {
+    const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
+    if reported_unix_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+        now_ms
+    } else {
+        reported_unix_ms
+    }
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
     }
 }
 
@@ -175,6 +224,41 @@ impl InventoryService for InventoryServiceImplementation {
                 reported_unix_ms: now,
             })
             .await?;
+
+        // NFS facts are written only after the inventory row is accepted.
+        // This is deliberately an ordered write, not a shared transaction:
+        // an inventory failure must never let facts succeed on their own,
+        // while a facts failure fails the report (the agent retries) and
+        // leaves the previously accepted facts in place rather than
+        // deleting them. A transaction would also couple two independent
+        // authoritative rows for no rollback benefit.
+        match inventory.nfs_mount.as_ref() {
+            Some(facts) => {
+                self.nfs_mount_repo
+                    .upsert(&NfsMountInput {
+                        node_id: node_id.clone(),
+                        mount_path: facts.mount_path.clone(),
+                        export_source: facts.export_source.clone(),
+                        fsid: facts.fsid.clone(),
+                        fstype: facts.fstype.clone(),
+                        version: facts.version.clone(),
+                        options: non_empty(&facts.options),
+                        writable: facts.writable,
+                        sparse_capable: facts.sparse_capable,
+                        uid: facts.uid.map(i64::from),
+                        gid: facts.gid.map(i64::from),
+                        capacity_bytes: u64_to_i64(facts.capacity_bytes),
+                        available_bytes: u64_to_i64(facts.available_bytes),
+                        validated_unix_ms: clamp_validated_unix_ms(facts.validated_unix_ms, now),
+                        status: nfs_mount_status(facts.status),
+                        detail: non_empty(&facts.detail),
+                    })
+                    .await?;
+            }
+            // Withdrawal is a delete: stale facts must never outlive the
+            // report that stopped carrying them.
+            None => self.nfs_mount_repo.delete(&node_id).await?,
+        }
 
         // Re-sync the node's fabric identity (ADR-021 §5) on every periodic
         // inventory report — the agent re-reports every 30 s, so a key

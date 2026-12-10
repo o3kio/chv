@@ -16,8 +16,8 @@ use chv_controlplane_service::{
 use chv_controlplane_store::{
     connect_pool, run_migrations, AlertRepository, AlertRuleRepository, AuditLogRepository,
     AuditOutboxRepository, BackupRepository, BootstrapTokenRepository, ControlPlaneStoreConfig,
-    DesiredStateRepository, EventRepository, NodeRepository, NotificationOutboxRepository,
-    ObservedStateRepository, OperationRepository, VtepRepository,
+    DesiredStateRepository, EventRepository, NfsMountRepository, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, VtepRepository,
 };
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -773,8 +773,11 @@ pub async fn build_service(
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     );
-    let inventory_service =
-        InventoryServiceImplementation::new(node_repo.clone(), vtep_repo.clone());
+    let inventory_service = InventoryServiceImplementation::new(
+        node_repo.clone(),
+        vtep_repo.clone(),
+        NfsMountRepository::new(pool.clone()),
+    );
     let telemetry_service = TelemetryServiceImplementation::new(
         node_repo.clone(),
         observed_state_repo.clone(),
