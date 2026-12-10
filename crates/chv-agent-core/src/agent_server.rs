@@ -257,6 +257,35 @@ impl TcpListenerConfig {
         })
     }
 
+    /// Read the listener material from disk and validate the bundle before it
+    /// replaces a running identity.
+    ///
+    /// This is the only path a certificate rotation uses to build a new
+    /// [`TcpListenerConfig`]: the files are read after the rotation write has
+    /// been made durable, and a malformed certificate, key, or CA returns
+    /// `Err` here rather than reaching a live listener. Callers keep serving
+    /// the previous configuration on `Err`.
+    pub async fn from_files(
+        cert_path: &Path,
+        key_path: &Path,
+        client_ca_path: &Path,
+        allowed_client_identity: impl Into<String>,
+    ) -> Result<Self, ChvError> {
+        let cert_pem = read_listener_pem(cert_path, "node-server certificate").await?;
+        let key_pem = read_listener_pem(key_path, "node-server private key").await?;
+        let client_ca_pem = read_listener_pem(client_ca_path, "control-plane client CA").await?;
+        let config = Self::from_pem(
+            cert_pem,
+            key_pem,
+            client_ca_pem,
+            allowed_client_identity.into(),
+        )?;
+        // Prove the cert/key/CA parse and the key matches the certificate
+        // before the caller signals a reload. The bytes are never logged.
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Parse the configured material exactly as [`AgentServer::serve_tcp`]
     /// will, without binding a socket. Startup tests use this to prove that
     /// persisted key material is accepted before a listener is assembled.
@@ -284,6 +313,15 @@ impl TcpListenerConfig {
             ))
             .client_ca_root(Certificate::from_pem(self.client_ca_pem.clone()))
     }
+}
+
+/// Read one listener PEM file. The role and path are included in the error;
+/// contents are never logged.
+async fn read_listener_pem(path: &Path, role: &str) -> Result<Vec<u8>, ChvError> {
+    tokio::fs::read(path).await.map_err(|e| ChvError::Io {
+        path: format!("{role} at {}", path.display()),
+        source: e,
+    })
 }
 
 impl AgentServer {
@@ -559,6 +597,122 @@ impl AgentServer {
         self.serve_tcp_listener(listener, tls).await
     }
 
+    /// Serve an already-bound listening socket and reload its TLS identity
+    /// whenever a new [`TcpListenerConfig`] arrives on `reload`.
+    ///
+    /// The caller binds the socket once (`std::net::TcpListener`, non-blocking)
+    /// and this future owns it for the process lifetime. Every serve iteration
+    /// clones that socket (`try_clone` shares the kernel listen queue) and
+    /// hands the clone to a fresh tonic server, so a rotation changes the
+    /// presented certificate without closing the port or racing a rebind.
+    ///
+    /// A reload is a drain, not a cut. The outgoing iteration stops accepting
+    /// and finishes every connection it already accepted, so an in-flight
+    /// migration or lifecycle RPC is never reset by a twelve-hourly
+    /// certificate rotation; the incoming iteration accepts new connections
+    /// from the same kernel queue as soon as the swap begins.
+    ///
+    /// The configuration must be fully built and validated before it is sent:
+    /// a malformed replacement is rejected by the sender and never reaches
+    /// this loop. Errors from the listener itself are fatal — the caller's
+    /// both-transports-or-exit invariant still applies. A closed reload
+    /// channel is not an error: the current identity keeps serving.
+    pub async fn serve_tcp_with_reload(
+        self,
+        listener: std::net::TcpListener,
+        initial: TcpListenerConfig,
+        mut reload: tokio::sync::watch::Receiver<TcpListenerConfig>,
+    ) -> Result<(), ChvError> {
+        // `from_std` requires a non-blocking socket. The caller normally sets
+        // this at bind time; doing it here as well keeps the public entry point
+        // honest for any caller and is idempotent.
+        listener.set_nonblocking(true).map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        let mut current = initial;
+        loop {
+            // Each iteration owns its own dup of the process socket, so the
+            // spawned drain below borrows nothing from this stack frame.
+            let iteration_listener = listener.try_clone().map_err(|e| ChvError::Io {
+                path: "agent gRPC TCP listener".to_string(),
+                source: e,
+            })?;
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut serving = Box::pin(self.clone().serve_tcp_bound(
+                iteration_listener,
+                current.clone(),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            tokio::select! {
+                result = &mut serving => return result,
+                changed = reload.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            let next = reload.borrow_and_update().clone();
+                            // Signal the outgoing iteration to stop accepting
+                            // and drain its accepted connections. It is not
+                            // aborted: tonic finishes the in-flight RPCs and
+                            // then closes idle pooled connections. The
+                            // process-owned listening socket stays bound.
+                            let _ = stop_tx.send(());
+                            tokio::spawn(async move {
+                                match serving.await {
+                                    Ok(()) => info!(
+                                        "agent gRPC TCP listener drained the previous \
+                                         node-server identity"
+                                    ),
+                                    Err(e) => warn!(
+                                        error = %e,
+                                        "draining agent gRPC TCP listener exited with an error"
+                                    ),
+                                }
+                            });
+                            info!(
+                                "agent gRPC TCP listener reloaded its node-server identity"
+                            );
+                            current = next;
+                        }
+                        Err(_) => {
+                            // No sender remains, so no further reload can
+                            // arrive. Keep serving the last valid identity
+                            // rather than exiting the agent. `stop_tx` is
+                            // still alive here, so the current iteration is
+                            // never asked to shut down.
+                            info!(
+                                "agent gRPC TCP listener reload channel closed; \
+                                 continuing with the current identity"
+                            );
+                            return serving.await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Serve one iteration on a clone of the process-owned socket.
+    ///
+    /// Kept private: callers go through [`AgentServer::serve_tcp_with_reload`]
+    /// and never assemble raw TLS plumbing.
+    async fn serve_tcp_bound<F>(
+        self,
+        listener: std::net::TcpListener,
+        tls: TcpListenerConfig,
+        shutdown: F,
+    ) -> Result<(), ChvError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::from_std(listener).map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        self.serve_tcp_listener_until(listener, tls, shutdown).await
+    }
+
     /// Serve on an already-bound TCP listener. Private so tests can bind
     /// `127.0.0.1:0` and learn the ephemeral port before serving; production
     /// always goes through [`AgentServer::serve_tcp`].
@@ -567,6 +721,21 @@ impl AgentServer {
         listener: TcpListener,
         tls: TcpListenerConfig,
     ) -> Result<(), ChvError> {
+        self.serve_tcp_listener_until(listener, tls, std::future::pending::<()>())
+            .await
+    }
+
+    /// Serve a TCP listener until `shutdown` resolves, then stop accepting and
+    /// drain the connections already accepted.
+    async fn serve_tcp_listener_until<F>(
+        self,
+        listener: TcpListener,
+        tls: TcpListenerConfig,
+        shutdown: F,
+    ) -> Result<(), ChvError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
         let local_addr = listener.local_addr().map_err(|e| ChvError::Io {
             path: "agent gRPC TCP listener".to_string(),
             source: e,
@@ -598,7 +767,7 @@ impl AgentServer {
         );
 
         Self::agent_services(tls_builder, &self)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!("agent TCP server error: {e}"),
@@ -9369,6 +9538,7 @@ mod tests {
         params: rcgen::CertificateParams,
         key: rcgen::KeyPair,
         cert_pem: Vec<u8>,
+        cert_der: Vec<u8>,
     }
 
     impl TcpTestCa {
@@ -9390,6 +9560,7 @@ mod tests {
                 params,
                 key,
                 cert_pem: cert.pem().into_bytes(),
+                cert_der: cert.der().to_vec(),
             }
         }
 
@@ -9508,6 +9679,74 @@ mod tests {
         AgentAuth::new(TEST_AGENT_TOKEN, false, Vec::new())
     }
 
+    /// Complete a real mTLS handshake and return the DER of the certificate
+    /// the listener presented. Used by the reload test: a tonic client hides
+    /// the peer chain, and the assertion is specifically about which leaf
+    /// serial is on the wire.
+    async fn presented_server_certificate(
+        addr: SocketAddr,
+        pki: &TcpTestPki,
+    ) -> Result<Vec<u8>, String> {
+        use rustls::pki_types::pem::PemObject;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                pki.server_ca.cert_der.clone(),
+            ))
+            .map_err(|e| format!("cannot add the test server CA: {e}"))?;
+
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let cert_chain = vec![
+            rustls::pki_types::CertificateDer::from_pem_slice(&client_cert)
+                .map_err(|e| format!("cannot parse the test client certificate: {e}"))?,
+        ];
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&client_key)
+            .map_err(|e| format!("cannot parse the test client key: {e}"))?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("cannot build the test TLS versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, key)
+            .map_err(|e| format!("cannot build the test client identity: {e}"))?;
+
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("cannot connect to the agent listener: {e}"))?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|e| format!("invalid test server name: {e}"))?
+            .to_owned();
+        let stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("the mTLS handshake failed: {e}"))?;
+        let (_, session) = stream.get_ref();
+        session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.as_ref().to_vec())
+            .ok_or_else(|| "the listener presented no certificate".to_string())
+    }
+
+    fn leaf_serial(der: &[u8]) -> String {
+        x509_parser::parse_x509_certificate(der)
+            .expect("parse the presented leaf certificate")
+            .1
+            .tbs_certificate
+            .raw_serial_as_string()
+    }
+
+    fn leaf_serial_from_pem(pem: &[u8]) -> String {
+        use rustls::pki_types::pem::PemObject;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(pem)
+            .expect("parse the test leaf certificate PEM");
+        leaf_serial(der.as_ref())
+    }
+
     /// tonic's `Endpoint::connect` can be lazy, so a refused mTLS handshake
     /// may only surface on the first RPC. Treat either outcome as a refusal;
     /// a successful RPC is the only failure.
@@ -9556,6 +9795,110 @@ mod tests {
             .await
             .expect("authorized control-plane client must reach the handler");
         assert_eq!(ack.into_inner().result.expect("result").status, "ok");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_reload_presents_the_rotated_serial_without_restart() {
+        let pki = TcpTestPki::new();
+        // Same CA, same CN: exactly the shape a node-server rotation issues.
+        let (leaf_a, key_a) = pki.server_ca.issue("node-1", true);
+        let (leaf_b, key_b) = pki.server_ca.issue("node-1", true);
+        let expected_a = leaf_serial_from_pem(&leaf_a);
+        let expected_b = leaf_serial_from_pem(&leaf_b);
+        assert_ne!(expected_a, expected_b, "test identities must differ");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("agent-server.crt");
+        let key_path = dir.path().join("agent-server.key");
+        let client_ca_path = dir.path().join("cp-client-ca.crt");
+        std::fs::write(&cert_path, &leaf_a).expect("write initial certificate");
+        std::fs::write(&key_path, &key_a).expect("write initial key");
+        std::fs::write(&client_ca_path, &pki.client_ca.cert_pem).expect("write client CA");
+
+        let initial = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await
+        .expect("initial listener material");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(initial.clone());
+        let handle = tokio::spawn(async move {
+            test_server()
+                .with_agent_auth(tcp_test_auth())
+                .serve_tcp_with_reload(listener, initial, reload_rx)
+                .await
+        });
+
+        let presented = presented_server_certificate(addr, &pki)
+            .await
+            .expect("first handshake");
+        assert_eq!(leaf_serial(&presented), expected_a);
+
+        // A malformed replacement is rejected before it can be signalled.
+        // The listener must keep serving A: a bad rotation file is an
+        // operator error, never an agent crash.
+        std::fs::write(&cert_path, b"not a certificate").expect("write malformed certificate");
+        let malformed = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await;
+        assert!(
+            malformed.is_err(),
+            "an unparseable rotated certificate must fail before reload"
+        );
+        let presented = presented_server_certificate(addr, &pki)
+            .await
+            .expect("handshake after the rejected reload");
+        assert_eq!(
+            leaf_serial(&presented),
+            expected_a,
+            "a rejected reload must not change the served identity"
+        );
+
+        // A validated replacement on the same socket is signalled and must
+        // be presented on the next handshake, with no process restart.
+        std::fs::write(&cert_path, &leaf_b).expect("write rotated certificate");
+        std::fs::write(&key_path, &key_b).expect("write rotated key");
+        let rotated = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await
+        .expect("rotated listener material");
+        reload_tx
+            .send(rotated)
+            .expect("listener reload receiver alive");
+
+        let mut observed = String::new();
+        for _ in 0..100 {
+            // The previous serve iteration is torn down mid-handshake, so a
+            // failed attempt is retried until the reload has taken effect.
+            if let Ok(cert) = presented_server_certificate(addr, &pki).await {
+                observed = leaf_serial(&cert);
+                if observed == expected_b {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            observed, expected_b,
+            "the live listener must present the rotated node-server serial without a restart"
+        );
         handle.abort();
     }
 

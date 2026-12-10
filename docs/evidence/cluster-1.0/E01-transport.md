@@ -78,7 +78,8 @@ remaining rows extend the identical scenario to five nodes.
 
 Both node identities rotate in one `RotateNodeCertificate` call. To exercise it
 without waiting 12 h, the node's `last_certificate_rotation_unix_ms` was aged
-and the agent restarted:
+and the agent restarted (the restart only forced the rotation tick; the rotation
+itself does not require one):
 
 ```bash
 # on the node
@@ -104,8 +105,26 @@ after   CP: certificate_serial=ec6aa02b server_certificate_serial=e0ab57de
 ```
 
 The node serial hex is the ASCII of the CP's serial (`65 63 36 ...` =
-`ec6aa02b`), so the two views name the same certificate. The listener kept
-serving across the rotation tick; no reconnect gap was observed.
+`ec6aa02b`), so the two views name the same certificate. This lab capture
+predates the in-process reload below; the rotation wrote new material and the
+following agent start served it.
+
+**Implemented behaviour (this branch).** The agent binds the TCP socket once and
+keeps it for the process lifetime. A successful rotation writes both identities
+durably, parses the new certificate/key/client-CA bundle, and only then signals
+the live TCP serve loop, which clones the bound socket and presents the new
+node-server serial — no rebind and no restart. A malformed bundle is logged and
+the previous identity keeps serving. The same successful compare-and-swap also
+advances `agent_endpoint_generation`, so the control plane's pooled client
+cannot reuse the pre-rotation channel (ADR-029 §4/I7).
+
+Regression tests:
+
+- `cargo test -p chv-agent-core agent_server::tests::tcp_listener_reload_presents_the_rotated_serial_without_restart`
+  (cert A → cert B on one live listener; malformed replacement rejected while A
+  keeps serving).
+- `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
+  and `test_stale_rotation_does_not_bump_agent_endpoint_generation`.
 
 ## 3. Revocation and refused reconnect
 
@@ -142,8 +161,11 @@ node    LISTEN 0 128 0.0.0.0:9444
 The generation is the pool key (`(node_id, endpoint_generation)`); the changed
 advertisement evicts the old channel. The generation did **not** bump on a
 plain reboot with an unchanged advertisement (`chv-e` stayed at `1`), which is
-the intended fence: only re-enrollment or an address/port change moves it.
-Unit coverage for pool eviction lives in E01.4
+the intended fence: only re-enrollment, an address/port change, or an applied
+certificate rotation moves it. The rotation bump is covered by
+`test_rotation_bumps_agent_endpoint_generation_for_pool_fencing` (exactly +1)
+and `test_stale_rotation_does_not_bump_agent_endpoint_generation` in
+`chv-controlplane-store`. Unit coverage for pool eviction lives in E01.4
 (`cargo test -p chv-controlplane-service node_client::`).
 
 ## 5. Control-plane restart mid-session

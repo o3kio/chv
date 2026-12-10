@@ -188,8 +188,12 @@ The agent refuses to start when:
 The agent-server certificate used by the listener is the **enrolled node-server
 identity** (`agent-server.crt` in the cache) unless `[agent.grpc].cert_path` /
 `key_path` are set explicitly. Rotation replaces the cached identity and the
-listener adopts it on the next rotation tick; an explicitly configured pair is
-never overwritten (the operator owns it).
+listener adopts it **in the same rotation tick, in-process**: the rotated files
+are written durably and parsed first, then the live TCP loop swaps to the new
+`TcpListenerConfig` on the already-bound socket. There is no rebind and no agent
+restart; if the rotated files cannot be parsed, the agent logs an error and keeps
+serving the previous identity. An explicitly configured pair is never
+overwritten (the operator owns it).
 
 ## 5. Enrollment sequence
 
@@ -230,7 +234,7 @@ openssl s_client -connect 192.168.122.11:9443 \
 
 | Credential | Mechanism | Operator action |
 |---|---|---|
-| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a revoked serial is refused at the next rotation and the listener keeps the old identity only until it expires |
+| node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation`, rewrites both identities, and the live listener reloads in-process. A revoked serial is refused at the next rotation, so the listener keeps the old identity only until it expires |
 | control-plane server certificate | manual | replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
@@ -240,6 +244,18 @@ Revoking a node's identities (`revoke_node_identities`) denylists both serials.
 The node's next rotation fails, its dispatch fails with the denylist reason, and
 its listener certificate stops being renewed. Removal is `E02` and additionally
 tombstones the row.
+
+The rotation contract is covered by:
+
+- `cargo test -p chv-agent-core agent_server::tests::tcp_listener_reload_presents_the_rotated_serial_without_restart`
+  — the already-bound listener presents the rotated leaf serial without a
+  restart, and a malformed replacement is rejected while the old identity keeps
+  serving.
+- `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
+  — a successful rotation advances `agent_endpoint_generation` by exactly one,
+  which is the client-pool key the next dispatch resolves.
+- `cargo test -p chv-controlplane-store test_stale_rotation_does_not_bump_agent_endpoint_generation`
+  — a stale compare-and-swap consumes no generation.
 
 ## 7. Failure modes
 

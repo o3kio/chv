@@ -250,6 +250,14 @@ WHERE node_id = $1
 /// rather than wiping it. When `Some`, both columns change in the same
 /// statement.
 ///
+/// The same successful compare-and-swap advances
+/// `agent_endpoint_generation` by exactly one. That column is the control
+/// plane's client-pool key (ADR-029 §4, contract invariant I7): without the
+/// bump the pool would keep dispatching over a channel established with the
+/// pre-rotation node-server certificate. A stale expected serial, a revoked
+/// serial, or a tombstoned node fails the `WHERE`, so no generation is
+/// consumed.
+///
 /// A serial present in `node_certificate_revocations` never matches, even
 /// when it is still the recorded active serial: revoking a stolen certificate
 /// must also kill rotation, otherwise the thief could present the stolen
@@ -259,6 +267,7 @@ const ROTATE_NODE_CERTIFICATE_SQL: &str = r#"
 UPDATE nodes SET
     certificate_serial = $3,
     server_certificate_serial = COALESCE($4, server_certificate_serial),
+    agent_endpoint_generation = agent_endpoint_generation + 1,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE node_id = $1 AND certificate_serial = $2
   AND removed_at IS NULL

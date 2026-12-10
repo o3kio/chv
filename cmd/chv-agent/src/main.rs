@@ -661,10 +661,36 @@ fn needs_server_identity_adoption(grpc: Option<&AgentGrpcConfig>, cache: &NodeCa
     !(Path::new(cert).exists() && Path::new(key).exists())
 }
 
-/// Read a PEM file needed by the agent's TCP listener. Every failure names the
-/// path and role and is fatal: a node must not start with a TLS material it
-/// cannot use, and it must never fall back to Unix-only in a multi-host
-/// deployment.
+/// Resolve and validate the mTLS material the agent's TCP listener serves.
+///
+/// Called at startup (fatal on failure) and after every successful applicable
+/// certificate rotation (non-fatal on failure: the running listener keeps the
+/// old identity). The bundle is parsed before it can be handed to a listener.
+async fn load_tcp_listener_config(
+    grpc: &AgentGrpcConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<TcpListenerConfig, String> {
+    let (cert_path, key_path) = resolve_server_identity_paths(grpc, cache).await?;
+    TcpListenerConfig::from_files(
+        &cert_path,
+        &key_path,
+        &grpc.client_ca_path,
+        grpc.allowed_client_identity.clone(),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "cannot load the agent gRPC mTLS material (cert {}, key {}, client CA {}): {e}",
+            cert_path.display(),
+            key_path.display(),
+            grpc.client_ca_path.display()
+        )
+    })
+}
+
+/// Read a PEM file used by startup TLS checks. Every failure names the path and
+/// role and is fatal: a node must not start with TLS material it cannot use,
+/// and it must never fall back to Unix-only in a multi-host deployment.
 async fn read_tls_pem(path: &Path, role: &str) -> Result<Vec<u8>, String> {
     tokio::fs::read(path)
         .await
@@ -1511,9 +1537,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // client CA *before* either listener starts. Every read/parse failure is a
     // fatal startup error, never a Unix-only fallback. The node-client
     // credential is never served (§4 of E01.3a).
-    let tcp_listener = match config.agent.grpc.as_ref() {
+    //
+    // The listening socket is bound once here, for the process lifetime, so a
+    // rotation can swap the TLS identity without rebinding the port (and
+    // without a window in which the node is undialable).
+    let tcp_plan = match config.agent.grpc.as_ref() {
         Some(grpc) => {
-            let (cert_path, key_path) = resolve_server_identity_paths(grpc, &cache).await?;
+            let tcp = load_tcp_listener_config(grpc, &cache).await?;
 
             let node_id = cache.lock().await.node_id.clone();
             if grpc.allowed_client_identity == node_id {
@@ -1524,16 +1554,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
 
-            let cert_pem = read_tls_pem(&cert_path, "agent gRPC server certificate").await?;
-            let key_pem = read_tls_pem(&key_path, "agent gRPC server private key").await?;
-            let client_ca_pem =
-                read_tls_pem(&grpc.client_ca_path, "control-plane client CA").await?;
-            let tcp = TcpListenerConfig::from_pem(
-                cert_pem,
-                key_pem,
-                client_ca_pem,
-                grpc.allowed_client_identity.clone(),
-            )?;
+            let std_listener =
+                std::net::TcpListener::bind(grpc.bind).map_err(|e| ChvError::Io {
+                    path: grpc.bind.to_string(),
+                    source: e,
+                })?;
+            std_listener
+                .set_nonblocking(true)
+                .map_err(|e| ChvError::Io {
+                    path: grpc.bind.to_string(),
+                    source: e,
+                })?;
             info!(
                 bind = %grpc.bind,
                 advertise_addr = %grpc.advertise_addr,
@@ -1541,9 +1572,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allowed_client_identity = %grpc.allowed_client_identity,
                 "agent gRPC TCP listener configured"
             );
-            Some((grpc.bind, tcp))
+            Some((std_listener, tcp))
         }
         None => None,
+    };
+    // Certificate rotation publishes a *validated* replacement here. The
+    // receiver lives with the TCP serving loop; the sender stays in this
+    // function's rotation path. No TCP listener means no channel.
+    let (tls_reload_tx, tls_reload_rx) = match &tcp_plan {
+        Some((_, tls)) => {
+            let (tx, rx) = tokio::sync::watch::channel(tls.clone());
+            (Some(tx), Some(rx))
+        }
+        None => (None, None),
     };
 
     let agent_server_clone = agent_server.clone();
@@ -1554,13 +1595,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Both transports must stay alive together: whichever future fails
         // first cancels the other and the process exits non-zero, so a failed
         // TCP bind can never leave a Unix-only agent running (ADR-029 §1).
-        let result = match tcp_listener {
-            Some((bind, tls)) => tokio::try_join!(
+        let result = match (tcp_plan, tls_reload_rx) {
+            (Some((listener, tls)), Some(reload)) => tokio::try_join!(
                 agent_server_clone.clone().serve_unix(&server_socket),
-                agent_server_clone.serve_tcp(bind, tls)
+                agent_server_clone.serve_tcp_with_reload(listener, tls, reload)
             )
             .map(|_| ()),
-            None => agent_server_clone.serve(&server_socket).await,
+            _ => agent_server_clone.serve(&server_socket).await,
         };
         if let Err(e) = result {
             tracing::error!(error = %e, "agent server exited with error — node is unreachable");
@@ -1884,24 +1925,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // rotated files are on disk, so a
                                             // restart never points at material
                                             // that was not written.
-                                            let mut cache = cache.lock().await;
-                                            if wrote_server {
-                                                cache.server_certificate_path = Some(
-                                                    targets
-                                                        .server_certificate
-                                                        .to_string_lossy()
-                                                        .to_string(),
-                                                );
-                                                cache.server_private_key_path = Some(
-                                                    targets
-                                                        .server_private_key
-                                                        .to_string_lossy()
-                                                        .to_string(),
-                                                );
+                                            {
+                                                let mut cache = cache.lock().await;
+                                                if wrote_server {
+                                                    cache.server_certificate_path = Some(
+                                                        targets
+                                                            .server_certificate
+                                                            .to_string_lossy()
+                                                            .to_string(),
+                                                    );
+                                                    cache.server_private_key_path = Some(
+                                                        targets
+                                                            .server_private_key
+                                                            .to_string_lossy()
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                cache.last_certificate_rotation_unix_ms = Some(now);
+                                                if let Err(e) = cache.save(&config.cache_path).await
+                                                {
+                                                    warn!(error = %e, "failed to save cache after certificate rotation");
+                                                }
                                             }
-                                            cache.last_certificate_rotation_unix_ms = Some(now);
-                                            if let Err(e) = cache.save(&config.cache_path).await {
-                                                warn!(error = %e, "failed to save cache after certificate rotation");
+                                            // Blocker A: only now — both files
+                                            // durably written, cache saved — may
+                                            // the live listener switch identity.
+                                            // The replacement is read from disk
+                                            // and fully parsed first; a malformed
+                                            // bundle is logged and the old
+                                            // identity keeps serving.
+                                            if wrote_server {
+                                                if let Some(grpc) = config.agent.grpc.as_ref() {
+                                                    match load_tcp_listener_config(grpc, &cache)
+                                                        .await
+                                                    {
+                                                        Ok(tls) => {
+                                                            if let Some(tx) = tls_reload_tx.as_ref()
+                                                            {
+                                                                if tx.send(tls).is_err() {
+                                                                    warn!(
+                                                                        "TCP listener reload receiver is gone; \
+                                                                         the rotated identity applies on restart"
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::error!(
+                                                                error = %e,
+                                                                "rotated node-server identity failed validation; \
+                                                                 continuing to serve the previous identity"
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         Err(e) => {

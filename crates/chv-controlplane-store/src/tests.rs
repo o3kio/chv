@@ -605,6 +605,77 @@ async fn test_stale_rotation_leaves_both_serials_unchanged() {
 }
 
 #[tokio::test]
+async fn test_rotation_bumps_agent_endpoint_generation_for_pool_fencing() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-rotate-generation").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let before = repo
+        .get_node_transport(&node_id)
+        .await
+        .unwrap()
+        .agent_endpoint_generation;
+
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    let after = repo.get_node_transport(&node_id).await.unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        after.agent_endpoint_generation,
+        before + 1,
+        "an applied rotation must advance the endpoint generation by exactly one"
+    );
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-b")
+    );
+    // `resolve_node_endpoint` reads this row's `agent_endpoint_generation` as
+    // the client-pool key, so the next dispatch necessarily resolves the
+    // post-rotation key rather than reusing the old channel.
+    assert_ne!(after.agent_endpoint_generation, before);
+}
+
+#[tokio::test]
+async fn test_stale_rotation_does_not_bump_agent_endpoint_generation() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-stale-generation").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let before = repo
+        .get_node_transport(&node_id)
+        .await
+        .unwrap()
+        .agent_endpoint_generation;
+
+    assert!(!repo
+        .rotate_certificate_serials(&node_id, "client-stale", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    let after = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        after.agent_endpoint_generation, before,
+        "a failed compare-and-swap must not consume a generation"
+    );
+}
+
+#[tokio::test]
 async fn test_tombstoned_node_cannot_rotate_serials() {
     let test_db = TestDb::new().await;
     let repo = NodeRepository::new(test_db.pool.clone());

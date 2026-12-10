@@ -233,6 +233,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rotation_changes_the_pool_key_the_next_dispatch_resolves() {
+        let repo = db().await;
+        let node_id = NodeId::new("node-rot-pool").expect("node id");
+        repo.upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host".to_string(),
+            display_name: "node-rot-pool".to_string(),
+            certificate_serial: Some("client-old".to_string()),
+            server_certificate_serial: Some("server-old".to_string()),
+            agent_version: None,
+            control_plane_version: None,
+            agent_transport: Some(NodeTransport::Tcp),
+            agent_grpc_address: Some("192.168.10.20".to_string()),
+            agent_grpc_port: Some(9443),
+            agent_advertise_addr: Some("192.168.10.20".to_string()),
+            enrolled_unix_ms: 1000,
+            last_seen_unix_ms: 1000,
+        })
+        .await
+        .expect("seed node");
+
+        let before = resolve_node_endpoint(&repo, &tls_config(), "node-rot-pool")
+            .await
+            .expect("resolve before rotation")
+            .endpoint_generation;
+        assert!(repo
+            .rotate_certificate_serials(
+                &node_id,
+                "client-old",
+                "client-new",
+                Some("server-new"),
+                None,
+            )
+            .await
+            .expect("rotation applies"));
+
+        let after = resolve_node_endpoint(&repo, &tls_config(), "node-rot-pool")
+            .await
+            .expect("resolve after rotation");
+        assert_eq!(
+            after.endpoint_generation,
+            before + 1,
+            "the next dispatch must resolve the post-rotation pool key"
+        );
+        assert_eq!(
+            after.endpoint,
+            NodeEndpoint::tcp("192.168.10.20", 9443, "node-rot-pool").expect("endpoint")
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_transport_is_refused_never_treated_as_unix() {
         let repo = db().await;
         seed_node(&repo, "node-1", Some(NodeTransport::Unix), None, None).await;
