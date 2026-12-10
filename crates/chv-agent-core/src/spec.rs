@@ -83,9 +83,59 @@ pub struct DiskSpec {
 pub struct NfsVolumeSpec {
     pub mount_path: String,
     pub fsid: String,
-    /// `"raw"` or `"qcow2"`; validated by [`DiskSpec::locator_options`].
+    /// `"raw"` or `"qcow2"`; validated by [`NfsVolumeSpec::locator_options`].
     pub image_type: String,
     pub migratable: bool,
+}
+
+impl NfsVolumeSpec {
+    /// Absolute locator for this export's volume:
+    /// `{mount_path}/{volume_id}.img`.
+    ///
+    /// E07.2a refuses a relative `nfs` locator (it would silently resolve
+    /// against stord's local runtime dir, ADR-031 §2). The volume id is
+    /// validated here so the agent never constructs
+    /// `/mnt/chv-shared/../../etc/x.img` in the first place, even though
+    /// stord's containment check would also refuse it.
+    pub fn volume_locator(&self, volume_id: &str) -> Result<PathBuf, String> {
+        if !chv_common::is_safe_id(volume_id) {
+            return Err(format!(
+                "class nfs: volume_id '{volume_id}' is not a safe id \
+                 (must be a single path component)"
+            ));
+        }
+        Ok(PathBuf::from(&self.mount_path).join(format!("{volume_id}.img")))
+    }
+
+    /// Locator options for an `nfs` open or destroy: the export identity
+    /// the backend's `NfsLocatorSpec` requires.
+    ///
+    /// This is the single option-map producer for the class; [`DiskSpec`]
+    /// delegates here so the create, open, reconcile, and destroy paths
+    /// cannot drift.
+    pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
+        if self.mount_path.trim().is_empty() {
+            return Err("nfs.mount_path must not be empty".to_string());
+        }
+        if self.fsid.trim().is_empty() {
+            return Err("nfs.fsid must not be empty".to_string());
+        }
+        if self.image_type != "raw" && self.image_type != "qcow2" {
+            return Err(format!(
+                "nfs.image_type must be raw or qcow2, got '{}'",
+                self.image_type
+            ));
+        }
+        let mut options = HashMap::new();
+        options.insert("nfs_mount_path".to_string(), self.mount_path.clone());
+        options.insert("nfs_fsid".to_string(), self.fsid.clone());
+        options.insert("image_type".to_string(), self.image_type.clone());
+        options.insert(
+            "migratable".to_string(),
+            if self.migratable { "true" } else { "false" }.to_string(),
+        );
+        Ok(options)
+    }
 }
 
 impl DiskSpec {
@@ -116,29 +166,7 @@ impl DiskSpec {
                  nfs.image_type, nfs.migratable)"
                     .to_string(),
             ),
-            ("nfs", Some(nfs)) => {
-                if nfs.mount_path.trim().is_empty() {
-                    return Err("nfs.mount_path must not be empty".to_string());
-                }
-                if nfs.fsid.trim().is_empty() {
-                    return Err("nfs.fsid must not be empty".to_string());
-                }
-                if nfs.image_type != "raw" && nfs.image_type != "qcow2" {
-                    return Err(format!(
-                        "nfs.image_type must be raw or qcow2, got '{}'",
-                        nfs.image_type
-                    ));
-                }
-                let mut options = HashMap::new();
-                options.insert("nfs_mount_path".to_string(), nfs.mount_path.clone());
-                options.insert("nfs_fsid".to_string(), nfs.fsid.clone());
-                options.insert("image_type".to_string(), nfs.image_type.clone());
-                options.insert(
-                    "migratable".to_string(),
-                    if nfs.migratable { "true" } else { "false" }.to_string(),
-                );
-                Ok(options)
-            }
+            ("nfs", Some(nfs)) => nfs.locator_options(),
             (_, Some(_)) => Err(format!(
                 "backend class '{class}' must not carry the nfs export identity"
             )),
@@ -157,18 +185,10 @@ impl DiskSpec {
     /// stord's containment check would also refuse it. A non-`nfs` disk
     /// returns `Ok(None)`.
     pub fn nfs_volume_locator(&self) -> Result<Option<PathBuf>, String> {
-        let Some(nfs) = self.nfs.as_ref() else {
-            return Ok(None);
-        };
-        if !chv_common::is_safe_id(&self.volume_id) {
-            return Err(format!(
-                "volume_id '{}' is not a safe id (must be a single path component)",
-                self.volume_id
-            ));
+        match self.nfs.as_ref() {
+            Some(nfs) => nfs.volume_locator(&self.volume_id).map(Some),
+            None => Ok(None),
         }
-        Ok(Some(
-            PathBuf::from(&nfs.mount_path).join(format!("{}.img", self.volume_id)),
-        ))
     }
 }
 

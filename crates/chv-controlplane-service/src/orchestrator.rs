@@ -1169,6 +1169,62 @@ impl Orchestrator {
         Ok(true)
     }
 
+    /// Resolve the `nfs` dispatch spec for a node from fresh inventory
+    /// facts + the volume row, or refuse with the gate's reason. One
+    /// producer for both the `CreateVolume` (E07.2b) and `DeleteVolume`
+    /// (E07.2c) arms: the same block, the same freshness/eligibility
+    /// judgement, so a class can never be shaped differently by the two
+    /// carriers.
+    ///
+    /// `refuse` chooses the caller's error class: create keeps its
+    /// `InvalidArgument`, delete uses `BackendUnavailable` so a transient
+    /// mount problem stays on the retry curve instead of terminalising
+    /// (ADR-031 §8 maps `NFS_FACTS_STALE` to Unavailable). Store failures
+    /// remain `Internal` in both arms.
+    async fn nfs_dispatch_spec(
+        &self,
+        node_id: &str,
+        row: &AcceptedOperationRow,
+        surface: &str,
+        refuse: impl Fn(String) -> ChvError,
+    ) -> Result<Option<AgentNfsSpec>, ChvError> {
+        if row.volume_storage_class.as_deref() != Some("nfs") {
+            return Ok(None);
+        }
+        let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+            reason: format!("invalid node id on {surface}: {e}"),
+        })?;
+        if let Some(reason) = NodeRepository::new(self.pool.clone())
+            .node_nfs_placement_rejection(&node, surface)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
+            })?
+        {
+            return Err(refuse(reason));
+        }
+        let record = NfsMountRepository::new(self.pool.clone())
+            .get(&node)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
+            })?
+            .ok_or_else(|| {
+                refuse(format!(
+                    "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
+                ))
+            })?;
+        Ok(Some(AgentNfsSpec {
+            mount_path: record.mount_path,
+            fsid: record.fsid,
+            image_type: row
+                .volume_image_type
+                .clone()
+                .unwrap_or_else(|| "raw".to_string()),
+            migratable: row.volume_migratable.unwrap_or(false),
+        }))
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -1521,51 +1577,14 @@ impl Orchestrator {
                 // stale, or ineligible facts fail the operation; the
                 // class is never lowered to local and the volume is never
                 // created on an unmounted path.
-                let nfs_spec = if row.volume_storage_class.as_deref() == Some("nfs") {
-                    let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
-                        reason: format!("invalid node id on CreateVolume dispatch: {e}"),
-                    })?;
-                    if let Some(reason) = NodeRepository::new(self.pool.clone())
-                        .node_nfs_placement_rejection(&node, "volume create dispatch")
-                        .await
-                        .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to check nfs facts for node {node_id} on CreateVolume: {e}"
-                            ),
-                        })?
-                    {
-                        return Err(ChvError::InvalidArgument {
+                let nfs_spec = self
+                    .nfs_dispatch_spec(node_id, row, "volume create dispatch", |reason| {
+                        ChvError::InvalidArgument {
                             field: "nfs".to_string(),
                             reason,
-                        });
-                    }
-                    let record = NfsMountRepository::new(self.pool.clone())
-                        .get(&node)
-                        .await
-                        .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to read nfs facts for node {node_id} on CreateVolume: {e}"
-                            ),
-                        })?
-                        .ok_or_else(|| ChvError::InvalidArgument {
-                            field: "nfs".to_string(),
-                            reason: format!(
-                                "NFS_FACTS_STALE: node {node_id} has no NFS mount report \
-                                 for volume create dispatch"
-                            ),
-                        })?;
-                    Some(AgentNfsSpec {
-                        mount_path: record.mount_path,
-                        fsid: record.fsid,
-                        image_type: row
-                            .volume_image_type
-                            .clone()
-                            .unwrap_or_else(|| "raw".to_string()),
-                        migratable: row.volume_migratable.unwrap_or(false),
+                        }
                     })
-                } else {
-                    None
-                };
+                    .await?;
                 client
                     .create_volume(
                         node_id,
@@ -1593,7 +1612,24 @@ impl Orchestrator {
             // not place); the class resolves in the claim query (the
             // attach arm's discipline) so the agent can shape the DP4
             // carrier locator; NULL emits the empty string.
+            //
+            // E07.2c: an `nfs` destroy needs the same export identity the
+            // create carries. Re-resolve the node's facts here (never
+            // guess a path) and shape the same block through the shared
+            // producer. Missing/stale/ineligible facts refuse the dispatch
+            // with `BackendUnavailable` — ADR-031 §8's mapping for
+            // `NFS_FACTS_STALE`/`NFS_EXPORT_UNMOUNTED` — so the operation
+            // stays on the retry curve while an operator fixes a
+            // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                let nfs_spec = self
+                    .nfs_dispatch_spec(node_id, row, "volume delete dispatch", |reason| {
+                        ChvError::BackendUnavailable {
+                            backend: "nfs".to_string(),
+                            reason,
+                        }
+                    })
+                    .await?;
                 client
                     .delete_volume(
                         node_id,
@@ -1602,6 +1638,7 @@ impl Orchestrator {
                         &row.operation_id,
                         None,
                         row.volume_storage_class.as_deref(),
+                        nfs_spec.as_ref(),
                     )
                     .await
             }
@@ -5594,6 +5631,16 @@ mod tests {
             "",
             "a NULL-class volume's delete must carry the empty class — no materialized \"local\""
         );
+        // E07.2c: a non-nfs delete carries EMPTY spec bytes, so the
+        // request is on-the-wire identical to the pre-E07 shape.
+        assert!(
+            call_for("vol-dl-lvm").volume_spec_json.is_empty(),
+            "an lvm delete must not carry a volume spec"
+        );
+        assert!(
+            call_for("vol-dl-bare").volume_spec_json.is_empty(),
+            "a NULL-class delete must not carry a volume spec"
+        );
 
         // Both ops converged on the OK ack.
         for op_id in ["op-dl-cls", "op-dl-bare"] {
@@ -5605,6 +5652,192 @@ mod tests {
                     .expect("op status");
             assert_eq!(status, "Succeeded", "{op_id} must converge");
         }
+    }
+
+    /// E07.2c: an `nfs` delete re-resolves the node's export facts at
+    /// dispatch (never a guessed path) and carries the create-side block
+    /// in `volume_spec_json`, including the volume row's recorded
+    /// `image_type`/`migratable`.
+    #[tokio::test]
+    async fn delete_volume_nfs_dispatch_carries_the_export_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dlnfs").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-dlnfs', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-dl-nfs', 'node-dlnfs', 'Vol vol-dl-nfs', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-dl-nfs",
+            "Volume",
+            "vol-dl-nfs",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        NfsMountRepository::new(pool.clone())
+            .upsert(&NfsMountInput {
+                node_id: NodeId::new("node-dlnfs").unwrap(),
+                mount_path: "/mnt/chv-shared".into(),
+                export_source: "10.0.0.5:/export/chv".into(),
+                fsid: "00000000000000ab".into(),
+                fstype: "nfs4".into(),
+                version: "4.1".into(),
+                options: Some("rw,vers=4.1,hard".into()),
+                writable: true,
+                sparse_capable: true,
+                uid: None,
+                gid: None,
+                capacity_bytes: 1,
+                available_bytes: 1,
+                validated_unix_ms: chv_common::now_unix_ms(),
+                status: NfsMountStatus::Ok,
+                detail: None,
+            })
+            .await
+            .expect("seed fresh nfs facts");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dlnfs", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let calls = agent.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one delete dispatch: {calls:?}");
+        assert_eq!(calls[0].backend_class, "nfs");
+        assert_eq!(
+            calls[0].volume_spec_json,
+            br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "the delete must carry the exact create-side export identity block"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-dl-nfs'")
+                .fetch_one(&pool)
+                .await
+                .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// E07.2c: an `nfs` delete with no (or stale) facts is REFUSED before
+    /// any agent call — never a guessed path. The refusal uses
+    /// `BackendUnavailable` so the operation stays on the retry curve
+    /// (a transient mount problem must not terminalise the delete).
+    #[tokio::test]
+    async fn delete_volume_nfs_dispatch_without_facts_never_calls_the_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dlnfs2").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-dlnfs2', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-dl-nfs2', 'node-dlnfs2', 'Vol vol-dl-nfs2', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-dl-nfs2",
+            "Volume",
+            "vol-dl-nfs2",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dlnfs2", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, _, error_message, retry_count, _, _) = op_row(&pool, "op-dl-nfs2").await;
+        assert_eq!(
+            status, "RetryPending",
+            "a transient missing-facts refusal must retry, not terminalise"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_FACTS_STALE"),
+            "the refusal must carry the greppable code: {error_message:?}"
+        );
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "no RPC may reach the agent without fresh NFS facts"
+        );
     }
 
     /// #522 DP10 (the CP half of the core-managed posture): an agent

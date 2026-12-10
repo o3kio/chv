@@ -871,7 +871,8 @@ impl NodeClient {
     /// materialized `"local"` (the #511 wire-key discipline). No size
     /// rides a delete, and the destroy is idempotent by stord's
     /// contract, so a redriven dispatch re-acks.
-    pub async fn delete_volume(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delete_volume(
         &mut self,
         node_id: &str,
         volume_id: &str,
@@ -879,6 +880,7 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         backend_class: Option<&str>,
+        nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::DeleteVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -891,6 +893,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             backend_class: backend_class.unwrap_or("").to_string(),
+            volume_spec_json: volume_delete_spec_json(nfs),
         };
         let method = "delete_volume";
         let span = tracing::info_span!("delete_volume", operation_id);
@@ -1920,6 +1923,24 @@ pub(crate) fn volume_create_spec_json(
     serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
 }
 
+/// Build the `DeleteVolume` RPC's `volume_spec_json` payload (E07.2c —
+/// the destroy half of the create carrier's export identity).
+///
+/// A delete has no `VolumeMutationSpec`, and `backend_class` alone cannot
+/// shape a safe absolute `nfs` locator, so the CP carries the same `nfs`
+/// block the create producer embeds. `None` is EMPTY bytes (not `{}`), so
+/// a non-`nfs` delete stays on-the-wire identical to the pre-E07 shape and
+/// the agent's empty-means-no-block rule is the single discriminator. A
+/// serialization failure also yields empty bytes: the agent's `nfs`
+/// delete then refuses the missing identity rather than guessing a path.
+pub(crate) fn volume_delete_spec_json(nfs: Option<&NfsSpec>) -> Vec<u8> {
+    let Some(nfs) = nfs else {
+        return Vec::new();
+    };
+    // Infallible for this field set; the empty fallback fails closed.
+    serde_json::to_vec(&serde_json::json!({ "nfs": nfs })).unwrap_or_default()
+}
+
 fn now_iso() -> String {
     // RFC 3339-ish format using current unix millis as a simple timestamp string.
     // Sufficient for fragment updated_at; agent does not parse this field.
@@ -1930,8 +1951,8 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        volume_attach_spec_json, volume_create_spec_json, with_operation_id_metadata, with_timeout,
-        NfsSpec,
+        volume_attach_spec_json, volume_create_spec_json, volume_delete_spec_json,
+        with_operation_id_metadata, with_timeout, NfsSpec,
     };
     use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
     use std::sync::Arc;
@@ -2112,6 +2133,30 @@ mod tests {
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("lvm"), None),
             br#"{"backend_class":"lvm"}"#.to_vec()
+        );
+    }
+
+    /// E07.2c: the delete carrier's spec_json is EMPTY for a non-`nfs`
+    /// delete (byte-identical to the pre-E07 request) and exactly the
+    /// create payload's `nfs` block for an `nfs` one. The agent's
+    /// empty-means-no-block rule is the single discriminator.
+    #[test]
+    fn volume_delete_spec_json_is_empty_or_the_nfs_block() {
+        assert_eq!(
+            volume_delete_spec_json(None),
+            Vec::<u8>::new(),
+            "a local/lvm delete must carry empty spec bytes"
+        );
+        let nfs = NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "raw".into(),
+            migratable: true,
+        };
+        assert_eq!(
+            volume_delete_spec_json(Some(&nfs)),
+            br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "an nfs delete carries the exact export identity block"
         );
     }
 

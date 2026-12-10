@@ -389,11 +389,16 @@ impl StordClient {
     /// `delete_volume` node-RPC handler does exactly that). Idempotent
     /// by stord's contract: an already-gone backing store is a
     /// success, never an error.
+    ///
+    /// E07.2c: `options` carries the export identity for an `nfs`
+    /// destroy. Every other class passes an empty map, keeping its
+    /// request byte-identical to the pre-E07 shape.
     pub async fn destroy_volume(
         &mut self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: std::collections::HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let req = DestroyVolumeRequest {
@@ -408,7 +413,7 @@ impl StordClient {
             backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
                 backend_class: backend_class.to_string(),
                 locator: locator.to_string(),
-                options: Default::default(),
+                options,
             }),
         };
         let span = tracing::info_span!("destroy_volume", operation_id = operation_id.unwrap_or(""));

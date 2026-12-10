@@ -553,6 +553,108 @@ impl LocalFileBackend {
         );
         Ok(())
     }
+
+    /// The `nfs` destroy option contract. Every field the create carrier
+    /// sends must be present, including `image_type`/`migratable` which do
+    /// not change the path: a delete has no `VolumeMutationSpec` to fall
+    /// back on, so absence is refused rather than defaulted.
+    const NFS_DESTROY_OPTION_CONTRACT: [&'static str; 4] =
+        ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"];
+
+    /// Resolve and fence an `nfs` destroy locator: the option contract is
+    /// required, the locator must be absolute and contained in its mount
+    /// (`NfsLocatorSpec::parse`), and the export must still be the one the
+    /// agent probed.
+    ///
+    /// The fence is load-bearing on the delete path, not a copy of the open
+    /// path's paranoia: without it, an unmounted mount path makes the
+    /// absolute locator `NotFound`, the idempotent destroy would return
+    /// `Ok`, and the real file would be orphaned on the export forever.
+    async fn nfs_destroy_path_with(
+        &self,
+        locator: &BackendLocator,
+        statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
+    ) -> Result<PathBuf, ChvError> {
+        for key in Self::NFS_DESTROY_OPTION_CONTRACT {
+            match locator.options.get(key).map(|value| value.trim()) {
+                Some(value) if !value.is_empty() => {}
+                _ => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!(
+                            "class nfs destroy requires the export identity option contract \
+                             (nfs_mount_path, nfs_fsid, image_type, migratable); \
+                             missing or empty '{key}' — refusing to guess a path"
+                        ),
+                    });
+                }
+            }
+        }
+        let spec = NfsLocatorSpec::parse(locator)?;
+        let mount = spec.mount_path.clone();
+        let expected_fsid = spec.expected_fsid.clone();
+        // The same fence `open` uses (mountpoint identity/fstype/fsid);
+        // a mismatched or unmounted export must prevent the unlink.
+        tokio::task::spawn_blocking(move || verify_nfs_export_with(&mount, &expected_fsid, statfs))
+            .await
+            .map_err(|error| ChvError::BackendUnavailable {
+                backend: "nfs".to_string(),
+                reason: format!("NFS_EXPORT_UNMOUNTED: statfs task failed: {error}"),
+            })??;
+        Ok(spec.volume_path)
+    }
+
+    /// `destroy`'s implementation, with the `nfs` export fence injectable
+    /// so the decision logic is testable without an NFS server (the same
+    /// pattern as [`verify_nfs_export_with`]).
+    async fn destroy_impl(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
+    ) -> Result<(), ChvError> {
+        if !class_is_served_by_local_backend(&locator.backend_class) {
+            return Err(ChvError::BackendUnavailable {
+                backend: locator.backend_class.clone(),
+                reason: format!(
+                    "local backend does not serve class '{}' (serves local, local-file, localdisk, nfs)",
+                    locator.backend_class
+                ),
+            });
+        }
+        let path = if locator.backend_class == "nfs" {
+            self.nfs_destroy_path_with(locator, statfs).await?
+        } else {
+            self.resolve_path(locator)
+        };
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {
+                info!(volume_id, path = %path.display(), "destroyed local volume file");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Idempotent (DP3): the backing store is already gone —
+                // a replayed delete is a success, not an error.
+                info!(
+                    volume_id,
+                    path = %path.display(),
+                    "local volume file already absent; destroy is a no-op"
+                );
+            }
+            Err(e) => {
+                return Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to destroy volume file: {}", e),
+                });
+            }
+        }
+        // A destroy leaves no open handle behind by contract (stord
+        // refuses while a session exists), but drop any dirty tracker
+        // keyed on this volume's handle shape anyway so a stale tracker
+        // can never outlive the backing file.
+        let handle = format!("local-{}-{}", volume_id, locator.locator);
+        self.dirty_trackers.write().await.remove(&handle);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -747,53 +849,12 @@ impl StorageBackend for LocalFileBackend {
     /// bare-`{volume_id}` file (#533) is deliberately NOT chased —
     /// folding it would hard-code the attach surface's bug into the
     /// reclaim contract.
+    ///
+    /// E07.2c: an `nfs` destroy requires the export identity options
+    /// (mount path, fsid, image type, migratability) and the export fence
+    /// runs before the unlink; every other class keeps this exact shape.
     async fn destroy(&self, volume_id: &str, locator: &BackendLocator) -> Result<(), ChvError> {
-        if !class_is_served_by_local_backend(&locator.backend_class) {
-            return Err(ChvError::BackendUnavailable {
-                backend: locator.backend_class.clone(),
-                reason: format!(
-                    "local backend does not serve class '{}' (serves local, local-file, localdisk, nfs)",
-                    locator.backend_class
-                ),
-            });
-        }
-        // Destroy still honours the `nfs` locator contract (absolute path
-        // contained in the recorded mount), but does not fence the export:
-        // reclaiming a file from an unmounted export must not manufacture a
-        // delete failure. A relative nfs locator is refused rather than being
-        // silently resolved against runtime_dir.
-        let path = if locator.backend_class == "nfs" {
-            NfsLocatorSpec::parse(locator)?.volume_path
-        } else {
-            self.resolve_path(locator)
-        };
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {
-                info!(volume_id, path = %path.display(), "destroyed local volume file");
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Idempotent (DP3): the backing store is already gone —
-                // a replayed delete is a success, not an error.
-                info!(
-                    volume_id,
-                    path = %path.display(),
-                    "local volume file already absent; destroy is a no-op"
-                );
-            }
-            Err(e) => {
-                return Err(ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to destroy volume file: {}", e),
-                });
-            }
-        }
-        // A destroy leaves no open handle behind by contract (stord
-        // refuses while a session exists), but drop any dirty tracker
-        // keyed on this volume's handle shape anyway so a stale tracker
-        // can never outlive the backing file.
-        let handle = format!("local-{}-{}", volume_id, locator.locator);
-        self.dirty_trackers.write().await.remove(&handle);
-        Ok(())
+        self.destroy_impl(volume_id, locator, statfs_export).await
     }
 
     async fn attach(
@@ -2592,15 +2653,162 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn nfs_class_is_accepted_by_destroy() {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = LocalFileBackend::new(dir.path().to_path_buf());
-        let locator = nfs_locator(dir.path(), &dir.path().join("already-gone.img"));
+    /// E07.2c: the `nfs` destroy matrix. The export fence is injectable
+    /// (fake `statfs`) so the decision logic is pinned without an NFS
+    /// server; production passes `statfs_export`.
+    fn nfs_verified(_path: &Path) -> std::io::Result<(i64, u64)> {
+        Ok((NFS_SUPER_MAGIC as i64, 0xab))
+    }
 
-        // Destroy does not fence the export: reclaiming from an unmounted
-        // export must still be an idempotent success.
-        backend.destroy("vol-1", &locator).await.unwrap();
+    #[tokio::test]
+    async fn nfs_destroy_with_options_and_verified_export_unlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .unwrap();
+
+        assert!(!file.exists(), "a verified export's file must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_without_options_is_refused_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = nfs_locator(&mount, &file);
+        locator.options.clear();
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect_err("a destroy without the export identity must be refused");
+        let (field, reason) = match error {
+            ChvError::InvalidArgument { field, reason } => (field, reason),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        };
+        assert_eq!(field, "nfs");
+        assert!(
+            reason.contains("export identity option contract"),
+            "the refusal must name the missing contract: {reason}"
+        );
+        assert!(file.exists(), "a refused destroy must not unlink anything");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_requires_every_option_in_the_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        for key in ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"] {
+            let mut locator = nfs_locator(&mount, &file);
+            locator.options.remove(key);
+            let error = backend
+                .destroy_impl("vol-1", &locator, nfs_verified)
+                .await
+                .expect_err("a partial export identity must be refused");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "nfs"),
+                "missing {key} must be refused: {error:?}"
+            );
+        }
+        assert!(file.exists(), "no refused destroy may unlink the file");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_a_relative_locator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = nfs_locator(&mount, &mount.join("vol-1.img"));
+        locator.locator = "vol-1.img".to_string();
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect_err("a relative nfs locator must never resolve under runtime_dir");
+        assert_eq!(invalid_argument_field(error), "locator");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_an_unmounted_export_without_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, |_| Ok((0xef53, 0xab)))
+            .await
+            .expect_err("a non-NFS filesystem must not pass the fence");
+        let (backend_name, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend_name, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "unexpected reason: {reason}"
+        );
+        assert!(
+            file.exists(),
+            "the fence must run BEFORE the unlink; the file must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_an_identity_mismatch_without_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, |_| Ok((NFS_SUPER_MAGIC as i64, 0xbeef)))
+            .await
+            .expect_err("a different export fsid must not pass the fence");
+        let (backend_name, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend_name, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
+            "unexpected reason: {reason}"
+        );
+        assert!(
+            file.exists(),
+            "the fence must run BEFORE the unlink; the file must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_absent_file_on_a_verified_export_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &mount.join("already-gone.img"));
+
+        backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect("a genuinely absent file on a verified export is Ok");
     }
 
     #[tokio::test]

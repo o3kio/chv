@@ -1812,11 +1812,67 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         } else {
             inner.backend_class.as_str()
         };
+        // E07.2c: an `nfs` destroy needs the same export identity the
+        // create carries. The delete carrier has no `VolumeMutationSpec`,
+        // so the CP sends the create payload's `nfs` block as
+        // `volume_spec_json` (empty bytes = no block, the pre-E07 shape).
+        // Parsing it through the same `NfsVolumeSpec` seam as create
+        // keeps one contract; a malformed block is refused here.
+        let nfs = if inner.volume_spec_json.is_empty() {
+            None
+        } else {
+            let spec = serde_json::from_slice::<serde_json::Value>(&inner.volume_spec_json)
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid volume spec_json: {}", e))
+                })?;
+            match spec.get("nfs") {
+                Some(value) => Some(
+                    serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).map_err(
+                        |e| {
+                            Status::invalid_argument(format!(
+                                "invalid volume spec_json nfs block: {e}"
+                            ))
+                        },
+                    )?,
+                ),
+                None => None,
+            }
+        };
+        // The same `DiskSpec` seam create uses: a block with a non-`nfs`
+        // class is the existing `locator_options` refusal, and `nfs`
+        // without a block is the missing-export-identity refusal. Every
+        // other class yields an empty map (byte-identical stord request).
+        let disk = crate::spec::DiskSpec {
+            volume_id: inner.volume_id.clone(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: Some(backend_class.to_string()),
+            nfs,
+        };
+        let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
+        // #379 DP5 class-dependent locator shaping, byte-identical to
+        // create_volume: an LVM-class destroy carries the dm-path token;
+        // an `nfs` destroy carries the absolute path under its validated
+        // mount (never the relative default, which would resolve under
+        // stord's runtime dir and delete the wrong file); every other
+        // class keeps the relative `{volume_id}.img`.
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(
                 self.stord_backend.volume_group(),
                 &inner.volume_id,
             )
+        } else if backend_class == "nfs" {
+            disk.nfs_volume_locator()
+                .map_err(Status::invalid_argument)?
+                .ok_or_else(|| {
+                    Status::invalid_argument(
+                        "class nfs delete requires the export identity \
+                         (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable); \
+                         refusing to fall back to a relative locator",
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             format!("{}.img", inner.volume_id)
         };
@@ -1863,6 +1919,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 &inner.volume_id,
                 backend_class,
                 &locator,
+                destroy_options,
                 Some(&meta.operation_id),
             )
             .await
@@ -4979,6 +5036,11 @@ mod tests {
         open_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         closes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         destroys: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// E07.2c: the options map on each `destroy_volume` call,
+        /// index-aligned with `destroys`, so the delete carrier's export
+        /// identity (and the empty map every other class sends) can be
+        /// pinned.
+        destroy_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         clones: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         events: Arc<std::sync::Mutex<Vec<String>>>,
         /// When set, `attach_volume_to_vm` answers RPC-OK with an in-band
@@ -5139,6 +5201,13 @@ mod tests {
                 .as_ref()
                 .map(|b| (b.backend_class.clone(), b.locator.clone()))
                 .unwrap_or_default();
+            self.opens.destroy_options.lock().unwrap().push(
+                inner
+                    .backend
+                    .as_ref()
+                    .map(|b| b.options.clone())
+                    .unwrap_or_default(),
+            );
             self.opens.destroys.lock().unwrap().push((
                 inner.volume_id.clone(),
                 class.clone(),
@@ -6409,11 +6478,20 @@ mod tests {
     }
 
     fn delete_volume_request(volume_id: &str, backend_class: &str) -> proto::DeleteVolumeRequest {
+        delete_volume_request_with_spec(volume_id, backend_class, &[])
+    }
+
+    fn delete_volume_request_with_spec(
+        volume_id: &str,
+        backend_class: &str,
+        volume_spec_json: &[u8],
+    ) -> proto::DeleteVolumeRequest {
         proto::DeleteVolumeRequest {
             meta: Some(test_meta("1")),
             node_id: "node-1".to_string(),
             volume_id: volume_id.to_string(),
             backend_class: backend_class.to_string(),
+            volume_spec_json: volume_spec_json.to_vec(),
         }
     }
 
@@ -6494,11 +6572,119 @@ mod tests {
             ],
             "the destroy locator must be byte-identical to the create carrier's"
         );
+        // E07.2c: every non-nfs delete sends EMPTY options — the stord
+        // request is byte-identical to the pre-E07 shape.
+        {
+            let destroy_options = opens.destroy_options.lock().unwrap();
+            assert_eq!(destroy_options.len(), 2);
+            assert!(
+                destroy_options.iter().all(|options| options.is_empty()),
+                "a non-nfs destroy must send empty options: {destroy_options:?}"
+            );
+        }
         // The cache entries are evicted (a stale handle must never
         // outlive the backing store it names).
         let cache = server.cache.lock().await;
         assert!(!cache.volume_handles.contains_key("vol-del-lvm"));
         assert!(!cache.volume_handles.contains_key("vol-del-bare"));
+    }
+
+    /// E07.2c: an `nfs` delete carries the create-side export identity
+    /// through the new `volume_spec_json` carrier, shapes the ABSOLUTE
+    /// locator under the mount, and sends the full locator option map —
+    /// the destroy can never fall back to a relative `{volume_id}.img`
+    /// (which would resolve under stord's runtime dir).
+    #[tokio::test]
+    async fn delete_volume_threads_the_nfs_export_identity_into_destroy() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-nfs",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "nfs delete must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-nfs.img".to_string(),
+            )],
+            "the nfs destroy must name the absolute locator under the mount"
+        );
+        let destroy_options = opens.destroy_options.lock().unwrap();
+        let options = destroy_options.first().expect("one destroy");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// E07.2c: an `nfs` delete with NO export-identity block is refused
+    /// before any stord call — the handler must never guess a relative
+    /// locator for the class.
+    #[tokio::test]
+    async fn delete_volume_refuses_nfs_without_the_export_identity() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request("vol-del-nfs-noblock", "nfs")),
+        )
+        .await
+        .expect_err("nfs delete without the export identity must be refused");
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("requires the export identity"),
+            "the refusal must name the missing identity: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "no stord destroy may happen without the export identity"
+        );
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord RPC may happen at all for a refused nfs delete"
+        );
+    }
+
+    /// E07.2c: a block with a non-`nfs` class is the existing
+    /// `locator_options` refusal (the create-path rule), not a new error.
+    #[tokio::test]
+    async fn delete_volume_refuses_an_export_block_on_a_non_nfs_class() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-local-block",
+                "",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":false,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("a local delete carrying an nfs block must be refused");
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("must not carry the nfs export identity"),
+            "the create-path refusal must be reused: {err}"
+        );
+        assert!(opens.destroys.lock().unwrap().is_empty());
     }
 
     /// #533 end-to-end (the #522 DP4 interaction): create → attach →
@@ -6888,18 +7074,29 @@ mod tests {
     async fn delete_volume_rejects_unsafe_volume_ids() {
         // The volume id becomes a path component of the destroy
         // locator; a traversal id is a REMOVAL traversal — rejected at
-        // the node boundary before any stord RPC.
+        // the node boundary before any stord RPC. E07.2c pins the `nfs`
+        // shape too: the absolute locator would embed the same id.
         let (server, opens, _dir) = create_volume_test_server().await;
 
-        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
-            &server,
-            Request::new(delete_volume_request("../../escape", "")),
-        )
-        .await;
-        assert_eq!(
-            resp.expect_err("traversal id must be rejected").code(),
-            tonic::Code::InvalidArgument
-        );
+        for (volume_id, class, spec) in [
+            ("../../escape", "", &b""[..]),
+            (
+                "../../escape-nfs",
+                "nfs",
+                &br#"{"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#[..],
+            ),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+                &server,
+                Request::new(delete_volume_request_with_spec(volume_id, class, spec)),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("traversal id must be rejected").code(),
+                tonic::Code::InvalidArgument,
+                "unsafe volume id {volume_id:?} must be refused"
+            );
+        }
         assert!(
             opens.events.lock().unwrap().is_empty(),
             "no stord RPC may happen for an unsafe volume id"

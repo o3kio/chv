@@ -280,6 +280,15 @@ message DeleteVolumeRequest {
   string node_id = 2;
   string volume_id = 3;
   string backend_class = 4;
+  // E07.2c: the destroy needs the SAME export identity the create
+  // carries (mount path, fsid, image format, migratability). A delete
+  // has no `VolumeMutationSpec` to reuse, and `backend_class` alone
+  // cannot shape a safe absolute locator: an `nfs` destroy without
+  // this block must be refused rather than guessed as a relative
+  // `{volume_id}.img` under stord's runtime dir. The payload is
+  // `{"nfs": {...}}` (the create payload's nfs block); empty bytes =
+  // no block, byte-identical to the pre-E07 non-nfs delete.
+  bytes volume_spec_json = 5;
 }
 
 // #355 (design docs/design/issue-355-network-policy-dispatch.md, §3
