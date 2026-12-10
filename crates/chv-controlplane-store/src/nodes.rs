@@ -47,6 +47,10 @@ ON CONFLICT (node_id) DO UPDATE SET
     hostname = EXCLUDED.hostname,
     display_name = EXCLUDED.display_name,
     certificate_serial = EXCLUDED.certificate_serial,
+    -- A (re-)enrollment is a new identity lineage: an identity issued before
+    -- it must never satisfy rotation proof-of-possession.
+    previous_certificate_serial = NULL,
+    previous_server_certificate_serial = NULL,
     -- The node-server serial is learned later than the node-client serial.
     -- An upsert that does not carry it (inventory/re-enrollment paths) must
     -- never wipe an already-issued server identity (ADR-029 §3).
@@ -266,14 +270,26 @@ WHERE node_id = $1
 const ROTATE_NODE_CERTIFICATE_SQL: &str = r#"
 UPDATE nodes SET
     certificate_serial = $3,
+    previous_certificate_serial = CASE
+        WHEN $5 = certificate_serial THEN certificate_serial
+        ELSE $5
+    END,
     server_certificate_serial = COALESCE($4, server_certificate_serial),
+    previous_server_certificate_serial = CASE
+        WHEN $4 IS NOT NULL THEN server_certificate_serial
+        ELSE previous_server_certificate_serial
+    END,
     agent_endpoint_generation = agent_endpoint_generation + 1,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE node_id = $1 AND certificate_serial = $2
   AND removed_at IS NULL
+  -- The proof must be the current serial or the single recorded predecessor.
+  -- An arbitrary or older serial is refused here even if the caller's
+  -- pre-check were bypassed.
+  AND ($5 = certificate_serial OR $5 = previous_certificate_serial)
   AND NOT EXISTS (
       SELECT 1 FROM node_certificate_revocations
-      WHERE certificate_serial = $2
+      WHERE certificate_serial IN ($2, $5)
   )
 "#;
 
@@ -1131,7 +1147,8 @@ impl NodeRepository {
         node_id: &NodeId,
     ) -> Result<NodeCertificateSerials, StoreError> {
         let row = sqlx::query_as::<_, NodeCertificateSerials>(
-            "SELECT node_id, certificate_serial, server_certificate_serial \
+            "SELECT node_id, certificate_serial, server_certificate_serial, \
+                    previous_certificate_serial, previous_server_certificate_serial \
              FROM nodes WHERE node_id = ? AND removed_at IS NULL",
         )
         .bind(node_id.as_str())
@@ -1171,6 +1188,40 @@ impl NodeRepository {
         new_server_serial: Option<&str>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<bool, StoreError> {
+        self.rotate_certificate_serials_with_proof(
+            node_id,
+            expected_client_serial,
+            expected_client_serial,
+            new_client_serial,
+            new_server_serial,
+            audit,
+        )
+        .await
+    }
+
+    /// Rotate with the serial the peer actually presented as proof.
+    ///
+    /// The compare-and-swap still runs against `expected_client_serial` (the
+    /// current invariant), but the proof may be the immediately previous
+    /// issued serial when a prior rotation committed and its response was
+    /// lost. In that case `presented_client_serial` stays recorded as the
+    /// previous serial, so a second lost response can be retried with the same
+    /// certificate instead of wedging the node. Rotation by the current serial
+    /// records the current serial as the new predecessor.
+    ///
+    /// The store never keeps more than one predecessor and never consults it
+    /// for the CAS: only the current serial can commit. A revoked proof serial
+    /// is rejected by the caller and by the `NOT EXISTS` guard on the current
+    /// serial.
+    pub async fn rotate_certificate_serials_with_proof(
+        &self,
+        node_id: &NodeId,
+        expected_client_serial: &str,
+        presented_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
         match audit {
             None => {
                 let mut conn = self.pool.acquire().await?;
@@ -1178,6 +1229,7 @@ impl NodeRepository {
                     &mut conn,
                     node_id,
                     expected_client_serial,
+                    presented_client_serial,
                     new_client_serial,
                     new_server_serial,
                 )
@@ -1189,6 +1241,7 @@ impl NodeRepository {
                     &mut tx,
                     node_id,
                     expected_client_serial,
+                    presented_client_serial,
                     new_client_serial,
                     new_server_serial,
                 )
@@ -1208,6 +1261,7 @@ impl NodeRepository {
         conn: &mut sqlx::SqliteConnection,
         node_id: &NodeId,
         expected_client_serial: &str,
+        presented_client_serial: &str,
         new_client_serial: &str,
         new_server_serial: Option<&str>,
     ) -> Result<bool, StoreError> {
@@ -1216,6 +1270,7 @@ impl NodeRepository {
             .bind(expected_client_serial)
             .bind(new_client_serial)
             .bind(new_server_serial)
+            .bind(presented_client_serial)
             .execute(&mut *conn)
             .await?;
 
@@ -1534,6 +1589,13 @@ pub struct NodeCertificateSerials {
     pub node_id: String,
     pub certificate_serial: Option<String>,
     pub server_certificate_serial: Option<String>,
+    /// The immediately previous node-client serial, if a rotation recorded
+    /// one. Bounded to one predecessor; `NULL` after enrollment or when no
+    /// rotation has completed.
+    pub previous_certificate_serial: Option<String>,
+    /// The immediately previous node-server serial, if a rotation issued a
+    /// replacement server pair.
+    pub previous_server_certificate_serial: Option<String>,
 }
 
 /// A live node row's current denylist state (ADR-029 §3).

@@ -647,10 +647,15 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             .meta
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing meta".into()))?;
 
-        // Load the currently trusted serial before minting anything. A missing
-        // node is NotFound (not a proof-of-possession failure); an existing
-        // node with a NULL serial is a legacy row we cannot safely rotate.
-        let stored_serial = self.node_repo.get_certificate_serial(&node_id).await?;
+        // Load the currently trusted serials before minting anything. A
+        // missing node is NotFound (not a proof-of-possession failure); an
+        // existing node with a NULL serial is a legacy row we cannot safely
+        // rotate. The previous serial is the bounded fallback for a rotation
+        // whose response was lost after the control plane committed.
+        let stored = self.node_repo.get_certificate_serials(&node_id).await?;
+        let stored_serial = stored.certificate_serial.clone();
+        let previous_serial = stored.previous_certificate_serial.clone();
+        let mut proof_serial: Option<String> = None;
 
         if !allow_insecure {
             let expected = stored_serial.as_deref().ok_or_else(|| {
@@ -661,34 +666,46 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             })?;
             let presented = presented_serial.as_deref().ok_or_else(|| {
                 ControlPlaneServiceError::PermissionDenied(
-                    "certificate rotation requires proof of possession of the current node \
-                     certificate serial"
+                    "certificate rotation requires proof of possession of the current or \
+                     immediately previous node certificate serial"
                         .into(),
                 )
             })?;
-            if presented != expected {
+            let uses_previous = presented != expected;
+            if uses_previous && previous_serial.as_deref() != Some(presented) {
                 tracing::warn!(
                     node_id = %node_id,
                     presented_serial = %presented,
-                    "rejecting certificate rotation: presented serial does not match active serial"
+                    "rejecting certificate rotation: presented serial is neither the active nor \
+                     the immediately previous serial"
                 );
                 return Err(ControlPlaneServiceError::PermissionDenied(
-                    "presented certificate serial does not match the node's active certificate; \
-                     re-enroll if the current certificate was lost"
+                    "presented certificate serial does not match the node's active or \
+                     immediately previous certificate; re-enroll if the current certificate \
+                     was lost"
                         .into(),
                 ));
+            }
+            if uses_previous {
+                tracing::info!(
+                    node_id = %node_id,
+                    presented_serial = %presented,
+                    active_serial = %expected,
+                    "accepting rotation proof from the immediately previous certificate serial"
+                );
             }
 
             // A revoked serial must never be exchangeable for a fresh
             // certificate: otherwise a thief holding the stolen certificate
-            // could rotate to a new, unrevoked one. This pre-check gives a
-            // clear error; the store's compare-and-swap independently refuses
-            // the same serial, closing the check-to-commit race.
+            // could rotate to a new, unrevoked one. Check the serial actually
+            // presented (which may be the previous one). The store's
+            // compare-and-swap also refuses a revoked presented or active
+            // serial, closing the check-to-commit race.
             if let Some(repo) = &self.revocation_repo {
-                if repo.is_revoked(expected).await? {
+                if repo.is_revoked(presented).await? {
                     tracing::warn!(
                         node_id = %node_id,
-                        certificate_serial = %expected,
+                        certificate_serial = %presented,
                         "rejecting certificate rotation: presented certificate is revoked"
                     );
                     return Err(ControlPlaneServiceError::PermissionDenied(
@@ -698,6 +715,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                     ));
                 }
             }
+            proof_serial = Some(presented.to_string());
         }
 
         // Only now, after the proof-of-possession check, mint the new certs.
@@ -720,11 +738,13 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         // concurrent rotation won the race, do not hand out this key material.
         match stored_serial.as_deref() {
             Some(expected) => {
+                let proof = proof_serial.as_deref().unwrap_or(expected);
                 let rotated = self
                     .node_repo
-                    .rotate_certificate_serials(
+                    .rotate_certificate_serials_with_proof(
                         &node_id,
                         expected,
+                        proof,
                         &identities.client.serial,
                         Some(&identities.server.serial),
                         audit.map(AdoptedAudit::insert),

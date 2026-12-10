@@ -100,9 +100,13 @@ SELECT
 FROM node_certificate_revocations
 "#;
 
-/// Both identities for a live node, in node-client/node-server order.
+/// Both current identities plus the bounded previous-serial fallback, in
+/// node-client/node-server order. A previous serial is accepted as rotation
+/// proof, so containment must denylist it too; otherwise a stolen predecessor
+/// could still rotate to a fresh, unrevoked identity.
 const SELECT_NODE_CERTIFICATE_SERIALS_SQL: &str = r#"
-SELECT certificate_serial, server_certificate_serial
+SELECT certificate_serial, server_certificate_serial,
+       previous_certificate_serial, previous_server_certificate_serial
 FROM nodes
 WHERE node_id = ? AND removed_at IS NULL
 "#;
@@ -218,13 +222,19 @@ impl CertificateRevocationRepository {
         }
 
         let mut tx = self.pool.begin().await?;
-        let serials = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            SELECT_NODE_CERTIFICATE_SERIALS_SQL,
-        )
+        let serials = sqlx::query_as::<
+            _,
+            (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(SELECT_NODE_CERTIFICATE_SERIALS_SQL)
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((client_serial, server_serial)) = serials else {
+        let Some((client_serial, server_serial, previous_client, previous_server)) = serials else {
             tx.rollback().await?;
             return Err(StoreError::NotFound {
                 entity: "node",
@@ -234,7 +244,15 @@ impl CertificateRevocationRepository {
 
         let mut newly_revoked = Vec::new();
         let mut already_revoked = Vec::new();
-        for serial in [client_serial, server_serial].into_iter().flatten() {
+        for serial in [
+            client_serial,
+            server_serial,
+            previous_client,
+            previous_server,
+        ]
+        .into_iter()
+        .flatten()
+        {
             let serial = serial.trim();
             if serial.is_empty() {
                 continue;

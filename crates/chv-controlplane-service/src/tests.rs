@@ -2530,6 +2530,131 @@ async fn test_rotate_certificate_rejects_stale_presented_serial() {
     );
 }
 
+/// A rotation the control plane committed but whose response never reached the
+/// agent leaves the agent serving the previous certificate. The next rotation
+/// must be accepted with that immediately previous serial, while the
+/// compare-and-swap still advances from the stored current serial.
+#[tokio::test]
+async fn test_rotate_certificate_accepts_the_immediately_previous_serial() {
+    let (service, node_repo) = rotate_test_service().await;
+    let node_id = NodeId::new("node-rot-prev").unwrap();
+    seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
+    // Committed rotation whose response was lost: the store now records the
+    // new current serial and client-a as the single predecessor.
+    assert!(node_repo
+        .rotate_certificate_serials(
+            &node_id,
+            "client-a",
+            "mock-serial",
+            Some("mock-server-serial"),
+            None,
+        )
+        .await
+        .unwrap());
+
+    service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-a".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("proof with the immediately previous serial must rotate");
+
+    let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("mock-serial"));
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a"),
+        "a proof by the previous serial must keep it retryable"
+    );
+}
+
+/// Repeated lost responses must not wedge the node: while the agent keeps
+/// presenting the same predecessor, every retry stays acceptable.
+#[tokio::test]
+async fn test_repeated_previous_serial_proof_does_not_wedge_rotation() {
+    let (service, node_repo) = rotate_test_service().await;
+    let node_id = NodeId::new("node-rot-repeat").unwrap();
+    seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
+    assert!(node_repo
+        .rotate_certificate_serials(
+            &node_id,
+            "client-a",
+            "mock-serial",
+            Some("mock-server-serial"),
+            None,
+        )
+        .await
+        .unwrap());
+
+    for attempt in 0..3 {
+        service
+            .rotate_node_certificate(
+                rotate_certificate_request(node_id.as_str()),
+                Some("client-a".into()),
+                false,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("attempt {attempt} must not wedge on the previous serial: {error}")
+            });
+        let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+        assert_eq!(serials.certificate_serial.as_deref(), Some("mock-serial"));
+        assert_eq!(
+            serials.previous_certificate_serial.as_deref(),
+            Some("client-a"),
+            "attempt {attempt}: the fallback stays coherent"
+        );
+    }
+}
+
+/// Only one predecessor is retained. Once a newer rotation records a different
+/// predecessor, the older certificate can no longer prove possession.
+#[tokio::test]
+async fn test_rotate_certificate_rejects_an_older_than_previous_serial() {
+    let (service, node_repo) = rotate_test_service().await;
+    let node_id = NodeId::new("node-rot-older").unwrap();
+    seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
+    assert!(node_repo
+        .rotate_certificate_serials(
+            &node_id,
+            "client-a",
+            "mock-serial",
+            Some("mock-server-serial"),
+            None,
+        )
+        .await
+        .unwrap());
+    // Rotation by the current serial moves the predecessor forward to
+    // mock-serial, dropping client-a from the bounded window.
+    assert!(node_repo
+        .rotate_certificate_serials(
+            &node_id,
+            "mock-serial",
+            "mock-serial",
+            Some("mock-server-serial"),
+            None,
+        )
+        .await
+        .unwrap());
+
+    let result = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-a".into()),
+            false,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::PermissionDenied(_))),
+        "a serial older than the single predecessor must be refused, got {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_rotate_certificate_rejects_missing_presented_serial() {
     let (service, node_repo) = rotate_test_service().await;

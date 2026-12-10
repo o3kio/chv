@@ -568,6 +568,214 @@ async fn test_rotate_certificate_serials_updates_both_identities() {
         serials.server_certificate_serial.as_deref(),
         Some("server-b")
     );
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a"),
+        "a successful rotation records exactly one predecessor"
+    );
+    assert_eq!(
+        serials.previous_server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_by_the_previous_serial_keeps_that_fallback_bounded() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-proof").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    // First rotation: the response is "lost", so the agent keeps client-a.
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a")
+    );
+
+    // Retry proves possession with the previous serial; the CAS still runs
+    // against the current one. The presented serial stays the fallback.
+    assert!(repo
+        .rotate_certificate_serials_with_proof(
+            &node_id,
+            "client-mid",
+            "client-a",
+            "client-new",
+            Some("server-new"),
+            None,
+        )
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-new"));
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a"),
+        "a proof by the previous serial must keep that serial retryable"
+    );
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-new")
+    );
+    assert_eq!(
+        serials.previous_server_certificate_serial.as_deref(),
+        Some("server-mid"),
+        "server history is also exactly one predecessor"
+    );
+
+    // Three consecutive lost responses must not wedge: the same previous
+    // serial remains acceptable while the current serial advances.
+    for attempt in 0..3 {
+        let current = repo
+            .get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .unwrap();
+        assert!(repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                &current,
+                "client-a",
+                &format!("client-new-{attempt}"),
+                Some("server-new"),
+                None,
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get_certificate_serials(&node_id)
+                .await
+                .unwrap()
+                .previous_certificate_serial
+                .as_deref(),
+            Some("client-a")
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-stale").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(!repo
+        .rotate_certificate_serials_with_proof(
+            &node_id,
+            "client-a",
+            "client-unrelated",
+            "client-b",
+            Some("server-b"),
+            None,
+        )
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_revoked_previous_serial() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-revoked-previous").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    sqlx::query(
+        "INSERT INTO node_certificate_revocations \
+         (certificate_serial, node_id, reason, revoked_at) \
+         VALUES ('client-a', 'node-revoked-previous', 'compromised', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-b",
+                "client-a",
+                "client-c",
+                Some("server-c"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a revoked previous serial must never be exchanged for a fresh certificate"
+    );
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+}
+
+#[tokio::test]
+async fn test_re_enrollment_clears_the_previous_serial_fallback() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-reenroll-previous").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .previous_certificate_serial
+            .as_deref(),
+        Some("client-a")
+    );
+
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-reenrolled"),
+        Some("server-reenrolled"),
+    ))
+    .await
+    .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        serials.certificate_serial.as_deref(),
+        Some("client-reenrolled")
+    );
+    assert_eq!(
+        serials.previous_certificate_serial, None,
+        "an identity from an older enrollment must never satisfy rotation proof"
+    );
+    assert_eq!(serials.previous_server_certificate_serial, None);
 }
 
 #[tokio::test]
@@ -757,6 +965,40 @@ async fn test_revoke_node_identities_revokes_both_and_is_idempotent() {
     let rows = repo.list_for_node(node_id.as_str()).await.unwrap();
     assert_eq!(rows.len(), 2, "idempotent revoke inserts no duplicates");
     assert!(rows.iter().all(|row| row.reason == "host compromise"));
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_includes_the_bounded_previous_serials() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    // A previous serial is accepted as rotation proof, so containment must
+    // denylist it too: a stolen predecessor could otherwise rotate to a fresh,
+    // unrevoked identity.
+    let revoked = repo
+        .revoke_node_identities(node_id.as_str(), "host compromise", None, None, None)
+        .await
+        .expect("dual plus predecessor revocation");
+    assert_eq!(
+        revoked.newly_revoked,
+        vec!["client-b", "server-b", "client-a", "server-a"]
+    );
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
 }
 
 #[tokio::test]
