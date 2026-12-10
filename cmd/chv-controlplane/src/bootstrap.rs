@@ -825,6 +825,7 @@ pub async fn build_service(
         cert_issuer,
         vtep_repo.clone(),
     )
+    .with_deployment_topology(config.deployment.topology)
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     );

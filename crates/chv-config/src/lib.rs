@@ -189,8 +189,23 @@ impl AgentTransportConfig {
     /// Pure and topology-aware: `mode = tcp` and any multi-host control plane
     /// need the dispatch client identity, because a multi-host CP that cannot
     /// authenticate to its nodes cannot dispatch at all. `mode = unix` needs
-    /// no TLS.
+    /// no TLS, but is a single-host-only posture and is refused when
+    /// `deployment.topology = multi-host` (ADR-029 §1, §5). `mode = auto`
+    /// stays valid on multi-host at declaration time: the persisted transport
+    /// is what fails closed per node at dispatch.
     pub fn validate(&self, topology: DeploymentTopology) -> Result<(), ConfigError> {
+        if topology == DeploymentTopology::MultiHost && self.mode == AgentTransportMode::Unix {
+            return Err(ConfigError::TopologyMismatch(
+                "agent_transport.mode = unix is a single-host dispatch posture and is refused \
+                 by deployment.topology = multi-host: a Unix-only control plane leaves every \
+                 remote node unreachable. Set agent_transport.mode = tcp, or \
+                 agent_transport.mode = auto (which follows each node's persisted transport and \
+                 fails closed per node at dispatch), and configure [agent_transport.tls] \
+                 (ADR-029 §1, ADR-029 §5)"
+                    .to_string(),
+            ));
+        }
+
         if let Some(tls) = &self.tls {
             let missing: Vec<&str> = [
                 ("client_cert_path", &tls.client_cert_path),
@@ -4624,6 +4639,44 @@ socket_pattern = "/run/chv/current/{node_id}.sock"
 
         cfg.agent_transport.tls = Some(test_dispatch_tls());
         assert!(cfg.validate_agent_transport().is_ok());
+    }
+
+    #[test]
+    fn multi_host_refuses_a_unix_only_dispatch_posture() {
+        // Even a complete dispatch TLS section does not make `mode = unix`
+        // meaningful in a fleet: the control plane would only ever dial local
+        // sockets while startup claims multi-host success (ADR-029 §1, §5).
+        let mut cfg = cp_with_transport(AgentTransportConfig {
+            mode: AgentTransportMode::Unix,
+            socket_pattern: Some("/run/chv/agent.sock".into()),
+            tls: Some(test_dispatch_tls()),
+        });
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+
+        let err = cfg.validate_agent_transport().unwrap_err().to_string();
+        assert!(err.contains("agent_transport.mode = unix"), "{err}");
+        assert!(err.contains("deployment.topology = multi-host"), "{err}");
+        assert!(err.contains("ADR-029 §1"), "{err}");
+        assert!(err.contains("ADR-029 §5"), "{err}");
+        assert!(
+            err.contains("mode = auto"),
+            "the refusal must say auto remains valid at declaration time: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_host_accepts_auto_dispatch_with_tls() {
+        let mut cfg = cp_with_transport(AgentTransportConfig {
+            mode: AgentTransportMode::Auto,
+            socket_pattern: None,
+            tls: Some(test_dispatch_tls()),
+        });
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+
+        assert!(
+            cfg.validate_agent_transport().is_ok(),
+            "auto follows the persisted per-node transport and fails closed per node"
+        );
     }
 
     #[test]

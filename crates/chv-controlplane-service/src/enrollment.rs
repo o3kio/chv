@@ -1,6 +1,7 @@
 use crate::error::ControlPlaneServiceError;
 use crate::inventory::{reported_endpoint, ReportedEndpoint};
 use async_trait::async_trait;
+use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
     BootstrapTokenRepository, BootstrapTokenValidation, NodeBootstrapResultInput,
     NodeInventoryInput, NodeRepository, NodeTransportRecord, NodeUpsertInput, NodeVersionInput,
@@ -67,12 +68,26 @@ fn enrollment_advertise_addr(
 fn rotation_advertise_addr(
     node_id: &NodeId,
     record: &NodeTransportRecord,
+    topology: DeploymentTopology,
 ) -> Result<Option<IpAddr>, ControlPlaneServiceError> {
     let transport = record.resolved_transport().map_err(|e| {
         ControlPlaneServiceError::Internal(format!(
             "node {node_id} has an unreadable persisted agent transport: {e}"
         ))
     })?;
+    if topology == DeploymentTopology::MultiHost && transport != NodeTransport::Tcp {
+        // A multi-host control plane can only dial TCP. A persisted `unix`
+        // row is either a pre-upgrade single-host node or a node relabelled
+        // as remote without an advertisement; rotating either would hand out
+        // credentials for an endpoint the CP can never reach (ADR-029 §5).
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "NODE_ENDPOINT_INVALID: node {node_id} has persisted agent_transport = {transport}, \
+             which a multi-host control plane cannot dial; it must be re-enrolled with a \
+             unicast TCP endpoint (agent_grpc_address/agent_grpc_port/agent_advertise_addr in \
+             [agent.grpc]). A pre-upgrade single-host row must not be relabelled as a remote \
+             node (ADR-029 §5). No certificate was issued."
+        )));
+    }
     if transport != NodeTransport::Tcp {
         return Ok(None);
     }
@@ -271,6 +286,11 @@ pub struct EnrollmentServiceImplementation {
     /// always rejects revoked serials; wiring this in adds a pre-mint check
     /// with an operator-actionable error instead of a "lost race" conflict.
     revocation_repo: Option<chv_controlplane_store::CertificateRevocationRepository>,
+    /// Declared deployment shape. Defaults to single-host so existing
+    /// constructions keep their behaviour; a multi-host control plane refuses
+    /// to enroll or rotate a node whose persisted/advertised transport is not
+    /// TCP (ADR-029 §1, §5).
+    deployment_topology: DeploymentTopology,
 }
 
 impl EnrollmentServiceImplementation {
@@ -286,7 +306,16 @@ impl EnrollmentServiceImplementation {
             cert_issuer,
             vtep_repo,
             revocation_repo: None,
+            deployment_topology: DeploymentTopology::SingleHost,
         }
+    }
+
+    /// Declare the fleet shape this control plane runs. A multi-host service
+    /// fails enrollment and rotation closed unless the node's transport is
+    /// TCP; single-host keeps the Unix behaviour unchanged.
+    pub fn with_deployment_topology(mut self, topology: DeploymentTopology) -> Self {
+        self.deployment_topology = topology;
+        self
     }
 
     /// Attach the certificate denylist so rotation fails fast (with the
@@ -305,6 +334,32 @@ impl EnrollmentServiceImplementation {
             .unwrap_or_default()
             .as_millis() as i64
     }
+
+    /// A multi-host control plane can only reach a node over TCP. Refuse an
+    /// advertisement that is Unix or absent before anything is minted,
+    /// consumed, or written (ADR-029 §1).
+    fn ensure_multi_host_tcp_advertisement(
+        &self,
+        node_id: &NodeId,
+        endpoint: &ReportedEndpoint,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if self.deployment_topology != DeploymentTopology::MultiHost {
+            return Ok(());
+        }
+        if endpoint.transport == Some(NodeTransport::Tcp) {
+            return Ok(());
+        }
+        let advertised = endpoint
+            .transport
+            .map(NodeTransport::as_str)
+            .unwrap_or("nothing");
+        Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "NODE_ENDPOINT_INVALID: node {node_id} advertised {advertised}; a multi-host control \
+             plane requires a unicast TCP agent endpoint (agent_grpc_address/agent_grpc_port/\
+             agent_advertise_addr in [agent.grpc], ADR-029 §1). Nothing was enrolled and no \
+             certificate was issued."
+        )))
+    }
 }
 
 use chv_controlplane_types::constants::{
@@ -320,19 +375,6 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         peer_addr: Option<SocketAddr>,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::EnrollmentResponse, ControlPlaneServiceError> {
-        match self
-            .token_repo
-            .validate_and_consume(&request.bootstrap_token)
-            .await?
-        {
-            BootstrapTokenValidation::Valid => {}
-            _ => {
-                return Err(ControlPlaneServiceError::Unauthorized(
-                    "invalid bootstrap token".into(),
-                ))
-            }
-        }
-
         let inventory = request
             .inventory
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing inventory".into()))?;
@@ -357,9 +399,26 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             )));
         }
 
-        // Validate the endpoint advertisement before issuing a certificate or
-        // writing anything: a bad TCP claim must not half-enroll a node.
+        // Validate the endpoint advertisement and the multi-host posture
+        // before consuming the bootstrap token or issuing a certificate: a
+        // refused advertisement must leave the token usable and write
+        // nothing (ADR-029 §1, §4).
         let endpoint = reported_endpoint(&inventory, &node_id)?;
+        self.ensure_multi_host_tcp_advertisement(&node_id, &endpoint)?;
+
+        match self
+            .token_repo
+            .validate_and_consume(&request.bootstrap_token)
+            .await?
+        {
+            BootstrapTokenValidation::Valid => {}
+            _ => {
+                return Err(ControlPlaneServiceError::Unauthorized(
+                    "invalid bootstrap token".into(),
+                ))
+            }
+        }
+
         let advertise_addr = enrollment_advertise_addr(&endpoint)?;
 
         // Issue certificates
@@ -647,7 +706,8 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             .as_ref()
             .ok_or_else(|| ControlPlaneServiceError::Internal("CA not configured".into()))?;
         let transport_record = self.node_repo.get_node_transport(&node_id).await?;
-        let advertise_addr = rotation_advertise_addr(&node_id, &transport_record)?;
+        let advertise_addr =
+            rotation_advertise_addr(&node_id, &transport_record, self.deployment_topology)?;
         let identities = issue_unrevoked_node_identities(
             cert_issuer.as_ref(),
             &node_id,

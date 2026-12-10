@@ -1,4 +1,5 @@
 use crate::*;
+use chv_config::DeploymentTopology;
 use chv_controlplane_store::*;
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::NodeTransport;
@@ -28,6 +29,44 @@ impl CertificateIssuer for MockCertIssuer {
                 private_key_pem: vec![],
                 ca_pem: vec![],
                 serial: "mock-server-serial".into(),
+            },
+        })
+    }
+}
+
+/// Certificate issuer that records how many times it was asked to mint.
+/// Proves a refused enrollment/rotation never reaches issuance.
+#[derive(Default)]
+struct CountingCertIssuer {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingCertIssuer {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl CertificateIssuer for CountingCertIssuer {
+    async fn issue_node_identities(
+        &self,
+        _node_id: &NodeId,
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "counted-client-serial".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "counted-server-serial".into(),
             },
         })
     }
@@ -1944,6 +1983,41 @@ async fn test_rotate_certificate_accepts_matching_presented_serial() {
 }
 
 #[tokio::test]
+async fn single_host_rotation_of_a_persisted_unix_node_still_succeeds() {
+    let (service, node_repo) = rotate_test_service().await;
+    let node_id = NodeId::new("node-single-unix-rot").unwrap();
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id.as_str(),
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Unix),
+        None,
+        None,
+    )
+    .await;
+
+    service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("single-host rotation of a unix node is unchanged");
+
+    assert_eq!(
+        node_repo
+            .get_certificate_serial(&node_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("mock-serial")
+    );
+}
+
+#[tokio::test]
 async fn test_rotate_certificate_rejects_stale_presented_serial() {
     let (service, node_repo) = rotate_test_service().await;
     seed_node_with_certificate_serial(&node_repo, "node-rot", Some("old-serial")).await;
@@ -2627,6 +2701,224 @@ async fn enrollment_over_unix_issues_a_server_identity_without_ip_san() {
         first_dns_name(&server),
         "node-unix-enroll",
         "the server identity always carries the node id DNS SAN"
+    );
+}
+
+#[tokio::test]
+async fn multi_host_enrollment_over_tcp_issues_the_advertised_ip_san() {
+    use x509_parser::prelude::*;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service =
+        ca_backed_service(&test_db).with_deployment_topology(DeploymentTopology::MultiHost);
+
+    let response = service
+        .enroll_node(
+            enrollment_request(
+                "node-mh-tcp",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect("multi-host enrollment over tcp");
+
+    let record = node_repo
+        .get_node_transport(&NodeId::new("node-mh-tcp").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+
+    let server_der = leaf_der(&response.server_certificate_pem);
+    let (_, server) = X509Certificate::from_der(&server_der).unwrap();
+    assert_eq!(
+        ip_sans(&server),
+        vec![vec![192, 168, 10, 20]],
+        "the issued server identity must carry the advertised IP SAN"
+    );
+}
+
+#[tokio::test]
+async fn multi_host_enrollment_rejects_a_unix_advertisement_without_writes_or_token_use() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let issuer = Arc::new(CountingCertIssuer::default());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(issuer.clone()),
+        VtepRepository::new(pool.clone()),
+    )
+    .with_deployment_topology(DeploymentTopology::MultiHost);
+
+    // One-time token: a refusal that consumed it would make recovery
+    // impossible without operator action.
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(&pool)
+        .await
+        .expect("seed one-time bootstrap token");
+
+    let error = service
+        .enroll_node(
+            enrollment_request("node-mh-unix", proto::AgentTransport::Unix, "", 0),
+            None,
+            None,
+        )
+        .await
+        .expect_err("multi-host must refuse a unix advertisement");
+
+    match error {
+        ControlPlaneServiceError::InvalidArgument(message) => {
+            assert!(
+                message.starts_with("NODE_ENDPOINT_INVALID: "),
+                "got: {message}"
+            );
+            assert!(message.contains("advertised unix"), "got: {message}");
+            assert!(message.contains("agent_grpc_address"), "got: {message}");
+            assert!(message.contains("agent_grpc_port"), "got: {message}");
+            assert!(message.contains("agent_advertise_addr"), "got: {message}");
+            assert!(message.contains("[agent.grpc]"), "got: {message}");
+            assert!(message.contains("ADR-029 §1"), "got: {message}");
+            assert!(
+                message.contains("Nothing was enrolled and no certificate was issued"),
+                "got: {message}"
+            );
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    assert_eq!(issuer.calls(), 0, "no certificate may be minted");
+    let node_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'node-mh-unix'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node_rows, 0, "no node row may be written");
+    let used_at: Option<String> =
+        sqlx::query_scalar("SELECT used_at FROM bootstrap_tokens WHERE token_hash = ?")
+            .bind(DUAL_TOKEN_HASH)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(used_at, None, "the bootstrap token must not be consumed");
+
+    // The same token still enrolls once the node advertises TCP.
+    service
+        .enroll_node(
+            enrollment_request(
+                "node-mh-unix",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect("the unconsumed token must remain usable");
+    assert_eq!(issuer.calls(), 1);
+}
+
+#[tokio::test]
+async fn multi_host_enrollment_rejects_a_missing_advertisement() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let service =
+        ca_backed_service(&test_db).with_deployment_topology(DeploymentTopology::MultiHost);
+
+    let error = service
+        .enroll_node(
+            enrollment_request("node-mh-none", proto::AgentTransport::Unspecified, "", 0),
+            None,
+            None,
+        )
+        .await
+        .expect_err("multi-host must refuse a node with no advertisement");
+
+    match error {
+        ControlPlaneServiceError::InvalidArgument(message) => {
+            assert!(
+                message.starts_with("NODE_ENDPOINT_INVALID: "),
+                "got: {message}"
+            );
+            assert!(message.contains("advertised nothing"), "got: {message}");
+            assert!(message.contains("ADR-029 §1"), "got: {message}");
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn multi_host_rotation_refuses_a_persisted_unix_node() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let issuer = Arc::new(CountingCertIssuer::default());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(test_db.pool.clone()),
+        Some(issuer.clone()),
+        VtepRepository::new(test_db.pool.clone()),
+    )
+    .with_deployment_topology(DeploymentTopology::MultiHost);
+    let node_id = "node-mh-rot-unix";
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        node_id,
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Unix),
+        None,
+        None,
+    )
+    .await;
+
+    let error = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await
+        .expect_err("multi-host must not rotate a node it cannot dial");
+
+    match error {
+        ControlPlaneServiceError::InvalidArgument(message) => {
+            assert!(
+                message.starts_with("NODE_ENDPOINT_INVALID: "),
+                "got: {message}"
+            );
+            assert!(
+                message.contains("persisted agent_transport = unix"),
+                "got: {message}"
+            );
+            assert!(message.contains("relabelled"), "got: {message}");
+            assert!(message.contains("ADR-029 §5"), "got: {message}");
+            assert!(
+                message.contains("No certificate was issued"),
+                "got: {message}"
+            );
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    assert_eq!(issuer.calls(), 0, "rotation must not mint key material");
+    let stored = node_repo
+        .get_certificate_serials(&NodeId::new(node_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some("server-old")
     );
 }
 
