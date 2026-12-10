@@ -3202,16 +3202,16 @@ mod tests {
         let path = match std::env::var("CHV_NFS_PROBE_TEST_PATH") {
             Ok(path) if !path.is_empty() => PathBuf::from(path),
             _ => {
-                eprintln!("CHV_NFS_PROBE_TEST_PATH unset; skipping real-export fence test");
+                tracing::info!("CHV_NFS_PROBE_TEST_PATH unset; skipping real-export fence test");
                 return;
             }
         };
         let (f_type, fsid) = statfs_export(&path).expect("statfs real export");
-        eprintln!(
-            "real export {} f_type=0x{:x} fsid={:016x}",
-            path.display(),
-            f_type as u32,
-            fsid
+        tracing::info!(
+            export = %path.display(),
+            f_type = format_args!("0x{:x}", f_type as u32),
+            fsid = format_args!("{fsid:016x}"),
+            "real export identity"
         );
         verify_nfs_export_with(&path, &format!("{fsid:016x}"), statfs_export)
             .expect("real export must pass its own identity fence");

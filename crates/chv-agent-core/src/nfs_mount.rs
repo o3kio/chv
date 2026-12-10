@@ -1077,7 +1077,7 @@ rw,vers=4.1,hard,timeo=600
         let path = match std::env::var("CHV_NFS_PROBE_TEST_PATH") {
             Ok(path) if !path.is_empty() => path,
             _ => {
-                eprintln!("CHV_NFS_PROBE_TEST_PATH unset; skipping real-mount probe");
+                tracing::info!("CHV_NFS_PROBE_TEST_PATH unset; skipping real-mount probe");
                 return;
             }
         };
@@ -1118,10 +1118,11 @@ rw,vers=4.1,hard,timeo=600
             probe.allocated_bytes,
             probe.apparent_bytes
         );
-        eprintln!(
-            "sparse probe: apparent {} bytes, allocated {} bytes",
-            probe.apparent_bytes, probe.allocated_bytes
+        tracing::info!(
+            apparent_bytes = probe.apparent_bytes,
+            allocated_bytes = probe.allocated_bytes,
+            "sparse probe on the real export"
         );
-        eprintln!("NFS probe facts: {facts:?}");
+        tracing::info!(?facts, "NFS probe facts");
     }
 }
