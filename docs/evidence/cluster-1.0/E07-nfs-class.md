@@ -9,18 +9,19 @@ and 5-node NFS lanes were **not run** in this environment (see “Not run”).
 (interim class), ADR-028 (time-boxed deviation)
 **Capability claim:** none. `nfs` remains interim, single-export, and
 `legacy-stord`-owned. The control-plane lease **grant/epoch authority**
-(E07.3/E07.4), the **stord export witness** (E07.3), and the **agent
-acquire-before-open / release-after-close wiring** (E07.3) are implemented.
-There is still no renewal loop (so no runtime pause/stop enforcement after
-failed renewal), no shared read-only `nfs` mode, and no attach/detach/destroy
-lease gating beyond the release steps documented below. No multi-export support
-or production qualification is claimed.
+(E07.3/E07.4), the **stord export witness** (E07.3), the **agent
+acquire-before-open / release-after-close wiring** (E07.3), and the **agent
+renewal + local self-pause** (E07.3) are implemented. There is still no
+voluntary stop when pause cannot be confirmed, no `write_unfenced` report, no
+shared read-only `nfs` mode, and no attach/detach/destroy lease gating beyond
+the release steps documented below. No multi-export support or production
+qualification is claimed.
 
 ## Environment
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `406a6b59` plus the E07.5/E07.7 slice |
+| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus this renewal/self-pause slice |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` |
@@ -393,8 +394,8 @@ close succeeds) is released on the same terms; if the close itself fails the
 lease is kept, because the session may still hold the export. Reasons in this
 slice: `vm_stop` (standalone detach), `vm_delete` (VM delete/cleanup and Core
 `close_volume`/detached-session close), `volume_delete` (standalone destroy).
-Renewal, local pause/stop enforcement after failed renewal, and
-attach/detach/destroy lease *gating* remain out of scope.
+Attach/detach/destroy lease *gating* remains out of scope; renewal and local
+self-pause are covered in the next section.
 
 | Situation | class `nfs` | every other class |
 |---|---|---|
@@ -435,12 +436,82 @@ Proved by:
 | `chv-agent-core::agent_server::tests::create_vm_threads_the_nfs_export_identity_into_locator_options` / `create_volume_threads_the_nfs_export_identity_into_locator_options` | successful `nfs` create/attach under a manager still carries the export identity |
 | `chv-agent-core::reconcile::tests::reconcile_volumes_reattach_forwards_the_nfs_export_identity` / `prepare_vm_threads_disk_direct_flag_to_hypervisor_config` | reconcile open sites acquire before opening |
 
+### Agent renewal and self-pause (E07.3)
+
+**Cadence and TTL.** The agent renews every cached class-`nfs`
+`LeaseRecordHint` every `LEASE_RENEW_INTERVAL` = 10 s, i.e. **TTL/3** for the
+D-CL1 **30 s** TTL (`LEASE_TTL_MS`). Renewal calls `RenewVolumeLease` with this
+node's id and the committed epoch and preserves the exact `NFS_LEASE_*` code on
+refusal, as acquire does. A successful renewal replaces the cached
+`expires_unix_ms` and persists the updated hint; the epoch never changes on
+renewal.
+
+**Unknown vs definitive failure.** A CP `UNAVAILABLE`/transport error (or any
+other non-authority-ending error) is *unknown*: the worker records the first
+failure instant and keeps renewing. `NFS_LEASE_STALE`, `NFS_LEASE_FENCED`, and
+`NFS_LEASE_SUSPECT` are definitive authority loss.
+
+**Exact pause conditions.** The worker pauses every VM the cache records as
+attached to the volume (`NodeCache::vm_attachments`) through the local Cloud
+Hypervisor pause path when either:
+
+1. renewal returns a definitive authority loss (`NFS_LEASE_STALE` /
+   `NFS_LEASE_FENCED` / `NFS_LEASE_SUSPECT`), or
+2. renewal has not succeeded for `>= LEASE_TTL_MS` (30 s) — `t_self_pause` —
+   since the first failed attempt.
+
+Pause is idempotent: an already paused/stopped/absent VM is
+`AlreadyNotRunning`, not an error, and the same enforcement episode does not
+pause it again. The VM is **never stopped or deleted** by this path. A volume
+with no attached VM pauses nothing. Non-`nfs` volumes are never renewed.
+
+**Marker.** Every enforcement action logs at `warn` with the stable
+`NFS_LEASE_SELF_PAUSED:` marker plus `volume_id`, `epoch`, `vm`, `reason`, and
+the renewal error. `reason` is `authority_lost` or `renewal_failed`.
+
+**What is deliberately not done.**
+
+- **No release on self-pause.** The node may still have the disk open, so the
+  cached hint and CP row are kept; the lease is never handed to another node
+  by the enforcement path.
+- **No retry after definitive loss.** That `(volume, epoch)` is skipped until
+  the normal release path removes the hint or a new grant allocates a new
+  epoch; a new epoch starts a fresh enforcement episode.
+- **No operator override** and no `write_unfenced` report. D-CL1 additionally
+  requires a stop if pause is not confirmed within 10 s; this slice only logs
+  the failed pause and leaves the VM (stop/ascertainment is a later slice).
+- **Expiry never transfers authority.** Renewal failure only pauses this
+  node's local writers; it never grants, steals, or transfers an epoch.
+- **No auto-resume.** A VM paused by enforcement is not resumed when renewal
+  later succeeds; recovery is an operator/E09 decision.
+
+**Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
+place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
+paths), passing the process `VmRuntime` as the pauser. Each tick runs in a
+child task: a panic is logged and the supervisor continues, and a tick that
+exceeds 5 s is aborted and retried on the next cadence. Tests drive
+`VolumeLeaseRenewer::tick(now_unix_ms)` directly, so no test sleeps.
+
+Proved by:
+
+| Test | Proves |
+|---|---|
+| `chv-agent-core::volume_lease_renewal::tests::successful_renewal_extends_expiry_and_persists` | renew at the cached epoch, refresh `expires_unix_ms`, persist to disk |
+| `chv-agent-core::volume_lease_renewal::tests::transport_failure_keeps_retrying_without_pausing_before_the_ttl` | `UNAVAILABLE` is unknown; retries; no pause before `t_self_pause` |
+| `chv-agent-core::volume_lease_renewal::tests::failure_past_the_ttl_pauses_attached_vm_once_logs_marker_and_keeps_the_lease` | `t_self_pause` pause once, `NFS_LEASE_SELF_PAUSED:` marker, hint retained |
+| `chv-agent-core::volume_lease_renewal::tests::definitive_stale_pauses_immediately_and_stops_renewing_that_volume` | `NFS_LEASE_STALE` pauses immediately and is never retried |
+| `chv-agent-core::volume_lease_renewal::tests::already_paused_vm_is_not_paused_twice_and_surfaces_no_error` | already paused → no-op, marker logged, no second pause |
+| `chv-agent-core::volume_lease_renewal::tests::volume_without_an_attached_vm_pauses_nothing` | no attachment → no pause, lease kept |
+| `chv-agent-core::volume_lease_renewal::tests::non_nfs_volumes_are_never_renewed` | non-`nfs` hints make zero CP calls |
+| `chv-agent-core::volume_lease_renewal::tests::one_volumes_failure_does_not_stop_the_others` | a lost volume does not prevent the next volume renewing |
+
 ### Not yet implemented (must not be claimed)
 
-- **Renewal and enforcement**: no renewal loop, no voluntary pause at
-  `t_self_pause = 30 s` after failed renewal, and no `write_unfenced` report.
-  The CP still refuses a second writer while the live row exists, but this
-  slice does not yet stop a writer whose renewal would have failed.
+- **Stop after an unconfirmed self-pause / `write_unfenced`**: renewal is
+  implemented and pauses attached VMs at `t_self_pause = 30 s`, but D-CL1's
+  next step — stop the VM if pause is not confirmed within 10 s, and report
+  `write_unfenced` if neither succeeds — is not implemented. A failed pause is
+  logged at `warn` and the VM is left running; the operator must act.
 - **Release on confirmed VM stop**: `stop_vm` stops the VMM but intentionally
   does not close stord sessions, so the volume stays `held` on the stopping
   node and a later start on another node is refused `NFS_LEASE_HELD` until the
@@ -500,8 +571,12 @@ cargo test -p chv-stord-backends
 cargo test -p chv-stord-core
 cargo test -p chv-agent-core nfs
 cargo test -p chv-agent-core volume_lease
+cargo test -p chv-agent-core volume_lease_renewal
 cargo test -p chv-agent-core
-cargo clippy -p chv-agent-core --all-targets -- -D warnings
+cargo test -p chv-agent
+cargo clippy -p chv-agent-core -p chv-agent --all-targets -- -D warnings
+cargo check --workspace --all-targets
+./scripts/check-no-println.sh
 cargo test -p chv-stord-core --test smoke
 cargo clippy -p chv-controlplane-service -p chv-stord-backends \
   -p chv-controlplane-store --all-targets -- -D warnings
@@ -520,9 +595,13 @@ python3 -B scripts/check-docs-links.py
 | `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
 | `chv-agent-core nfs` | 53 passed, 0 failed, 1 ignored (real NFS probe) |
-| `chv-agent-core volume_lease` | 13 passed, 0 failed (lease client rules) |
-| `chv-agent-core` (full lib) | 454 passed, 0 failed, 1 ignored |
-| clippy (`chv-agent-core`, all targets, `-D warnings`) | clean |
+| `chv-agent-core volume_lease` | 21 passed, 0 failed (13 client + 8 renewal/self-pause) |
+| `chv-agent-core volume_lease_renewal` | 8 passed, 0 failed |
+| `chv-agent-core` (full lib) | 462 passed, 0 failed, 1 ignored |
+| `chv-agent` | 24 lib + 1 integration passed, 0 failed |
+| clippy (`chv-agent-core` + `chv-agent`, all targets, `-D warnings`) | clean |
+| `cargo check --workspace --all-targets` | clean |
+| `check-no-println.sh` | passed |
 | `cargo build -p chv-stord-api` | clean (proto regenerated additively) |
 | `chv-stord-core` | 129 lib + 43 integration passed, 0 failed (includes the 30 witness/handler tests) |
 | `chv-stord-core --test smoke` | 15 passed, 0 failed |
@@ -532,16 +611,17 @@ python3 -B scripts/check-docs-links.py
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
-witness**, and the agent **acquire/release wiring** are implemented and
-unit-tested. Renewal/runtime enforcement and attach/detach/destroy gating are
-not. No test here exercises a real NFS export (the witness is tested against a
-temp directory as `nfs_mount_path`). The lanes below remain open.
+witness**, the agent **acquire/release wiring**, and the **renewal +
+self-pause loop** are implemented and unit-tested. Stop-after-unconfirmed-pause,
+`write_unfenced`, and attach/detach/destroy gating are not. No test here
+exercises a real NFS export (the witness is tested against a temp directory as
+`nfs_mount_path`). The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
 | Two-host acquire race over a real NFS export | only the SQLite/database race is proven here; no multi-host lane | E07 / E13 |
 | Attach/detach lease enforcement, destroy lease guard (E07 item 6) | acquire/release is wired, but no attach gate or `expected_generation` destroy guard exists yet | E07 / E09 |
-| Renewal pause/stop after `t_self_pause` | no renewal loop in this slice | E07 / E09 |
+| Stop after an unconfirmed self-pause, and `write_unfenced` | renewal pauses at `t_self_pause`, but the 10 s stop fallback/report is not implemented | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
 | 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | no multi-host KVM + NFS server here | E07 / E13 |
 | 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no multi-host KVM + NFS server here | E07 / E13 |
