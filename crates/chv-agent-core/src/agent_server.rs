@@ -417,6 +417,35 @@ impl AgentServer {
         }
     }
 
+    /// Reject a control-plane request whose asserted `node_id` is not this
+    /// agent's identity, before any side effect.
+    ///
+    /// The control plane is trusted-but-buggy, and a fleet mix-up (a dispatch
+    /// addressed to the wrong node) must never let one node's request mutate
+    /// another node's cache or provider state. The cache's `node_id` is the
+    /// enrolled identity this process serves; a mismatch is an authorization
+    /// failure, not a retryable precondition. Runs before `into_inner()` and
+    /// before any lock/provider call, so a refusal provably writes nothing.
+    async fn ensure_request_targets_this_node(
+        &self,
+        asserted_node_id: &str,
+        method: &'static str,
+    ) -> Result<(), Status> {
+        let agent_node_id = self.cache.lock().await.node_id.clone();
+        if asserted_node_id == agent_node_id {
+            return Ok(());
+        }
+        tracing::warn!(
+            asserted_node_id = %asserted_node_id,
+            agent_node_id = %agent_node_id,
+            method,
+            "rejecting request: node_id does not match this agent"
+        );
+        Err(Status::permission_denied(format!(
+            "request node_id does not match this agent's enrolled identity; refusing {method}"
+        )))
+    }
+
     async fn open_and_attach_volume(
         &self,
         volume_id: &str,
@@ -795,6 +824,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyNodeDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_node_desired_state")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy node desired-state write side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -830,6 +861,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyVmDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_vm_desired_state")
+            .await?;
         // M2.5 dispatch shim: in core-managed mode the NodeCache VM axis is
         // a projection of Core execution only, so this legacy desired-state
         // dispatch never writes the cache directly — it routes through the
@@ -1141,6 +1174,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyVolumeDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_volume_desired_state")
+            .await?;
         // M2.2b single-writer enforcement: this legacy path performs a direct
         // stord open+attach provider side effect and writes the cache behind
         // the Core authority's back. In core-managed mode it must fail closed
@@ -1221,6 +1256,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyNetworkDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(
+            &req.get_ref().node_id,
+            "apply_network_desired_state",
+        )
+        .await?;
         // M2.2b single-writer enforcement: this legacy path performs nwd
         // provider side effects and writes the network axis behind the Core
         // authority's back. In core-managed mode it must fail closed.
@@ -1473,6 +1513,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::AcknowledgeDesiredStateVersionRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(
+            &req.get_ref().node_id,
+            "acknowledge_desired_state_version",
+        )
+        .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -1658,6 +1703,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CreateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "create_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -1943,6 +1990,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CreateVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "create_volume")
+            .await?;
         // #513 DP7 (the #378/#495 posture): standalone volume
         // provisioning is a legacy-path stord side effect; on a
         // core-managed node the single writer is Core, which cannot
@@ -2075,6 +2124,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume")
+            .await?;
         // #522 DP10 (the #378/#495 posture, mirroring create_volume):
         // the destroy is a legacy-path stord side effect; on a
         // core-managed node the single writer is Core. Fail closed
@@ -2219,6 +2270,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ApplyNetworkPolicyRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_network_policy")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -2369,6 +2422,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StartVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "start_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2450,6 +2505,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StopVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "stop_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2522,6 +2579,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RebootVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "reboot_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2590,6 +2649,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2675,6 +2736,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_vm")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "resize_vm is unsupported in core-managed mode",
@@ -2715,6 +2778,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AttachVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "attach_volume")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "attach_volume is unsupported in core-managed mode",
@@ -2767,6 +2832,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DetachVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "detach_volume")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "detach_volume is unsupported in core-managed mode",
@@ -2838,6 +2905,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume resize (+ hypervisor disk resize) side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -2915,6 +2984,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SnapshotVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume snapshot side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -2962,6 +3033,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestoreVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume restore side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3009,6 +3082,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVolumeSnapshotRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume_snapshot")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume snapshot delete side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3056,6 +3131,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CloneVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "clone_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume clone side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3103,6 +3180,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PauseNodeSchedulingRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "pause_node_scheduling")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3128,6 +3207,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResumeNodeSchedulingRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resume_node_scheduling")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3153,6 +3234,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DrainNodeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "drain_node")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3178,6 +3261,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::EnterMaintenanceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "enter_maintenance")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3203,6 +3288,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ExitMaintenanceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "exit_maintenance")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3241,6 +3328,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PauseVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "pause_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor pause side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3278,6 +3367,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResumeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resume_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor resume side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3315,6 +3406,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PowerButtonVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "power_button_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor power-button side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3352,6 +3445,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AddDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "add_disk")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3398,6 +3493,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RemoveDeviceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "remove_device")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3435,6 +3532,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AddNetRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "add_net")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3481,6 +3580,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_disk")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3523,6 +3624,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SnapshotVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor snapshot side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3560,6 +3663,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestoreSnapshotRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_snapshot")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor snapshot restore side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3597,6 +3702,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CoredumpVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "coredump_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor coredump side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3634,6 +3741,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "start_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -3695,6 +3804,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StopNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "stop_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -3736,6 +3847,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restart_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -3800,6 +3913,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PingVmmRequest>,
     ) -> Result<Response<proto::PingVmmResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "ping_vmm")
+            .await?;
         let inner = req.into_inner();
         let result = self
             .vm_runtime
@@ -3813,6 +3928,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::MigrateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live migration side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4096,6 +4213,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::UpdateOverlayRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "update_overlay")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy nwd overlay update side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4265,6 +4384,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SendGratuitousArpRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "send_gratuitous_arp")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy nwd gratuitous ARP side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4330,28 +4451,18 @@ impl proto::migration_control_service_server::MigrationControlService for AgentS
             ));
         }
 
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "cancel_migration")
+            .await?;
+
         let inner = req.into_inner();
         if inner.operation_id.trim().is_empty() {
             return Err(Status::invalid_argument("operation_id is required"));
         }
 
         // A misrouted cancel must never abort another node's task. The
-        // control plane resolves the source agent socket per row, so an empty
-        // or mismatched id is a routing bug, not a wildcard.
-        let my_node_id = self.cache.lock().await.node_id.clone();
-        if inner.node_id != my_node_id {
-            // Do not echo node ids back to the caller (or into CP logs): the
-            // caller already knows the value it sent, and a mismatch is a
-            // routing bug, not a lookup service.
-            tracing::warn!(
-                requested_node_id = %inner.node_id,
-                operation_id = %inner.operation_id,
-                "refusing migration cancel addressed to another node"
-            );
-            return Err(Status::invalid_argument(
-                "node_id does not match this agent's migration source identity",
-            ));
-        }
+        // control-plane resolves the source agent socket per row, so an empty
+        // or mismatched id is a routing bug, not a wildcard; the shared check
+        // above refuses it before this handler touches the task registry.
 
         // `false` means the registry has no task for this operation — the
         // task already finished, or this agent restarted. Both are success
@@ -4693,7 +4804,12 @@ mod tests {
             )
             .await
             .expect_err("cancel for another node must be rejected");
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "the refusal must use the stable node-binding wording: {}",
+            err.message()
+        );
         assert!(
             !err.message().contains("node-2") && !err.message().contains("node-1"),
             "the refusal must not echo node ids: {}",
@@ -5108,6 +5224,79 @@ mod tests {
         let cache = server.cache.lock().await;
         assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"5".to_string()));
         assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_foreign_node_id_before_writing() {
+        let server = test_server();
+        let foreign = proto::ApplyNodeDesiredStateRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-2".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "node-2".to_string(),
+                kind: "node".to_string(),
+                generation: "2".to_string(),
+                ..Default::default()
+            }),
+        };
+        let before_generation = server.cache.lock().await.observed_generation.clone();
+        let err = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
+            &server,
+            Request::new(foreign),
+        )
+        .await
+        .expect_err("a request for another node must be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(
+            server.cache.lock().await.observed_generation,
+            before_generation,
+            "a foreign request must not advance the cache"
+        );
+
+        // The agent's own node id still works: this is a binding check, not a
+        // blanket refusal.
+        let own = node_desired_state_request();
+        let response = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
+            &server,
+            Request::new(own),
+        )
+        .await
+        .expect("the enrolled node id is accepted");
+        assert_eq!(
+            response.into_inner().result.expect("result meta").status,
+            "ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_refuses_a_foreign_node_id_before_side_effects() {
+        let server = test_server();
+        let foreign = proto::StartVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-2".to_string(),
+            vm_id: "vm-foreign".to_string(),
+        };
+        let err = proto::lifecycle_service_server::LifecycleService::start_vm(
+            &server,
+            Request::new(foreign),
+        )
+        .await
+        .expect_err("a lifecycle request for another node must be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            server.vm_runtime.get("vm-foreign").await.is_none(),
+            "the refused request must not reach the VM runtime"
+        );
     }
 
     #[tokio::test]
@@ -8172,12 +8361,18 @@ mod tests {
         // fail-closed behavior is pinned by the dedicated shim tests.)
         let node = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
             &server,
-            Request::new(proto::ApplyNodeDesiredStateRequest::default()),
+            Request::new(proto::ApplyNodeDesiredStateRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let net = proto::lifecycle_service_server::LifecycleService::start_network(
             &server,
-            Request::new(proto::StartNetworkRequest::default()),
+            Request::new(proto::StartNetworkRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [("apply_node_desired_state", node), ("start_network", net)] {
@@ -8191,12 +8386,18 @@ mod tests {
         // Storage-plane effectors.
         let resize = proto::lifecycle_service_server::LifecycleService::resize_volume(
             &server,
-            Request::new(proto::ResizeVolumeRequest::default()),
+            Request::new(proto::ResizeVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let snap_vol = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
             &server,
-            Request::new(proto::SnapshotVolumeRequest::default()),
+            Request::new(proto::SnapshotVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         // #513 DP7: the standalone volume-create carrier joins the
@@ -8204,7 +8405,10 @@ mod tests {
         // stord side effect behind Core's back).
         let create_vol = proto::lifecycle_service_server::LifecycleService::create_volume(
             &server,
-            Request::new(proto::CreateVolumeRequest::default()),
+            Request::new(proto::CreateVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         // #522 DP10: the volume-delete carrier joins the same set —
@@ -8214,7 +8418,10 @@ mod tests {
         // Unimplemented fast-fail, no retry).
         let delete_vol = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
-            Request::new(proto::DeleteVolumeRequest::default()),
+            Request::new(proto::DeleteVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [
@@ -8233,22 +8440,34 @@ mod tests {
         // VM/hypervisor effectors.
         let pause = proto::lifecycle_service_server::LifecycleService::pause_vm(
             &server,
-            Request::new(proto::PauseVmRequest::default()),
+            Request::new(proto::PauseVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let add_disk = proto::lifecycle_service_server::LifecycleService::add_disk(
             &server,
-            Request::new(proto::AddDiskRequest::default()),
+            Request::new(proto::AddDiskRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let migrate = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
-            Request::new(proto::MigrateVmRequest::default()),
+            Request::new(proto::MigrateVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let coredump = proto::lifecycle_service_server::LifecycleService::coredump_vm(
             &server,
-            Request::new(proto::CoredumpVmRequest::default()),
+            Request::new(proto::CoredumpVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [
@@ -8267,12 +8486,18 @@ mod tests {
         // NWD data-plane effectors.
         let overlay = proto::lifecycle_service_server::LifecycleService::update_overlay(
             &server,
-            Request::new(proto::UpdateOverlayRequest::default()),
+            Request::new(proto::UpdateOverlayRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let arp = proto::lifecycle_service_server::LifecycleService::send_gratuitous_arp(
             &server,
-            Request::new(proto::SendGratuitousArpRequest::default()),
+            Request::new(proto::SendGratuitousArpRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [("update_overlay", overlay), ("send_gratuitous_arp", arp)] {
@@ -8706,6 +8931,7 @@ mod tests {
             &server,
             Request::new(proto::StartVmRequest {
                 meta: Some(test_meta("9")),
+                node_id: "node-1".to_string(),
                 vm_id: "vm-unknown".to_string(),
                 ..Default::default()
             }),
@@ -9522,6 +9748,7 @@ mod tests {
             &server,
             Request::new(proto::DrainNodeRequest {
                 meta: Some(test_meta("5")),
+                node_id: "node-1".to_string(),
                 ..Default::default()
             }),
         )
