@@ -174,7 +174,11 @@ with the operator/fence evidence recorded; an operator override is `suspect`.
 
 **Renew/release:** release is best-effort at detach and mandatory before
 `destroy`; a failed release leaves the volume leased (safe direction). Detach
-releases **after** the VMM handle closes. Records are kept for audit.
+releases **after** the VMM handle closes. Records are kept for audit. A grant
+acquired for an open that fails before the VM owns the volume (a later disk or
+NIC step, a vsock failure, or the hypervisor create itself) is released only
+after that session is confirmed closed; a failed close keeps both the lease
+and the cached hint so a later cleanup or re-attach can retry.
 
 **Fencing a running writer:** `stord` checks the epoch before returning a write
 handle and before permitting a boot, but it is **not** synchronously interposed
@@ -338,6 +342,21 @@ A rebuilt export with the same `server:/path` but a new `fsid` is detected by
 must re-register the export (new `export_id`) or restore the old dataset. Mount
 option drift (e.g., `nfsvers=3` after a remount) is a refusal unless the export
 is registered as v3.
+
+### 9.7 Failed create/open unwind
+
+A VM create/recover/recreate opens and attaches every volume before the
+hypervisor takes ownership. If any later step fails — a later disk's refused
+grant or open, a NIC attach, an nwd connection, a vsock device, or the
+hypervisor create — the agent detaches and closes exactly the resources that
+path opened and then releases their leases, in that order. Authority is
+released only after a confirmed close; an unconfirmed close keeps the lease and
+the cached hint, because the session may still hold the export. A grant whose
+hint cannot be persisted is rolled back and the open refused, so a restart
+cannot lose the epoch. A failed reconcile re-attach follows the same rule and
+leaves the pre-existing cached handle for the next tick. These are agent-local
+cleanup rules; the CP row remains the sole arbiter and expiry still never
+transfers authority.
 
 ## 10. Security
 

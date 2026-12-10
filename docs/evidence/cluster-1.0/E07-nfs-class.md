@@ -29,7 +29,7 @@ No multi-export support or production qualification is claimed.
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause and core-native composition slices |
+| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind) |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` |
@@ -483,6 +483,30 @@ close succeeds) is released on the same terms; if the close itself fails the
 lease is kept, because the session may still hold the export. Reasons in this
 slice: `vm_stop` (standalone detach), `vm_delete` (VM delete/cleanup and Core
 `close_volume`/detached-session close), `volume_delete` (standalone destroy).
+
+**One unwind for prepared creates.** Every VM-create path (legacy
+`create_vm`, reconcile create/recover/recreate, and the reconcile volume
+re-attach) records what it opened in `PreparedVolumes` and reverses it through
+`PreparedVolumes::unwind` when a later step fails: a refused/later disk grant,
+a later disk's open failure, a NIC attach or nwd-connect failure, a vsock
+failure, or the runtime `create_vm` itself. Unwind detaches the NICs and
+volumes this path attached, closes each session, removes only the cache handles
+it inserted, and releases the CP lease **only after a confirmed close**. A
+failed close keeps both the cached handle and the lease hint, so a later
+cleanup or re-attach can retry; a failed open has no session, so its committed
+grant is released directly. `commit()` runs once the runtime owns the VM.
+`reconcile_volumes` uses the same path for a failed re-attach, which fixes the
+previous release-without-confirmed-close behavior; a pre-existing cached
+handle is left in place so the next tick retries. Two further refusals make the
+same rule enforceable at the start of an open: a committed grant whose hint
+cannot be persisted is rolled back and the open is refused with
+`NFS_LEASE_HINT_UNPERSISTED:` (so an agent restart cannot lose the epoch), and
+a second open of the same volume at a *new* epoch while another open is in
+flight is refused with the agent-local `LeaseRefused` code
+`NFS_LEASE_CONCURRENT_OPEN` after rolling its grant back. A re-entry at the
+same committed epoch is the same idempotent stord session (reconcile
+re-attach/recovery). Open exclusivity remains derived from the CP row and the
+epoch, never from a lock.
 Attach/detach/destroy lease *gating* remains out of scope; renewal and local
 self-pause are covered in the next section.
 
@@ -495,6 +519,9 @@ self-pause are covered in the next section.
 | `read_only` disk | `NFS_READ_ONLY_UNSUPPORTED` before acquire; no open | unchanged (no lease involved) |
 | open fails / attach fails and closes | CP release → witness release | no-op (no hint) |
 | stord close fails | lease kept (the session may still hold the export) | unchanged |
+| a later create/recover/recreate step fails (later grant refusal or open, NIC attach, nwd connect, vsock, runtime create) | the prepared opens are detached/closed and released only after a confirmed close; a failed close keeps the hint | no-op (no hint) |
+| lease hint cannot be persisted | grant rolled back if possible, open refused `NFS_LEASE_HINT_UNPERSISTED`; a failed rollback keeps the in-memory hint | no-op (no hint) |
+| a second open at a new epoch is active | refused `NFS_LEASE_CONCURRENT_OPEN`, grant rolled back; same-epoch re-entry allowed | unchanged |
 | handle closes / volume detaches | CP release → witness release | no-op (no hint) |
 | no live CP claim at release | success | no-op |
 | stale/fenced release | `warn`, hint kept, caller continues | no-op |
@@ -529,6 +556,20 @@ Proved by:
 | `chv-agent-core::agent_server::tests::create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening` | the create seam refuses before any acquire or stord open |
 | `chv-agent-core::agent_server::tests::create_vm_threads_the_nfs_export_identity_into_locator_options` / `create_volume_threads_the_nfs_export_identity_into_locator_options` | successful `nfs` create/attach under a manager still carries the export identity |
 | `chv-agent-core::reconcile::tests::reconcile_volumes_reattach_forwards_the_nfs_export_identity` / `prepare_vm_threads_disk_direct_flag_to_hypervisor_config` | reconcile open sites acquire before opening |
+| `chv-agent-core::volume_lease_client::tests::hint_persist_failure_rolls_back_the_grant_and_refuses_the_open` | an unpersistable hint refuses the open and rolls the grant back |
+| `chv-agent-core::volume_lease_client::tests::hint_persist_failure_with_a_failed_rollback_keeps_the_cleanup_hint` | a failed rollback keeps the in-memory hint as the cleanup record |
+| `chv-agent-core::agent_server::tests::create_volume_nfs_with_an_unpersistable_hint_never_reaches_stord` | the create seam honours the same refusal before any stord open |
+| `chv-agent-core::volume_lease_client::tests::second_open_at_a_new_epoch_is_refused_and_the_new_grant_rolled_back` | concurrent opens at different epochs are refused and rolled back |
+| `chv-agent-core::volume_lease_client::tests::reentry_at_the_same_epoch_is_the_same_open` | same-epoch re-entry (reconcile re-attach/recovery) is allowed |
+| `chv-agent-core::volume_lease_client::tests::release_of_an_older_epoch_cannot_remove_the_newer_grant` | per-volume serialization + epoch-conditional hint removal |
+| `chv-agent-core::reconcile::tests::prepare_vm_unwinds_opened_volumes_when_a_later_open_fails` | a later disk's failed open detaches/closes/releases the earlier disk |
+| `chv-agent-core::reconcile::tests::prepare_vm_unwinds_volumes_and_leases_when_a_nic_attach_fails` | a NIC failure unwinds the volumes already attached |
+| `chv-agent-core::reconcile::tests::reconcile_create_failure_unwinds_the_prepared_volumes_and_nic` | a runtime create failure unwinds volumes, NIC, cache handles and the attachment row |
+| `chv-agent-core::reconcile::tests::reconcile_reattach_keeps_the_lease_when_the_close_fails` | an unconfirmed re-attach close keeps the lease hint and cached handles |
+| `chv-agent-core::reconcile::tests::reconcile_reattach_releases_the_lease_after_a_confirmed_close` | a confirmed close still releases authority |
+| `chv-agent-core::agent_server::tests::create_vm_unwinds_the_first_disk_when_a_later_open_fails` | legacy create: a later disk's failed open unwinds the first disk; both grants released |
+| `chv-agent-core::agent_server::tests::create_vm_unwinds_opened_disks_when_a_nic_attach_fails` | legacy create: a NIC failure closes/detaches the opened disks |
+| `chv-agent-core::agent_server::tests::create_vm_unwinds_prepared_resources_when_the_runtime_create_fails` | legacy create: a runtime create failure detaches the NIC, closes the disk and releases its lease |
 
 ### Agent renewal and self-pause (E07.3)
 
@@ -701,10 +742,10 @@ python3 -B scripts/check-docs-links.py
 | `chv-controlplane-service volume_lease` | 9 passed, 0 failed |
 | `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
-| `chv-agent-core nfs` | 64 passed, 0 failed, 1 ignored (real NFS probe) |
-| `chv-agent-core volume_lease` | 23 passed, 0 failed (13 client + 10 renewal/self-pause) |
+| `chv-agent-core nfs` | 67 passed, 0 failed, 1 skipped (real NFS probe) |
+| `chv-agent-core volume_lease` | 28 passed, 0 failed (17 client + 11 renewal/self-pause) |
 | `chv-agent-core volume_lease_renewal` | 10 passed, 0 failed |
-| `chv-agent-core` (full lib) | 466 passed, 0 failed, 1 ignored |
+| `chv-agent-core` (full) | 482 passed, 0 failed, 1 skipped (481 lib + 1 integration) |
 | `chv-agent` | 27 lib + 1 integration passed, 0 failed |
 | clippy (`chv-agent-core` + `chv-agent`, all targets, `-D warnings`) | clean |
 | `cargo check --workspace --all-targets` | clean |
@@ -714,6 +755,27 @@ python3 -B scripts/check-docs-links.py
 | `chv-stord-core --test smoke` | 15 passed, 0 failed |
 | clippy (control-plane/stord crates, all targets, `-D warnings`) | clean |
 | `check-docs-links.py` | OK |
+
+### Deep-review fix wave (2026-12-10)
+
+Re-run after the lease-lifecycle fixes (hint persistence refusal, per-volume
+open serialization/concurrent-open refusal, and the one shared create unwind
+plus the reconcile re-attach confirmed-close gate):
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo nextest run -p chv-agent-core --no-fail-fast` | 482 passed, 0 failed, 1 skipped |
+| `cargo nextest run -p chv-agent -p chv-controlplane-service -p chv-controlplane-store -p chv-stord-core -p chv-stord-backends --no-fail-fast` | 1312 passed, 0 failed, 20 skipped |
+| `cargo nextest run -p chv-agent-runtime-ch --no-fail-fast` | 180 passed, 0 failed |
+| `cargo clippy -p chv-agent-core -p chv-agent-runtime-ch -p chv-agent -p chv-controlplane-service --all-targets -- -D warnings` | clean |
+| `cargo check --workspace --all-targets` | clean |
+| `cargo test -p chv-agent-core -p chv-agent-runtime-ch -p chv-agent --doc` | 0 doctests (clean) |
+| `./scripts/check-no-println.sh` | passed |
+| `python3 -B scripts/check-docs-links.py` | OK |
+
+No multi-host NFS lane was run in this wave; the “Not run” table above still
+applies unchanged.
 
 ## Not run
 
