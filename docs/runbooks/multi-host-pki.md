@@ -254,6 +254,8 @@ The rotation contract is covered by:
 - `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
   — a successful rotation advances `agent_endpoint_generation` by exactly one,
   which is the client-pool key the next dispatch resolves.
+  `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
+  proves `resolve_node_endpoint` returns the bumped key.
 - `cargo test -p chv-controlplane-store test_stale_rotation_does_not_bump_agent_endpoint_generation`
   — a stale compare-and-swap consumes no generation.
 

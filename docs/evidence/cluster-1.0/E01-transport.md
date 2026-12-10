@@ -124,7 +124,9 @@ Regression tests:
   (cert A → cert B on one live listener; malformed replacement rejected while A
   keeps serving).
 - `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
-  and `test_stale_rotation_does_not_bump_agent_endpoint_generation`.
+  and `test_stale_rotation_does_not_bump_agent_endpoint_generation`;
+  `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
+  proves the next `resolve_node_endpoint` call returns the bumped pool key.
 
 ## 3. Revocation and refused reconnect
 
