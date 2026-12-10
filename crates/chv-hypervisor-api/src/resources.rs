@@ -32,7 +32,8 @@ pub const DEFAULT_BACKEND_CLASS: &str = "local";
 
 /// The stord `backend_type` vocabulary the volume-model class field
 /// accepts (#379 DP3): `local` (the canonical default,
-/// [`DEFAULT_BACKEND_CLASS`]), `iscsi`, `ceph`, and `lvm`.
+/// [`DEFAULT_BACKEND_CLASS`]), `iscsi`, `ceph`, `lvm`, and the interim
+/// `nfs` class (ADR-031; served by the local file backend).
 ///
 /// This is the single frozen list every accept-time validation of a
 /// storage class references (the BFF's VM-create payload in PR 2; the
@@ -41,7 +42,7 @@ pub const DEFAULT_BACKEND_CLASS: &str = "local";
 /// and `block` remains an `lvm` alias for the device-allowlist branch,
 /// so neither appears here. DP6/#372 will pin chvctl and the BFF to
 /// this same list so the surfaces never diverge again.
-pub const BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm"];
+pub const BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
 
 /// Whether `class` is one of the stord `backend_type` values (#379
 /// DP3) — the accept-time vocabulary check for a volume-model storage
@@ -544,7 +545,7 @@ mod tests {
         // stord `backend_type` values with "local" canonical — the local
         // aliases and the device-allowlist "block" alias are NOT accepted
         // here (they stay stord-boundary-only), and typos reject.
-        for class in ["local", "iscsi", "ceph", "lvm"] {
+        for class in ["local", "iscsi", "ceph", "lvm", "nfs"] {
             assert!(
                 is_known_backend_class(class),
                 "{class} must be accepted (stord backend_type vocabulary)"

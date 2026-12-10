@@ -4589,6 +4589,8 @@ mod tests {
                     snapshot_op: None,
                     snapshot_name: None,
                     clone_source_volume_id: None,
+                    image_type: None,
+                    migratable: None,
                     requested_unix_ms: 1000,
                 },
                 None,

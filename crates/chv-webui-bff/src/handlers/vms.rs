@@ -763,8 +763,9 @@ pub async fn create_vm(
                 Some(class.to_string())
             } else {
                 return Err(BffError::BadRequest(format!(
-                    "unknown storage_class '{}': must be one of local, iscsi, ceph, lvm",
-                    class
+                    "unknown storage_class '{}': must be one of {}",
+                    class,
+                    chv_hypervisor_api::resources::BACKEND_CLASSES.join(", ")
                 )));
             }
         }

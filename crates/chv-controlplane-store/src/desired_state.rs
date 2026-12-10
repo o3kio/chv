@@ -86,6 +86,8 @@ INSERT INTO volumes (
     volume_kind,
     storage_class,
     owner_id,
+    image_type,
+    migratable,
     updated_at
 )
 VALUES (
@@ -96,6 +98,8 @@ VALUES (
     $5,
     $6,
     $7,
+    COALESCE($9, 'raw'),
+    COALESCE($10, 0),
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO UPDATE SET
@@ -110,6 +114,18 @@ ON CONFLICT (volume_id) DO UPDATE SET
     -- an ownerless volume is admin-only in the BFF, so a NULL-overwrite
     -- would lock non-admin operators out of their own clones).
     owner_id = COALESCE(EXCLUDED.owner_id, volumes.owner_id),
+    -- Image format and migratability are likewise never reset by an
+    -- upsert that does not carry them. The INSERT coalesces NULL to the
+    -- new-row defaults, so EXCLUDED is not NULL here; the bound
+    -- parameter ($9/$10) is the only signal that the caller spoke.
+    image_type = CASE
+        WHEN $9 IS NULL THEN volumes.image_type
+        ELSE EXCLUDED.image_type
+    END,
+    migratable = CASE
+        WHEN $10 IS NULL THEN volumes.migratable
+        ELSE EXCLUDED.migratable
+    END,
     updated_at = EXCLUDED.updated_at
 "#;
 
@@ -127,6 +143,8 @@ INSERT INTO volumes (
     volume_kind,
     storage_class,
     owner_id,
+    image_type,
+    migratable,
     updated_at
 )
 VALUES (
@@ -137,6 +155,8 @@ VALUES (
     $5,
     $6,
     $7,
+    $9,
+    $10,
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO NOTHING
@@ -480,7 +500,8 @@ WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
 /// Read a volume's `volumes`-table summary (#380): the clone path uses it
 /// to materialize the target volume row with the source's shape.
 const GET_VOLUME_SUMMARY_SQL: &str = r#"
-SELECT node_id, display_name, capacity_bytes, volume_kind, storage_class, owner_id
+SELECT node_id, display_name, capacity_bytes, volume_kind, storage_class, owner_id,
+       image_type, migratable
 FROM volumes
 WHERE volume_id = $1
 "#;
@@ -494,6 +515,8 @@ pub struct VolumeSummaryRow {
     pub volume_kind: Option<String>,
     pub storage_class: Option<String>,
     pub owner_id: Option<String>,
+    pub image_type: String,
+    pub migratable: bool,
 }
 
 /// What the clone path knows BEFORE the write transaction opens (#384).
@@ -725,6 +748,8 @@ impl DesiredStateRepository {
             .bind(&input.storage_class)
             .bind(&input.owner_id)
             .bind(input.requested_unix_ms)
+            .bind(input.image_type.as_deref())
+            .bind(input.migratable)
             .execute(&mut *tx)
             .await?;
 
@@ -1082,6 +1107,8 @@ impl DesiredStateRepository {
             .bind(&source.storage_class)
             .bind(&source.owner_id)
             .bind(spec.requested_unix_ms)
+            .bind(&source.image_type)
+            .bind(source.migratable)
             .execute(&mut *tx)
             .await?;
 
@@ -1112,6 +1139,8 @@ impl DesiredStateRepository {
                         && row.volume_kind == source.volume_kind
                         && row.storage_class == source.storage_class
                         && row.owner_id == source.owner_id
+                        && row.image_type == source.image_type
+                        && row.migratable == source.migratable
                 });
                 if matches {
                     return Ok(CloneTargetMaterialization {
@@ -1443,6 +1472,13 @@ pub struct VolumeDesiredStateInput {
     /// Ownership for a NEW volumes row (clone materialization copies the
     /// source's owner). NULL on conflict preserves the existing owner.
     pub owner_id: Option<String>,
+    /// `raw`/`qcow2` (ADR-031 §3). `None` on conflict preserves the
+    /// stored format; a NEW row defaults to `raw`.
+    pub image_type: Option<String>,
+    /// Whether the volume is promised shareable across hosts. `None` on
+    /// conflict preserves the stored value; a NEW row defaults to false
+    /// (the API defaults new volumes to true instead).
+    pub migratable: Option<bool>,
     pub desired_generation: Generation,
     pub desired_status: Option<String>,
     pub requested_by: Option<String>,

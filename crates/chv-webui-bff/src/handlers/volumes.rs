@@ -134,6 +134,8 @@ pub async fn get_volume(
             COALESCE(vds.read_only, false) AS read_only,
             COALESCE(v.volume_kind, '') AS volume_kind,
             COALESCE(v.storage_class, '') AS storage_class,
+            v.image_type,
+            v.migratable,
             COALESCE(
                 (SELECT operation_type FROM operations
                  WHERE resource_kind = 'volume' AND resource_id = v.volume_id
@@ -208,6 +210,8 @@ pub async fn get_volume(
                     "read_only": r.read_only,
                     "volume_kind": r.volume_kind,
                     "storage_class": r.storage_class,
+                    "image_type": r.image_type,
+                    "migratable": r.migratable,
                     "last_task": r.last_task,
                     "recent_tasks": tasks_json,
                 }
@@ -365,12 +369,53 @@ pub async fn create_volume(
                 Some(class.to_string())
             } else {
                 return Err(BffError::BadRequest(format!(
-                    "unknown storage_class '{}': must be one of local, iscsi, ceph, lvm",
-                    class
+                    "unknown storage_class '{}': must be one of {}",
+                    class,
+                    chv_hypervisor_api::resources::BACKEND_CLASSES.join(", ")
                 )));
             }
         }
     };
+
+    // E07.2b: image format and migratability (ADR-031 §3). The same
+    // `raw|qcow2` vocabulary stord's `NfsLocatorSpec` validates. Absent,
+    // null, or blank `image_type` defaults to raw; absent/null
+    // `migratable` defaults to TRUE — the API default for new volumes
+    // (the migration backfill's false is for legacy rows only). A
+    // migratable volume must be raw: two hosts cannot share qcow2.
+    let image_type = match payload.get("image_type") {
+        None => "raw".to_string(),
+        Some(value) if value.is_null() => "raw".to_string(),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("image_type must be a string".into()))?;
+            match raw.trim() {
+                "" => "raw".to_string(),
+                "raw" => "raw".to_string(),
+                "qcow2" => "qcow2".to_string(),
+                other => {
+                    return Err(BffError::BadRequest(format!(
+                        "unknown image_type '{other}': must be one of raw, qcow2"
+                    )));
+                }
+            }
+        }
+    };
+    let migratable = match payload.get("migratable") {
+        None => true,
+        Some(value) if value.is_null() => true,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            BffError::BadRequest("migratable must be a boolean (true or false)".into())
+        })?,
+    };
+    if migratable && image_type == "qcow2" {
+        return Err(BffError::BadRequest(
+            "a migratable volume must be raw because two hosts cannot share a qcow2 image; \
+             set image_type 'raw' or migratable false"
+                .into(),
+        ));
+    }
 
     // Both node checks share one NodeId parse. A node_id that does not
     // parse skips the checks (fail-open) and keeps today's behavior —
@@ -457,8 +502,8 @@ pub async fn create_volume(
     // class (the historical row shape).
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'data', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
@@ -467,6 +512,8 @@ pub async fn create_volume(
     .bind(&claims.sub)
     .bind(capacity_bytes)
     .bind(&storage_class)
+    .bind(&image_type)
+    .bind(migratable)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume: {}", e)))?;
@@ -1209,6 +1256,8 @@ struct VolumeSummaryRow {
     read_only: bool,
     volume_kind: String,
     storage_class: String,
+    image_type: String,
+    migratable: bool,
     last_task: String,
 }
 

@@ -839,6 +839,143 @@ async fn rejects_seed_image_ref() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// E07.2b: image format and migratability (ADR-031 §3)
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn defaults_image_type_raw_and_migratable_true() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-defaults","node_id":"n-1","capacity_bytes":1024}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "raw", "absent image_type defaults to raw");
+    assert_eq!(
+        row.1, 1,
+        "absent migratable defaults to true for API-created volumes (ADR-031 §3)"
+    );
+
+    // JSON null is semantically absent for both fields.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-null","node_id":"n-1","capacity_bytes":1024,"image_type":null,"migratable":null}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "raw");
+    assert_eq!(row.1, 1);
+}
+
+#[tokio::test]
+async fn accepts_qcow2_non_migratable_and_persists_it() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    // qcow2 + migratable=false is allowed, including on the nfs class
+    // (ADR-031 §3) — do not refuse it.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-qcow","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","image_type":"qcow2","migratable":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "qcow2");
+    assert_eq!(row.1, 0);
+}
+
+#[tokio::test]
+async fn rejects_qcow2_that_is_migratable_with_400_and_zero_journaling() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    for body in [
+        r#"{"name":"vol-bad-rule","node_id":"n-1","capacity_bytes":1024,"image_type":"qcow2"}"#,
+        r#"{"name":"vol-bad-rule","node_id":"n-1","capacity_bytes":1024,"image_type":"qcow2","migratable":true}"#,
+    ] {
+        let (status, response) = create(&state, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "qcow2 + migratable must reject: {response}"
+        );
+        let response = response.to_string();
+        assert!(
+            response.contains("migratable") && response.contains("raw"),
+            "the rejection must state the raw-only rule: {response}"
+        );
+        assert!(
+            response.contains("qcow2"),
+            "the rejection must name the qcow2 format: {response}"
+        );
+    }
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn rejects_unknown_image_type_and_non_boolean_migratable() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-vmdk","node_id":"n-1","capacity_bytes":1024,"image_type":"vmdk"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let body = body.to_string();
+    assert!(
+        body.contains("image_type") && body.contains("raw, qcow2"),
+        "the rejection must name the field and allowed values: {body}"
+    );
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-yes","node_id":"n-1","capacity_bytes":1024,"migratable":"yes"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.to_string().contains("migratable"),
+        "the rejection must name migratable: {body}"
+    );
+
+    assert_create_journaled_nothing(&state).await;
+
+    // Blank image_type is semantically absent (raw), not an error.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-blank-img","node_id":"n-1","capacity_bytes":1024,"image_type":"  "}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Auth: operator tier, mirroring the sibling volume mutation routes
 // ─────────────────────────────────────────────────────────────────────
 
