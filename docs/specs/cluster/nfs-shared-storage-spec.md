@@ -194,6 +194,21 @@ hypervisor create itself) is released only after that session is confirmed
 closed; a failed close keeps both the lease and the cached hint so a later
 cleanup or re-attach can retry.
 
+**Destroy gate (contract §4 rule 10).** A volume destroy is refused while
+`volume_lease` has a live (`released_unix_ms IS NULL`) unexpired `held` claim,
+with `NFS_LEASE_HELD` naming the holder node, epoch, and state. `fenced`,
+`suspect`, and `handoff_prepared`/`handoff_active` refuse regardless of expiry
+(operator reconciliation, or finish/abort the handoff). An expired `held` row
+clears and the reliance is logged. The BFF accept gate performs this read inside
+its tombstone transaction; the control plane re-reads the row immediately before
+the destroy dispatch and refuses the same cases as a retryable dispatch failure.
+The agent is the last line: it closes its cached session, releases its own
+claim, and calls `destroy_volume` only when that release is confirmed. An
+unconfirmed release is a retryable `NFS_LEASE_*`/`UNAVAILABLE` refusal and the
+backing store is never unlinked. A live session on another host is visible to
+the CP only through the lease; the agent's close/release covers its own local
+session.
+
 **Cancellation-safe renewal and bounded CP calls:** each renewal tick
 snapshots its per-volume failure state and writes it back only after that
 volume's tick completes. A tick aborted at the supervisor's 5 s deadline
@@ -358,9 +373,12 @@ or migrate them. A long outage fails VM I/O; the operator decides stop/restart.
 
 Exactly one acquire wins because the CP serializes grants in one transaction;
 the loser gets `NFS_LEASE_HELD` and MUST NOT loop. The VM start/attach fails and
-the operator retries after inspecting which host holds the lease. A filesystem
-race cannot produce two winners because the filesystem is not the arbiter
-(D-CL1).
+the operator retries after inspecting which host holds the lease. A volume
+destroy is also refused while the lease is live: `NFS_LEASE_HELD` at accept and
+again at dispatch, so the holder must release (or the lease must expire) first.
+`fenced`/`suspect` rows refuse regardless of expiry and require operator
+reconciliation. A filesystem race cannot produce two winners because the
+filesystem is not the arbiter (D-CL1).
 
 ### 9.4 Split-brain (two writers)
 

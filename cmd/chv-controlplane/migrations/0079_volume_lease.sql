@@ -16,11 +16,15 @@
 -- idempotent replay path and for audit.
 --
 -- Delete behaviour:
---   * `volume_id` -> `volumes` ON DELETE CASCADE. Volume destruction is gated
---     by the storage-profile contract §4 rule 10 (no live session, released or
---     expired lease, matching generation) before the volume row is removed;
---     the cascade then only discards that volume's lease history together
---     with the volume it belongs to.
+--   * `volume_id` -> `volumes` ON DELETE CASCADE. A volume delete does not
+--     remove the `volumes` row (it tombstones `volume_desired_state` and lets
+--     the destroy reclaim the backing store), so this cascade applies only to
+--     a future hard delete/cleanup of a volume row, which then discards that
+--     volume's lease history with the row. The destroy itself is gated on this
+--     table where it happens: the BFF accept route and the CP dispatch refuse
+--     a live unexpired `held` lease (and `fenced`/`suspect`/handoff rows
+--     regardless of expiry) per the storage-profile contract §4 rule 10, and
+--     the agent refuses `destroy_volume` unless its own release is confirmed.
 --   * `owner_node_id` / `handoff_destination_node_id` -> `nodes` ON DELETE
 --     RESTRICT. Node removal is a tombstone UPDATE, not a hard delete, so
 --     authority history must never lose the node that held it. A future

@@ -182,7 +182,21 @@ degrades to `unknown`.
    not a lease.
 9. Releasing a lease is idempotent. A missing record on release is success.
 10. Destroying a volume requires: no live session, a released or expired
-    lease, and a matching `expected_generation`.
+    lease, and a matching `expected_generation`. This is enforced at three
+    points, all reading the CP `volume_lease` row (the only authority; a local
+    cache cannot see another host's session):
+    (a) the BFF accept gate reads the live row inside the tombstone
+    transaction and refuses an unexpired `held` claim with `NFS_LEASE_HELD`, and
+    refuses `fenced`, `suspect`, or a handoff-in-flight claim regardless of
+    expiry (operator reconciliation / finish-or-abort the migration); an
+    expired `held` row clears and the reliance is logged;
+    (b) the control plane re-reads the same row immediately before the destroy
+    dispatch and refuses the same cases as a retryable dispatch failure;
+    (c) the agent closes its cached session, releases its own claim, and MUST
+    NOT call `destroy_volume` unless that release is confirmed. An unconfirmed
+    release is a retryable `NFS_LEASE_*`/`UNAVAILABLE` refusal. The agent's
+    close/release covers its own local session; a live session on another host
+    is visible to the control plane only through `volume_lease`.
 
 ## 5. Error codes and mapping
 

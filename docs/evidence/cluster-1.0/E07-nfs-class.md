@@ -17,8 +17,10 @@ as well as the legacy and Core-managed compositions. Core-managed is the
 configured default and the mode the cluster lanes run; core-native is a
 selectable, separately verified mode (unit/helper coverage only).
 There is still no voluntary stop when pause cannot be confirmed, no
-`write_unfenced` report, no shared read-only `nfs` mode, and no
-attach/detach/destroy lease gating beyond the release steps documented below.
+`write_unfenced` report, no shared read-only `nfs` mode, and no attach/detach
+lease gating. Destroy **is** gated by the live CP lease at accept, at dispatch,
+and by the agent's fail-closed release (contract §4 rule 10; see "Destroy gate"
+below).
 The Core-managed open path now carries the validated `nfs` export identity and
 the O_DIRECT intent through the Core definition and shapes the same absolute
 locator/option map as the legacy sites; a read-only `nfs` disk is refused at
@@ -560,8 +562,28 @@ re-entry at the same committed epoch is the same idempotent stord session
 (reconcile re-attach/recovery) and increments the local live-open count without
 creating authority. Open exclusivity remains derived from the CP row and the
 epoch, never from a lock.
-Attach/detach/destroy lease *gating* remains out of scope; renewal and local
-self-pause are covered in the next section.
+**Destroy gate (contract §4 rule 10).** Volume destroy is gated on the live CP
+lease at three points. The BFF accept route reads `volume_lease` inside its
+`BEGIN IMMEDIATE` tombstone transaction: an unexpired `held` row refuses with
+`NFS_LEASE_HELD` naming the holder/epoch/state and the stop-or-detach
+remediation; `fenced`/`suspect`/handoff rows refuse regardless of expiry
+(operator reconciliation); an expired `held` row clears and logs the reliance.
+The orchestrator re-reads the same row immediately before the `DeleteVolume`
+dispatch and returns a retryable `LeaseRefused`, so a lease re-acquired between
+accept and dispatch still blocks. The agent closes its cached session and sweeps
+unattached sessions, then releases its own claim; when the release is not
+confirmed it aborts before `destroy_volume` with a retryable
+`NFS_LEASE_RELEASE_UNCONFIRMED`/`UNAVAILABLE` naming the volume. Attach and
+detach remain ungated (a running writer is the agent's pause/stop path, D-CL1).
+
+Residual, stated honestly: the CP sees a cross-host live session only through
+`volume_lease`. A holder that keeps renewing blocks destroy until it stops and
+releases (or an operator fences it); a holder that is unreachable stops
+renewing, so its row expires after the 30 s TTL and rule 10 then permits the
+destroy even though that host could in principle still be writing. That is the
+expiry-is-not-authority boundary D-CL1 records; the protection against a
+still-running stale writer is the holder's own renewal/pause/stop path, not this
+gate.
 
 | Situation | class `nfs` | every other class |
 |---|---|---|
@@ -610,6 +632,16 @@ Proved by:
 | `chv-agent::tests::core_native_loads_persisted_lease_hints_from_the_dedicated_file` | a core-native restart restores committed hints from the dedicated file |
 | `chv-agent::tests::core_native_cache_projects_core_attachments_for_self_pause` | core-native seeds the in-memory VM/attachment projection so renewal can find a volume's VM |
 | `chv-agent-core::agent_server::tests::delete_vm_with_a_stale_lease_release_keeps_the_hint_and_succeeds` | stale release does not block delete; hint retained |
+| `chv-webui-bff::volume_delete_route::rejects_delete_under_an_unexpired_held_lease` | accept refuses `NFS_LEASE_HELD` with holder/epoch/state and remediation; zero journaling |
+| `chv-webui-bff::volume_delete_route::allows_delete_under_an_expired_held_lease` | an expired `held` row clears per rule 10 |
+| `chv-webui-bff::volume_delete_route::allows_delete_when_the_live_lease_was_released` | a released row is history, not authority |
+| `chv-webui-bff::volume_delete_route::rejects_delete_under_fenced_or_suspect_leases_even_when_expired` | `fenced`/`suspect` need operator reconciliation; expiry does not clear them |
+| `chv-webui-bff::volume_delete_route::rejects_delete_under_a_handoff_in_flight` | a prepared handoff refuses the destroy |
+| `chv-webui-bff::volume_delete_route::allows_delete_of_a_volume_attached_to_a_deleting_vm` | a deleting VM observed `Stopped` is detached |
+| `chv-webui-bff::volume_delete_route::rejects_delete_of_a_deleting_vms_volume_until_it_is_observed_non_executing` | a deleting VM observed `Running`/`Paused`/`Created`/`Unknown`, or with no observation, stays attached (fail closed) |
+| `chv-controlplane-service::orchestrator::tests::delete_volume_dispatch_refuses_a_live_lease_before_the_agent` | dispatch re-check refuses a live lease as a retryable `NFS_LEASE_HELD`; no agent RPC |
+| `chv-agent-core::agent_server::tests::delete_volume_refuses_destroy_when_the_lease_release_is_unconfirmed` | an unconfirmed release aborts before `destroy_volume`; retryable `NFS_LEASE_*` names the volume |
+| `chv-agent-core::agent_server::tests::delete_volume_destroys_after_a_confirmed_lease_release` | a confirmed release lets the destroy run and removes the hint |
 | `chv-controlplane-service::orchestrator::tests::build_agent_vm_spec_refuses_read_only_nfs_disk` | a read-only `nfs` disk is refused before the nfs-facts fetch and names the volume |
 | `chv-agent-core::volume_lease_client::tests::read_only_nfs_open_is_refused_without_acquiring` | the agent refuses a read-only `nfs` grant without contacting the CP; read-only non-`nfs` is unaffected |
 | `chv-agent-core::agent_server::tests::create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening` | the create seam refuses before any acquire or stord open |
