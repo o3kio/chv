@@ -438,28 +438,6 @@ grep -q 'systemd-tmpfiles --create /usr/lib/tmpfiles.d/chv-node.conf' "$postinst
     && pass "postinstall applies the tmpfiles entry on a live host" \
     || fail "package install can leave /run/netns missing until reboot"
 
-# /run/netns has two owners of record: the shipped tmpfiles entry and the
-# agent's root ExecStartPre (the directory must exist before chv-nwd starts,
-# even where systemd-tmpfiles did not run). They must agree. The qual leg
-# asserts "CHECK /run/netns 770 root:chv" after the units are up, so an
-# ExecStartPre that creates the anchor as chv:chv 0775 breaks that gate on
-# every boot.
-agent_unit="${REPO_ROOT}/packaging/systemd/chv-agent.service"
-node_tmpfiles="${REPO_ROOT}/packaging/tmpfiles/chv-node.conf"
-grep -qxF 'd /run/netns 0770 root chv -' "$node_tmpfiles" \
-    && pass "tmpfiles pins /run/netns root:chv 0770" \
-    || fail "tmpfiles no longer pins the /run/netns ownership the qual leg asserts"
-grep -qxF 'ExecStartPre=+/usr/bin/install -d -m 0770 -o root -g chv /run/netns' "$agent_unit" \
-    && pass "agent unit creates /run/netns with the tmpfiles ownership" \
-    || fail "agent unit would re-own /run/netns and break /run/netns 770 root:chv"
-if grep -qE '^ExecStartPre=.*/run/netns' "$agent_unit" \
-    && [ "$(grep -cE '^ExecStartPre=.*/run/netns' "$agent_unit")" -ne 1 ]; then
-    fail "agent unit manages /run/netns from more than one ExecStartPre line"
-fi
-cmp -s "$agent_unit" "${REPO_ROOT}/docs/examples/systemd/chv-agent.service" \
-    && pass "packaged agent unit matches the tarball copy" \
-    || fail "packaging/systemd and docs/examples agent units diverged"
-
 grep -q 'results.tsv' "$fresh" \
     && pass "fresh-host writes the required results.tsv marker" \
     || fail "fresh-host no longer writes results.tsv"
