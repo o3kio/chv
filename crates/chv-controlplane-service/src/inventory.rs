@@ -92,12 +92,21 @@ pub(crate) struct ReportedEndpoint {
 /// with pre-E01 agents). `UNIX` is the supported single-host default. `TCP`
 /// is validated as a unicast IP literal with a non-zero `u16` port; the node
 /// id is used as the TLS server name (ADR-029 §4).
+/// Every endpoint-advertisement validation failure carries this stable
+/// prefix so operators and tests can classify the refusal without parsing the
+/// free-form detail (ADR-029 §4).
+const NODE_ENDPOINT_INVALID_PREFIX: &str = "NODE_ENDPOINT_INVALID: ";
+
+fn invalid_endpoint(reason: impl std::fmt::Display) -> ControlPlaneServiceError {
+    ControlPlaneServiceError::InvalidArgument(format!("{NODE_ENDPOINT_INVALID_PREFIX}{reason}"))
+}
+
 pub(crate) fn reported_endpoint(
     inventory: &proto::NodeInventory,
     node_id: &NodeId,
 ) -> Result<ReportedEndpoint, ControlPlaneServiceError> {
     let transport = proto::AgentTransport::try_from(inventory.agent_transport).map_err(|_| {
-        ControlPlaneServiceError::InvalidArgument(format!(
+        invalid_endpoint(format_args!(
             "agent_transport: unknown value {}",
             inventory.agent_transport
         ))
@@ -114,27 +123,26 @@ pub(crate) fn reported_endpoint(
         proto::AgentTransport::Tcp => {
             let advertise_addr = inventory.agent_advertise_addr.trim();
             if advertise_addr.is_empty() {
-                return Err(ControlPlaneServiceError::InvalidArgument(
-                    "agent_advertise_addr: must not be empty for the tcp transport".into(),
+                return Err(invalid_endpoint(
+                    "agent_advertise_addr: must not be empty for the tcp transport",
                 ));
             }
             let port = u16::try_from(inventory.agent_grpc_port).map_err(|_| {
-                ControlPlaneServiceError::InvalidArgument(format!(
+                invalid_endpoint(format_args!(
                     "agent_grpc_port: {} is out of range (must be 1..=65535)",
                     inventory.agent_grpc_port
                 ))
             })?;
             if port == 0 {
-                return Err(ControlPlaneServiceError::InvalidArgument(
-                    "agent_grpc_port: must not be zero for the tcp transport".into(),
+                return Err(invalid_endpoint(
+                    "agent_grpc_port: must not be zero for the tcp transport",
                 ));
             }
 
             // The node id is the TLS server name. The constructor enforces a
             // unicast IP literal, which is exactly the ADR-029 §4 rule.
-            NodeEndpoint::tcp(advertise_addr, port, node_id.as_str()).map_err(|error| {
-                ControlPlaneServiceError::InvalidArgument(format!("agent_advertise_addr: {error}"))
-            })?;
+            NodeEndpoint::tcp(advertise_addr, port, node_id.as_str())
+                .map_err(|error| invalid_endpoint(format_args!("agent_advertise_addr: {error}")))?;
 
             Ok(ReportedEndpoint {
                 transport: Some(NodeTransport::Tcp),
@@ -376,5 +384,82 @@ impl InventoryService for InventoryServiceImplementation {
                 human_summary: SUMMARY_VERSIONS_REPORTED.into(),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod reported_endpoint_tests {
+    use super::*;
+
+    fn inventory_with(
+        transport: proto::AgentTransport,
+        advertise_addr: &str,
+        port: u32,
+    ) -> proto::NodeInventory {
+        proto::NodeInventory {
+            node_id: "node-endpoint-validation".into(),
+            agent_transport: transport as i32,
+            agent_advertise_addr: advertise_addr.into(),
+            agent_grpc_port: port,
+            ..Default::default()
+        }
+    }
+
+    fn assert_invalid(report: proto::NodeInventory, detail: &str) {
+        let node_id = NodeId::new(report.node_id.clone()).unwrap();
+        let error =
+            reported_endpoint(&report, &node_id).expect_err("the advertisement must be refused");
+        match error {
+            ControlPlaneServiceError::InvalidArgument(message) => {
+                assert!(
+                    message.starts_with(NODE_ENDPOINT_INVALID_PREFIX),
+                    "every endpoint refusal must carry the stable prefix: {message}"
+                );
+                assert!(
+                    message.contains(detail),
+                    "expected {detail:?} in {message:?}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_transport_is_endpoint_invalid() {
+        let mut report = inventory_with(proto::AgentTransport::Unix, "", 0);
+        report.agent_transport = 99;
+        assert_invalid(report, "agent_transport: unknown value 99");
+    }
+
+    #[test]
+    fn empty_advertise_addr_is_endpoint_invalid() {
+        assert_invalid(
+            inventory_with(proto::AgentTransport::Tcp, "   ", 9443),
+            "agent_advertise_addr: must not be empty",
+        );
+    }
+
+    #[test]
+    fn out_of_range_port_is_endpoint_invalid() {
+        assert_invalid(
+            inventory_with(proto::AgentTransport::Tcp, "192.168.10.20", 70_000),
+            "agent_grpc_port: 70000 is out of range",
+        );
+    }
+
+    #[test]
+    fn zero_port_is_endpoint_invalid() {
+        assert_invalid(
+            inventory_with(proto::AgentTransport::Tcp, "192.168.10.20", 0),
+            "agent_grpc_port: must not be zero",
+        );
+    }
+
+    #[test]
+    fn non_unicast_advertise_addr_is_endpoint_invalid() {
+        assert_invalid(
+            inventory_with(proto::AgentTransport::Tcp, "0.0.0.0", 9443),
+            "agent_advertise_addr:",
+        );
     }
 }
