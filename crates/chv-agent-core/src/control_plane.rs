@@ -2,7 +2,16 @@ use crate::cache::{NodeCache, PendingControlPlaneMessage, PendingControlPlaneMes
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::sync::Arc;
+use std::time::Duration;
 use tonic::transport::Channel;
+
+/// Deadline for establishing the agent's control-plane transport.
+///
+/// `Endpoint::connect()` has no deadline of its own, so a blackholed address
+/// (SYN dropped, TLS handshake stalled) could otherwise hold a lease renewal
+/// tick past its 5 s budget. 5 s bounds the connect itself; lease calls carry a
+/// shorter 4 s per-call deadline in `volume_lease_client`.
+pub const CONTROL_PLANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// In-memory TLS identity material used while building a client.
 struct PemIdentity {
@@ -132,6 +141,7 @@ impl ControlPlaneClient {
         }
 
         let channel = endpoint
+            .connect_timeout(CONTROL_PLANE_CONNECT_TIMEOUT)
             .connect()
             .await
             .map_err(|e| ChvError::ControlPlaneUnavailable {

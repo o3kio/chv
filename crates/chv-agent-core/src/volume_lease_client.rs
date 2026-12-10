@@ -46,6 +46,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
@@ -66,6 +67,16 @@ pub const REASON_VOLUME_DELETE: &str = "volume_delete";
 pub const REASON_PENDING_RELEASE_RETRY: &str = "pending_release_retry";
 /// A strictly newer CP grant superseded an unresolved pending release.
 pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded";
+
+/// Per-call deadline for the agent's volume-lease RPCs (acquire/renew/release/
+/// get), including the lazy reconnect that precedes them.
+///
+/// The renewal supervisor aborts a whole tick at 5 s, so a 4 s lease call
+/// leaves headroom for the local pause path. A blackholed connection or a hung
+/// RPC is therefore converted into a typed, retryable
+/// [`ChvError::ControlPlaneUnavailable`] naming the operation and volume
+/// instead of consuming the tick budget and losing the failure episode.
+const LEASE_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The CP-facing lease authority operations the agent needs. A trait keeps
 /// agent-core tests free of a live CP socket (and lets a future renewal slice
@@ -200,6 +211,41 @@ fn request_meta(operation_id: &str) -> Option<proto::RequestMeta> {
     })
 }
 
+/// Bound one volume-lease control-plane call by [`LEASE_RPC_TIMEOUT`].
+///
+/// In the real authority the future borrows the client mutex guard. Elapsing
+/// cancels the future and leaves no await between the timeout and the caller
+/// dropping the guard, so the next tick can retry instead of blocking on a
+/// wedged connection. A timeout is an *unknown* result (the CP may still have
+/// acted), which is exactly what `ControlPlaneUnavailable` means to the
+/// renewal worker.
+async fn run_lease_rpc<F, T>(
+    operation: &'static str,
+    volume_id: &str,
+    future: F,
+) -> Result<T, ChvError>
+where
+    F: std::future::Future<Output = Result<T, ChvError>>,
+{
+    match tokio::time::timeout(LEASE_RPC_TIMEOUT, future).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                operation,
+                volume_id,
+                timeout_ms = LEASE_RPC_TIMEOUT.as_millis() as u64,
+                "volume lease control-plane RPC timed out"
+            );
+            Err(ChvError::ControlPlaneUnavailable {
+                reason: format!(
+                    "volume lease {operation} for volume {volume_id} timed out after {} ms",
+                    LEASE_RPC_TIMEOUT.as_millis()
+                ),
+            })
+        }
+    }
+}
+
 #[async_trait]
 impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
     async fn acquire(
@@ -217,11 +263,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             purpose: purpose as i32,
         };
         let mut guard = self.client.lock().await;
-        Self::ensure_connected(&mut guard, &self.connection).await?;
-        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-            reason: "volume lease client lost its control-plane connection".to_string(),
-        })?;
-        match client.acquire_volume_lease(request).await {
+        let result = run_lease_rpc("acquire", volume_id, async {
+            Self::ensure_connected(&mut guard, &self.connection).await?;
+            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+                reason: "volume lease client lost its control-plane connection".to_string(),
+            })?;
+            client.acquire_volume_lease(request).await
+        })
+        .await;
+        match result {
             Ok(response) => response.lease.ok_or_else(|| ChvError::Internal {
                 reason: format!(
                     "control plane returned no lease for volume {volume_id} after a successful acquire"
@@ -247,11 +297,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             epoch,
         };
         let mut guard = self.client.lock().await;
-        Self::ensure_connected(&mut guard, &self.connection).await?;
-        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-            reason: "volume lease client lost its control-plane connection".to_string(),
-        })?;
-        match client.renew_volume_lease(request).await {
+        let result = run_lease_rpc("renew", volume_id, async {
+            Self::ensure_connected(&mut guard, &self.connection).await?;
+            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+                reason: "volume lease client lost its control-plane connection".to_string(),
+            })?;
+            client.renew_volume_lease(request).await
+        })
+        .await;
+        match result {
             Ok(response) => response.lease.ok_or_else(|| ChvError::Internal {
                 reason: format!(
                     "control plane returned no lease for volume {volume_id} after a successful renew"
@@ -279,11 +333,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             reason: reason.to_string(),
         };
         let mut guard = self.client.lock().await;
-        Self::ensure_connected(&mut guard, &self.connection).await?;
-        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-            reason: "volume lease client lost its control-plane connection".to_string(),
-        })?;
-        match client.release_volume_lease(request).await {
+        let result = run_lease_rpc("release", volume_id, async {
+            Self::ensure_connected(&mut guard, &self.connection).await?;
+            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+                reason: "volume lease client lost its control-plane connection".to_string(),
+            })?;
+            client.release_volume_lease(request).await
+        })
+        .await;
+        match result {
             Ok(_) => Ok(()),
             Err(error) => {
                 self.drop_transport(&mut guard, &error);
@@ -298,11 +356,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             volume_id: volume_id.to_string(),
         };
         let mut guard = self.client.lock().await;
-        Self::ensure_connected(&mut guard, &self.connection).await?;
-        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-            reason: "volume lease client lost its control-plane connection".to_string(),
-        })?;
-        match client.get_volume_lease(request).await {
+        let result = run_lease_rpc("get", volume_id, async {
+            Self::ensure_connected(&mut guard, &self.connection).await?;
+            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+                reason: "volume lease client lost its control-plane connection".to_string(),
+            })?;
+            client.get_volume_lease(request).await
+        })
+        .await;
+        match result {
             Ok(response) => Ok(response.lease),
             Err(error) => {
                 self.drop_transport(&mut guard, &error);
@@ -1342,6 +1404,45 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use crate::cache::NodeCache;
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume() {
+        let error = run_lease_rpc::<_, ()>(
+            "renew",
+            "vol-hung",
+            std::future::pending::<Result<(), ChvError>>(),
+        )
+        .await
+        .expect_err("a never-completing lease RPC must time out");
+        match error {
+            ChvError::ControlPlaneUnavailable { reason } => {
+                assert!(reason.contains("renew"), "{reason}");
+                assert!(reason.contains("vol-hung"), "{reason}");
+                assert!(reason.contains("timed out"), "{reason}");
+            }
+            other => panic!("expected ControlPlaneUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_lease_rpc_releases_its_client_lock_and_is_retryable() {
+        // The timed future owns/borrows the client mutex guard; cancelling it
+        // on elapse must drop that guard so the next tick can retry instead of
+        // waiting forever on a wedged connection.
+        let client = Arc::new(Mutex::new(()));
+        let held = client.clone();
+        let error = run_lease_rpc::<_, ()>("release", "vol-locked", async move {
+            let _guard = held.lock().await;
+            std::future::pending::<Result<(), ChvError>>().await
+        })
+        .await
+        .expect_err("the hung call must time out");
+        assert!(matches!(error, ChvError::ControlPlaneUnavailable { .. }));
+
+        let _guard = tokio::time::timeout(Duration::from_millis(1), client.lock())
+            .await
+            .expect("the timed-out RPC must release the client mutex");
+    }
 
     #[derive(Default)]
     struct MockAuthority {
