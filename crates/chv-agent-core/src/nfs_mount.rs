@@ -24,7 +24,11 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use tracing::warn;
 
@@ -241,9 +245,9 @@ pub async fn probe_nfs_mount(cfg: &NfsMountConfig) -> NfsMountFacts {
 ///
 /// The blocking task cannot be cancelled once started; the timeout only
 /// bounds how long the caller waits for it (ADR-031 §1.1: a hung mount must
-/// surface as unhealthy, never as a hung agent). There is intentionally no
-/// single-flight cache in this slice — callers probe once per inventory cycle
-/// and the budget bounds each cycle.
+/// surface as unhealthy, never as a hung agent). Repeated callers such as the
+/// inventory loop must use [`NfsProber`], which keeps exactly one such task
+/// in flight; this one-shot wrapper is for a single probe.
 pub async fn probe_nfs_mount_with<F>(cfg: NfsMountConfig, probe: F) -> NfsMountFacts
 where
     F: FnOnce(&NfsMountConfig) -> NfsMountFacts + Send + 'static,
@@ -276,6 +280,125 @@ where
                 deadline_cfg.probe_timeout_ms
             ),
         ),
+    }
+}
+
+/// Single-flight NFS prober for repeated callers such as the inventory loop.
+///
+/// A hung `hard` mount leaves its `spawn_blocking` thread in uninterruptible
+/// I/O long past the probe budget. Probing once per inventory cycle without a
+/// guard therefore leaks one blocked thread per cycle until Tokio's blocking
+/// pool (512 threads) is exhausted and every `spawn_blocking` task in the
+/// agent starves. This prober serializes probes: the semaphore permit is
+/// moved *into* the blocking closure, so it is released only when that thread
+/// actually finishes — never when the caller's timeout expires. While a probe
+/// is in flight, later calls synthesize `ProbeHung` facts immediately instead
+/// of spawning another stuck thread.
+pub struct NfsProber {
+    slot: Arc<Semaphore>,
+    /// Start timestamp (unix ms) of the in-flight blocking probe; 0 when
+    /// none. Cleared by the closure's guard on normal return or unwind.
+    inflight_start_unix_ms: Arc<AtomicI64>,
+}
+
+impl NfsProber {
+    pub fn new() -> Self {
+        Self {
+            slot: Arc::new(Semaphore::new(1)),
+            inflight_start_unix_ms: Arc::new(AtomicI64::new(0)),
+        }
+    }
+
+    /// Probe with the single-flight guard. See [`NfsProber`].
+    pub async fn probe(&self, cfg: &NfsMountConfig) -> NfsMountFacts {
+        self.probe_with(cfg.clone(), probe_nfs_mount_blocking).await
+    }
+
+    /// Injectable-core variant of [`NfsProber::probe`] for tests.
+    pub async fn probe_with<F>(&self, cfg: NfsMountConfig, probe: F) -> NfsMountFacts
+    where
+        F: FnOnce(&NfsMountConfig) -> NfsMountFacts + Send + 'static,
+    {
+        let permit = match self.slot.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let started = self.inflight_start_unix_ms.load(Ordering::Acquire);
+                let detail = if started > 0 {
+                    format!(
+                        "a previous NFS probe started at {started} is still in flight; \
+                         the mount is unresponsive"
+                    )
+                } else {
+                    "a previous NFS probe is still in flight; the mount is unresponsive".to_string()
+                };
+                return failure(base_facts(&cfg), NfsMountError::ProbeHung, detail);
+            }
+        };
+
+        let started = now_unix_ms();
+        self.inflight_start_unix_ms
+            .store(started, Ordering::Release);
+        let deadline_cfg = cfg.clone();
+        let budget = Duration::from_millis(cfg.probe_timeout_ms);
+        // The guard owns the permit and the start timestamp. It lives inside
+        // the blocking closure, so dropping the caller's timeout future (or
+        // its join handle) cannot release the slot.
+        let inflight = InflightProbe {
+            _slot: permit,
+            started_unix_ms: Arc::clone(&self.inflight_start_unix_ms),
+        };
+
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn_blocking(move || {
+                let _inflight = inflight;
+                probe(&cfg)
+            }),
+            Err(error) => {
+                drop(inflight);
+                return failure(
+                    base_facts(&deadline_cfg),
+                    NfsMountError::ProbeIo,
+                    format!("could not spawn the blocking NFS probe: {error}"),
+                );
+            }
+        };
+
+        match tokio::time::timeout(budget, handle).await {
+            Ok(Ok(facts)) => facts,
+            Ok(Err(error)) => failure(
+                base_facts(&deadline_cfg),
+                NfsMountError::ProbeIo,
+                format!("NFS probe task failed: {error}"),
+            ),
+            Err(_) => failure(
+                base_facts(&deadline_cfg),
+                NfsMountError::ProbeHung,
+                format!(
+                    "NFS probe exceeded {} ms; the mount is unresponsive",
+                    deadline_cfg.probe_timeout_ms
+                ),
+            ),
+        }
+    }
+}
+
+impl Default for NfsProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Held for the lifetime of the blocking probe thread. Dropping it (normal
+/// return or panic unwind) clears the in-flight timestamp and only then
+/// releases the semaphore permit.
+struct InflightProbe {
+    _slot: OwnedSemaphorePermit,
+    started_unix_ms: Arc<AtomicI64>,
+}
+
+impl Drop for InflightProbe {
+    fn drop(&mut self) {
+        self.started_unix_ms.store(0, Ordering::Release);
     }
 }
 
@@ -788,6 +911,151 @@ rw,vers=4.1,hard,timeo=600
             "detail should name the budget: {:?}",
             facts.detail
         );
+    }
+
+    fn nfs_storage_config(path: &str) -> chv_config::NfsStorageConfig {
+        chv_config::NfsStorageConfig {
+            enabled: true,
+            mount_path: Some(PathBuf::from(path)),
+            probe_timeout_ms: 10,
+            allow_v3_fallback: false,
+            require_sparse: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn inflight_probe_is_skipped_without_spawning_again() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let prober = NfsProber::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut cfg = config("/mnt/chv-shared");
+        cfg.probe_timeout_ms = 10;
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let first_calls = Arc::clone(&calls);
+        let first = prober
+            .probe_with(cfg.clone(), move |probe_cfg| {
+                first_calls.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = done_tx.send(());
+                base_facts(probe_cfg)
+            })
+            .await;
+        assert_eq!(first.error_code, Some(NfsMountError::ProbeHung));
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first probe must start");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second_calls = Arc::clone(&calls);
+        let second = prober
+            .probe_with(cfg.clone(), move |probe_cfg| {
+                second_calls.fetch_add(1, Ordering::SeqCst);
+                base_facts(probe_cfg)
+            })
+            .await;
+        assert_eq!(second.error_code, Some(NfsMountError::ProbeHung));
+        assert!(
+            second
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("still in flight")),
+            "skip detail must name the in-flight probe: {:?}",
+            second.detail
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an in-flight skip must not spawn a second probe"
+        );
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first probe must finish");
+        // The done signal is sent just before the closure returns; wait for
+        // the guard to drop its permit before probing again.
+        for _ in 0..200 {
+            if prober.slot.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let third_calls = Arc::clone(&calls);
+        let third = prober
+            .probe_with(cfg, move |probe_cfg| {
+                third_calls.fetch_add(1, Ordering::SeqCst);
+                base_facts(probe_cfg)
+            })
+            .await;
+        assert!(third.error_code.is_none(), "slot must be free again");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn successful_probe_releases_the_single_flight_slot() {
+        use std::sync::atomic::AtomicUsize;
+
+        let prober = NfsProber::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = config("/mnt/chv-shared");
+
+        for _ in 0..2 {
+            let probe_calls = Arc::clone(&calls);
+            let facts = prober
+                .probe_with(cfg.clone(), move |probe_cfg| {
+                    probe_calls.fetch_add(1, Ordering::SeqCst);
+                    base_facts(probe_cfg)
+                })
+                .await;
+            assert!(facts.error_code.is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn inflight_skip_facts_never_advertise() {
+        use std::sync::mpsc;
+
+        let prober = NfsProber::new();
+        let mut cfg = config("/mnt/chv-shared");
+        cfg.probe_timeout_ms = 5;
+        let (started_tx, started_rx) = mpsc::channel();
+        let first = prober
+            .probe_with(cfg.clone(), move |_probe_cfg| {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                NfsMountFacts::default()
+            })
+            .await;
+        assert_eq!(first.error_code, Some(NfsMountError::ProbeHung));
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first probe must start");
+
+        let before = now_unix_ms();
+        let skip = prober.probe_with(cfg, base_facts).await;
+        let after = now_unix_ms();
+
+        assert_eq!(skip.mount_path, "/mnt/chv-shared");
+        assert_eq!(skip.error_code, Some(NfsMountError::ProbeHung));
+        assert!(
+            skip.validated_unix_ms >= before && skip.validated_unix_ms <= after,
+            "synthesized timestamp must be now: {} not in [{before}, {after}]",
+            skip.validated_unix_ms
+        );
+
+        let report = crate::nfs_advertisement::nfs_inventory_report(
+            &nfs_storage_config("/mnt/chv-shared"),
+            "local",
+            skip,
+        )
+        .expect("enabled config reports facts");
+        assert!(!report.advertise_class);
     }
 
     #[tokio::test]

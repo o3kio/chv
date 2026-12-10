@@ -927,6 +927,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_core_native(&config, &stord_backend).await;
     }
 
+    // E07.1c: one prober per process. Its single-flight guard must be shared
+    // by enrollment and the periodic inventory loop; creating one per call
+    // would let a hung mount leak a blocking thread every cycle.
+    let nfs_prober = chv_agent_core::NfsProber::new();
+
     let mut cache = load_or_initialize_cache(&config).await;
 
     // Enrollment
@@ -954,6 +959,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
                         &config.storage.nfs,
                         &stord_backend.backend_class,
+                        &nfs_prober,
                     )
                     .await;
                     let inventory = reporter.build_inventory_with_nfs_and_fabric_identity(
@@ -1805,6 +1811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
                 &config.storage.nfs,
                 &stord_backend.backend_class,
+                &nfs_prober,
             )
             .await;
             let inv = inventory_reporter

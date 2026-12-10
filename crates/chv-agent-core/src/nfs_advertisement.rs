@@ -19,7 +19,7 @@ use chv_config::NfsStorageConfig;
 use chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS;
 use control_plane_node_api::control_plane_node_api as proto;
 
-use crate::nfs_mount::{probe_nfs_mount, NfsMountConfig, NfsMountError, NfsMountFacts};
+use crate::nfs_mount::{NfsMountConfig, NfsMountError, NfsMountFacts, NfsProber};
 
 /// Probe facts plus the advertisement decision for one inventory cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +92,15 @@ pub fn proto_status(error_code: Option<NfsMountError>) -> proto::NfsMountStatus 
     }
 }
 
-/// Run one bounded probe for an inventory cycle. `None` when disabled; a
-/// panicking probe is converted to `ProbeIo` facts instead of unwinding into
-/// the inventory sender.
+/// Run one bounded probe for an inventory cycle through the process-wide
+/// [`NfsProber`]. `None` when disabled; a panicking probe is converted to
+/// `ProbeIo` facts instead of unwinding into the inventory sender. When a
+/// previous probe is still stuck in the mount, the prober returns
+/// `ProbeHung` facts without spawning another thread.
 pub async fn probe_for_inventory(
     cfg: &NfsStorageConfig,
     backend_class: &str,
+    prober: &NfsProber,
 ) -> Option<NfsInventoryReport> {
     if !cfg.enabled {
         return None;
@@ -111,7 +114,7 @@ pub async fn probe_for_inventory(
                 allow_v3_fallback: cfg.allow_v3_fallback,
                 require_sparse: cfg.require_sparse,
             };
-            match AssertUnwindSafe(probe_nfs_mount(&probe_config))
+            match AssertUnwindSafe(prober.probe(&probe_config))
                 .catch_unwind()
                 .await
             {
@@ -347,6 +350,9 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_probe_does_not_probe_or_report() {
-        assert!(probe_for_inventory(&config(false), "local").await.is_none());
+        let prober = NfsProber::new();
+        assert!(probe_for_inventory(&config(false), "local", &prober)
+            .await
+            .is_none());
     }
 }

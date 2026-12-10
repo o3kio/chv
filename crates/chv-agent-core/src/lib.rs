@@ -42,7 +42,7 @@ pub use metrics_server::{metrics_router, MetricsState};
 pub use nfs_advertisement::{
     nfs_inventory_report, probe_for_inventory, to_proto_facts, NfsInventoryReport,
 };
-pub use nfs_mount::{probe_nfs_mount, NfsMountConfig, NfsMountError, NfsMountFacts};
+pub use nfs_mount::{probe_nfs_mount, NfsMountConfig, NfsMountError, NfsMountFacts, NfsProber};
 pub use reconcile::Reconciler;
 pub use resources::{AgentResourceController, NodeCacheAttachmentSource};
 pub use spec::{DiskSpec, NicSpec, VmSpec};
