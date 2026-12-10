@@ -8933,7 +8933,6 @@ mod tests {
                 meta: Some(test_meta("9")),
                 node_id: "node-1".to_string(),
                 vm_id: "vm-unknown".to_string(),
-                ..Default::default()
             }),
         )
         .await;

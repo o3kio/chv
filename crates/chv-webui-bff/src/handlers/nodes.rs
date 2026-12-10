@@ -581,10 +581,12 @@ pub async fn enroll_node(
 /// {"node_id":"node-a","certificate_serial":"0a3f7b2c","reason":"host compromise"}
 /// ```
 ///
-/// `certificate_serial` is optional and defaults to the serial currently
-/// recorded for the node; operators should pass it explicitly when revoking a
-/// stale/previous certificate. `expires_at` (RFC 3339) is optional pruning
-/// metadata only — a row always denies its serial regardless of that value.
+/// `certificate_serial` is optional. When omitted, the request **contains the
+/// node**: the current node-client and node-server serials are denylisted in one
+/// transaction. When supplied, only that serial is denylisted, so an operator
+/// can retire a stale/previous certificate without taking down the node's
+/// current identity. `expires_at` (RFC 3339) is optional pruning metadata only —
+/// a row always denies its serial regardless of that value.
 ///
 /// Idempotent: a repeat request for an already-revoked serial returns 200 with
 /// `already_revoked: true`, keeps the original reason/time/actor, and does not
