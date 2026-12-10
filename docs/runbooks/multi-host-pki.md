@@ -95,8 +95,11 @@ Permissions: directory `0750`, private keys `0600`, certificates `0644`.
 
 The enrollment interceptor is identity-only: the one-time token authorises the
 call, but the very first connection still has to present a client certificate
-that chains to `[tls].client_ca_path`. Mint one per node on the control-plane
-host (it needs `node-ca.key`) and retire it after enrollment:
+that chains to `[tls].client_ca_path`. The certificate's CN/DNS SAN must equal
+the node id the inventory will assert: `EnrollNode` binds the asserted inventory
+`node_id` to the mTLS peer before it consumes the token, so a bootstrap
+credential for node A cannot enroll node B. Mint one per node on the
+control-plane host (it needs `node-ca.key`) and retire it after enrollment:
 
 ```bash
 scripts/gen-node-bootstrap-cert.sh /etc/chv/pki chv-a /root/chv-bootstrap

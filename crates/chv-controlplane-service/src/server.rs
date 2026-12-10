@@ -725,6 +725,19 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
             .inventory
             .as_ref()
             .and_then(|inventory| non_empty(&inventory.node_id));
+        // Bind the wire-asserted inventory node id to the mTLS peer identity
+        // before any service-side work. Enrollment stays token-authenticated
+        // and keeps the denylist exemption (a revoked node must be able to
+        // present a fresh one-time token), but one node's valid certificate
+        // must not be able to enroll a *different* node id. Running before
+        // the service call means a mismatched attempt cannot consume the
+        // one-time bootstrap token.
+        if let Some(asserted) = inventory_node_id.as_deref() {
+            let requested = NodeId::new(asserted.to_string())
+                .map_err(|e| Status::invalid_argument(format!("invalid node_id: {}", e)))?;
+            verify_peer_matches(request.extensions(), &requested, "enroll_node")
+                .map_err(Status::from)?;
+        }
         let mut context = GrpcAuditContext::new(
             &request,
             "EnrollNode",

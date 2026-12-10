@@ -10444,6 +10444,79 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
 }
 
 #[tokio::test]
+async fn enroll_node_binds_asserted_node_id_to_peer_before_consuming_token() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(Arc::new(MockCertIssuer)),
+        VtepRepository::new(pool.clone()),
+    );
+    let server = crate::server::EnrollmentServer::new(Arc::new(service));
+
+    // One-time token: if the mismatched attempt consumed it, the matching
+    // retry below could not succeed without operator intervention.
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(&pool)
+        .await
+        .expect("seed one-time bootstrap token");
+
+    let mut impostor = tonic::Request::new(enrollment_request(
+        "node-peer-bound",
+        proto::AgentTransport::Unix,
+        "",
+        0,
+    ));
+    impostor
+        .extensions_mut()
+        .insert(crate::peer_identity::PeerNodeId(
+            NodeId::new("node-impostor").unwrap(),
+        ));
+    let status =
+        proto::enrollment_service_server::EnrollmentService::enroll_node(&server, impostor)
+            .await
+            .expect_err("a peer may not enroll a different node id");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+    assert!(
+        status.message().contains("does not match"),
+        "the refusal must name the peer/inventory mismatch: {status}"
+    );
+    assert!(
+        node_repo
+            .get_node_transport(&NodeId::new("node-peer-bound").unwrap())
+            .await
+            .is_err(),
+        "a refused enrollment must not write the node row"
+    );
+
+    // The same one-time token is still usable by the matching peer.
+    let mut matching = tonic::Request::new(enrollment_request(
+        "node-peer-bound",
+        proto::AgentTransport::Unix,
+        "",
+        0,
+    ));
+    matching
+        .extensions_mut()
+        .insert(crate::peer_identity::PeerNodeId(
+            NodeId::new("node-peer-bound").unwrap(),
+        ));
+    proto::enrollment_service_server::EnrollmentService::enroll_node(&server, matching)
+        .await
+        .expect("the matching peer enrolls with the unconsumed token");
+    assert!(
+        node_repo
+            .get_node_transport(&NodeId::new("node-peer-bound").unwrap())
+            .await
+            .is_ok(),
+        "the matching enrollment writes the node row"
+    );
+}
+
+#[tokio::test]
 async fn unspecified_advertisement_preserves_an_existing_tcp_endpoint() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

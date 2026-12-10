@@ -534,9 +534,9 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
     let server = EnrollmentServer::new(Arc::new(MockEnrollment::default()))
         .with_audit(AuditLogRepository::new(db.pool.clone()));
 
-    // Bootstrap enrollment is token-authenticated: even if a peer
-    // extension is present, the actor must be the explicit anonymous
-    // marker, never the wire-asserted inventory id.
+    // Bootstrap enrollment is token-authenticated: even with a matching
+    // peer extension, the actor must be the explicit anonymous marker,
+    // never the peer/inventory node id.
     let request = peer_request(
         proto::EnrollmentRequest {
             bootstrap_token: "bootstrap-secret-token".into(),
@@ -546,7 +546,7 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
             }),
             ..Default::default()
         },
-        "node-untrusted-claim",
+        "node-enrolled",
     );
     server
         .enroll_node(request)
@@ -739,7 +739,7 @@ async fn server_audit_failed_enroll_is_anonymous_with_inventory_fallback() {
             }),
             ..Default::default()
         },
-        "node-untrusted-claim",
+        "node-claimed",
     );
     let status = server
         .enroll_node(request)
@@ -1018,7 +1018,7 @@ async fn server_audit_enroll_node_adopts_outbox_and_dispatches_exactly_once() {
 
     let request = peer_request(
         enrollment_request("node-enrolled", "cHViLWVucm9sbGVk"),
-        "node-untrusted-claim",
+        "node-enrolled",
     );
     server
         .enroll_node(request)
@@ -1076,10 +1076,7 @@ async fn server_audit_enroll_node_without_fabric_identity_couples_version_append
 
     // No fabric identity: the version-history append is the final
     // fail-closed write of the sequence, so the ticket rides that tx.
-    let request = peer_request(
-        enrollment_request("node-no-fabric", ""),
-        "node-untrusted-claim",
-    );
+    let request = peer_request(enrollment_request("node-no-fabric", ""), "node-no-fabric");
     server
         .enroll_node(request)
         .await
