@@ -89,6 +89,10 @@ async fn build_enrollment_server_with_revocation(
             certificate_serial: Some("old-serial".into()),
             agent_version: Some("0.1.0".into()),
             control_plane_version: Some("0.1.0".into()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })

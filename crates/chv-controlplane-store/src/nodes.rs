@@ -1,6 +1,7 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
+use chv_controlplane_types::transport::NodeTransport;
 
 /// `node_inventory.authority_mode` values (#378) — the agent config's
 /// kebab-case authority-mode spellings, persisted verbatim by inventory
@@ -19,7 +20,11 @@ INSERT INTO nodes (
     control_plane_version,
     enrolled_at,
     last_seen_at,
-    updated_at
+    updated_at,
+    agent_transport,
+    agent_grpc_address,
+    agent_grpc_port,
+    agent_advertise_addr
 )
 VALUES (
     $1,
@@ -30,7 +35,11 @@ VALUES (
     $6,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    COALESCE($9, 'unix'),
+    $10,
+    $11,
+    $12
 )
 ON CONFLICT (node_id) DO UPDATE SET
     hostname = EXCLUDED.hostname,
@@ -40,8 +49,38 @@ ON CONFLICT (node_id) DO UPDATE SET
     control_plane_version = EXCLUDED.control_plane_version,
     enrolled_at = COALESCE(EXCLUDED.enrolled_at, nodes.enrolled_at),
     last_seen_at = EXCLUDED.last_seen_at,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    -- Re-enrollment is the enrollment/upsert path: write a fresh advertisement
+    -- when one is present, and always advance the endpoint generation by
+    -- exactly one so pooled clients are fenced (ADR-029 §4).
+    agent_transport = CASE WHEN $13 THEN $9 ELSE nodes.agent_transport END,
+    agent_grpc_address = CASE WHEN $13 THEN $10 ELSE nodes.agent_grpc_address END,
+    agent_grpc_port = CASE WHEN $13 THEN $11 ELSE nodes.agent_grpc_port END,
+    agent_advertise_addr = CASE WHEN $13 THEN $12 ELSE nodes.agent_advertise_addr END,
+    agent_endpoint_generation = nodes.agent_endpoint_generation + 1
 WHERE nodes.removed_at IS NULL
+"#;
+
+/// Atomically persist a learned endpoint from inventory and advance the
+/// generation only when the dial triple actually changed. `IS NOT` is
+/// SQLite's NULL-safe distinctness check, so a first advertisement still
+/// compares correctly. `agent_advertise_addr` is deliberately not part of the
+/// fence: it is reported state, not the dial target (ADR-029 §4).
+const UPDATE_NODE_ENDPOINT_SQL: &str = r#"
+UPDATE nodes SET
+    agent_transport = $2,
+    agent_grpc_address = $3,
+    agent_grpc_port = $4,
+    agent_advertise_addr = $5,
+    agent_endpoint_generation = agent_endpoint_generation + CASE
+        WHEN agent_transport IS NOT $2
+          OR agent_grpc_address IS NOT $3
+          OR agent_grpc_port IS NOT $4
+        THEN 1
+        ELSE 0
+    END,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
+WHERE node_id = $1 AND removed_at IS NULL
 "#;
 
 const ENSURE_NODE_RECORD_SQL: &str = r#"
@@ -380,6 +419,18 @@ FROM nodes
 WHERE node_id = ?
 "#;
 
+const SELECT_NODE_TRANSPORT_SQL: &str = r#"
+SELECT
+    node_id,
+    agent_transport,
+    agent_grpc_address,
+    agent_grpc_port,
+    agent_advertise_addr,
+    agent_endpoint_generation
+FROM nodes
+WHERE node_id = ? AND removed_at IS NULL
+"#;
+
 const TOMBSTONE_NODE_SQL: &str = r#"
 UPDATE nodes SET
     removed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
@@ -524,6 +575,7 @@ impl NodeRepository {
     }
 
     pub async fn upsert_node(&self, input: &NodeUpsertInput) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_upsert(input)?;
         let result = sqlx::query(UPSERT_NODE_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.hostname)
@@ -533,6 +585,11 @@ impl NodeRepository {
             .bind(&input.control_plane_version)
             .bind(input.enrolled_unix_ms)
             .bind(input.last_seen_unix_ms)
+            .bind(endpoint.transport)
+            .bind(endpoint.address)
+            .bind(endpoint.port)
+            .bind(endpoint.advertise_addr)
+            .bind(endpoint.reported)
             .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
@@ -618,7 +675,58 @@ impl NodeRepository {
         Ok(exists.is_some())
     }
 
+    /// Read the learned endpoint advertisement for a live node (ADR-029 §4).
+    ///
+    /// The returned transport is the persisted advertisement, not a resolved
+    /// dial target: callers use [`NodeTransportRecord::resolved_transport`] to
+    /// fall back to Unix when no complete TCP endpoint has been learned. A
+    /// missing or tombstoned row is [`StoreError::NotFound`].
+    pub async fn get_node_transport(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeTransportRecord, StoreError> {
+        sqlx::query_as::<_, NodeTransportRecord>(SELECT_NODE_TRANSPORT_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            })
+    }
+
     pub async fn upsert_inventory(&self, input: &NodeInventoryInput) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_inventory(input)?;
+        if !endpoint.reported {
+            // No advertisement in this report: leave the persisted endpoint and
+            // its generation untouched (the single-host Unix path is
+            // byte-identical to before this slice).
+            let mut conn = self.pool.acquire().await?;
+            return Self::upsert_inventory_on(&mut conn, input).await;
+        }
+
+        // An advertised endpoint and the inventory row it arrived with commit
+        // together, so a failed inventory write cannot leave the dial target
+        // fenced ahead of the report that justified it.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(UPDATE_NODE_ENDPOINT_SQL)
+            .bind(input.node_id.as_str())
+            .bind(endpoint.transport)
+            .bind(endpoint.address)
+            .bind(endpoint.port)
+            .bind(endpoint.advertise_addr)
+            .bind(input.reported_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+        Self::upsert_inventory_on(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn upsert_inventory_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &NodeInventoryInput,
+    ) -> Result<(), StoreError> {
         sqlx::query(UPSERT_NODE_INVENTORY_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.architecture)
@@ -639,7 +747,7 @@ impl NodeRepository {
             .bind(&input.hypervisor_capabilities)
             .bind(&input.authority_mode)
             .bind(input.reported_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
@@ -1294,6 +1402,13 @@ pub struct NodeUpsertInput {
     pub certificate_serial: Option<String>,
     pub agent_version: Option<String>,
     pub control_plane_version: Option<String>,
+    /// Learned agent endpoint advertisement (ADR-029 §4). `None` means the
+    /// report carries no advertisement: an existing endpoint is preserved and
+    /// a newly inserted row keeps the Unix default.
+    pub agent_transport: Option<NodeTransport>,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<u16>,
+    pub agent_advertise_addr: Option<String>,
     pub enrolled_unix_ms: i64,
     pub last_seen_unix_ms: i64,
 }
@@ -1321,6 +1436,12 @@ pub struct NodeInventoryInput {
     /// kebab-case spellings ([`AUTHORITY_MODE_LEGACY`] and friends).
     /// `None` = not reported (fail-open).
     pub authority_mode: Option<String>,
+    /// Learned agent endpoint advertisement (ADR-029 §4). `None` leaves the
+    /// persisted endpoint and generation unchanged.
+    pub agent_transport: Option<NodeTransport>,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<u16>,
+    pub agent_advertise_addr: Option<String>,
     pub reported_unix_ms: i64,
 }
 
@@ -1397,6 +1518,38 @@ impl NodeLifecycleRow {
     }
 }
 
+/// Persisted endpoint advertisement for a live node (ADR-029 §4).
+#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+pub struct NodeTransportRecord {
+    pub node_id: String,
+    pub agent_transport: String,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<i64>,
+    pub agent_advertise_addr: Option<String>,
+    pub agent_endpoint_generation: i64,
+}
+
+impl NodeTransportRecord {
+    /// The transport dispatch should use. A row without a complete TCP
+    /// advertisement resolves to Unix, so existing single-host nodes behave
+    /// exactly as before (ADR-029 I6). Resolution never consults `node_id` or
+    /// the Unix socket pattern (I4).
+    pub fn resolved_transport(&self) -> NodeTransport {
+        let has_address = self
+            .agent_grpc_address
+            .as_deref()
+            .is_some_and(|address| !address.trim().is_empty());
+        let has_port = self
+            .agent_grpc_port
+            .is_some_and(|port| (1..=i64::from(u16::MAX)).contains(&port));
+        if self.agent_transport == NodeTransport::Tcp.as_str() && has_address && has_port {
+            NodeTransport::Tcp
+        } else {
+            NodeTransport::Unix
+        }
+    }
+}
+
 /// One VM associated with a node, for removal safety and drain reporting.
 #[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
 pub struct NodeWorkloadRow {
@@ -1440,4 +1593,95 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
     i64::try_from(generation.get()).map_err(|source| StoreError::InvalidConfiguration {
         reason: format!("generation out of range for bigint column: {source}"),
     })
+}
+
+/// Normalized endpoint columns for one upsert/inventory write.
+///
+/// `reported == false` means the caller sent no advertisement; the persisted
+/// endpoint is left untouched. A Unix advertisement clears the TCP columns, and
+/// a TCP advertisement requires a host and a non-zero port.
+struct EndpointBinding<'a> {
+    transport: Option<&'a str>,
+    address: Option<&'a str>,
+    port: Option<i64>,
+    advertise_addr: Option<&'a str>,
+    reported: bool,
+}
+
+impl<'a> EndpointBinding<'a> {
+    fn from_upsert(input: &'a NodeUpsertInput) -> Result<Self, StoreError> {
+        Self::new(
+            input.node_id.as_str(),
+            input.agent_transport,
+            input.agent_grpc_address.as_deref(),
+            input.agent_grpc_port,
+            input.agent_advertise_addr.as_deref(),
+        )
+    }
+
+    fn from_inventory(input: &'a NodeInventoryInput) -> Result<Self, StoreError> {
+        Self::new(
+            input.node_id.as_str(),
+            input.agent_transport,
+            input.agent_grpc_address.as_deref(),
+            input.agent_grpc_port,
+            input.agent_advertise_addr.as_deref(),
+        )
+    }
+
+    fn new(
+        node_id: &str,
+        transport: Option<NodeTransport>,
+        address: Option<&'a str>,
+        port: Option<u16>,
+        advertise_addr: Option<&'a str>,
+    ) -> Result<Self, StoreError> {
+        let Some(transport) = transport else {
+            return Ok(Self {
+                transport: None,
+                address: None,
+                port: None,
+                advertise_addr: None,
+                reported: false,
+            });
+        };
+
+        match transport {
+            NodeTransport::Unix => Ok(Self {
+                transport: Some(NodeTransport::Unix.as_str()),
+                address: None,
+                port: None,
+                advertise_addr: None,
+                reported: true,
+            }),
+            NodeTransport::Tcp => {
+                let address = address
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .ok_or_else(|| StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "node {node_id}: tcp agent endpoint requires agent_grpc_address"
+                        ),
+                    })?;
+                let port = port.filter(|port| *port != 0).ok_or_else(|| {
+                    StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "node {node_id}: tcp agent endpoint requires a non-zero agent_grpc_port"
+                        ),
+                    }
+                })?;
+                let advertise_addr = advertise_addr
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .unwrap_or(address);
+                Ok(Self {
+                    transport: Some(NodeTransport::Tcp.as_str()),
+                    address: Some(address),
+                    port: Some(i64::from(port)),
+                    advertise_addr: Some(advertise_addr),
+                    reported: true,
+                })
+            }
+        }
+    }
 }

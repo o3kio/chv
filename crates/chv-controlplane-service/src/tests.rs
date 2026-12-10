@@ -253,6 +253,10 @@ async fn revoke_certificate_endpoint_is_admin_only_and_idempotent() {
             certificate_serial: Some("0a3f7b2c".into()),
             agent_version: None,
             control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })
@@ -358,6 +362,10 @@ async fn revoke_certificate_serial_shape_is_validated() {
             certificate_serial: Some("0a3f7b2c".into()),
             agent_version: None,
             control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })
@@ -1309,6 +1317,10 @@ async fn report_service_versions_refreshes_the_node_row_agent_version() {
             certificate_serial: Some("deadbeef".into()),
             agent_version: Some("0.4.0-rc.1".into()),
             control_plane_version: Some("0.4.0-rc.1".into()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })
@@ -1833,6 +1845,10 @@ async fn seed_node_with_certificate_serial(
         certificate_serial: serial.map(str::to_string),
         agent_version: Some("0.1.0".into()),
         control_plane_version: Some("0.1.0".into()),
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
         enrolled_unix_ms: 1000,
         last_seen_unix_ms: 1000,
     })

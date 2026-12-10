@@ -57,6 +57,10 @@ impl TestCluster {
                 certificate_serial: None,
                 agent_version: Some("0.1.0".to_string()),
                 control_plane_version: Some("0.1.0".to_string()),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1000,
                 last_seen_unix_ms: 1000,
             })
@@ -72,6 +76,10 @@ impl TestCluster {
                 certificate_serial: None,
                 agent_version: Some("0.1.0".to_string()),
                 control_plane_version: Some("0.1.0".to_string()),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1000,
                 last_seen_unix_ms: 1000,
             })
@@ -880,6 +888,10 @@ async fn test_enrollment_vtep_registration() {
             certificate_serial: None,
             agent_version: Some("0.1.0".to_string()),
             control_plane_version: Some("0.1.0".to_string()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 2000,
             last_seen_unix_ms: 2000,
         })

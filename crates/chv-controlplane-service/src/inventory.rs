@@ -172,6 +172,10 @@ impl InventoryService for InventoryServiceImplementation {
                 labels,
                 hypervisor_capabilities,
                 authority_mode: authority_mode_text(inventory.authority_mode),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 reported_unix_ms: now,
             })
             .await?;

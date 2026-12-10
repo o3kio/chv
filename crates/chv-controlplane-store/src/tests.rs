@@ -1,5 +1,6 @@
 use crate::*;
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState, ResourceId};
+use chv_controlplane_types::transport::NodeTransport;
 
 // NOTE: These tests run against the in-memory SQLite pool created by
 // `TestDb`; no external database or manual setup is required.
@@ -90,6 +91,10 @@ async fn test_bootstrap_result_repeatable_upsert() {
         certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
         enrolled_unix_ms: 0,
         last_seen_unix_ms: 0,
     })
@@ -177,6 +182,10 @@ async fn seed_node_for_serial_test(repo: &NodeRepository, node_id: &NodeId, seri
         certificate_serial: serial.map(str::to_string),
         agent_version: None,
         control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
         enrolled_unix_ms: 1000,
         last_seen_unix_ms: 1000,
     })
@@ -3911,6 +3920,10 @@ async fn tombstone_node_is_durable_idempotent_and_refuses_resurrection() {
             certificate_serial: Some("ffffffff".into()),
             agent_version: None,
             control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 4000,
             last_seen_unix_ms: 4000,
         })
@@ -4519,4 +4532,246 @@ async fn list_node_workloads_reports_desired_and_observed_placements() {
     let desired = &workloads[0];
     assert_eq!(desired.node_id, "node-w");
     assert_eq!(desired.desired_power_state.as_deref(), Some("Running"));
+}
+
+// ---------------------------------------------------------------------------
+// cluster-1.0 E01.1: learned node transport endpoints and the generation fence
+// ---------------------------------------------------------------------------
+
+fn node_transport_upsert_input(
+    node_id: &NodeId,
+    transport: Option<NodeTransport>,
+    address: Option<&str>,
+    port: Option<u16>,
+    advertise_addr: Option<&str>,
+) -> NodeUpsertInput {
+    NodeUpsertInput {
+        node_id: node_id.clone(),
+        hostname: "node-host".into(),
+        display_name: node_id.to_string(),
+        certificate_serial: None,
+        agent_version: None,
+        control_plane_version: None,
+        agent_transport: transport,
+        agent_grpc_address: address.map(str::to_string),
+        agent_grpc_port: port,
+        agent_advertise_addr: advertise_addr.map(str::to_string),
+        enrolled_unix_ms: 1_000,
+        last_seen_unix_ms: 1_000,
+    }
+}
+
+fn node_transport_inventory_input(
+    node_id: &NodeId,
+    cpu_count: i32,
+    transport: Option<NodeTransport>,
+    address: Option<&str>,
+    port: Option<u16>,
+    advertise_addr: Option<&str>,
+) -> NodeInventoryInput {
+    NodeInventoryInput {
+        node_id: node_id.clone(),
+        architecture: "x86_64".into(),
+        kernel_version: None,
+        os_release: None,
+        cpu_count,
+        memory_bytes: 8 * 1024 * 1024 * 1024,
+        disk_bytes: None,
+        cloud_hypervisor_version: None,
+        chv_agent_version: None,
+        chv_stord_version: None,
+        chv_nwd_version: None,
+        host_bundle_version: None,
+        inventory_status: Some("test".into()),
+        storage_classes: None,
+        network_capabilities: None,
+        labels: None,
+        hypervisor_capabilities: None,
+        authority_mode: None,
+        agent_transport: transport,
+        agent_grpc_address: address.map(str::to_string),
+        agent_grpc_port: port,
+        agent_advertise_addr: advertise_addr.map(str::to_string),
+        reported_unix_ms: 2_000,
+    }
+}
+
+#[tokio::test]
+async fn node_transport_defaults_to_unix_and_generation_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-default").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "unix");
+    assert_eq!(record.agent_grpc_address, None);
+    assert_eq!(record.agent_grpc_port, None);
+    assert_eq!(record.agent_advertise_addr, None);
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport(), NodeTransport::Unix);
+}
+
+#[tokio::test]
+async fn first_tcp_advertisement_persists_endpoint_without_bumping_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-first-tcp").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.20")
+    );
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport(), NodeTransport::Tcp);
+}
+
+#[tokio::test]
+async fn changing_only_the_port_bumps_generation_by_exactly_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-port-change").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9444),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_grpc_port, Some(9444));
+    assert_eq!(record.agent_endpoint_generation, 2);
+
+    // A further unrelated field change must not advance it again.
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id, 16, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        2
+    );
+}
+
+#[tokio::test]
+async fn re_reporting_the_same_endpoint_does_not_bump_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-idempotent").unwrap();
+
+    let input = node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    );
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+    repo.upsert_inventory(&input).await.unwrap();
+    let after_first = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(after_first.agent_endpoint_generation, 2);
+
+    repo.upsert_inventory(&input).await.unwrap();
+    let after_re_report = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        after_re_report.agent_endpoint_generation, after_first.agent_endpoint_generation,
+        "re-reporting the identical dial triple must not advance the generation"
+    );
+    assert_eq!(after_re_report.agent_grpc_port, Some(9443));
+}
+
+#[tokio::test]
+async fn re_enrollment_bumps_endpoint_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-reenroll").unwrap();
+
+    let input = node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    );
+    repo.upsert_node(&input).await.unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        1
+    );
+
+    repo.upsert_node(&input).await.unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        2,
+        "re-enrollment must fence pooled clients even with an unchanged endpoint"
+    );
+}
+
+#[tokio::test]
+async fn unix_node_generation_unchanged_by_unrelated_inventory_updates() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-unix").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id, 32, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "unix");
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport(), NodeTransport::Unix);
+    assert_eq!(record.agent_grpc_address, None);
+    assert_eq!(record.agent_grpc_port, None);
 }

@@ -260,6 +260,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 certificate_serial: Some(cert.serial.clone()),
                 agent_version: Some(versions.chv_agent_version.clone()),
                 control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: now,
                 last_seen_unix_ms: now,
             })
@@ -331,6 +335,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 // (first contact) and is re-reported on every periodic
                 // inventory cycle.
                 authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 reported_unix_ms: now,
             })
             .await?;
@@ -869,6 +877,10 @@ mod audit_coupling_tests {
                 certificate_serial: Some("old-serial".into()),
                 agent_version: None,
                 control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1_000,
                 last_seen_unix_ms: 1_000,
             })

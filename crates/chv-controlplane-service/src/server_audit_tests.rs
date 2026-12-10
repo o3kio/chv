@@ -934,6 +934,10 @@ async fn seed_node(db: &TestDb, node_id: &str, serial: Option<&str>) {
             certificate_serial: serial.map(str::to_string),
             agent_version: Some("0.1.0".into()),
             control_plane_version: Some("0.1.0".into()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })

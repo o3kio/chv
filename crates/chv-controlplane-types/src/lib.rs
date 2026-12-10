@@ -6,6 +6,7 @@ pub mod constants;
 pub mod domain;
 pub mod fragment;
 pub mod state;
+pub mod transport;
 
 pub use cluster::{
     contract_health, derive_node_health, node_is_schedulable, HEALTH_HEALTHY, HEALTH_SUSPECT,
@@ -19,3 +20,4 @@ pub use domain::{
     ResourceKind, ResourceRef,
 };
 pub use fragment::{NetworkExposureSpec, NetworkSpec, NodeSpec, VmSpec, VolumeSpec};
+pub use transport::{NodeEndpoint, NodeEndpointError, NodeTransport};
