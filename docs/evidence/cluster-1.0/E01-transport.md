@@ -180,13 +180,15 @@ This is the D-CL3 timeline with strict `>` boundaries: suspect between 15 s and
 30 s, unreachable after 30 s. The other four nodes never flipped, and `chv-e`
 recovered without re-enrollment, so there was no cross-node identity confusion.
 
-**Observed contract gap (not fixed here):** the top-level `health` field stayed
-`Healthy` throughout because it projects the agent's last *declared*
-`health_status`, not the derived value. The authoritative
-`placement.derived_health` and `schedulable` moved correctly, but the WebUI
-nodes list filters on `health`, so an unreachable node can still render as
-healthy. This belongs with the E05/BFF follow-up (derive `health` via
-`contract_health()` and teach the UI `unreachable`/`degraded`).
+**Contract gap fixed on this branch:** the top-level `health` field previously
+projected the agent's last *declared* `health_status`, so an unreachable node
+kept rendering `Healthy`. It now returns `contract_health(derive_node_health(…))`
+— `healthy|degraded|unreachable|unknown` — while `placement.derived_health`
+keeps the metric vocabulary (`healthy|suspect|unreachable|unknown`). The WebUI
+nodes list therefore stops counting a partitioned node as healthy. Regression
+tests: `cargo test -p chv-webui-bff --test vm_placement`
+(`node_list_health_is_derived_not_the_last_agent_declaration`,
+`fresh_agent_warning_renders_degraded`).
 
 ## 7. Node reboot
 
@@ -220,7 +222,9 @@ chv-e  Healthy  TenantReady  last_seen 2026-12-10T13:51:11Z
 
 ## Follow-ups
 
-- BFF `health` projection vs `placement.derived_health` (see §6).
 - E01.5b `connect_with_tls` fix: a configured trust anchor now always builds
   TLS; a half-configured client identity is refused instead of silently
   dialling without a certificate.
+- WebUI tone mapping: `degraded` currently renders with the `failed` tone
+  (`normalizeTone`); the BFF value is correct, the presentation choice is a
+  separate UI polish item.

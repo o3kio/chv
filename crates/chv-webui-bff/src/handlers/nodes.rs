@@ -13,7 +13,7 @@ use chv_controlplane_types::domain::{
     ActorId, EventSeverity, EventType, NodeId, ResourceId, ResourceKind,
 };
 
-use chv_controlplane_types::cluster::{derive_node_health, node_is_schedulable};
+use chv_controlplane_types::cluster::{contract_health, derive_node_health, node_is_schedulable};
 
 pub async fn list_nodes(
     BearerToken(_claims): BearerToken,
@@ -137,7 +137,7 @@ pub async fn list_nodes(
                 "name": r.name,
                 "cluster": "",
                 "state": r.state,
-                "health": r.health,
+                "health": operator_health(&r),
                 "cpu": r.cpu,
                 "memory": r.memory,
                 "storage": r.storage,
@@ -399,7 +399,7 @@ pub async fn get_node(
                     "name": r.name,
                     "cluster": "",
                     "state": r.state,
-                    "health": r.health,
+                    "health": operator_health(&r),
                     "version": r.version,
                     "cpu": r.cpu,
                     "memory": r.memory,
@@ -748,6 +748,26 @@ fn parse_caps(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_else(|_| vec![raw.to_string()])
 }
 
+/// One node's derived health on the CP receipt clock (D-CL3).
+fn node_derived_health(row: &NodeRow) -> &'static str {
+    derive_node_health(
+        row.has_observation != 0,
+        &row.state,
+        Some(row.health.as_str()),
+        row.evidence_age_seconds,
+        row.inventory_age_seconds,
+    )
+}
+
+/// The operator-facing `health` field is the derived value, not the agent's
+/// last declared status. Projecting the declaration meant an unreachable node
+/// kept rendering `Healthy` forever after its last report; the contract
+/// vocabulary is `healthy|degraded|unreachable|unknown` and a stale projection
+/// must never be presented as healthy.
+fn operator_health(row: &NodeRow) -> &'static str {
+    contract_health(node_derived_health(row))
+}
+
 /// The cluster-1.0 placement projection for the node list/detail.
 ///
 /// `schedulable` is the same predicate placement uses: `TenantReady`, not
@@ -755,13 +775,7 @@ fn parse_caps(raw: &str) -> Vec<String> {
 /// `healthy`, and advertised capacity. Capacity is committed live-VM
 /// vCPU/memory, not a second free-space counter.
 fn placement_projection(row: &NodeRow) -> Value {
-    let health = derive_node_health(
-        row.has_observation != 0,
-        &row.state,
-        Some(row.health.as_str()),
-        row.evidence_age_seconds,
-        row.inventory_age_seconds,
-    );
+    let health = node_derived_health(row);
     let schedulable = node_is_schedulable(
         &row.state,
         Some(&row.desired_state),
