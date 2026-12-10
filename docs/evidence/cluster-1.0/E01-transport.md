@@ -88,13 +88,19 @@ commit path as rotation, with `enrollment.json` (node id, issued client/server
 serials, enrollment id, timestamp) inside the generation. A fresh enrollment
 supersedes any older generation atomically; the old generation only survives as
 `identity/previous`. A durable `identity/.enrollment-in-progress` marker is
-written before publishing and cleared only after the cache records the
-enrollment, so a crash between the pointer commit and the cache save finalizes
-the committed generation at startup instead of re-enrolling with a consumed
-token. A markerless pre-existing generation never finalizes: deleting only the
-cache still forces re-enrollment. The residual window is between receiving the
-issued response and writing the marker; nothing local records that enrollment
-was in flight, so recovery is a fresh bootstrap token.
+written before publishing. For enrollment, the marker plus a complete generation
+whose `enrollment.json` matches it is the commit evidence: a crash between the
+pointer commit and the cache save finalizes the committed generation at startup.
+A crash between the generation rename and the pointer replace leaves a complete
+pointerless generation; startup adopts it only when its enrollment id **and**
+node id match the marker, repoints `identity/current` at it before saving the
+cache and clearing the marker, and retries on failure. A generation with a
+mismatched or missing enrollment id/node id is never adopted. This pointerless
+path is enrollment-only: rotation still prefers a valid `current`/`previous`.
+A markerless pre-existing generation never finalizes: deleting only the cache
+still forces re-enrollment. The residual window is between receiving the issued
+response and writing the marker; nothing local records that enrollment was in
+flight, so recovery is a fresh bootstrap token.
 
 These are contract tests, not lab re-runs:
 
@@ -108,9 +114,15 @@ These are contract tests, not lab re-runs:
   `cache_only_delete_without_a_marker_does_not_finalize_an_old_generation`.
 - `cargo test -p chv-agent crash_after_the_response_before_the_marker_leaves_a_normal_enrollment`,
   `crash_after_marker_before_generation_commit_does_not_finalize`,
+  `crash_after_generation_rename_before_pointer_is_finalized_and_repoints_current`
+  (complete orphaned generation adopted, `identity/current` repointed, cache
+  complete, marker cleared, second restart stays on it),
   `cache_save_failure_is_reported_and_finalized_at_startup`, and
-  `cache_saved_before_marker_clear_finalizes_idempotently` — the four crash
-  windows around the marker/generation/cache boundaries.
+  `cache_saved_before_marker_clear_finalizes_idempotently` — the enrollment
+  crash windows. `enrollment_finalize_refuses_a_pointerless_generation_with_a_different_node_id`
+  and `enrollment_finalize_refuses_a_pointerless_generation_without_enrollment_metadata`
+  prove an orphaned generation is never adopted without a matching enrollment
+  and node id.
 
 ## 2. Certificate rotation
 
@@ -155,7 +167,8 @@ validates the client rustls config and the node-server pair through the same
 `TcpListenerConfig` parser the listener uses, renames staging to a new
 generation under `{runtime_dir}/identity/`, fsyncs the parent, records the
 previous generation as last-known-good, and only then atomically replaces
-`identity/current`. That pointer replace is the single commit point. A failure
+`identity/current`. For a rotation — and for switching the identity the running
+listener serves — that pointer replace is the single commit point. A failure
 at any of the five writes (or validation, rename, or pointer write) leaves the
 live generation and the cached paths byte-identical; a partial generation is
 never selected. The cache is rewritten only after the pointer commit. The

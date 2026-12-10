@@ -2,10 +2,19 @@
 //!
 //! Node credentials are written as a complete candidate generation under
 //! `{runtime_dir}/identity/<generation>/`, validated as a set, and only then
-//! selected by atomically replacing the `identity/current` pointer. The pointer
-//! replace is the single commit point: a crash before it leaves the previous
-//! generation live, and a crash after it leaves a complete generation that the
-//! next startup can resolve.
+//! selected by atomically replacing the `identity/current` pointer. For a
+//! **rotation** the pointer replace is the single commit point: a crash before
+//! it leaves the previous generation live, and a crash after it leaves a
+//! complete generation that the next startup can resolve.
+//!
+//! Enrollment has one extra recovery step. A crash between the generation
+//! rename and the pointer replace leaves a complete, pointerless generation
+//! after the control plane has already consumed the one-time bootstrap token.
+//! [`resolve_enrollment_generation`] may then select that generation **only**
+//! when its `enrollment.json` matches the durable in-progress marker, and
+//! [`adopt_generation`] repoints `identity/current` before the enrollment is
+//! recorded as complete. A pointerless generation is never adopted by normal
+//! rotation resolution.
 //!
 //! A failed rotation never overwrites the live generation, and the cache is
 //! only updated after the pointer commit. The previous generation is retained
@@ -32,10 +41,13 @@ const SERVER_PRIVATE_KEY: &str = "server.key";
 
 /// Durable enrollment metadata written *inside* an enrollment generation.
 ///
-/// The pointer commit is the only commit point, so a crash between the commit
-/// and the cache save must still leave a self-describing identity. This file
-/// is that description: the next startup can rebuild the cache from it without
-/// the one-time bootstrap token (which the control plane consumed).
+/// For a rotation the pointer commit is the only commit point, so a crash
+/// between the commit and the cache save must still leave a self-describing
+/// identity. This file is that description: the next startup can rebuild the
+/// cache from it without the one-time bootstrap token (which the control plane
+/// consumed). For enrollment it is also the proof that lets a complete but
+/// pointerless generation be adopted: the enrollment id and node id must match
+/// the durable marker exactly.
 pub const ENROLLMENT_METADATA: &str = "enrollment.json";
 
 /// Durable "enrollment in progress" marker. It is written before a generation
@@ -227,6 +239,11 @@ pub struct StageHooks {
     /// Fail after the staging directory became a generation directory but
     /// before the pointer commit, exercising the durable-abort path.
     pub fail_after_generation_rename: bool,
+    /// Fail after the staging directory became a generation directory and
+    /// leave the complete generation in place with no pointer naming it.
+    /// This is the test-only simulation of a crash in that window; the
+    /// generation is otherwise indistinguishable from a real published one.
+    pub fail_after_generation_rename_keeping_generation: bool,
     /// Fail the `previous` pointer write (before the current pointer commit).
     pub fail_previous_pointer: bool,
 }
@@ -744,8 +761,11 @@ async fn candidate_is_valid(
     Ok(())
 }
 
-/// Write, validate, and publish a new generation. The current pointer replace
-/// is the only commit point; nothing at the old paths is touched.
+/// Write, validate, and publish a new generation. For a rotation the current
+/// pointer replace is the only commit point; nothing at the old paths is
+/// touched. Enrollment callers get the same publish path and finalize the
+/// pointer through [`adopt_generation`] if they crash before this function
+/// commits it.
 pub async fn publish_generation(
     runtime_dir: &Path,
     material: GenerationMaterial<'_>,
@@ -880,6 +900,19 @@ pub async fn publish_generation(
         return Err(error);
     }
 
+    // Test-only crash point: the generation exists on disk, is complete, and
+    // no pointer names it. Unlike `fail_after_generation_rename`, this leaves
+    // the generation selectable for enrollment finalization.
+    if hooks.fail_after_generation_rename_keeping_generation {
+        return Err(IdentityError::io(
+            "publish identity generation",
+            &generation_dir,
+            io::Error::other(
+                "injected publish failure after the generation rename (generation kept)",
+            ),
+        ));
+    }
+
     // Test-only crash point: the generation exists on disk, but no pointer
     // names it and the caller never saw success.
     if hooks.fail_after_generation_rename {
@@ -1001,4 +1034,114 @@ pub async fn resolve_identity(
             None
         }
     }
+}
+
+/// A complete generation whose durable enrollment metadata matches an
+/// in-progress enrollment marker.
+#[derive(Debug, Clone)]
+pub struct EnrollmentGeneration {
+    pub generation: String,
+    pub paths: IdentityPaths,
+    pub metadata: EnrollmentMetadata,
+}
+
+/// Find the validated generation that finishes an interrupted enrollment.
+///
+/// This is the **only** path that may select a generation `identity/current`
+/// does not name, and it never falls back to `<generation>/` paths alone: the
+/// generation's `enrollment.json` must carry the marker's enrollment id and
+/// node id. That covers the crash window between the generation rename and the
+/// pointer replace, after the control plane has already consumed the one-time
+/// bootstrap token. A mismatched, metadata-less, unreadable, or invalid
+/// generation is skipped, never adopted.
+///
+/// Normal rotation resolution ([`resolve_identity`]) is unaffected: a valid
+/// `current`/`previous` is still preferred and a pointerless generation never
+/// silently replaces it for rotation.
+pub async fn resolve_enrollment_generation(
+    runtime_dir: &Path,
+    intent: &EnrollmentIntent,
+    server_validation: Option<ServerValidation<'_>>,
+    require_server: bool,
+) -> Option<EnrollmentGeneration> {
+    let identity_dir = identity_dir(runtime_dir);
+    for generation in list_generations(&identity_dir).await {
+        let Some(metadata) = read_generation_metadata(runtime_dir, &generation).await else {
+            continue;
+        };
+        if metadata.schema != EnrollmentMetadata::SCHEMA
+            || metadata.enrollment_id != intent.enrollment_id
+            || metadata.node_id != intent.node_id
+        {
+            continue;
+        }
+        let paths = IdentityPaths::for_generation(&identity_dir, &generation);
+        match candidate_is_valid(&paths, server_validation, require_server).await {
+            Ok(()) => {
+                return Some(EnrollmentGeneration {
+                    generation,
+                    paths,
+                    metadata,
+                })
+            }
+            Err(error) => {
+                warn!(
+                    generation,
+                    enrollment_id = %intent.enrollment_id,
+                    error = %error,
+                    "the generation matching the in-progress enrollment is unusable; \
+                     trying the next candidate"
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Atomically point `identity/current` at an already validated generation.
+///
+/// Used only to finish an interrupted enrollment after
+/// [`resolve_enrollment_generation`] matched the durable marker. The rules are
+/// the same as a rotation publish: the generation name is the path-traversal
+/// guard, the target must be a real directory, `previous` is written from the
+/// prior `current` first, and the pointer replace is a temp-file fsync +
+/// rename + directory fsync. If writing `previous` fails, `current` is left
+/// untouched so the next startup retries with the marker still present.
+pub async fn adopt_generation(runtime_dir: &Path, generation: &str) -> Result<(), IdentityError> {
+    let identity_dir = identity_dir(runtime_dir);
+    ensure_identity_dir(&identity_dir).await?;
+    let generation_dir = identity_dir.join(generation);
+    if !is_generation_name(generation) {
+        return Err(IdentityError::invalid(
+            &generation_dir,
+            "not a valid identity generation name",
+        ));
+    }
+    match tokio::fs::symlink_metadata(&generation_dir).await {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(IdentityError::invalid(
+                &generation_dir,
+                "identity generation must be a real directory, not a symlink or special file",
+            ))
+        }
+        Err(error) => {
+            return Err(IdentityError::io(
+                "inspect identity generation",
+                &generation_dir,
+                error,
+            ))
+        }
+    }
+
+    let current = read_pointer(&identity_dir, CURRENT_POINTER).await;
+    if current.as_deref() == Some(generation) {
+        return Ok(());
+    }
+    // Record the last-known-good pointer before changing `current`, exactly as
+    // a rotation does.
+    if let Some(current) = current.as_deref() {
+        write_pointer(&identity_dir, PREVIOUS_POINTER, current).await?;
+    }
+    write_pointer(&identity_dir, CURRENT_POINTER, generation).await
 }

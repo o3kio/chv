@@ -696,28 +696,31 @@ async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
     }
 }
 
-/// Finish an enrollment that committed an identity generation but did not
-/// durably save the cache (crash between the pointer commit and the cache
-/// save, or a failed cache write).
+/// Finish an enrollment that published an identity generation but did not
+/// durably save the cache (a crash between the pointer commit and the cache
+/// save, a failed cache write, or a crash after the generation rename before
+/// the pointer replace).
 ///
-/// The durable marker is the only trigger. A pre-existing generation without
-/// a marker never finalizes: an operator who deletes only the cache must
-/// re-enroll, not silently adopt an old identity. The generation's
-/// `enrollment.json` must name the same enrollment as the marker, so a stale
-/// or unrelated generation can neither satisfy nor clear an in-progress
-/// enrollment.
+/// The durable marker is the only trigger. The generation must be complete,
+/// validated, and carry an `enrollment.json` whose enrollment id **and** node
+/// id match the marker; the pointerless window after the generation rename is
+/// the deliberate recovery path because the control plane has already consumed
+/// the one-time bootstrap token. A pre-existing generation without a marker
+/// never finalizes, and an orphaned generation with a mismatched or missing
+/// enrollment identity is never adopted. The generation is made `current`
+/// before the cache is saved, so the pointer names the identity that the cache
+/// records.
 ///
 /// Returns `true` when the cache now records the enrollment. The marker is
-/// cleared only after that save; any failure leaves it in place for the next
-/// startup.
+/// cleared only after the repoint and that save; any failure leaves it in
+/// place for the next startup.
 async fn finalize_enrollment_from_marker(config: &AgentConfig, cache: &mut NodeCache) -> bool {
     let Some(intent) = identity::enrollment_intent(&config.runtime_dir).await else {
         return false;
     };
-    let cached = cached_identity_paths(cache);
-    let Some(resolved) = identity::resolve_identity(
+    let Some(adopted) = identity::resolve_enrollment_generation(
         &config.runtime_dir,
-        cached.as_ref(),
+        &intent,
         server_validation(config.agent.grpc.as_ref()),
         config.agent.grpc.is_some(),
     )
@@ -725,49 +728,30 @@ async fn finalize_enrollment_from_marker(config: &AgentConfig, cache: &mut NodeC
     else {
         warn!(
             enrollment_id = %intent.enrollment_id,
-            "an enrollment marker exists but no usable identity generation was committed; \
-             enrollment must run again"
+            "an enrollment marker exists but no complete, valid generation carries matching \
+             enrollment metadata; enrollment must run again"
         );
         return false;
     };
-    let Some(generation) = resolved.generation.as_deref() else {
+    let generation = adopted.generation.as_str();
+    let metadata = &adopted.metadata;
+
+    // `identity/current` is the commit pointer for serving. A crash between
+    // the generation rename and the pointer replace leaves the matching
+    // generation pointerless; repoint it before recording the enrollment so
+    // startup/rotation cannot select a different generation.
+    if let Err(error) = identity::adopt_generation(&config.runtime_dir, generation).await {
         warn!(
-            enrollment_id = %intent.enrollment_id,
-            "an enrollment marker exists but only a cached/legacy identity is usable; \
-             enrollment must run again"
-        );
-        return false;
-    };
-    let Some(metadata) = identity::read_generation_metadata(&config.runtime_dir, generation).await
-    else {
-        warn!(
+            %error,
             generation,
             enrollment_id = %intent.enrollment_id,
-            "the current generation carries no enrollment metadata; refusing to finalize an \
-             enrollment from an arbitrary pre-existing generation"
-        );
-        return false;
-    };
-    if metadata.schema != identity::EnrollmentMetadata::SCHEMA {
-        warn!(
-            generation,
-            schema = metadata.schema,
-            "enrollment metadata has an unsupported schema; refusing to finalize"
-        );
-        return false;
-    }
-    if metadata.enrollment_id != intent.enrollment_id || metadata.node_id != intent.node_id {
-        warn!(
-            generation,
-            enrollment_id = %intent.enrollment_id,
-            generation_enrollment_id = %metadata.enrollment_id,
-            "the current generation does not match the in-progress enrollment; refusing to \
-             finalize it"
+            "the matching enrollment generation could not be made current; the marker stays \
+             and startup will retry the finalize"
         );
         return false;
     }
 
-    record_generation_paths(cache, &resolved.paths);
+    record_generation_paths(cache, &adopted.paths);
     let previously_complete = cache.enrollment_complete;
     cache.node_id = metadata.node_id.clone();
     cache.last_certificate_rotation_unix_ms = Some(metadata.issued_unix_ms);
@@ -3472,6 +3456,51 @@ mod tests {
         }
     }
 
+    fn enrollment_test_metadata(
+        intent: &identity::EnrollmentIntent,
+        node_id: &str,
+    ) -> identity::EnrollmentMetadata {
+        identity::EnrollmentMetadata {
+            schema: identity::EnrollmentMetadata::SCHEMA,
+            enrollment_id: intent.enrollment_id.clone(),
+            node_id: node_id.to_string(),
+            client_serial: None,
+            server_serial: None,
+            issued_unix_ms: intent.started_unix_ms,
+        }
+    }
+
+    fn enrollment_test_material<'a>(
+        issued: &'a BootstrapResponse,
+        metadata: Option<&'a identity::EnrollmentMetadata>,
+    ) -> GenerationMaterial<'a> {
+        GenerationMaterial {
+            client_certificate: &issued.certificate_pem,
+            client_private_key: &issued.private_key_pem,
+            ca_certificate: &issued.ca_pem,
+            server_certificate: Some(&issued.server_certificate_pem),
+            server_private_key: Some(&issued.server_private_key_pem),
+            enrollment: metadata,
+        }
+    }
+
+    fn managed_generation_names(config: &AgentConfig) -> Vec<String> {
+        let mut names = Vec::new();
+        let identity_dir = identity::identity_dir(&config.runtime_dir);
+        for entry in std::fs::read_dir(&identity_dir).expect("identity directory") {
+            let name = entry
+                .expect("identity directory entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            if !name.starts_with('.') {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+    }
+
     fn grpc_test_config() -> AgentGrpcConfig {
         AgentGrpcConfig {
             bind: "0.0.0.0:9443".parse().unwrap(),
@@ -3888,28 +3917,16 @@ mod tests {
         identity::begin_enrollment(&config.runtime_dir, &intent)
             .await
             .unwrap();
-        let metadata = identity::EnrollmentMetadata {
-            schema: identity::EnrollmentMetadata::SCHEMA,
-            enrollment_id: intent.enrollment_id.clone(),
-            node_id: issued.node_id.clone(),
-            client_serial: None,
-            server_serial: None,
-            issued_unix_ms: now,
-        };
-        let material = GenerationMaterial {
-            client_certificate: &issued.certificate_pem,
-            client_private_key: &issued.private_key_pem,
-            ca_certificate: &issued.ca_pem,
-            server_certificate: Some(&issued.server_certificate_pem),
-            server_private_key: Some(&issued.server_private_key_pem),
-            enrollment: Some(&metadata),
-        };
+        let metadata = enrollment_test_metadata(&intent, &issued.node_id);
+        let material = enrollment_test_material(&issued, Some(&metadata));
+        // Fail before the staging directory becomes a generation: the marker
+        // survives, but there is no complete renamed generation to adopt.
         let error = identity::publish_generation(
             &config.runtime_dir,
             material,
             None,
             StageHooks {
-                fail_after_generation_rename: true,
+                fail_write_at: Some(5),
                 ..StageHooks::default()
             },
         )
@@ -3921,6 +3938,14 @@ mod tests {
                 .join("current")
                 .exists(),
             "an aborted publish must not leave a pointer"
+        );
+        // Leave a staging directory behind too: it is never a candidate.
+        let staging = identity::identity_dir(&config.runtime_dir).join(".staging-interrupted");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("client.crt"), &issued.certificate_pem).unwrap();
+        assert!(
+            managed_generation_names(&config).is_empty(),
+            "a staging-only failure must leave no complete generation"
         );
         let mut cache = NodeCache::new("unknown");
         assert!(!finalize_enrollment_from_marker(&config, &mut cache).await);
@@ -3934,7 +3959,235 @@ mod tests {
             )
             .await
             .is_none(),
-            "the discarded generation must not be selectable"
+            "no generation was committed, so none may be selectable"
+        );
+        assert!(identity::enrollment_intent(&config.runtime_dir)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn crash_after_generation_rename_before_pointer_is_finalized_and_repoints_current() {
+        let ca = enrollment_test_ca("test-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let (issued, _, _) = enrollment_response_with_server_identity(&ca);
+        let now = now_unix_ms();
+        let intent = identity::EnrollmentIntent::new(issued.node_id.clone(), None, now);
+        identity::begin_enrollment(&config.runtime_dir, &intent)
+            .await
+            .unwrap();
+        let metadata = enrollment_test_metadata(&intent, &issued.node_id);
+
+        // A crash after the staging rename but before the pointer replace: the
+        // generation is complete and durable, but `identity/current` does not
+        // name it. The control plane has already consumed the token.
+        let error = identity::publish_generation(
+            &config.runtime_dir,
+            enrollment_test_material(&issued, Some(&metadata)),
+            server_validation(config.agent.grpc.as_ref()),
+            StageHooks {
+                fail_after_generation_rename_keeping_generation: true,
+                ..StageHooks::default()
+            },
+        )
+        .await
+        .expect_err("the simulated crash must abort the publish");
+        assert!(error.to_string().contains("injected"), "{error}");
+
+        let identity_dir = identity::identity_dir(&config.runtime_dir);
+        assert!(
+            !identity_dir.join("current").exists(),
+            "the simulated crash is before the pointer replace"
+        );
+        let generations = managed_generation_names(&config);
+        assert_eq!(generations.len(), 1, "{generations:?}");
+        let adopted = generations[0].clone();
+        let issued_client_serial = chv_agent_core::tls::certificate_serial_from_pem(
+            &issued.certificate_pem,
+            "issued client",
+        )
+        .unwrap();
+        let issued_server_serial = chv_agent_core::tls::certificate_serial_from_pem(
+            &issued.server_certificate_pem,
+            "issued server",
+        )
+        .unwrap();
+
+        // Restart 1: the marker plus the matching complete generation must
+        // finalize, repoint `current`, save the cache, then clear the marker.
+        let mut restarted = NodeCache::new("unknown");
+        assert!(finalize_enrollment_from_marker(&config, &mut restarted).await);
+        assert!(restarted.enrollment_complete);
+        assert_eq!(restarted.node_id, issued.node_id);
+        assert_eq!(
+            std::fs::read_to_string(identity_dir.join("current"))
+                .unwrap()
+                .trim(),
+            adopted,
+            "finalization must repoint identity/current at the adopted generation"
+        );
+        assert!(
+            identity::enrollment_intent(&config.runtime_dir)
+                .await
+                .is_none(),
+            "the marker may be cleared only after the repoint and cache save"
+        );
+        assert_eq!(
+            restarted.certificate_path.as_deref(),
+            Some(
+                identity_dir
+                    .join(&adopted)
+                    .join("client.crt")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            cached_identity_paths(&restarted).as_ref(),
+            Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
+            true,
+        )
+        .await
+        .expect("the adopted generation must be the serving identity");
+        assert_eq!(resolved.generation.as_deref(), Some(adopted.as_str()));
+        assert_eq!(
+            identity_serial(
+                resolved.paths.client_certificate.to_str().unwrap(),
+                "restart client"
+            ),
+            issued_client_serial
+        );
+        assert_eq!(
+            identity_serial(
+                resolved
+                    .paths
+                    .server_certificate
+                    .as_deref()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "restart server"
+            ),
+            issued_server_serial
+        );
+
+        // Restart 2: the cache and pointer already agree; a new finalize is a
+        // no-op and the same generation stays current.
+        let mut second = load_or_initialize_cache(&config).await;
+        assert!(!finalize_enrollment_from_marker(&config, &mut second).await);
+        recover_identity_layout(&config, &mut second).await;
+        assert!(second.enrollment_complete);
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            cached_identity_paths(&second).as_ref(),
+            Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
+            true,
+        )
+        .await
+        .expect("the adopted generation must survive the second restart");
+        assert_eq!(resolved.generation.as_deref(), Some(adopted.as_str()));
+        assert_eq!(
+            identity_serial(
+                resolved.paths.client_certificate.to_str().unwrap(),
+                "second restart client"
+            ),
+            issued_client_serial
+        );
+        assert_eq!(
+            identity_serial(
+                resolved
+                    .paths
+                    .server_certificate
+                    .as_deref()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "second restart server"
+            ),
+            issued_server_serial
+        );
+    }
+
+    #[tokio::test]
+    async fn enrollment_finalize_refuses_a_pointerless_generation_with_a_different_node_id() {
+        let ca = enrollment_test_ca("test-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let (issued, _, _) = enrollment_response_with_server_identity(&ca);
+        let now = now_unix_ms();
+        let intent = identity::EnrollmentIntent::new(issued.node_id.clone(), None, now);
+        identity::begin_enrollment(&config.runtime_dir, &intent)
+            .await
+            .unwrap();
+        let metadata = enrollment_test_metadata(&intent, "a-different-node");
+        let error = identity::publish_generation(
+            &config.runtime_dir,
+            enrollment_test_material(&issued, Some(&metadata)),
+            None,
+            StageHooks {
+                fail_after_generation_rename_keeping_generation: true,
+                ..StageHooks::default()
+            },
+        )
+        .await
+        .expect_err("the simulated crash must abort the publish");
+        assert!(error.to_string().contains("injected"), "{error}");
+
+        let mut cache = NodeCache::new("unknown");
+        assert!(
+            !finalize_enrollment_from_marker(&config, &mut cache).await,
+            "a pointerless generation with a different node id must never be adopted"
+        );
+        assert!(!cache.enrollment_complete);
+        assert!(
+            !identity::identity_dir(&config.runtime_dir)
+                .join("current")
+                .exists(),
+            "the refused generation must stay pointerless"
+        );
+        assert!(identity::enrollment_intent(&config.runtime_dir)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn enrollment_finalize_refuses_a_pointerless_generation_without_enrollment_metadata() {
+        let ca = enrollment_test_ca("test-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let (issued, _, _) = enrollment_response_with_server_identity(&ca);
+        let now = now_unix_ms();
+        let intent = identity::EnrollmentIntent::new(issued.node_id.clone(), None, now);
+        identity::begin_enrollment(&config.runtime_dir, &intent)
+            .await
+            .unwrap();
+        let error = identity::publish_generation(
+            &config.runtime_dir,
+            enrollment_test_material(&issued, None),
+            None,
+            StageHooks {
+                fail_after_generation_rename_keeping_generation: true,
+                ..StageHooks::default()
+            },
+        )
+        .await
+        .expect_err("the simulated crash must abort the publish");
+        assert!(error.to_string().contains("injected"), "{error}");
+
+        let mut cache = NodeCache::new("unknown");
+        assert!(
+            !finalize_enrollment_from_marker(&config, &mut cache).await,
+            "a pointerless generation without enrollment.json must never be adopted"
+        );
+        assert!(!cache.enrollment_complete);
+        assert!(
+            !identity::identity_dir(&config.runtime_dir)
+                .join("current")
+                .exists(),
+            "the refused generation must stay pointerless"
         );
         assert!(identity::enrollment_intent(&config.runtime_dir)
             .await

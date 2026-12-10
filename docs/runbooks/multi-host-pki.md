@@ -193,11 +193,15 @@ The node-server certificate used by the listener is always the **managed
 enrolled node-server identity**. Enrollment publishes the complete
 node-client/node-server/CA set as a managed generation under
 `{runtime_dir}/identity/<generation>/` (`client.crt`, `client.key`, `ca.crt`,
-`server.crt`, `server.key`, plus `enrollment.json`) and commits it with the same
-`identity/current` pointer replace that rotation uses. Startup adoption and
+`server.crt`, `server.key`, plus `enrollment.json`) and commits it with the
+`identity/current` pointer replace that rotation uses; startup completes that
+commit if a crash lands before the replace. Startup adoption and
 every rotation write the same layout. A fresh enrollment therefore supersedes
 any older generation atomically: the previous generation is demoted to
-`identity/previous`, never left able to outrank the newly issued identity. The
+`identity/previous`, never left able to outrank the newly issued identity. If a
+crash lands between the generation rename and that pointer replace, startup
+finishes the enrollment by repointing `identity/current` at the generation whose
+`enrollment.json` matches the durable marker (see below). The
 pre-generation flat files (`agent.crt`, `agent.key`, `ca.crt`,
 `agent-server.crt`, `agent-server.key`) are **read-only legacy fallback**
 material; the agent no longer writes them. `[agent.grpc].cert_path` /
@@ -213,8 +217,9 @@ file and the directory, validates the client rustls config (PEM shapes, key/cert
 match, usable CA) and validates the node-server pair through the same
 `TcpListenerConfig` parser the listener uses, renames staging to a new
 generation, fsyncs the parent, and only then atomically replaces
-`identity/current` (temp file + fsync + rename + directory fsync). That pointer
-replace is the single commit point:
+`identity/current` (temp file + fsync + rename + directory fsync). For a
+rotation — and for switching the identity a running listener serves — that
+pointer replace is the single commit point:
 
 - a failure before it leaves the live generation and the cached paths untouched;
   an incomplete staging directory is never selected;
@@ -225,8 +230,9 @@ replace is the single commit point:
   committed generation (rolling the pointer back would make the running
   listener disagree with the durable identity), logs a warning, and the next
   startup repairs the cache from `identity/current`;
-- on startup the agent resolves `current` → `previous` → newest valid
-  generation → a valid legacy flat cache identity, revalidating the material,
+- on a normal start or rotation recovery the agent resolves `current` →
+  `previous` → newest valid generation → a valid legacy flat cache identity,
+  revalidating the material,
   rewrites the cache when the resolved paths differ (including a
   `generation: None` legacy/cached fallback), and never infers
   `enrollment_complete` from those files. A corrupted pointer or a partially
@@ -244,18 +250,31 @@ channel is gone or the committed pair does not parse, the agent logs the failure
 and keeps serving the previous identity; the committed generation still applies
 on the next restart.
 
-Enrollment uses the same commit machinery plus a durable intent marker
+Enrollment uses the same machinery plus a durable intent marker
 (`identity/.enrollment-in-progress`, written before the generation is staged)
 and a self-describing `enrollment.json` inside the generation (node id, issued
-client/server serials, enrollment id, timestamp). The marker is cleared only
-after the cache that records the enrollment is durably saved. On startup a
-marker plus a valid `current` generation whose `enrollment.json` matches the
-marker finalizes the cache without re-enrolling — the one-time bootstrap token
-has already been consumed by the control plane, so re-enrolling would fail. A
-marker with no matching generation, or no marker at all, takes the normal
-enrollment path. The agent deliberately does **not** finalize from a
-pre-existing generation without a marker: an operator who deletes only the cache
-must re-enroll, not silently adopt an old identity.
+client/server serials, enrollment id, timestamp). For enrollment, the durable
+marker plus a complete generation whose `enrollment.json` matches it is the
+commit evidence; the atomic pointer replace is still what makes that generation
+the serving identity.
+
+On startup the marker makes the agent search for a complete, validated
+generation whose `enrollment.json` enrollment id **and** node id match the
+marker. A matching generation is adopted even when `identity/current` does not
+name it — the crash window between the generation rename and the pointer
+replace, where the control plane has already consumed the one-time token and
+re-enrolling would fail. Finalization first atomically repoints
+`identity/current` at that generation (recording the prior current in
+`identity/previous`) and only then saves the cache and clears the marker. If
+the repoint or cache save fails, the marker remains and the next startup retries.
+A pointerless generation whose enrollment id or node id differs, that has no
+`enrollment.json`, or that does not validate is never adopted. This pointerless
+path is enrollment-only: normal startup and rotation still prefer a valid
+`current`/`previous`, and never let a pointerless generation silently replace a
+valid current for rotation. A marker with no matching generation, or no marker
+at all, takes the normal enrollment path. The agent deliberately does **not**
+finalize from a pre-existing generation without a marker: an operator who
+deletes only the cache must re-enroll, not silently adopt an old identity.
 
 There is one residual window that cannot be closed with local durable state: if
 the process dies after the control plane has issued (and consumed the token for)
@@ -380,7 +399,9 @@ After a containment revocation:
 - a restart does not clear the state. Startup recovers `identity/current` (or
   `previous`/the newest valid generation, rewriting the cache) and loads the
   same revoked identity; only re-enrollment with a fresh bootstrap token issues
-  new material. A partial or uncommitted generation is never selected.
+  new material. A partial generation is never selected; a complete pointerless
+  generation is selectable only for enrollment finalization when its
+  `enrollment.json` matches the durable marker.
 
 **Presented-leaf check, not serial-equality pinning.** The control plane does
 not require the presented node-server serial to equal the recorded
@@ -466,9 +487,16 @@ The rotation contract is covered by:
   restarts resolve the newly issued client/server serials) while a cache-only
   delete still re-enrolls. `crash_after_the_response_before_the_marker_leaves_a_normal_enrollment`,
   `crash_after_marker_before_generation_commit_does_not_finalize`,
+  `crash_after_generation_rename_before_pointer_is_finalized_and_repoints_current`
+  (a complete orphaned generation is adopted, `identity/current` is repointed,
+  the cache records the enrollment, the marker is cleared, and a second restart
+  stays on it),
   `cache_save_failure_is_reported_and_finalized_at_startup`, and
-  `cache_saved_before_marker_clear_finalizes_idempotently` cover the four
-  enrollment crash windows. `recover_identity_layout_persists_a_generation_none_fallback`
+  `cache_saved_before_marker_clear_finalizes_idempotently` cover the enrollment
+  crash windows. `enrollment_finalize_refuses_a_pointerless_generation_with_a_different_node_id`
+  and `enrollment_finalize_refuses_a_pointerless_generation_without_enrollment_metadata`
+  pin that an orphaned generation is never adopted without a matching enrollment
+  and node id. `recover_identity_layout_persists_a_generation_none_fallback`
   proves resolved fallback paths are persisted without inferring enrollment;
   `prune_keeps_current_and_previous_and_removes_staging_and_discard` pins the
   bounded retention and durable leftover removal.
