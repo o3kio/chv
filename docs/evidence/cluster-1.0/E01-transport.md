@@ -11,8 +11,8 @@ the same five nodes. **Nested KVM, not bare metal**, so this is not
 
 | Field | Value |
 |---|---|
-| Source | `feat/e01-transport`, commit `f891a79f` plus the E01.5b fixes on this branch |
-| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` from that source |
+| Source | `feat/e01-transport` at commit `f891a79f` — the exact binaries the lane ran. Later review fixes on the same branch (rotation reload, containment, presented-leaf denylist, PKI startup checks) are named per section as **contract-test evidence**, not as a re-captured lane |
+| Binaries | debug `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` built from that commit |
 | Host | Linux KVM host, nested `svm` exposed to the guests |
 | Control plane | host `192.168.122.1:8443` (mTLS), HTTP `127.0.0.1:8088`, metrics `127.0.0.1:9113`, SQLite |
 | Nodes | `chv-c` `192.168.122.13`, `chv-d` `.14`, `chv-e` `.15`, `chv-f` `.16`, `chv-g` `.17` — 1 vCPU, 1 GiB each, cloud image, Ubuntu |
@@ -143,9 +143,9 @@ Regression tests:
 
 ## 3. Revocation and refused reconnect
 
-Revocation is enforced at four layers. The lab transcript below exercised the
-RPC boundary; the dispatch, placement, and list behavior are covered by the
-targeted tests named at the end of this section.
+Revocation is enforced at five points. The lab transcript below exercised the
+RPC boundary; the dispatch, presented-leaf, placement, and list behaviour are
+covered by the targeted tests named at the end of this section.
 
 - **Denylist at the RPC boundary.** `node_certificate_revocations` is consulted
   for every steady-state node RPC from the serial of the *presented leaf*. A
@@ -317,9 +317,9 @@ tests: `cargo test -p chv-webui-bff --test vm_placement`
 `/run/chv` is recreated root-owned, the unprivileged agent could not create
 `/run/chv/stord`, `/run/chv/nwd`, or `/run/netns`, both sidecars failed with
 `EACCES`, and the node stayed `Failed`. Fixed on this branch in
-`packaging/systemd/chv-agent.service` (and the standalone copy) with an
-`ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv
-/run/chv/stord /run/chv/nwd /run/netns`. After reinstalling the unit, a second
+`packaging/systemd/chv-agent.service` (and the mirrored copy in
+`docs/examples/systemd/`) with a root `ExecStartPre=+/usr/bin/install -d`
+that recreates the sidecar directories. After reinstalling the unit, a second
 hard reboot produced:
 
 ```
@@ -330,6 +330,18 @@ drwxrwxr-x chv chv /run/chv/stord
 drwxrwxr-x chv chv /run/netns
 chv-e  Healthy  TenantReady  last_seen 2026-12-10T13:51:11Z
 ```
+
+That capture also showed the first fix was too broad: it created `/run/netns`
+as `chv:chv 0775`, while the shipped tmpfiles entry pins the anchor at
+`root:chv 0770` and the `install.sh` qual leg asserts
+`CHECK /run/netns 770 root:chv` **after** the units are up. A root-owned
+mount-namespace anchor must not become service-user-owned on every boot.
+Corrected on this branch by splitting the directive: `/run/chv/stord` and
+`/run/chv/nwd` stay `chv:chv 0775`, and `/run/netns` keeps its own
+`-m 0770 -o root -g chv` line. The invariant is now guarded offline in
+`tests/scripts/qual-harness-invariants.sh` (runs in CI) and on a real host by
+the qual leg's `/run/netns 770 root:chv` assertion. Not re-captured on the lab:
+the node contract (`Healthy`, `TenantReady`) is unchanged by the ownership fix.
 
 ## Not run
 

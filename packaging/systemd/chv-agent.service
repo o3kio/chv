@@ -12,8 +12,14 @@ ExecStartPre=+/usr/bin/install -d -m 0700 -o chv -g chv /run/chv/core /var/lib/c
 # The supervised sidecars create their sockets under /run/chv, but the
 # agent is unprivileged and /run/chv itself is root-owned: without these
 # explicit dirs every boot after the first fails with EACCES and the node
-# stays Failed. /run/netns is chv-nwd's mount-namespace anchor.
-ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv /run/chv/stord /run/chv/nwd /run/netns
+# stays Failed.
+ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv /run/chv/stord /run/chv/nwd
+# /run/netns is chv-nwd's mount-namespace anchor and must keep the ownership
+# the shipped tmpfiles entry pins (root:chv 0770; the install.sh qual leg
+# asserts "CHECK /run/netns 770 root:chv"). Recreating it as chv:chv 0775
+# here would hand the service user ownership of a root-owned anchor and break
+# that contract on every boot, so it keeps its own root-owned line.
+ExecStartPre=+/usr/bin/install -d -m 0770 -o root -g chv /run/netns
 ExecStart=/usr/bin/chv-agent /etc/chv/agent.toml
 # UMask protects Core state. chv-agent explicitly sets its legacy API socket
 # mode after bind; no timing-dependent unit chmod is required.
