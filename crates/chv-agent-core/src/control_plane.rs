@@ -174,6 +174,20 @@ impl ControlPlaneClient {
             .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
     }
 
+    /// Extend a committed volume lease at the current epoch. A mismatch is a
+    /// `NFS_LEASE_STALE` refusal from the CP; the contract code is preserved.
+    pub async fn renew_volume_lease(
+        &mut self,
+        request: proto::RenewVolumeLeaseRequest,
+    ) -> Result<proto::RenewVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .renew_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
     /// Release a committed volume lease. Missing claims are success at the CP.
     pub async fn release_volume_lease(
         &mut self,

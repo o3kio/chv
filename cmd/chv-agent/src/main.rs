@@ -1084,6 +1084,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
 
+    // E07.3: supervise renewal (TTL/3 = 10 s for the 30 s TTL) for every
+    // cached class-`nfs` lease. The worker self-pauses attached VMs after
+    // `t_self_pause` of failed renewal or on definitive authority loss; it
+    // never releases authority and never stops/deletes a VM. A renewal panic
+    // or hang is logged by the supervisor and cannot take the agent down.
+    chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
+
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
         let owner = match start_core_managed(

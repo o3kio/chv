@@ -6515,6 +6515,27 @@ mod tests {
             })
         }
 
+        async fn renew(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+        ) -> Result<proto::VolumeLease, chv_errors::ChvError> {
+            Ok(proto::VolumeLease {
+                volume_id: volume_id.to_string(),
+                owner_node_id: node_id.to_string(),
+                epoch,
+                state: proto::VolumeLeaseState::Held as i32,
+                operation_id: "op".to_string(),
+                purpose: proto::VolumeLeasePurpose::Write as i32,
+                acquired_unix_ms: 1,
+                renewed_unix_ms: 1,
+                expires_unix_ms: 1_700_000_030_000,
+                handoff_destination_node_id: None,
+                handoff_epoch: None,
+            })
+        }
+
         async fn release(
             &self,
             _node_id: &str,

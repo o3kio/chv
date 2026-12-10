@@ -619,6 +619,19 @@ impl NodeCache {
         self.vm_attachments.get(vm_id)
     }
 
+    /// VM ids this cache records as attached to `volume_id` (E07.3
+    /// self-pause). Sorted so the enforcement order is deterministic.
+    pub fn vms_attached_to_volume(&self, volume_id: &str) -> Vec<String> {
+        let mut vms: Vec<String> = self
+            .vm_attachments
+            .iter()
+            .filter(|(_, state)| state.volume_ids.iter().any(|id| id == volume_id))
+            .map(|(vm_id, _)| vm_id.clone())
+            .collect();
+        vms.sort();
+        vms
+    }
+
     pub fn enqueue_pending_message(&mut self, message: PendingControlPlaneMessage) {
         self.pending_control_plane.push(message);
     }

@@ -20,8 +20,10 @@
 //!   cached hint and logs at `warn`; authority loss must not block a stop or
 //!   delete.
 //!
-//! Renewal (and the local pause/stop enforcement after failed renewal) is the
-//! next slice; this module intentionally has no renewal loop.
+//! Renewal is served here as the CP-facing [`VolumeLeaseAuthority::renew`]
+//! call plus [`VolumeLeaseManager::renew`]; the supervised cadence and the
+//! local self-pause enforcement live in
+//! [`crate::volume_lease_renewal`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,6 +55,13 @@ pub trait VolumeLeaseAuthority: Send + Sync {
         volume_id: &str,
         operation_id: &str,
         purpose: proto::VolumeLeasePurpose,
+    ) -> Result<proto::VolumeLease, ChvError>;
+
+    async fn renew(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
     ) -> Result<proto::VolumeLease, ChvError>;
 
     async fn release(
@@ -193,6 +202,36 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             Ok(response) => response.lease.ok_or_else(|| ChvError::Internal {
                 reason: format!(
                     "control plane returned no lease for volume {volume_id} after a successful acquire"
+                ),
+            }),
+            Err(error) => {
+                self.drop_transport(&mut guard, &error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn renew(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        epoch: u64,
+    ) -> Result<proto::VolumeLease, ChvError> {
+        let request = proto::RenewVolumeLeaseRequest {
+            meta: request_meta(""),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            epoch,
+        };
+        let mut guard = self.client.lock().await;
+        Self::ensure_connected(&mut guard, &self.connection).await?;
+        let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
+            reason: "volume lease client lost its control-plane connection".to_string(),
+        })?;
+        match client.renew_volume_lease(request).await {
+            Ok(response) => response.lease.ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "control plane returned no lease for volume {volume_id} after a successful renew"
                 ),
             }),
             Err(error) => {
@@ -543,10 +582,84 @@ impl VolumeLeaseManager {
         Ok(())
     }
 
+    /// Renew the cached grant for `volume_id` at `epoch` and persist the
+    /// refreshed expiry on success (E07.3 renewal loop).
+    ///
+    /// The CP returns the same epoch on renewal (a renewal never reallocates);
+    /// a different owner/epoch is treated as an internal inconsistency instead
+    /// of silently accepting authority this node does not hold. Refusals keep
+    /// their exact `NFS_LEASE_*` code so the caller can distinguish an
+    /// unknown transport failure (retry) from definitive loss.
+    pub async fn renew(&self, volume_id: &str, epoch: u64) -> Result<proto::VolumeLease, ChvError> {
+        let lease = self
+            .authority
+            .renew(&self.node_id, volume_id, epoch)
+            .await?;
+        if lease.owner_node_id != self.node_id || lease.epoch != epoch {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "control plane returned {:?} at epoch {} for renewal of volume {volume_id}; \
+                     expected this node {:?} at epoch {epoch}",
+                    lease.owner_node_id, lease.epoch, self.node_id
+                ),
+            });
+        }
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some(hint) = cache.volume_leases.get_mut(volume_id) {
+                if hint.epoch == epoch {
+                    hint.expires_unix_ms = lease.expires_unix_ms;
+                    if let Some(path) = &self.cache_path {
+                        if let Err(error) = cache.save(path).await {
+                            tracing::warn!(
+                                volume_id,
+                                epoch,
+                                error = %error,
+                                "failed to persist the renewed volume lease expiry"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(lease)
+    }
+
+    /// Snapshot of the cached lease hints, used by the renewal loop so no
+    /// cache lock is held across a CP RPC.
+    pub async fn cached_leases(&self) -> Vec<(String, LeaseRecordHint)> {
+        let cache = self.cache.lock().await;
+        cache
+            .volume_leases
+            .iter()
+            .map(|(volume_id, hint)| (volume_id.clone(), hint.clone()))
+            .collect()
+    }
+
+    /// VM ids the cache currently records as attached to `volume_id`.
+    pub async fn attached_vms(&self, volume_id: &str) -> Vec<String> {
+        self.cache.lock().await.vms_attached_to_volume(volume_id)
+    }
+
     /// This node's id, as recorded at construction (never a request value).
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
+}
+
+/// Definitive authority loss during renewal (D-CL1). `NFS_LEASE_STALE`,
+/// `NFS_LEASE_FENCED`, and `NFS_LEASE_SUSPECT` mean the CP no longer accepts
+/// this node as the writer; every other failure (transport, CP unavailable,
+/// malformed reply) is *unknown* and keeps retrying until `t_self_pause`.
+pub fn is_definitive_lease_loss(error: &ChvError) -> bool {
+    matches!(
+        error,
+        ChvError::LeaseRefused { code, .. }
+            if matches!(
+                code.as_str(),
+                "NFS_LEASE_STALE" | "NFS_LEASE_FENCED" | "NFS_LEASE_SUSPECT"
+            )
+    )
 }
 
 fn is_missing_lease(error: &ChvError) -> bool {
@@ -680,6 +793,15 @@ mod tests {
                 return result;
             }
             let epoch = self.next_epoch.load(Ordering::SeqCst);
+            Ok(lease(volume_id, node_id, epoch))
+        }
+
+        async fn renew(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+        ) -> Result<proto::VolumeLease, ChvError> {
             Ok(lease(volume_id, node_id, epoch))
         }
 
