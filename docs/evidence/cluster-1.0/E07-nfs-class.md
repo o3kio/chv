@@ -29,7 +29,7 @@ No multi-export support or production qualification is claimed.
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind) |
+| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind, same-epoch refcounting, all-disk preflight, cancellation-safe cleanup, Core vsock teardown) |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` |
@@ -473,39 +473,81 @@ VM/attachment projection from the Core store (never persisted) so the renewal
 worker can find the VMs attached to a leased volume. A missing hint file is
 normal; an unreadable one is logged and treated as no known hints.
 
+**New grant vs same-epoch re-entry.** A committed grant that goes from no local
+open to the first open persists its hint; if that write fails the grant is
+rolled back and the open refused, because a restart could otherwise not find
+the epoch to release. A same-epoch re-entry creates no new authority: it
+compares the refreshed hint with the persisted one, and if the new hint cannot
+be written it restores the previous in-memory hint and fails only that re-open.
+It never releases the shared CP row, removes the hint or changes the first
+open's refcount.
+
 **Release after the handle closes.** The CP row is released first (it is the
-arbiter), then the stord export witness. A missing CP claim is success. A
-stale/fenced CP release, an unreachable CP, or a witness failure is logged at
-`warn`; the cached hint is kept on a CP refusal so the next retry uses the same
-epoch. Authority loss never blocks a stop/delete. A grant acquired for an open
-that then fails (stord refuses the open or the attach, and the best-effort
-close succeeds) is released on the same terms; if the close itself fails the
-lease is kept, because the session may still hold the export. Reasons in this
-slice: `vm_stop` (standalone detach), `vm_delete` (VM delete/cleanup and Core
+arbiter), then the stord export witness. The manager refcounts authorized opens
+per `(volume, epoch)`: every open increments the count, and only the release of
+the last confirmed close decrements it to zero and releases the CP row (then
+the witness). A same-epoch re-entry adds a reference without creating new
+authority, so an older same-epoch close cannot tear down a grant a newer local
+open still relies on; an open at a new epoch while one is active is still
+refused. A missing CP claim is success. A stale/fenced CP release, an
+unreachable CP, or a witness failure is logged at `warn`; the cached hint is
+kept on a CP refusal so the next retry uses the same epoch. Authority loss
+never blocks a stop/delete. A grant acquired for an open that then fails (stord
+refuses the open or the attach, and the best-effort close succeeds) is released
+on the same terms; if the close itself fails the lease is kept, because the
+session may still hold the export. Reasons in this slice: `vm_stop` (standalone
+detach), `vm_delete` (VM delete/cleanup and Core
 `close_volume`/detached-session close), `volume_delete` (standalone destroy).
 
-**One unwind for prepared creates.** Every VM-create path (legacy
-`create_vm`, reconcile create/recover/recreate, and the reconcile volume
-re-attach) records what it opened in `PreparedVolumes` and reverses it through
-`PreparedVolumes::unwind` when a later step fails: a refused/later disk grant,
-a later disk's open failure, a NIC attach or nwd-connect failure, a vsock
-failure, or the runtime `create_vm` itself. Unwind detaches the NICs and
-volumes this path attached, closes each session, removes only the cache handles
-it inserted, and releases the CP lease **only after a confirmed close**. A
-failed close keeps both the cached handle and the lease hint, so a later
-cleanup or re-attach can retry; a failed open has no session, so its committed
-grant is released directly. `commit()` runs once the runtime owns the VM.
-`reconcile_volumes` uses the same path for a failed re-attach, which fixes the
-previous release-without-confirmed-close behavior; a pre-existing cached
-handle is left in place so the next tick retries. Two further refusals make the
-same rule enforceable at the start of an open: a committed grant whose hint
-cannot be persisted is rolled back and the open is refused with
-`NFS_LEASE_HINT_UNPERSISTED:` (so an agent restart cannot lose the epoch), and
-a second open of the same volume at a *new* epoch while another open is in
-flight is refused with the agent-local `LeaseRefused` code
-`NFS_LEASE_CONCURRENT_OPEN` after rolling its grant back. A re-entry at the
-same committed epoch is the same idempotent stord session (reconcile
-re-attach/recovery). Open exclusivity remains derived from the CP row and the
+**Prepared-create unwind (legacy and reconcile).** The legacy
+`agent_server::create_vm` path, reconcile create/recover/recreate
+(`prepare_vm_resources`) and the reconcile volume re-attach record what they
+opened in `PreparedVolumes` and reverse it through `PreparedVolumes::unwind`
+when a later step fails: a refused/later disk grant, a later disk's open
+failure, a NIC attach or nwd-connect failure, a vsock failure, or the runtime
+`create_vm` itself. Unwind detaches the NICs and volumes this path attached,
+closes each session, removes only the cache handles it inserted, and releases
+the CP lease **only after a confirmed close**. A failed close keeps both the
+cached handle and the lease hint, so a later cleanup or re-attach can retry; a
+failed open has no session, so its committed grant is released directly.
+`commit()` runs once the runtime owns the VM. `reconcile_volumes` uses the same
+path for a failed re-attach, which fixes the previous
+release-without-confirmed-close behavior; a pre-existing cached handle is left
+in place so the next tick retries.
+
+**Preflight split.** `agent_server::create_vm` and
+`reconcile::prepare_vm_resources` validate every disk's safe id, class locator
+and export identity/options via `spec::preflight_disk_opens` before opening the
+first disk. A later disk that cannot open therefore leaves no earlier stord
+session or CP grant behind, rather than relying on unwind after the first open.
+
+**Core-native create unwind.** The Core runtime does not use `PreparedVolumes`.
+It records `opened_volumes`/`attached_nic_ids` and calls
+`teardown_partial_create` when a volume open/attach, NIC attach or the adapter
+create fails — and now also when vsock-device preparation fails, which
+previously bypassed teardown through `?` after storage/NIC prep. Teardown
+detaches NICs, detaches and closes each attached volume in reverse, then
+removes the VM directory; the resource seam releases the lease only after the
+close succeeds.
+
+**Cancellation.** Dropping an uncommitted `PreparedVolumes` guard (a client
+disconnect or a dropped request future) schedules the same cleanup on the
+current Tokio runtime, reconnecting stord/nwd from owned socket paths and using
+the same detach → close → release order and per-epoch refcount rule. With no
+runtime available it logs at `warn` and leaves the durable hint (and any
+session) for startup/reconcile. An explicit unwind already in progress is not
+restarted by `Drop`.
+
+**Refusals at the start of an open.** A committed grant whose hint cannot be
+persisted is rolled back and the open is refused with
+`NFS_LEASE_HINT_UNPERSISTED:` (so an agent restart cannot lose the epoch). A
+same-epoch re-entry instead restores the previous hint and fails only that
+re-open, never releasing the live grant. A second open of the same volume at a
+*new* epoch while another open is in flight is refused with the agent-local
+`LeaseRefused` code `NFS_LEASE_CONCURRENT_OPEN` after rolling its grant back. A
+re-entry at the same committed epoch is the same idempotent stord session
+(reconcile re-attach/recovery) and increments the local refcount without
+creating authority. Open exclusivity remains derived from the CP row and the
 epoch, never from a lock.
 Attach/detach/destroy lease *gating* remains out of scope; renewal and local
 self-pause are covered in the next section.
@@ -519,9 +561,13 @@ self-pause are covered in the next section.
 | `read_only` disk | `NFS_READ_ONLY_UNSUPPORTED` before acquire; no open | unchanged (no lease involved) |
 | open fails / attach fails and closes | CP release → witness release | no-op (no hint) |
 | stord close fails | lease kept (the session may still hold the export) | unchanged |
-| a later create/recover/recreate step fails (later grant refusal or open, NIC attach, nwd connect, vsock, runtime create) | the prepared opens are detached/closed and released only after a confirmed close; a failed close keeps the hint | no-op (no hint) |
-| lease hint cannot be persisted | grant rolled back if possible, open refused `NFS_LEASE_HINT_UNPERSISTED`; a failed rollback keeps the in-memory hint | no-op (no hint) |
-| a second open at a new epoch is active | refused `NFS_LEASE_CONCURRENT_OPEN`, grant rolled back; same-epoch re-entry allowed | unchanged |
+| a later legacy/reconcile prepare step fails (later grant refusal or open, NIC attach, nwd connect, vsock, runtime create) | the prepared opens are detached/closed and released only after a confirmed close; a failed close keeps the hint | no-op (no hint) |
+| a Core create step fails before the adapter owns the VM (volume/NIC, vsock preparation, adapter create) | `teardown_partial_create` detaches/closes; the resource seam releases only after the close succeeds | unchanged |
+| a prepare future is dropped before commit | the guard schedules the same detach/close/release cleanup; no runtime leaves the durable hint and session for startup/reconcile | unchanged |
+| lease hint cannot be persisted on the first open | grant rolled back if possible, open refused `NFS_LEASE_HINT_UNPERSISTED`; a failed rollback keeps the in-memory hint | no-op (no hint) |
+| lease hint cannot be persisted on a same-epoch re-entry | previous hint restored, only that re-open refused; the live grant and first open are untouched | no-op (no hint) |
+| a second open is requested while one is active | same epoch: re-entry, refcount +1; new epoch: refused `NFS_LEASE_CONCURRENT_OPEN`, grant rolled back | unchanged |
+| a same-epoch open closes | decrements the refcount; only the last confirmed close releases CP → witness | no-op (no hint) |
 | handle closes / volume detaches | CP release → witness release | no-op (no hint) |
 | no live CP claim at release | success | no-op |
 | stale/fenced release | `warn`, hint kept, caller continues | no-op |
@@ -562,6 +608,14 @@ Proved by:
 | `chv-agent-core::volume_lease_client::tests::second_open_at_a_new_epoch_is_refused_and_the_new_grant_rolled_back` | concurrent opens at different epochs are refused and rolled back |
 | `chv-agent-core::volume_lease_client::tests::reentry_at_the_same_epoch_is_the_same_open` | same-epoch re-entry (reconcile re-attach/recovery) is allowed |
 | `chv-agent-core::volume_lease_client::tests::release_of_an_older_epoch_cannot_remove_the_newer_grant` | per-volume serialization + epoch-conditional hint removal |
+| `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_keeps_authority_until_the_second_close` | an older same-epoch close decrements only; the CP row/witness survive until the last confirmed close |
+| `chv-agent-core::volume_lease_client::tests::same_epoch_reentry_hint_persist_failure_keeps_the_first_open` | an unpersistable re-entry hint restores the previous hint, fails only that re-open, and never releases the live grant |
+| `chv-agent-core::volume_lease_client::tests::per_volume_lock_entries_are_reclaimed_after_the_last_release` | the per-volume transition lock entry is reclaimed after the last release |
+| `chv-agent-core::volume_lease_client::tests::a_per_volume_lock_with_a_waiter_is_not_reclaimed` | reclamation never removes a lock another task still references |
+| `chv-agent-core::reconcile::tests::prepare_vm_preflights_every_disk_before_opening_any` | a later disk's invalid export identity is refused before the first disk is opened; no handle/lease exists |
+| `chv-agent-core::reconcile::tests::dropping_a_prepared_volumes_guard_closes_and_releases` | dropping an uncommitted guard (cancellation) detaches, closes, then releases; cache handle/hint cleared |
+| `chv-agent-core::reconcile::tests::dropping_a_prepared_volumes_guard_keeps_the_hint_when_close_fails` | a cancellation cleanup that cannot confirm the close keeps the durable hint |
+| `chv-agent-runtime-ch::core_runtime_test::create_vm_vsock_preparation_failure_unwinds_prepared_resources` | a Core vsock-preparation failure after storage/NIC prep runs `teardown_partial_create` and removes the VM dir |
 | `chv-agent-core::reconcile::tests::prepare_vm_unwinds_opened_volumes_when_a_later_open_fails` | a later disk's failed open detaches/closes/releases the earlier disk |
 | `chv-agent-core::reconcile::tests::prepare_vm_unwinds_volumes_and_leases_when_a_nic_attach_fails` | a NIC failure unwinds the volumes already attached |
 | `chv-agent-core::reconcile::tests::reconcile_create_failure_unwinds_the_prepared_volumes_and_nic` | a runtime create failure unwinds volumes, NIC, cache handles and the attachment row |

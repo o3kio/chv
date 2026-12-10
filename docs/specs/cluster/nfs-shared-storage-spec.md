@@ -174,11 +174,30 @@ with the operator/fence evidence recorded; an operator override is `suspect`.
 
 **Renew/release:** release is best-effort at detach and mandatory before
 `destroy`; a failed release leaves the volume leased (safe direction). Detach
-releases **after** the VMM handle closes. Records are kept for audit. A grant
-acquired for an open that fails before the VM owns the volume (a later disk or
-NIC step, a vsock failure, or the hypervisor create itself) is released only
-after that session is confirmed closed; a failed close keeps both the lease
-and the cached hint so a later cleanup or re-attach can retry.
+releases **after** the VMM handle closes. The agent refcounts authorized opens
+per `(volume, epoch)`: every open increments the count, and only a release
+whose open close was confirmed decrements it. A same-epoch re-entry (reconcile
+re-attach/recovery onto stord's one session per volume+path) adds a reference
+without creating new authority, so an older same-epoch close can never release
+a grant a newer local open still uses; the CP row, then the witness, is
+released only when the last reference closes. Records are kept for audit. A
+grant acquired for an open that fails before the VM owns the volume (a later
+disk or NIC step, a vsock failure, or the hypervisor create itself) is released
+only after that session is confirmed closed; a failed close keeps both the
+lease and the cached hint so a later cleanup or re-attach can retry.
+
+**Lease-hint persistence:** a newly committed grant (refcount 0→1) whose hint
+cannot be persisted is rolled back and the open refused, so an agent restart
+cannot lose the epoch. A same-epoch re-entry never creates authority: if its
+refreshed hint cannot be persisted, the agent restores the previous hint and
+fails only that re-open, leaving the live grant, hint and first open intact.
+
+**Cancelled prepare:** a create/recover/re-attach future dropped before commit
+schedules the recorded unwind on the current Tokio runtime using owned
+reconnect data. It preserves the same order (detach, close, release only after
+a confirmed close) and the same refcount rule. With no runtime available
+(shutdown) it logs at `warn` and leaves the durable hint (and any session) for
+startup/reconcile; an unwind already in progress is not restarted by `Drop`.
 
 **Fencing a running writer:** `stord` checks the epoch before returning a write
 handle and before permitting a boot, but it is **not** synchronously interposed
@@ -349,14 +368,35 @@ A VM create/recover/recreate opens and attaches every volume before the
 hypervisor takes ownership. If any later step fails — a later disk's refused
 grant or open, a NIC attach, an nwd connection, a vsock device, or the
 hypervisor create — the agent detaches and closes exactly the resources that
-path opened and then releases their leases, in that order. Authority is
-released only after a confirmed close; an unconfirmed close keeps the lease and
-the cached hint, because the session may still hold the export. A grant whose
-hint cannot be persisted is rolled back and the open refused, so a restart
-cannot lose the epoch. A failed reconcile re-attach follows the same rule and
-leaves the pre-existing cached handle for the next tick. These are agent-local
-cleanup rules; the CP row remains the sole arbiter and expiry still never
-transfers authority.
+path opened and then releases their leases, in that order.
+
+The legacy `agent_server::create_vm` path, reconcile create/recover/recreate
+(`prepare_vm_resources`) and the reconcile volume re-attach share one
+`PreparedVolumes` record and `unwind` implementation. Those paths also
+preflight **all** disks (safe id, class locator and export identity/options)
+before the first open, so a bad later disk cannot strand an earlier session or
+grant. `commit()` runs once the runtime owns the VM. The Core runtime keeps its
+own `opened_volumes`/`attached_nic_ids` record and calls
+`teardown_partial_create` for the same failures, including a vsock-device
+preparation failure; its resource seam releases the lease only after the
+volume close succeeds.
+
+Authority is released only after a confirmed close; an unconfirmed close keeps
+the lease and the cached hint, because the session may still hold the export. A
+grant whose hint cannot be persisted is rolled back and the open refused, so a
+restart cannot lose the epoch; a same-epoch re-entry instead restores the
+previous hint and fails only that re-open. A failed reconcile re-attach follows
+the same rule and leaves the pre-existing cached handle for the next tick.
+Open accounting is refcounted per `(volume, epoch)`: only the last confirmed
+close releases the CP row and then the witness, so an older same-epoch close
+cannot release a grant another local open still uses.
+
+If a prepare future is cancelled (a dropped request future or client
+disconnect) before commit, the guard schedules the same cleanup on the current
+Tokio runtime, reconnecting stord/nwd from owned socket paths. Without a
+runtime it logs and leaves the durable hint for startup/reconcile. These are
+agent-local cleanup rules; the CP row remains the sole arbiter and expiry still
+never transfers authority.
 
 ## 10. Security
 
