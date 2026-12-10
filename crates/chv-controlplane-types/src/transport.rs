@@ -128,7 +128,7 @@ impl NodeEndpoint {
             .trim()
             .parse()
             .map_err(|_| NodeEndpointError::InvalidHost { host: host.clone() })?;
-        if !is_valid_unicast_host(parsed) {
+        if !is_unicast_endpoint_host(parsed) {
             return Err(NodeEndpointError::InvalidHost { host });
         }
         if port == 0 {
@@ -174,7 +174,15 @@ impl fmt::Display for NodeEndpoint {
     }
 }
 
-fn is_valid_unicast_host(addr: IpAddr) -> bool {
+/// Whether `addr` is a unicast address a node may advertise as its dial
+/// target (ADR-029 §4): loopback, unspecified, link-local, multicast and
+/// broadcast addresses are rejected.
+///
+/// This is the single source of truth shared by enrollment validation
+/// (`NodeEndpoint::tcp`) and certificate issuance/rotation. Keeping one
+/// predicate prevents the two gates from accepting different address sets,
+/// which would let a node enroll but never rotate (or the reverse).
+pub fn is_unicast_endpoint_host(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {
             !v4.is_loopback()
@@ -209,6 +217,37 @@ mod tests {
     fn accepts_an_ipv6_unicast_address() {
         let endpoint = NodeEndpoint::tcp("fd00::10", 9443, "node-a").expect("valid IPv6 endpoint");
         assert_eq!(endpoint.dial_target(), "[fd00::10]:9443");
+    }
+
+    #[test]
+    fn shared_unicast_predicate_accepts_and_rejects_exactly_the_adr_rule() {
+        for accepted in ["192.168.10.20", "10.0.0.1", "fd00::10", "2001:db8::10"] {
+            let addr: IpAddr = accepted.parse().unwrap();
+            assert!(
+                is_unicast_endpoint_host(addr),
+                "{accepted} must be accepted as a unicast endpoint host"
+            );
+        }
+
+        for rejected in [
+            // v4: loopback, unspecified, link-local, multicast, broadcast.
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            // v6: loopback, unspecified, link-local, multicast.
+            "::1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let addr: IpAddr = rejected.parse().unwrap();
+            assert!(
+                !is_unicast_endpoint_host(addr),
+                "{rejected} must be rejected as a non-unicast endpoint host"
+            );
+        }
     }
 
     #[test]

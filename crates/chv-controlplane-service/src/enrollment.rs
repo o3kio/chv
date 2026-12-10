@@ -129,28 +129,12 @@ pub struct IssuedNodeIdentities {
 /// `reported_endpoint` already validates TCP advertisements, but issuance is
 /// the last point before an address becomes a certificate SAN, so this repeats
 /// the check defensively (never trust an upstream invariant across a public
-/// constructor boundary).
+/// constructor boundary). The rule itself is shared with `NodeEndpoint::tcp`
+/// via [`chv_controlplane_types::transport::is_unicast_endpoint_host`].
 pub(crate) fn validate_unicast_advertise_addr(
-    addr: std::net::IpAddr,
+    addr: IpAddr,
 ) -> Result<(), ControlPlaneServiceError> {
-    use std::net::IpAddr;
-
-    let unicast = match addr {
-        IpAddr::V4(v4) => {
-            !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast())
-        }
-        IpAddr::V6(v6) => {
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unicast_link_local())
-        }
-    };
-    if !unicast {
+    if !chv_controlplane_types::transport::is_unicast_endpoint_host(addr) {
         return Err(ControlPlaneServiceError::InvalidArgument(format!(
             "agent_advertise_addr: {addr} must be a unicast address"
         )));
@@ -165,22 +149,6 @@ pub(crate) fn validate_unicast_advertise_addr(
 /// serial is already revoked would make a freshly issued credential unusable
 /// (and, worse, indistinguishable from the revoked one in audit logs).
 pub(crate) const MAX_CERTIFICATE_ISSUE_ATTEMPTS: usize = 8;
-
-/// Issue a single node certificate, regenerating on a denylist collision.
-///
-/// Retained for single-certificate callers (for example the monitoring-agent
-/// PKI). Node enrollment and rotation use
-/// [`issue_unrevoked_node_identities`] so both identities are checked.
-#[allow(dead_code)] // no in-tree single-cert caller yet; kept as the documented API
-pub(crate) async fn issue_unrevoked_node_certificate(
-    issuer: &dyn CertificateIssuer,
-    node_id: &NodeId,
-    revocation_repo: Option<&chv_controlplane_store::CertificateRevocationRepository>,
-) -> Result<IssuedCertificate, ControlPlaneServiceError> {
-    issue_unrevoked_node_identities(issuer, node_id, None, revocation_repo)
-        .await
-        .map(|identities| identities.client)
-}
 
 /// Issue both node identities, regenerating when either serial is denied or
 /// when the issuer returns the same serial twice.
@@ -713,7 +681,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             // (legacy row). Preserve the existing unconditional client-serial
             // update so local development/tests keep working. New enrollments
             // always carry a client serial, so the production path above is
-            // the one that records both identities atomically.
+            // the one that records both identities atomically. The returned
+            // server identity is deliberately left unrecorded on this branch
+            // and is therefore outside revocation; production paths always
+            // record both through `rotate_certificate_serials`.
             None => {
                 self.node_repo
                     .update_certificate_serial(
@@ -1010,9 +981,10 @@ mod tests {
         let issuer = SequenceIssuer::new(&["aaaaaaaa", "bbbbbbbb"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_certificate(&issuer, &node_id, Some(&repo))
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo))
             .await
-            .expect("second serial is not revoked");
+            .expect("second serial is not revoked")
+            .client;
 
         assert_eq!(issued.serial, "bbbbbbbb");
         assert_eq!(
@@ -1030,10 +1002,11 @@ mod tests {
         let issuer = SequenceIssuer::new(&serials);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let error = match issue_unrevoked_node_certificate(&issuer, &node_id, Some(&repo)).await {
-            Ok(_) => panic!("must fail instead of issuing a revoked serial"),
-            Err(error) => error,
-        };
+        let error =
+            match issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo)).await {
+                Ok(_) => panic!("must fail instead of issuing a revoked serial"),
+                Err(error) => error,
+            };
 
         assert!(matches!(error, ControlPlaneServiceError::Internal(_)));
         assert_eq!(
@@ -1047,9 +1020,10 @@ mod tests {
         let issuer = SequenceIssuer::new(&["cccccccc"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_certificate(&issuer, &node_id, None)
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, None)
             .await
-            .expect("no denylist means no collision check");
+            .expect("no denylist means no collision check")
+            .client;
 
         assert_eq!(issued.serial, "cccccccc");
         assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);

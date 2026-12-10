@@ -20,4 +20,4 @@ pub use domain::{
     ResourceKind, ResourceRef,
 };
 pub use fragment::{NetworkExposureSpec, NetworkSpec, NodeSpec, VmSpec, VolumeSpec};
-pub use transport::{NodeEndpoint, NodeEndpointError, NodeTransport};
+pub use transport::{is_unicast_endpoint_host, NodeEndpoint, NodeEndpointError, NodeTransport};
