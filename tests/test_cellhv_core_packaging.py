@@ -34,6 +34,23 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("ExecStopPost=-/bin/rm -f /run/chv/agent/api.sock", unit)
         self.assertNotRegex(unit, r"rm\s+-f\s+/run/chv/core/core-v1\.sock")
 
+    def test_agent_unit_creates_sidecar_runtime_dirs_on_every_boot(self):
+        # The agent supervises chv-stord/chv-nwd as the unprivileged `chv`
+        # user. `/run/chv` is recreated root-owned on every boot, so without
+        # explicit install -d the sidecars fail with EACCES and the node stays
+        # Failed after a reboot. `/run/netns` is nwd's mount-namespace anchor
+        # and needs the same treatment.
+        for relative in (
+            "packaging/systemd/chv-agent.service",
+            "docs/examples/systemd/chv-agent.service",
+        ):
+            unit = (ROOT / relative).read_text()
+            self.assertIn(
+                "ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv "
+                "/run/chv/stord /run/chv/nwd /run/netns",
+                unit,
+            )
+
     def test_agent_unit_restart_preserves_vms_and_sibling_runtime_dirs(self):
         # Field-qualification blocker: `KillMode=mixed` SIGKILLs the whole
         # cgroup when the main process exits (killing every running VMM),
