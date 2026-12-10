@@ -441,6 +441,17 @@ pub async fn begin_enrollment(
     let contents = serde_json::to_vec(intent).map_err(|e| {
         IdentityError::invalid(&path, format!("cannot serialize enrollment intent: {e}"))
     })?;
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(IdentityError::invalid(
+                &path,
+                "enrollment marker must be a regular file, not a symlink or special file",
+            ))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(IdentityError::io("inspect enrollment marker", &path, error)),
+    }
     let write = async {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
