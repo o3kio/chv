@@ -206,6 +206,19 @@ fn convert_vm(
     let mut storage = Vec::new();
     for (index, disk) in spec.disks.into_iter().enumerate() {
         nonempty("disk.volume_id", &disk.volume_id)?;
+        // E07: the `nfs` export identity and the O_DIRECT intent ride the
+        // imported definition exactly like the live adapter's conversion —
+        // the Core executor must shape the same locator/options, never a
+        // buffered local path.
+        let (nfs_mount_path, nfs_fsid, image_type, migratable) = match disk.nfs {
+            Some(nfs) => (
+                Some(nfs.mount_path),
+                Some(nfs.fsid),
+                Some(nfs.image_type),
+                Some(nfs.migratable),
+            ),
+            None => (None, None, None, None),
+        };
         storage.push(StorageAttachmentRef {
             attachment_id: legacy_storage_attachment_id(&disk.volume_id),
             storage_ref: disk.volume_id,
@@ -217,6 +230,11 @@ fn convert_vm(
             // stays absent (the executor's "local" default), never
             // materialized.
             backend_class: disk.backend_class,
+            nfs_mount_path,
+            nfs_fsid,
+            image_type,
+            migratable,
+            direct: disk.direct,
             // The legacy seed path is per-VM and applies to the boot disk
             // only — a deliberate divergence from the legacy reconcile
             // loop, which would seed every absent disk from the same
@@ -550,6 +568,23 @@ struct LegacyDisk {
     /// import path.
     #[serde(default)]
     backend_class: Option<String>,
+    /// E07: the validated `nfs` export identity, exactly as the agent's
+    /// `DiskSpec` carries it. `deny_unknown_fields` means this MUST be
+    /// declared — a cache written by a post-E07 agent would otherwise be
+    /// rejected on the core-activation import path.
+    #[serde(default)]
+    nfs: Option<LegacyNfs>,
+    /// E07.2d: the CP's O_DIRECT intent, carried one-to-one.
+    #[serde(default)]
+    direct: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyNfs {
+    mount_path: String,
+    fsid: String,
+    image_type: String,
+    migratable: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -875,6 +910,57 @@ mod tests {
             definition.storage[1].backend_class, None,
             "an absent class must stay absent, never materialized"
         );
+    }
+
+    #[test]
+    fn disk_nfs_identity_and_direct_translate_and_absent_stays_absent() {
+        // E07: a post-E07 cache carries the `nfs` export identity and the
+        // O_DIRECT intent on the disk. `LegacyDisk` denies unknown fields,
+        // so it must declare them, and the import must carry them into the
+        // Core definition rather than silently degrading to a buffered
+        // local path.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("1")).unwrap();
+        let mut spec: serde_json::Value = serde_json::from_slice(
+            &value["vm_fragments"]["vm-a"]["spec_json"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        spec["disks"] = json!([
+            {
+                "volume_id":"vol-nfs",
+                "read_only":false,
+                "backend_class":"nfs",
+                "nfs": {
+                    "mount_path":"/mnt/chv-shared",
+                    "fsid":"0x5f3a1c2b0000000a",
+                    "image_type":"raw",
+                    "migratable":true
+                },
+                "direct":true
+            },
+            {"volume_id":"vol-bare", "read_only":false}
+        ]);
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        let import = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let definition = &import.definitions()[0];
+        assert_eq!(definition.storage.len(), 2);
+        let nfs = &definition.storage[0];
+        assert_eq!(nfs.backend_class.as_deref(), Some("nfs"));
+        assert_eq!(nfs.nfs_mount_path.as_deref(), Some("/mnt/chv-shared"));
+        assert_eq!(nfs.nfs_fsid.as_deref(), Some("0x5f3a1c2b0000000a"));
+        assert_eq!(nfs.image_type.as_deref(), Some("raw"));
+        assert_eq!(nfs.migratable, Some(true));
+        assert_eq!(nfs.direct, Some(true));
+        let bare = &definition.storage[1];
+        assert_eq!(bare.nfs_mount_path, None);
+        assert_eq!(bare.nfs_fsid, None);
+        assert_eq!(bare.image_type, None);
+        assert_eq!(bare.migratable, None);
+        assert_eq!(bare.direct, None);
     }
 
     #[test]
