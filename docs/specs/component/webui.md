@@ -24,6 +24,36 @@ inspect and retry. Deleting a VM detaches but does not delete its volumes: the
 volume rows and backing files remain, and an explicit `volume delete` is still
 the destructive action.
 
+### Volume Delete Semantics (#887)
+
+A volume delete is two-phase, like a VM delete. While the `DeleteVolume` task
+is in flight the volume is still listed and shows `Deleting`. Once the task
+reaches terminal `Succeeded`, the BFF hides the volume from
+`POST /v1/volumes` and `POST /v1/volumes/get` returns 404, even though the
+physical `volumes` row is retained as an internal idempotency/audit
+tombstone (task history stays anchored, and a direct API request can replay a
+recorded outcome only by repeating the original `expected_generation`). A
+delete that is still in flight or that terminally `Failed` stays visible for
+inspection and remediation, but a repeated terminal delete does not dispatch
+again. Only the identical direct-API payload replays the recorded
+`Succeeded`/`Failed`; `chvctl` re-reads the bumped generation, so after
+failure its rerun gets 409 `CONFLICT`, and after success the get returns 404.
+An explicit retry path remains tracked in #522.
+`live_volumes` is the shared view that owns this predicate; the quota
+projection already stops counting a `'Deleting'` volume at accept time.
+
+### List Cache Eventual Consistency
+
+The BFF list endpoints are cached briefly (5 seconds in production). BFF
+mutations invalidate the relevant prefixes immediately, but a state transition
+written by the control-plane orchestrator — for example a `DeleteVolume` or
+`DeleteVm` operation reaching terminal `Succeeded` — cannot invalidate the
+process-local cache. A list read therefore can keep serving a stale
+`Deleting` row for up to the TTL after the orchestrator completes the delete.
+Get/detail routes are not cached and observe the new state immediately; the
+next list read after the TTL is current. This is bounded eventual consistency,
+not a correctness claim of immediate list convergence.
+
 ## State Architecture
 
 ### Single Source of Truth

@@ -104,11 +104,13 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
                 -- operator's overcommit signal and can legitimately exceed
                 -- 100% when thin-provisioned volumes overcommit physical
                 -- space. Do not clamp or fabricate it; NULL/zero -> 0.
+                -- #887: `live_volumes` excludes succeeded-delete tombstones;
+                -- an in-flight or terminally-failed delete still counts.
                 SELECT CAST(COALESCE(ROUND(100.0 * SUM(v.capacity_bytes)
                     / NULLIF((SELECT SUM(ni.disk_bytes) FROM node_inventory ni
                               JOIN nodes n2 ON n2.node_id = ni.node_id
                               WHERE n2.removed_at IS NULL), 0)), 0) AS INTEGER)
-                FROM volumes v
+                FROM live_volumes v
             ) AS storage_percent
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
@@ -262,6 +264,60 @@ mod tests {
             empty.storage_percent,
             Some(60),
             "storage is independent of VM metrics"
+        );
+    }
+
+    /// #887: fleet storage allocation reads `live_volumes`, so a volume
+    /// whose DeleteVolume reached terminal Succeeded stops counting while a
+    /// live volume and a volume whose delete terminally Failed still count.
+    #[tokio::test]
+    async fn cluster_storage_allocation_excludes_succeeded_delete_tombstones() {
+        let pool = migrated_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name, agent_version) \
+             VALUES ('node-1', 'node-1', 'Node 1', '0.4.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, disk_bytes) \
+             VALUES ('node-1', 'x86_64', 8, 17179869184, 1000000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // 100 GB live + 200 GB failed-delete count; the 300 GB
+        // succeeded-delete tombstone does not. 30% over the 1000 GB disk;
+        // reading the raw table would report 60%.
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES \
+             ('vol-live', 'node-1', 'live', 100000000000), \
+             ('vol-failed-delete', 'node-1', 'failed delete', 200000000000), \
+             ('vol-succeeded-delete', 'node-1', 'succeeded delete', 300000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) VALUES \
+             ('op-failed', 'delete-volume-vol-failed-delete', 'volume', 'vol-failed-delete', 'DeleteVolume', 'Failed'), \
+             ('op-succeeded', 'delete-volume-vol-succeeded-delete', 'volume', 'vol-succeeded-delete', 'DeleteVolume', 'Succeeded')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let row = load_cluster_summary(&pool)
+            .await
+            .expect("cluster summary query must run against real migrations");
+        assert_eq!(
+            row.storage_percent,
+            Some(30),
+            "storage allocation must exclude a succeeded-delete tombstone while \
+             counting live and terminally-failed-delete volumes"
         );
     }
 }

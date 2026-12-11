@@ -1,6 +1,17 @@
 use moka::future::Cache;
 use std::time::Duration;
 
+/// Short-lived response cache for list endpoints.
+///
+/// **Bounded eventual consistency, by design:** BFF mutations invalidate
+/// their prefixes explicitly, but transitions written by the control-plane
+/// orchestrator (for example a `DeleteVolume`/`DeleteVm` operation reaching
+/// terminal `Succeeded`) cannot invalidate this process-local cache. A list
+/// read can therefore serve the pre-transition row — including a `Deleting`
+/// row whose delete has just completed — for up to the configured TTL
+/// (5 seconds in production). Get/detail routes are not cached and observe
+/// the new state immediately. Do not remove the cache for this window; it is
+/// the documented trade-off, and the next read after the TTL is current.
 #[derive(Clone)]
 pub struct BffCache {
     inner: Cache<String, String>,
