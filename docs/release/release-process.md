@@ -291,13 +291,25 @@ explicitly to `softprops/action-gh-release`: `true` for a stable tag and
 `false` for an RC.
 
 After publication, the `release` job runs
-`scripts/release/verify-latest-channel.sh`. It polls
-`repos/<owner>/<repo>/releases/latest` with bounded retries (release metadata
-is eventually consistent) and fails the run when:
+`scripts/release/verify-latest-channel.sh`. It first reads
+`repos/<owner>/<repo>/releases/tags/<tag>` and requires HTTP 200 for the tag
+being published, with `prerelease=true` for an RC and `prerelease=false` for
+stable. Only then does it poll `repos/<owner>/<repo>/releases/latest` with
+bounded retries (release metadata is eventually consistent) and fail the run
+when:
 
 - a stable tag is not the release served by `releases/latest`; or
-- an RC tag is served by `releases/latest` (a 404 is acceptable: with no
-  latest release at all, the RC is not being served as latest).
+- an RC tag is served by `releases/latest` (any `-rc.N` tag counts, not just
+  the one being published).
+
+For an RC, the "not latest" state must persist for a settle window of
+consecutive polls (default 3, configurable with `--settle`) so a single
+stale-good response cannot pass before the RC is promoted. A `releases/latest`
+404 is treated as "no latest release" only after the release endpoint
+returned 200 in the same poll. A 404/401/403 or network error from the
+release endpoint fails the assertion after the bounded retries instead of
+passing, so a missing, renamed, or unauthorized repository cannot masquerade
+as "no latest".
 
 If the assertion fails, do not rewrite the tag or its artifacts. Correct the
 release metadata and restore the intended latest release explicitly:

@@ -257,9 +257,12 @@ GitHub Release (if should_release == 'true'):
        select the latest channel)
    └── Post-publication assertion:
        scripts/release/verify-latest-channel.sh
+       ├── release via /releases/tags/{tag} must exist (HTTP 200)
+       ├── prerelease=true for RC, prerelease=false for stable
        ├── bounded retries for GitHub API eventual consistency
        ├── stable must be served by releases/latest
-       └── RC must not be served by releases/latest
+       └── no RC may be served by releases/latest; for an RC the
+           non-latest state must persist for a settle window (default 3 polls)
 
 Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
                     protected rc-repo/production-repo environment):

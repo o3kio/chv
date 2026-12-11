@@ -852,9 +852,13 @@ jobs:
       - name: Verify latest release channel
         # The action receives make_latest explicitly, but a wrong prerelease
         # flag or GitHub-side metadata drift can still leave the wrong release
-        # on /releases/latest. Assert the public contract after publication.
-        # Expressions are passed through env, never interpolated into the
-        # shell script; the token is read from the environment by the script.
+        # on /releases/latest. Verify the published tag via
+        # /releases/tags/{tag} first (HTTP 200, prerelease=true for an RC and
+        # false for stable), then assert the channel. An RC's non-latest state
+        # must persist for a settle window so a stale-good response cannot
+        # pass. Expressions are passed through env, never interpolated into
+        # the shell script; the token is read from the environment by the
+        # script.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_REPOSITORY: ${{ github.repository }}

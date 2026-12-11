@@ -150,8 +150,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.github/workflows/release.yml` passes `make_latest` to
   `softprops/action-gh-release` (`true` for stable, `false` for an RC) and
   runs `scripts/release/verify-latest-channel.sh` after publication. The
-  script polls `releases/latest` with bounded retries and fails the release
-  when a stable tag is not served as latest or an RC is served as latest.
+  script verifies the published tag via `/releases/tags/{tag}` (HTTP 200,
+  `prerelease=true` for an RC and `false` for stable) before trusting
+  `releases/latest`, then polls that endpoint with bounded retries. Stable
+  must be served as latest; an RC must not be, and the non-latest state must
+  persist for a settle window so a single stale response cannot pass. A
+  latest 404 is accepted only after the tag endpoint returned 200, so a
+  missing or unauthorized repository cannot fail open.
   This hardens the metadata path behind the `v0.4.0-rc.16` incident: the RC
   was published with `prerelease=false` and became `releases/latest`; on
   2026-12-11 the prerelease flag was corrected and `v0.3.0` was explicitly

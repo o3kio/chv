@@ -130,9 +130,10 @@ rc.16 repeated the metadata failure: it was published with
 `prerelease=false` and became `releases/latest`. On 2026-12-11 the prerelease
 flag was corrected and `v0.3.0` was explicitly restored as latest
 (`gh release edit v0.3.0 --latest`); the rc.16 artifacts were not rewritten.
-The release workflow now sets `make_latest` explicitly per channel and
-verifies `releases/latest` after publication, so a wrong latest channel fails
-the release instead of passing silently.
+The release workflow now sets `make_latest` explicitly per channel and,
+after publication, verifies the release's `prerelease` flag and that
+`releases/latest` does not serve the RC across a settle window, so a wrong
+latest channel fails the release instead of passing silently.
 
 ## Evidence for rc.17
 
