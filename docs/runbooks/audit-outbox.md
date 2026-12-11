@@ -149,8 +149,11 @@ the row with the **operation acceptance**
 transitioned to `Accepted` and its evidence is queued. The `operations`
 INSERT and `OperationStarted` event are **earlier**, separate commits: a
 crash between them and acceptance leaves the original journal-without-
-evidence window. An already-accepted replay performs no guarded update,
-so it enqueues nothing and is recorded on the direct path. The BFF
+evidence window. An already-accepted snapshot/restore replay performs no
+guarded update, so it enqueues nothing and is recorded on the direct
+path. The `MigrateVm` replay branch performs its own guarded re-accept
+directly (not through the adopted enqueue), so it is also recorded on
+the direct path. The BFF
 `vms/snapshots/delete` handler couples the `vm_snapshots` row DELETE
 (artifact removal runs first, so a crash in between leaves the row and
 its cleanup pointer intact).

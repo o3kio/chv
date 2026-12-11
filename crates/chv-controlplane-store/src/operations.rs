@@ -56,10 +56,11 @@ WHERE operation_id = $1
   -- An idempotent replay of a business-level failure may be re-accepted
   -- once the operator fixes the cause. A removal tombstone failure is
   -- different: the node is gone, so `NODE_REMOVED` must stay terminal.
-  -- An already-accepted operation is a no-op that still reports as accepted:
-  -- cleanup completion keys on this bool, and an Accepted retry must keep it
-  -- true (#706 review). The adopted path below decides separately whether the
-  -- no-op should enqueue a fresh audit row (it must not).
+  -- An already-accepted operation matches and still reports as accepted:
+  -- cleanup completion keys on this bool, and an Accepted retry must stay
+  -- true (#706 review). On the shared path this idempotent match rewrites
+  -- only updated_at; the adopted path below pre-reads the status to avoid
+  -- both that write and a fresh audit row.
   AND (
       status IN ('Pending', 'Accepted')
       OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
@@ -284,6 +285,18 @@ SET runtime_status = 'Deleted',
 WHERE vm_id = $1
 "#;
 
+/// Outcome of an adopted operation acceptance (#706).
+///
+/// `accepted` keeps the cleanup-completion semantics: an already-accepted
+/// replay is still accepted. `enqueued` reports whether *this* call
+/// transitioned the row and committed the evidence row; only then may the
+/// caller mark the request's audit ticket committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptedAcceptance {
+    pub accepted: bool,
+    pub enqueued: bool,
+}
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
@@ -444,17 +457,24 @@ impl OperationRepository {
     /// share one `BEGIN IMMEDIATE` transaction. The enqueue happens only
     /// when the guarded UPDATE actually changed a row: an already-accepted
     /// replay performs no state write, so it must not claim a fresh audit
-    /// row here (the caller's direct path records the request instead).
-    /// The return value still reports `true` for that replay: cleanup
-    /// completion keys on "is accepted", not "did this call change it".
+    /// row here and must report `enqueued = false` (the caller's direct path
+    /// records the request instead). `accepted` still reports `true` for that
+    /// replay: cleanup completion keys on "is accepted", not "did this call
+    /// change it".
     pub async fn accept_if_pending_adopted(
         &self,
         operation_id: &OperationId,
         updated_unix_ms: i64,
         audit: Option<&AuditOutboxInsert>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<AdoptedAcceptance, StoreError> {
         let Some(audit) = audit else {
-            return self.accept_if_pending(operation_id, updated_unix_ms).await;
+            let accepted = self
+                .accept_if_pending(operation_id, updated_unix_ms)
+                .await?;
+            return Ok(AdoptedAcceptance {
+                accepted,
+                enqueued: false,
+            });
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         // Decide on the *pre-update* status inside the same write transaction.
@@ -469,11 +489,17 @@ impl OperationRepository {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(current_status) = current_status else {
-            return Ok(false);
+            return Ok(AdoptedAcceptance {
+                accepted: false,
+                enqueued: false,
+            });
         };
         if current_status == "Accepted" {
             tx.commit().await?;
-            return Ok(true);
+            return Ok(AdoptedAcceptance {
+                accepted: true,
+                enqueued: false,
+            });
         }
         let result = sqlx::query(ACCEPT_OPERATION_SQL)
             .bind(operation_id.as_str())
@@ -482,11 +508,17 @@ impl OperationRepository {
             .await?;
         if result.rows_affected() == 0 {
             // No state change: drop the transaction without enqueueing.
-            return Ok(false);
+            return Ok(AdoptedAcceptance {
+                accepted: false,
+                enqueued: false,
+            });
         }
         enqueue_adopted_row(&mut tx, audit).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(AdoptedAcceptance {
+            accepted: true,
+            enqueued: true,
+        })
     }
 
     /// Terminal-complete an active operation. Terminal rows are never

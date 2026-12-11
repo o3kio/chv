@@ -2989,7 +2989,7 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
     .await
     .unwrap();
 
-    assert!(repo
+    let acceptance = repo
         .accept_if_pending_adopted(
             &operation_id,
             3_000,
@@ -3001,7 +3001,12 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
             )),
         )
         .await
-        .expect("the adopted acceptance commits"));
+        .expect("the adopted acceptance commits");
+    assert!(acceptance.accepted);
+    assert!(
+        acceptance.enqueued,
+        "a real transition must enqueue its evidence"
+    );
 
     let status: String =
         sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-accept-atomic'")
@@ -3009,14 +3014,20 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
             .await
             .unwrap();
     assert_eq!(status, "Accepted");
+    let updated_at_before: String = sqlx::query_scalar(
+        "SELECT updated_at FROM operations WHERE operation_id = 'op-accept-atomic'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(outbox_rows, 1, "the acceptance and its evidence committed");
 
-    assert!(
-        repo.accept_if_pending_adopted(
+    let replay = repo
+        .accept_if_pending_adopted(
             &operation_id,
             4_000,
             Some(&test_audit_insert(
@@ -3027,8 +3038,24 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
             )),
         )
         .await
-        .expect("the replay is not an error"),
+        .expect("the replay is not an error");
+    assert!(
+        replay.accepted,
         "an accepted replay still reports accepted so cleanup completion runs"
+    );
+    assert!(
+        !replay.enqueued,
+        "an accepted replay must not claim a fresh evidence row"
+    );
+    let updated_at_after: String = sqlx::query_scalar(
+        "SELECT updated_at FROM operations WHERE operation_id = 'op-accept-atomic'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        updated_at_before, updated_at_after,
+        "the accepted replay must not rewrite updated_at"
     );
     let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
         .fetch_one(&pool)

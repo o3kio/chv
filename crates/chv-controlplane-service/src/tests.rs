@@ -8630,6 +8630,107 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
     );
 }
 
+/// #706 review: a clone replay that finds the target absent (a crash between
+/// the operation journal INSERT and the target transaction) materializes the
+/// target and commits the request's outbox row with it, so the ticket is
+/// marked committed. A subsequent pure no-op replay writes nothing and must
+/// leave its ticket uncommitted for the direct path.
+#[tokio::test]
+async fn clone_volume_crash_replay_couples_evidence_only_when_it_writes() {
+    use crate::audit_coupling::AdoptedAudit;
+    use chv_controlplane_store::{AuditLogInsert, AuditOutboxInsert};
+    use std::sync::atomic::AtomicBool;
+
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let mut request = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    if let Some(meta) = request.meta.as_mut() {
+        meta.operation_id = "replay-crash-op-706".into();
+    }
+
+    // First attempt journals the operation and materializes the target.
+    service.clone_volume(request.clone(), None).await.unwrap();
+    // Simulate the crash window: the journal row survives, the target
+    // transaction does not.
+    sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = 'vol-dst-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM volumes WHERE volume_id = 'vol-dst-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let audit_insert = |outbox_id: &str, audit_id: &str| AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: audit_id.into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "node-clone-1".into(),
+            actor_username: "node-clone-1".into(),
+            actor_role: "node".into(),
+            action: "CloneVolume".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/CloneVolume".into(),
+            resource_kind: Some("volume".into()),
+            resource_id: Some("vol-dst-1".into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some("replay-crash-op-706".into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    };
+
+    let crash_insert = audit_insert("ob-clone-crash", "audit-clone-crash");
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&crash_insert, &committed);
+    service
+        .clone_volume(request.clone(), Some(&audit))
+        .await
+        .expect("the crash replay materializes the target");
+    assert!(
+        committed.load(std::sync::atomic::Ordering::SeqCst),
+        "a replay that wrote the target must mark its evidence committed"
+    );
+
+    let target_exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dst-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_exists, 1, "the crash replay restores the target row");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 1,
+        "the materialization and evidence commit together"
+    );
+
+    // A pure no-op replay takes the same branch but writes nothing.
+    let noop_insert = audit_insert("ob-clone-noop", "audit-clone-noop");
+    let noop_committed = AtomicBool::new(false);
+    let noop_audit = AdoptedAudit::new(&noop_insert, &noop_committed);
+    service
+        .clone_volume(request, Some(&noop_audit))
+        .await
+        .expect("the pure replay is an idempotent success");
+    assert!(
+        !noop_committed.load(std::sync::atomic::Ordering::SeqCst),
+        "a no-op replay must leave the ticket for the direct path"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1, "a no-op replay enqueues no second row");
+}
+
 // ── #378: accept-time rejection of the volume snapshot family on
 //    core-managed nodes ─────────────────────────────────────────────────
 //

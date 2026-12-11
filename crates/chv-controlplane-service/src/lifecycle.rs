@@ -1000,15 +1000,16 @@ impl LifecycleServiceImplementation {
     /// [`Self::accept_operation`] coupled to the request's audit row (#706).
     ///
     /// The guard UPDATE and the enqueue share one transaction. The coupling
-    /// is marked only when the UPDATE changed a row (a real state
-    /// transition); an already-accepted replay leaves the ticket
-    /// uncommitted so the direct path records that request.
+    /// is marked only when this call transitioned the row and enqueued the
+    /// evidence; a pure accepted replay leaves the ticket uncommitted so the
+    /// direct path records that request (and never logs a false "missing
+    /// outbox row" error, nor loses the evidence if the outbox check fails).
     async fn accept_operation_adopted(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<bool, ControlPlaneServiceError> {
-        let accepted = self
+        let acceptance = self
             .operation_repo
             .accept_if_pending_adopted(
                 operation_id,
@@ -1022,12 +1023,12 @@ impl LifecycleServiceImplementation {
                     e
                 ))
             })?;
-        if accepted {
+        if acceptance.enqueued {
             if let Some(audit) = audit {
                 audit.mark_committed();
             }
         }
-        Ok(accepted)
+        Ok(acceptance.accepted)
     }
 
     async fn operation_failed_with_code(

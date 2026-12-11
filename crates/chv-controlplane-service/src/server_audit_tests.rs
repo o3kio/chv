@@ -2103,6 +2103,55 @@ fn snapshot_audit_insert(
     }
 }
 
+/// #706 review: a replayed VM snapshot must not claim a second outbox row.
+/// The first request accepts the operation and commits its evidence in the
+/// acceptance transaction; the replay finds the operation already
+/// `Accepted`, so the store enqueues nothing and the adapter records that
+/// request on the direct path. The replay's ticket must stay uncommitted:
+/// otherwise the committed-but-missing check logs a false error, and an
+/// outbox lookup error would drop that replay's evidence entirely.
+#[tokio::test]
+async fn server_audit_snapshot_vm_replay_records_direct_row_only() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    let server = adopted_lifecycle_server(&db);
+
+    let call = || {
+        node_transition_request(
+            proto::SnapshotVmRequest {
+                meta: Some(node_transition_meta("node-a", "req-snapshot-replay")),
+                node_id: "node-a".into(),
+                vm_id: "vm-a".into(),
+                destination: "lab-snap".into(),
+            },
+            "node-a",
+            "req-snapshot-replay",
+        )
+    };
+
+    server
+        .snapshot_vm(call())
+        .await
+        .expect("the fresh snapshot is accepted");
+    server
+        .snapshot_vm(call())
+        .await
+        .expect("the idempotent replay is accepted");
+
+    let outbox = outbox_rows(&db.pool).await;
+    assert_eq!(outbox.len(), 1, "the replay must not enqueue a second row");
+    assert_eq!(outbox[0].parse_payload().unwrap().action, "SnapshotVm");
+
+    let direct = audit_rows(&db.pool).await;
+    assert_eq!(
+        direct.len(),
+        1,
+        "the replay is recorded on the direct path, not the outbox"
+    );
+    assert_eq!(direct[0].action, "SnapshotVm");
+}
+
 /// The VM power/lifecycle RPCs whose intent write is outbox-coupled:
 /// start/stop/reboot from #706 PR 6, and pause/resume/delete from the
 /// follow-up that adopted the rest of the VM power family.

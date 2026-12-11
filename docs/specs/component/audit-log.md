@@ -665,14 +665,18 @@ same connection that holds the adopted transaction (the existing
 `refuse_volume_patch_if_deleting_on` helper), so the adopted branch
 never opens a second connection while holding the write lock. An
 intent failure or tombstone refusal rolls the enqueue back and writes
-exactly one direct failed row. A clone replay is the deliberate
-exception: it produces no outbox row and exactly one direct success
-row, which is correct because no state changed on that call.
+exactly one direct failed row. A *pure no-op* clone replay is the
+deliberate exception: it produces no outbox row and exactly one direct
+success row, which is correct because no state changed on that call. A
+crash replay that finds the target absent materializes it and enqueues
+the evidence in the same transaction.
 
-For VM snapshot/restore and migrate, an already-accepted operation
-replay performs no guarded UPDATE, so `accept_if_pending_adopted` does
-not enqueue and the direct path records the replay. A fresh operation
-acceptance commits the state transition and the evidence together.
+For VM snapshot/restore, an already-accepted operation replay performs
+no guarded UPDATE, so `accept_if_pending_adopted` does not enqueue and
+the direct path records the replay. The `MigrateVm` replay branch runs
+its own guarded re-accept directly (not through the adopted enqueue), so
+it is likewise recorded on the direct path. A fresh operation acceptance
+commits the state transition and the evidence together.
 
 **Residual window (PR 7).** The coupled unit is exactly the intent or
 acceptance write plus the outbox INSERT. The `operations` INSERT and
