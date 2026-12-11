@@ -98,8 +98,11 @@ A crash between the generation rename and the pointer replace leaves a complete
 pointerless generation; startup adopts it only when its enrollment id **and**
 node id match the marker, repoints `identity/current` at it before saving the
 cache and clearing the marker, and retries on failure. A generation with a
-mismatched or missing enrollment id/node id is never adopted. This pointerless
-path is enrollment-only: rotation still prefers a valid `current`/`previous`.
+mismatched or missing enrollment id/node id is never adopted. Pointerless
+selection is enrollment-only: ordinary startup (enrollment recovery, rotation,
+and listener assembly) considers only `current`, `previous`, and the legacy
+cache/flat layout, so a generation that finalization refused can never be
+admitted by a later ordinary restart.
 A markerless pre-existing generation never finalizes: deleting only the cache
 still forces re-enrollment. The residual window is between receiving the issued
 response and writing the marker; nothing local records that enrollment was in
@@ -125,7 +128,12 @@ These are contract tests, not lab re-runs:
   crash windows. `enrollment_finalize_refuses_a_pointerless_generation_with_a_different_node_id`
   and `enrollment_finalize_refuses_a_pointerless_generation_without_enrollment_metadata`
   prove an orphaned generation is never adopted without a matching enrollment
-  and node id.
+  and node id, and that the complete startup sequence leaves a refused
+  generation supplying neither enrollment-client paths nor listener identity
+  (cache paths stay empty and `resolve_identity` returns `None`).
+- `cargo test -p chv-agent recovery_refuses_a_current_generation_for_a_different_node_id`
+  proves ordinary recovery also refuses a pointer-committed certificate whose
+  subject CN does not name the configured/cached node id.
 
 ## 2. Certificate rotation
 
@@ -497,10 +505,12 @@ the node contract (`Healthy`, `TenantReady`) is unchanged by the ownership fix.
 ## Final-head re-capture — `06746ece`
 
 The historical capture above used `f891a79f`. This section re-ran the affected
-lane steps against the clean pushed PR head so the behaviours that were only
-contract-test evidence are observed on real hosts at the exact reviewed code.
-It is the same **nested-KVM** five-node lab, so it remains not
-`MULTI-HOST-VERIFIED` and makes no bare-metal or 3/5-node qualification claim.
+lane steps against the clean pushed tree at `06746ece`, the ancestor the
+reviewed head `99682390` builds on. The only later change is the evidence file
+itself, so this is evidence for the `06746ece` code, not literally for the
+reviewed head's file content. It is the same **nested-KVM** five-node lab, so it
+remains not `MULTI-HOST-VERIFIED` and makes no bare-metal or 3/5-node
+qualification claim.
 
 | Field | Value |
 |---|---|
@@ -701,6 +711,28 @@ Endpoint generations and serials were unchanged, node rows were still
   then grew normally, and a read-write CLI query did not reproduce the
   deletion. This was an operator-side sidecar artifact, not linked to the
   `06746ece` code path.
+
+## Review-fix round (this branch)
+
+The final-head capture above predates the review-fix round. The fixes in this
+round are proven by unit and contract tests only; the nested-KVM lab was **not**
+re-run, so the capture remains evidence for `06746ece`, not for these changes.
+Multi-host deployment remains unqualified: nothing here is a
+`MULTI-HOST-VERIFIED` claim.
+
+| Fix | Behaviour | Tests |
+|---|---|---|
+| Identity recovery scope | Ordinary startup considers only `current`/`previous` (plus the legacy cache/flat layout); pointerless adoption stays exclusive to marker-gated enrollment finalization | `chv-agent` identity tests, including the refused-generation startup sequence |
+| Recovered-certificate binding | A recovered client (and, for mTLS, server) certificate must name the configured/cached node id via subject `CN`; a certificate for another node is refused | `recovery_refuses_a_current_generation_for_a_different_node_id` |
+| Removal revocation | `RemoveNode`/`tombstone_node` revokes current and predecessor client/server serials plus every serial in `node_certificate_issued_serials` in the tombstone transaction | `tombstone_node_revokes_current_previous_and_issued_history_serials` |
+| Removal remediation | Whole-lineage `revoke_node_identities` now accepts an already-tombstoned node (unknown ids stay `NotFound`) | `test_revoke_node_identities_not_found_for_missing_node_and_remediates_a_tombstone` |
+| Removed-node reports | Volume and network state reports call `ensure_reporting_node`, so a removed node's late reports are refused like VM/node reports | `removed_node_rejects_its_old_identity_and_volume_network_reports` |
+| CA-bundle separation | Both CA-separation checks parse **every** certificate in both bundles, so ordering cannot hide the node CA; errors name the offending path | bundle-position regressions for `control_plane_ca_cert_path` and `client_ca_path` |
+| Exact client CN | The agent listener compares the presented subject `CN` byte-exactly (no trim) | `rejects_a_padded_common_name` |
+
+The removal regression enrolls, rotates once, removes the node, then proves the
+predecessor client/server serials and the live snapshot deny the old client
+certificate and that volume/network reports return the typed `NotFound`.
 
 ## Not run
 
