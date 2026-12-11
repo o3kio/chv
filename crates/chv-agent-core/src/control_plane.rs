@@ -331,9 +331,7 @@ impl ControlPlaneClient {
             .report_node_state(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_vm_state(
@@ -344,9 +342,7 @@ impl ControlPlaneClient {
             .report_vm_state(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_volume_state(
@@ -357,9 +353,7 @@ impl ControlPlaneClient {
             .report_volume_state(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_network_state(
@@ -370,9 +364,7 @@ impl ControlPlaneClient {
             .report_network_state(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn publish_event(
@@ -383,9 +375,7 @@ impl ControlPlaneClient {
             .publish_event(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn publish_alert(
@@ -396,9 +386,7 @@ impl ControlPlaneClient {
             .publish_alert(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_node_inventory(
@@ -409,9 +397,7 @@ impl ControlPlaneClient {
             .report_node_inventory(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_service_versions(
@@ -422,9 +408,7 @@ impl ControlPlaneClient {
             .report_service_versions(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn report_migration_progress(
@@ -435,9 +419,7 @@ impl ControlPlaneClient {
             .report_migration_progress(req)
             .await
             .map(|r| r.into_inner())
-            .map_err(|e| ChvError::ControlPlaneUnavailable {
-                reason: e.to_string(),
-            })
+            .map_err(control_plane_status_error)
     }
 
     pub async fn dispatch_pending_message(
@@ -595,6 +577,20 @@ async fn drain_pending_control_plane_queue_with_timeout(
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                if is_permanent_dispatch_error(&e) {
+                    // A deterministic refusal (missing VM row, undecodable
+                    // persisted payload, ...) can never succeed on retry.
+                    // Dropping it keeps the ordered queue moving instead of
+                    // blocking every later report behind it forever. This
+                    // is not a connectivity failure, so the client is kept.
+                    tracing::warn!(
+                        message_kind = %kind,
+                        error_code = %e.error_code(),
+                        error = %bounded_error_summary(&e),
+                        "dropping permanently undeliverable pending control-plane message"
+                    );
+                    continue;
+                }
                 tracing::warn!(
                     message_kind = %kind,
                     sent = i,
@@ -647,6 +643,68 @@ async fn drain_pending_control_plane_queue_with_timeout(
     } else {
         telemetry
     }
+}
+
+/// Preserve the gRPC status code of a dispatch failure.
+///
+/// The queued-message drain must distinguish a deterministic refusal from a
+/// retryable transport failure. Flattening both into
+/// [`ChvError::ControlPlaneUnavailable`] loses that distinction, so the
+/// telemetry/inventory dispatch methods keep the raw code in
+/// [`ChvError::GrpcStatus`].
+fn control_plane_status_error(status: tonic::Status) -> ChvError {
+    ChvError::GrpcStatus {
+        code: status.code(),
+        message: status.message().to_string(),
+    }
+}
+
+/// Whether a dispatch error is deterministic and therefore permanent.
+///
+/// Permanent statuses cannot succeed on retry: the request is about an
+/// entity that does not exist (`NOT_FOUND`), is malformed
+/// (`INVALID_ARGUMENT`/`OUT_OF_RANGE`), conflicts with current state
+/// (`ALREADY_EXISTS`/`FAILED_PRECONDITION`), or the caller is not allowed
+/// (`PERMISSION_DENIED`). Dropping these keeps the head of the ordered queue
+/// from blocking every later report forever.
+///
+/// Everything else is retried: `UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+/// `RESOURCE_EXHAUSTED`, `ABORTED`, `INTERNAL`, `UNKNOWN`, and any error
+/// whose cause is not a gRPC status. A decode failure is the one non-status
+/// case that is permanent: the persisted payload is corrupt and will never
+/// decode on a later tick, so keeping it would reproduce the same head-of-line
+/// block. [`ChvError::InvalidArgument`] is what `PendingControlPlaneMessage`
+/// returns for that case; other non-status errors stay queued rather than
+/// being dropped on an ambiguous cause.
+fn is_permanent_dispatch_error(error: &ChvError) -> bool {
+    match error {
+        ChvError::GrpcStatus { code, .. } => matches!(
+            code,
+            tonic::Code::NotFound
+                | tonic::Code::InvalidArgument
+                | tonic::Code::PermissionDenied
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::AlreadyExists
+                | tonic::Code::OutOfRange
+        ),
+        ChvError::InvalidArgument { .. } => true,
+        _ => false,
+    }
+}
+
+/// Bounded, single-line rendering of an error for the drop warning.
+///
+/// Status messages can carry arbitrary server-supplied text; cap it so one
+/// noisy refusal cannot flood the logs.
+fn bounded_error_summary(error: &ChvError) -> String {
+    const MAX_CHARS: usize = 256;
+    let rendered = error.to_string();
+    if rendered.chars().count() <= MAX_CHARS {
+        return rendered;
+    }
+    let mut truncated: String = rendered.chars().take(MAX_CHARS).collect();
+    truncated.push('…');
+    truncated
 }
 
 #[cfg(test)]
@@ -729,6 +787,10 @@ mod tests {
         /// stall — lets tests synchronize on "a dispatch is in
         /// flight" instead of guessing with a fixed sleep.
         progress_started: Arc<std::sync::atomic::AtomicBool>,
+        /// When set, `report_vm_state` fails with this status. Lets the
+        /// drain tests inject a permanent (NOT_FOUND) or retryable
+        /// (UNAVAILABLE) refusal without a real control-plane store.
+        vm_state_status: Arc<Mutex<Option<(tonic::Code, String)>>>,
     }
 
     #[tonic::async_trait]
@@ -754,6 +816,9 @@ mod tests {
             &self,
             _request: Request<proto::VmStateReport>,
         ) -> Result<Response<proto::AckResponse>, Status> {
+            if let Some((code, message)) = self.vm_state_status.lock().unwrap().clone() {
+                return Err(Status::new(code, message));
+            }
             Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: "vm-report".to_string(),
@@ -1317,5 +1382,249 @@ mod tests {
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    async fn start_mock_control_plane(
+        telemetry: MockTelemetryService,
+    ) -> (
+        ControlPlaneClient,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let server = tonic::transport::Server::builder()
+                .layer(chv_observability::GrpcMetricsLayer::new())
+                .add_service(TelemetryServiceServer::new(telemetry))
+                .add_service(InventoryServiceServer::new(MockInventoryService))
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    async {
+                        rx.await.ok();
+                    },
+                );
+            server.await.unwrap();
+        });
+
+        let client = ControlPlaneClient::new(format!("http://{}", bound_addr), None, None, None)
+            .await
+            .unwrap();
+        (client, tx, server)
+    }
+
+    fn vm_state(vm_id: &str) -> PendingControlPlaneMessage {
+        PendingControlPlaneMessage::vm_state(proto::VmStateReport {
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            ..Default::default()
+        })
+    }
+
+    async fn drain_once(
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        cache_path: &std::path::Path,
+        client: ControlPlaneClient,
+        connectivity: &mut crate::connectivity::ConnectivityTracker,
+    ) -> Option<ControlPlaneClient> {
+        drain_pending_control_plane_queue(cache, cache_path, Some(client), connectivity).await
+    }
+
+    /// Lab regression: a permanently refused message (the control plane no
+    /// longer knows the VM row, so `report_vm_state` returns NOT_FOUND) must
+    /// be dropped instead of blocking every later report forever. The node
+    /// state report behind it is delivered in the same drain.
+    #[tokio::test]
+    async fn drain_drops_permanent_not_found_and_continues_to_later_messages() {
+        let telemetry = MockTelemetryService::default();
+        *telemetry.vm_state_status.lock().unwrap() = Some((
+            tonic::Code::NotFound,
+            "node with id node1 not found".to_string(),
+        ));
+        let node_reports = telemetry.node_reports.clone();
+        let (client, tx, server) = start_mock_control_plane(telemetry).await;
+
+        let mut cache_inner = NodeCache::new("node-1");
+        cache_inner.enqueue_pending_message(vm_state("vm-removed"));
+        cache_inner.enqueue_pending_message(PendingControlPlaneMessage::node_state(
+            proto::NodeStateReport::default(),
+        ));
+        let cache = Arc::new(tokio::sync::Mutex::new(cache_inner));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let mut connectivity = crate::connectivity::ConnectivityTracker::new();
+
+        let drained = drain_once(&cache, &cache_path, client, &mut connectivity).await;
+
+        assert!(
+            drained.is_some(),
+            "a permanent refusal is not a connectivity failure; keep the client"
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .pending_control_plane_messages()
+                .is_empty(),
+            "the poison message is dropped and the later message is delivered"
+        );
+        assert_eq!(
+            node_reports.lock().unwrap().len(),
+            1,
+            "the node state report behind the NOT_FOUND message must be sent"
+        );
+        assert_eq!(connectivity.consecutive_failures(), 0);
+        assert!(
+            cache_path.exists(),
+            "the successful drain persists the cache"
+        );
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// Retryable failures keep the existing at-least-once behavior: the
+    /// failed message stays at the head, the rest of the batch follows it in
+    /// order, and the client is dropped so the next tick reconnects.
+    #[tokio::test]
+    async fn drain_keeps_retryable_unavailable_at_head() {
+        let telemetry = MockTelemetryService::default();
+        *telemetry.vm_state_status.lock().unwrap() = Some((
+            tonic::Code::Unavailable,
+            "control plane restarting".to_string(),
+        ));
+        let node_reports = telemetry.node_reports.clone();
+        let (client, tx, server) = start_mock_control_plane(telemetry).await;
+
+        let mut cache_inner = NodeCache::new("node-1");
+        cache_inner.enqueue_pending_message(vm_state("vm-retry"));
+        cache_inner.enqueue_pending_message(PendingControlPlaneMessage::node_state(
+            proto::NodeStateReport::default(),
+        ));
+        let cache = Arc::new(tokio::sync::Mutex::new(cache_inner));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let mut connectivity = crate::connectivity::ConnectivityTracker::new();
+
+        let drained = drain_once(&cache, &cache_path, client, &mut connectivity).await;
+
+        assert!(
+            drained.is_none(),
+            "a retryable failure must drop the client so a later tick reconnects"
+        );
+        let queued = cache.lock().await.pending_control_plane_messages().to_vec();
+        assert_eq!(
+            queued.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            vec![
+                PendingControlPlaneMessageKind::VmStateReport,
+                PendingControlPlaneMessageKind::NodeStateReport,
+            ],
+            "the failed message stays at the head and order is preserved"
+        );
+        assert!(
+            node_reports.lock().unwrap().is_empty(),
+            "messages behind a retryable failure are not dispatched yet"
+        );
+        assert_eq!(connectivity.consecutive_failures(), 1);
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// A persisted payload that can never decode is deterministic, not
+    /// ambiguous: keeping it would reproduce the same head-of-line block.
+    #[tokio::test]
+    async fn drain_drops_permanent_decode_error_without_blocking() {
+        let telemetry = MockTelemetryService::default();
+        let node_reports = telemetry.node_reports.clone();
+        let (client, tx, server) = start_mock_control_plane(telemetry).await;
+
+        let mut cache_inner = NodeCache::new("node-1");
+        cache_inner.enqueue_pending_message(PendingControlPlaneMessage {
+            kind: PendingControlPlaneMessageKind::VmStateReport,
+            payload: vec![0xff],
+        });
+        cache_inner.enqueue_pending_message(PendingControlPlaneMessage::node_state(
+            proto::NodeStateReport::default(),
+        ));
+        let cache = Arc::new(tokio::sync::Mutex::new(cache_inner));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let mut connectivity = crate::connectivity::ConnectivityTracker::new();
+
+        let drained = drain_once(&cache, &cache_path, client, &mut connectivity).await;
+
+        assert!(
+            drained.is_some(),
+            "a decode failure is not connectivity loss"
+        );
+        assert!(cache
+            .lock()
+            .await
+            .pending_control_plane_messages()
+            .is_empty());
+        assert_eq!(
+            node_reports.lock().unwrap().len(),
+            1,
+            "the later message must still be dispatched"
+        );
+        assert_eq!(connectivity.consecutive_failures(), 0);
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    #[test]
+    fn permanent_dispatch_error_classification_matches_the_policy() {
+        let status = |code| ChvError::GrpcStatus {
+            code,
+            message: "refused".to_string(),
+        };
+        for code in [
+            tonic::Code::NotFound,
+            tonic::Code::InvalidArgument,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::AlreadyExists,
+            tonic::Code::OutOfRange,
+        ] {
+            assert!(
+                is_permanent_dispatch_error(&status(code)),
+                "{code:?} must be classified as permanent"
+            );
+        }
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Internal,
+            tonic::Code::Unknown,
+            tonic::Code::Cancelled,
+        ] {
+            assert!(
+                !is_permanent_dispatch_error(&status(code)),
+                "{code:?} must stay retryable"
+            );
+        }
+        assert!(
+            is_permanent_dispatch_error(&ChvError::InvalidArgument {
+                field: "pending_control_plane_message".to_string(),
+                reason: "truncated protobuf".to_string(),
+            }),
+            "a persisted decode failure can never succeed on retry"
+        );
+        assert!(
+            !is_permanent_dispatch_error(&ChvError::ControlPlaneUnavailable {
+                reason: "connection refused".to_string(),
+            }),
+            "an ambiguous non-status error must stay queued, not be dropped"
+        );
     }
 }

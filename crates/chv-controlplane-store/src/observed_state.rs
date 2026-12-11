@@ -434,7 +434,7 @@ impl ObservedStateRepository {
     }
 
     pub async fn upsert_vm(&self, input: &VmObservedStateInput) -> Result<(), StoreError> {
-        sqlx::query(UPSERT_VM_OBSERVED_STATE_SQL)
+        let result = sqlx::query(UPSERT_VM_OBSERVED_STATE_SQL)
             .bind(input.vm_id.as_str())
             .bind(generation_to_i64(input.observed_generation)?)
             .bind(&input.runtime_status)
@@ -446,29 +446,73 @@ impl ObservedStateRepository {
             .bind(&input.last_error)
             .bind(input.observed_unix_ms)
             .execute(&self.pool)
+            .await;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(db_err)) if db_err.is_foreign_key_violation() => {
+                Err(self.classify_vm_foreign_key_violation(input).await)
+            }
+            Err(e) => Err(StoreError::from(e)),
+        }
+    }
+
+    /// SQLite does not report which constraint an FK violation came from, so
+    /// resolve the actual missing parent by existence instead of guessing from
+    /// which optional column happened to be populated. In particular, a
+    /// `VmStateReport` that still carries a `node_id` for a VM whose `vms` row
+    /// was deleted must be reported as `entity = "vm"`, not `"node"`.
+    async fn classify_vm_foreign_key_violation(&self, input: &VmObservedStateInput) -> StoreError {
+        let vm_exists = self
+            .row_exists(
+                "SELECT EXISTS(SELECT 1 FROM vms WHERE vm_id = $1)",
+                input.vm_id.as_str(),
+            )
+            .await;
+        if vm_exists == Some(false) {
+            return StoreError::NotFound {
+                entity: "vm",
+                id: input.vm_id.to_string(),
+            };
+        }
+
+        if let Some(node_id) = &input.node_id {
+            let node_exists = self
+                .row_exists(
+                    "SELECT EXISTS(SELECT 1 FROM nodes WHERE node_id = $1)",
+                    node_id.as_str(),
+                )
+                .await;
+            if node_exists == Some(false) {
+                return StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                };
+            }
+        }
+
+        // The classification queries failed (or the FK target is not one of
+        // the two parents above): keep the historical guess rather than
+        // inventing a different entity.
+        match &input.node_id {
+            Some(node_id) => StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            },
+            None => StoreError::NotFound {
+                entity: "vm",
+                id: input.vm_id.to_string(),
+            },
+        }
+    }
+
+    async fn row_exists(&self, sql: &'static str, id: &str) -> Option<bool> {
+        sqlx::query_scalar::<_, i64>(sql)
+            .bind(id)
+            .fetch_one(&self.pool)
             .await
-            .map_err(|e| match &e {
-                sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
-                    // In SQLite, FK violations don't report constraint names.
-                    // If node_id was provided, the node FK is the likely culprit;
-                    // otherwise the vm_id FK failed (vm doesn't exist).
-                    let (entity, id) = if input.node_id.is_some() {
-                        (
-                            "node",
-                            input
-                                .node_id
-                                .as_ref()
-                                .map(|n| n.to_string())
-                                .unwrap_or_default(),
-                        )
-                    } else {
-                        ("vm", input.vm_id.to_string())
-                    };
-                    StoreError::NotFound { entity, id }
-                }
-                _ => StoreError::from(e),
-            })?;
-        Ok(())
+            .ok()
+            .map(|value| value != 0)
     }
 
     fn acknowledge_generation_error(

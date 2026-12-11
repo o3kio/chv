@@ -228,6 +228,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **A permanently refused agent report can no longer wedge the pending
+  control-plane queue.** When a queued `VmStateReport` hits a deterministic
+  `NOT_FOUND` — e.g. the control plane no longer has the VM row after a
+  restart or removal — the agent now drops that message with a bounded WARN
+  and continues in order, instead of retrying it every tick forever and
+  blocking the `NodeStateReport`/inventory reports behind it (which left the
+  node `Unreachable`). Retryable statuses and transport failures still stop
+  the drain and re-queue the remainder. Undecodable persisted payloads are
+  treated as permanent because they can never decode on retry. The store also
+  reports a missing `vms` row as `entity="vm"` even when the report still
+  carries a valid `node_id`, instead of mislabeling it `node not found`.
 - **The volume-lease supervisor tests no longer flake on the coverage
   lane.** Their condition helper now also waits for `spawn_blocking` cache
   persistence with a real-time deadline instead of exhausting a fixed yield
