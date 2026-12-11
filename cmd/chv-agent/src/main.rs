@@ -17,7 +17,7 @@ use chv_agent_core::{
     stord_backend::StordBackendInfo,
     supervisor::DaemonSupervisor,
     telemetry::TelemetryReporter,
-    tls::{ensure_distinct_ca, first_certificate_der_from_pem},
+    tls::all_certificate_ders_from_pem,
     vm_runtime::VmRuntime,
 };
 use chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter;
@@ -860,7 +860,8 @@ async fn read_tls_pem(path: &Path, role: &str) -> Result<Vec<u8>, String> {
 /// ADR-029 §3: on a multi-host node the control-plane server CA must not be
 /// the enrolled node CA. Any holder of a node certificate could otherwise
 /// impersonate the control plane. The file reads and PEM decoding live here;
-/// the certificate comparison is the pure [`ensure_distinct_ca`] helper.
+/// the certificate comparison is the pure [`ensure_ca_bundles_are_distinct`]
+/// helper.
 async fn ensure_control_plane_ca_is_not_node_ca(
     config: &AgentConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
@@ -884,12 +885,47 @@ async fn ensure_control_plane_ca_is_not_node_ca(
 
     let control_plane_pem = read_tls_pem(control_plane_ca_path, "control-plane server CA").await?;
     let node_pem = read_tls_pem(Path::new(&node_ca_path), "enrolled node CA").await?;
-    let control_plane_der =
-        first_certificate_der_from_pem(&control_plane_pem, "control-plane server CA")
+    let control_plane_ders =
+        all_certificate_ders_from_pem(&control_plane_pem, "control-plane server CA")
             .map_err(|e| format!("{e} (at {})", control_plane_ca_path.display()))?;
-    let node_der = first_certificate_der_from_pem(&node_pem, "enrolled node CA")
+    let node_ders = all_certificate_ders_from_pem(&node_pem, "enrolled node CA")
         .map_err(|e| format!("{e} (at {node_ca_path})"))?;
-    ensure_distinct_ca(&control_plane_der, &node_der)
+    ensure_ca_bundles_are_distinct(
+        &control_plane_ders,
+        control_plane_ca_path,
+        "control-plane server CA",
+        &node_ders,
+        Path::new(&node_ca_path),
+    )
+}
+
+/// Reject any overlap between the configured control-plane CA bundle and the
+/// node CA bundle.
+///
+/// The TLS stack trusts **every** certificate in a PEM bundle, so comparing
+/// only the first block is ordering-dependent: a legitimate CA first and the
+/// node CA second would pass while the listener trusts the node CA. The whole
+/// trust set must be disjoint from the node CA set (ADR-029 §3).
+fn ensure_ca_bundles_are_distinct(
+    control_plane_ders: &[Vec<u8>],
+    control_plane_path: &Path,
+    control_plane_role: &str,
+    node_ders: &[Vec<u8>],
+    node_path: &Path,
+) -> Result<(), String> {
+    if control_plane_ders
+        .iter()
+        .any(|control_plane| node_ders.iter().any(|node| node == control_plane))
+    {
+        return Err(format!(
+            "{control_plane_role} at {} includes the enrolled node CA at {}; the \
+             {control_plane_role} must not be the node CA (ADR-029 §3). Remove the node CA \
+             from the bundle: every certificate in it is trusted",
+            control_plane_path.display(),
+            node_path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// ADR-029 §3: the agent's TCP listener must not trust the enrolled node CA as
@@ -897,10 +933,12 @@ async fn ensure_control_plane_ca_is_not_node_ca(
 /// the control plane presents; if it is the node CA, any node certificate
 /// holder could authenticate as the control plane.
 ///
-/// The comparison decodes the first PEM block of each file to DER with rustls,
-/// so a re-encoded PEM for the same certificate is still caught. An unreadable
-/// or unparseable file stays fatal: the listener cannot verify peers without
-/// it, and startup must say so.
+/// The comparison decodes **every** PEM block of each file to DER, because the
+/// listener's root store trusts every certificate a bundle contains; checking
+/// only the first block would be satisfiable by ordering. A re-encoded PEM for
+/// the same certificate is still caught. An unreadable or unparseable file
+/// stays fatal: the listener cannot verify peers without it, and startup must
+/// say so.
 async fn ensure_client_ca_is_not_node_ca(
     grpc: &AgentGrpcConfig,
     config: &AgentConfig,
@@ -931,33 +969,17 @@ async fn ensure_client_ca_is_not_node_ca(
 
     let client_ca_pem = read_tls_pem(&grpc.client_ca_path, "[agent.grpc].client_ca_path").await?;
     let node_ca_pem = read_tls_pem(Path::new(&node_ca_path), "enrolled node CA").await?;
-    let client_ca_der = first_rustls_certificate_der(&client_ca_pem, "client_ca_path")
+    let client_ca_ders = all_certificate_ders_from_pem(&client_ca_pem, "client_ca_path")
         .map_err(|e| format!("{e} (at {})", grpc.client_ca_path.display()))?;
-    let node_ca_der = first_rustls_certificate_der(&node_ca_pem, "enrolled node CA")
+    let node_ders = all_certificate_ders_from_pem(&node_ca_pem, "enrolled node CA")
         .map_err(|e| format!("{e} (at {node_ca_path})"))?;
-    if client_ca_der.as_ref() == node_ca_der.as_ref() {
-        return Err(format!(
-            "[agent.grpc].client_ca_path ({}) is the enrolled node CA ({}); trusting it as \
-             the control-plane client CA would let any node certificate authenticate as the \
-             control plane (ADR-029 §3)",
-            grpc.client_ca_path.display(),
-            node_ca_path
-        ));
-    }
-    Ok(())
-}
-
-/// Decode the first PEM certificate block to DER with rustls. Unlike a raw
-/// byte comparison this recognizes the same certificate across PEM line
-/// wrapping/encoding differences.
-fn first_rustls_certificate_der(
-    pem: &[u8],
-    role: &str,
-) -> Result<rustls::pki_types::CertificateDer<'static>, String> {
-    use rustls::pki_types::pem::PemObject;
-
-    rustls::pki_types::CertificateDer::from_pem_slice(pem)
-        .map_err(|e| format!("{role} is not a valid PEM certificate: {e}"))
+    ensure_ca_bundles_are_distinct(
+        &client_ca_ders,
+        &grpc.client_ca_path,
+        "client_ca_path",
+        &node_ders,
+        Path::new(&node_ca_path),
+    )
 }
 
 async fn connect_control_plane(
@@ -5092,6 +5114,72 @@ mod tests {
             .await
             .expect_err("the node CA must never be the control-plane server CA");
         assert!(err.contains("must not be the node CA"), "{err}");
+        assert!(err.contains("ADR-029"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn multi_host_refuses_the_node_ca_in_any_bundle_position() {
+        let control_plane_ca = enrollment_test_ca("control-plane-server-ca");
+        let node_ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let control_plane_path = dir.path().join("control-plane-ca.crt");
+        let node_ca_path = dir.path().join("node-ca.crt");
+        // The node CA is trusted by rustls even in second position; the check
+        // must inspect the whole bundle, not just the first certificate.
+        let bundle = [
+            control_plane_ca.cert_pem.as_slice(),
+            node_ca.cert_pem.as_slice(),
+        ]
+        .concat();
+        std::fs::write(&control_plane_path, &bundle).unwrap();
+        std::fs::write(&node_ca_path, &node_ca.cert_pem).unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca_path.to_string_lossy().to_string());
+        let mut config = AgentConfig {
+            control_plane_ca_cert_path: Some(control_plane_path.clone()),
+            ..AgentConfig::default()
+        };
+        config.deployment.topology = DeploymentTopology::MultiHost;
+
+        let err = ensure_control_plane_ca_is_not_node_ca(&config, &cache)
+            .await
+            .expect_err("a node CA after the first bundle entry must still be refused");
+        assert!(err.contains("includes the enrolled node CA"), "{err}");
+        assert!(
+            err.contains(&control_plane_path.display().to_string()),
+            "the error must name the offending bundle path: {err}"
+        );
+        assert!(err.contains("must not be the node CA"), "{err}");
+        assert!(err.contains("ADR-029"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn agent_refuses_the_node_ca_in_any_client_ca_bundle_position() {
+        let node_ca = enrollment_test_ca("node-ca");
+        let client_ca = enrollment_test_ca("control-plane-client-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let node_ca_path = dir.path().join("node-ca.crt");
+        let client_ca_path = dir.path().join("client-ca.crt");
+        let bundle = [client_ca.cert_pem.as_slice(), node_ca.cert_pem.as_slice()].concat();
+        std::fs::write(&client_ca_path, &bundle).unwrap();
+        std::fs::write(&node_ca_path, &node_ca.cert_pem).unwrap();
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.ca_path = Some(node_ca_path.to_string_lossy().to_string());
+        let err = ensure_client_ca_is_not_node_ca(
+            &grpc_config_with_client_ca(&client_ca_path),
+            &AgentConfig::default(),
+            &cache,
+        )
+        .await
+        .expect_err("a node CA after the first client-CA bundle entry must still be refused");
+        assert!(err.contains("includes the enrolled node CA"), "{err}");
+        assert!(
+            err.contains(&client_ca_path.display().to_string()),
+            "the error must name the offending bundle path: {err}"
+        );
+        assert!(err.contains("node CA"), "{err}");
         assert!(err.contains("ADR-029"), "{err}");
     }
 

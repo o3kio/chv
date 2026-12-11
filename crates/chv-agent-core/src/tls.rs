@@ -108,6 +108,36 @@ pub fn certificate_common_name_from_pem(pem: &[u8], role: &str) -> Result<String
     Ok(common_name.to_string())
 }
 
+/// Decode every PEM certificate block in `pem` into DER, in file order.
+///
+/// Startup CA-separation checks must inspect the same trust set the TLS stack
+/// installs. rustls loads every certificate in a PEM bundle as a root, so
+/// comparing only the first block lets a node CA placed after a legitimate CA
+/// become trusted (ADR-029 §3). An empty or mixed-label file is an error: the
+/// caller cannot prove what the bundle contains.
+pub fn all_certificate_ders_from_pem(pem: &[u8], role: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut ders = Vec::new();
+    for block in x509_parser::pem::Pem::iter_from_buffer(pem) {
+        let block = block.map_err(|e| format!("{role} is not a valid PEM bundle: {e}"))?;
+        if block.label != "CERTIFICATE" {
+            return Err(format!(
+                "{role} PEM block has label {:?}; expected CERTIFICATE",
+                block.label
+            ));
+        }
+        if block.contents.is_empty() {
+            return Err(format!("{role} contains an empty certificate block"));
+        }
+        ders.push(block.contents);
+    }
+    if ders.is_empty() {
+        return Err(format!(
+            "{role} is not a valid PEM certificate: no CERTIFICATE block found"
+        ));
+    }
+    Ok(ders)
+}
+
 fn serial_text(raw: &[u8]) -> Option<String> {
     // Strip exactly one DER sign-padding byte. Any other leading zero was
     // already removed by the issuer's DER encoder before the certificate was
@@ -343,4 +373,28 @@ mod tests {
         assert!(err.contains("node server certificate"), "{err}");
     }
 
+    #[test]
+    fn all_certificate_ders_returns_every_block_in_order() {
+        let make = |cn: &str| {
+            let key = rcgen::KeyPair::generate().expect("keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.self_signed(&key).expect("self-signed cert")
+        };
+        let first = make("first-ca");
+        let second = make("second-ca");
+        let bundle = format!("{}{}", first.pem(), second.pem()).into_bytes();
+        let ders = all_certificate_ders_from_pem(&bundle, "CA bundle").expect("two certificates");
+        assert_eq!(ders, vec![first.der().to_vec(), second.der().to_vec()]);
+    }
+
+    #[test]
+    fn all_certificate_ders_rejects_an_empty_bundle() {
+        let err = all_certificate_ders_from_pem(b"", "CA bundle").expect_err("empty must fail");
+        assert!(err.contains("CA bundle"), "{err}");
+        assert!(err.contains("no CERTIFICATE block found"), "{err}");
+    }
 }
