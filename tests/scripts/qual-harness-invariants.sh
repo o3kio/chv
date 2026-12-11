@@ -977,6 +977,17 @@ grep -qF 'enrollment_complete' "$deploy" \
     && grep -qF 'cached_node_id' "$deploy" \
     && pass "deploy.sh checks enrollment_complete and the cached node id" \
     || fail "deploy.sh accepts a partial or foreign enrollment cache"
+grep -qF 'must not be a symlink' "$deploy" \
+    && pass "deploy.sh refuses a symlinked --test-dir before writing or cleaning" \
+    || fail "deploy.sh can follow a symlinked --test-dir"
+
+# sudo closes inherited descriptors >=3, so `-extfile <(...)` can hand openssl
+# an unreadable /dev/fd path. Both installers must write a real extfile.
+if grep -nE '^[^#]*-extfile <\(' "${REPO_ROOT}/scripts/install.sh" "${REPO_ROOT}/scripts/quick-install.sh"; then
+    fail "an installer still passes a process substitution to openssl -extfile"
+else
+    pass "installers use real certificate extension files (sudo-safe)"
+fi
 
 # Execute the real reuse predicates from both installers against generated
 # certificates (CN-only, wrong first SAN, multi-SAN, key/CA/validity).
