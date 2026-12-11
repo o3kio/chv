@@ -55,6 +55,14 @@ impl<E: NetworkExecutor> NetworkServer<E> {
         self
     }
 
+    /// E03: opt into access-mode VLAN realization with the operator's
+    /// `[network]` section. Omitting this call leaves the gate off and no
+    /// declared uplinks, so every tagged/cluster request fails closed.
+    pub fn with_network_features(mut self, features: chv_config::NetworkFeatures) -> Self {
+        self.inner.set_network_features(features);
+        self
+    }
+
     pub async fn serve(self, socket_path: &Path) -> Result<(), ChvError> {
         // B9: replay the journaled topologies BEFORE binding the socket, so
         // the first RPC a client sends (including a policy update after a

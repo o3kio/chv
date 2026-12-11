@@ -13,4 +13,4 @@ pub mod state;
 pub mod topology_store;
 
 pub use server::NetworkServer;
-pub use state::{TopologyState, TopologyTable};
+pub use state::{TopologyL2, TopologyState, TopologyTable};

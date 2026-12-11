@@ -76,7 +76,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // dropping DNAT for running VMs.
     let server = NetworkServer::new(executor, chv_observability::Metrics::new())
         .with_topology_store(chv_nwd_core::topology_store::TopologyStore::default_dir())
-        .with_policy_store(chv_nwd_core::policy_store::PolicyStore::default_dir());
+        .with_policy_store(chv_nwd_core::policy_store::PolicyStore::default_dir())
+        .with_network_features(config.network.clone());
 
     let socket_path = config.socket_path.clone();
     let mut sigterm = signal(SignalKind::terminate())?;

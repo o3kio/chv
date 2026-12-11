@@ -302,6 +302,7 @@ mod tests {
             vtep_endpoints: vec![],
             overlay_type: 0,
             fabric: None,
+            ..Default::default()
         }
     }
 

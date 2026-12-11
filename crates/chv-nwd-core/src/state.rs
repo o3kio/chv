@@ -1,6 +1,31 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyL2 {
+    pub vlan_id: Option<u32>,
+    pub uplink_iface: Option<String>,
+    pub l2_segment_id: Option<String>,
+    pub mtu: u32,
+    pub dhcp_mode: String,
+    pub migratable: bool,
+    pub role: String,
+}
+
+impl Default for TopologyL2 {
+    fn default() -> Self {
+        Self {
+            vlan_id: None,
+            uplink_iface: None,
+            l2_segment_id: None,
+            mtu: 1500,
+            dhcp_mode: "chv".to_string(),
+            migratable: false,
+            role: "tenant".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TopologyState {
     pub network_id: String,
@@ -24,6 +49,9 @@ pub struct TopologyState {
     /// that the plan generation alone cannot detect. `None` for
     /// bridge-only topologies.
     pub binding_generation: Option<u64>,
+    /// E03 access-mode VLAN identity (ADR-032). Defaults to the historical
+    /// untagged/MTU-1500/CHV-DHCP tenant topology.
+    pub l2: TopologyL2,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +100,7 @@ mod tests {
             tenant_mtu: None,
             fabric_plan_generation: None,
             binding_generation: None,
+            l2: TopologyL2::default(),
         }
     }
 

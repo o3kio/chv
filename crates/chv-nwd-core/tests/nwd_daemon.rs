@@ -451,6 +451,7 @@ fn recovered_topology_state(network_id: &str, fabric_backed: bool) -> TopologySt
         tenant_mtu: fabric_backed.then_some(1380),
         fabric_plan_generation: fabric_backed.then_some(1),
         binding_generation: fabric_backed.then_some(1),
+        l2: chv_nwd_core::TopologyL2::default(),
     }
 }
 
@@ -632,6 +633,7 @@ async fn ensure_and_delete_topology_idempotent() {
             vtep_endpoints: vec![],
             overlay_type: 0,
             fabric: None,
+            ..Default::default()
         }),
     };
 
@@ -734,6 +736,7 @@ async fn all_network_handlers_smoke() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -945,6 +948,7 @@ async fn firewall_nat_and_exposure_smoke() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1044,6 +1048,7 @@ async fn attach_refreshes_policy_guard_scope() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1146,6 +1151,7 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1301,6 +1307,7 @@ async fn delete_without_state_row_runs_derived_names_local_teardown() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1343,6 +1350,7 @@ fn bridge_only_spec(network_id: &str) -> TopologySpec {
         vtep_endpoints: vec![],
         overlay_type: 0,
         fabric: None,
+        ..Default::default()
     }
 }
 
