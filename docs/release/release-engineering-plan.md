@@ -105,7 +105,7 @@ We keep the **three-package split** already implemented in `scripts/build-packag
 1. **Separation of concerns**: The control plane can run on hosts that never see KVM or raw networking. Nodes can scale horizontally without pulling in UI assets or database migrations.
 2. **Security surface**: `chv-node` requires `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `/dev/kvm` access. Keeping it separate limits privilege escalation on the management plane host.
 3. **Upgrade granularity**: Control plane upgrades (which include DB migrations and UI asset changes) can roll independently of node agent restarts.
-4. **Dependency clarity**: `chv-node` declares a package dependency on `chv-controlplane` so that a single-node install is `chv-controlplane` + `chv-node`, while a remote node only needs `chv-node` pointed at an existing control plane.
+4. **Dependency clarity**: `chv-node` declares its runtime tools (`dnsmasq`, `qemu-img`, and recommendations) but **not** a dependency on `chv-controlplane`, so a single-node install is `chv-controlplane` + `chv-node`, while a remote node only needs `chv-node` pointed at an existing control plane.
 5. **CLI portability**: `chvctl` is a single static-ish binary with no runtime dependency on the other packages. It can be distributed standalone.
 
 ---

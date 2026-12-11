@@ -8,7 +8,14 @@ log_level = "info"
 # default; set a specific management address (never 0.0.0.0) only when
 # scraping remotely, and firewall it.
 metrics_bind = "127.0.0.1:9101"
-path_allowlist = ["/var/lib/chv/storage/localdisk", "/var/lib/chv/storage/lvm"]
+# stord materializes VM disks under /var/lib/chv/agent/vms/<vm_id>/ when the
+# agent asks it to seed or clone a volume, so that root must be allowlisted
+# alongside the storage pools.
+path_allowlist = [
+    "/var/lib/chv/storage/localdisk",
+    "/var/lib/chv/storage/lvm",
+    "/var/lib/chv/agent/vms",
+]
 device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
 
 # Storage migration (disk migration between stord peers).

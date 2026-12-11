@@ -93,9 +93,9 @@ Full instructions: [Debian / Ubuntu](debian-ubuntu.md)
 ### RHEL / Rocky / AlmaLinux
 
 ```bash
-sudo rpm -i chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-         chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-         chvctl-${ASSET_VERSION}-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                 ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                 ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
 ```
 
 Full instructions: [RHEL / Rocky / AlmaLinux](rhel-rocky-alma.md)
@@ -203,9 +203,9 @@ sudo dpkg -i chv-controlplane_${ASSET_VERSION}_amd64.deb \
              chvctl_${ASSET_VERSION}_amd64.deb
 
 # RHEL/Rocky/Alma
-sudo rpm -U chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-            chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-            chvctl-${ASSET_VERSION}-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
 
 # Restart in order: control plane, then node daemons, then agent.
 sudo systemctl restart chv-controlplane

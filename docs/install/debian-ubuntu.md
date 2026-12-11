@@ -122,13 +122,16 @@ sudo dpkg -i chv-controlplane_${ASSET_VERSION}_amd64.deb \
              chv-node_${ASSET_VERSION}_amd64.deb \
              chvctl_${ASSET_VERSION}_amd64.deb
 
-# Resolve missing dependencies (notably wireguard-tools and libssl3).
+# Resolve missing dependencies (wireguard-tools, libssl3, dnsmasq-base,
+# genisoimage, qemu-utils).
 sudo apt-get install -f
 ```
 
 `wireguard-tools` is a hard dependency of `chv-node` on Debian and Ubuntu. It
 is needed by the network fabric, which is disabled by default in `chv-nwd`;
-install it before enabling the fabric.
+install it before enabling the fabric. `chv-node` also hard-depends on
+`dnsmasq-base`, `genisoimage`, and `qemu-utils` (DHCP, cloud-init seed ISO, and
+qcow2 conversion/resize).
 
 ## Verify binaries
 
@@ -346,7 +349,9 @@ is in [uninstall](uninstall.md).
 sudo apt-get install -f
 ```
 
-Check `wireguard-tools` and `libssl3`, then retry the same `dpkg -i` command.
+Check `wireguard-tools`, `libssl3`, `dnsmasq-base`, `genisoimage`, and
+`qemu-utils`, then retry the same `dpkg -i` command (or install with
+`sudo apt-get install ./<package>.deb` so apt resolves dependencies).
 
 ### A unit fails to start
 

@@ -18,13 +18,36 @@ license: Apache-2.0
 # requirement would break installs on systems without EPEL enabled. The
 # fabric is disabled by default in chv-nwd; install wireguard-tools before
 # enabling it.
+#
+# Runtime tools the packaged services invoke, not just recommended extras:
+#   - dnsmasq (deb: dnsmasq-base): chv-nwd's `dhcp_mode = "chv"` path spawns
+#     it to serve DHCP. The deb depends on `dnsmasq-base`, which ships the
+#     binary without enabling the distro dnsmasq.service (that unit competes
+#     with systemd-resolved on port 53). RPM has no split package; the unit is
+#     not enabled by CHV, and operators using systemd-resolved should mask it.
+#   - genisoimage: chv-agent builds the cloud-init seed ISO for every VM that
+#     has NICs or user-data. Hard dependency on deb; `recommends` on rpm
+#     because it is EPEL-only on EL and a hard requirement would break
+#     installs without EPEL (postinstall warns when it is absent).
+#   - qemu-utils (deb) / qemu-img (rpm): chv-stord converts seeded qcow2
+#     volumes to raw and resizes qcow2 volumes.
+# Cloud Hypervisor itself and `/var/lib/chv/hypervisor-fw` remain host
+# prerequisites installed by `scripts/install.sh` (like the pinned VMM, the
+# firmware is a versioned external artifact, not a distro package).
 overrides:
   deb:
     depends:
       - wireguard-tools
+      - dnsmasq-base
+      - genisoimage
+      - qemu-utils
   rpm:
+    depends:
+      - dnsmasq
+      - qemu-img
     recommends:
       - wireguard-tools
+      - genisoimage
 contents:
   - src: target/release/chv-agent
     dst: /usr/bin/chv-agent

@@ -64,7 +64,7 @@ Every claim below is checkable in the tree at the time of writing.
 | B5 | The control-plane gRPC listener is loopback-only by contract. | `docs/DEPLOYMENT-ARCHITECTURE.md` §3.1: CP gRPC `127.0.0.1:8443`, "Do not expose." A remote agent therefore cannot enroll or report. |
 | B6 | The CP server certificate has no address a remote node could validate. | `scripts/install.sh` issues `CN=chv-controlplane` with SAN `localhost,127.0.0.1` only. |
 | B7 | Node certificates are not usable as agent *server* identities for a remote control plane. | `crates/chv-controlplane-service/src/enrollment.rs` `issue_node_certificate`: CN=`<node_id>`, DNS SAN `<node_id>`, no explicit EKU, no IP SAN, no advertise address. |
-| B8 | Packaging hard-couples node and control plane. | `docs/DEPLOYMENT-ARCHITECTURE.md` §8 D2: `chv-node` depends on `chv-controlplane`; a node-only host installs a control plane it does not use. `packaging/nfpm/chv-node.yaml`. |
+| B8 | Packaging hard-coupled node and control plane. | **Resolved:** `chv-node` no longer depends on `chv-controlplane` (nfpm is authoritative); the node package declares only its runtime tools. A node-only host installs `chv-node` alone. |
 | B9 | Placement is "the most recently enrolled node". | `crates/chv-webui-bff/src/handlers/vms.rs:357` and `crates/chv-webui-bff/src/handlers/templates.rs:301-304` — both run `SELECT node_id FROM nodes ORDER BY enrolled_at DESC LIMIT 1` ("Pick default node"). |
 | B10 | Console tokens use one shared symmetric secret. | `crates/chv-config/src/lib.rs` `resolve_jwt_secret` reads `/etc/chv/jwt_secret`; `scripts/install.sh` writes the same `JWT_SECRET` into every service config. Any node could mint a console token for any other node. |
 | B11 | Tenant networking across hosts is design-only and unqualified. | ADR-021 is accepted and `FABRIC_IMPLEMENTATION_PLAN.md` is "In execution". The control-plane side exists: `fabric_planner.rs` compiles per-node plans, `orchestrator.rs:735-739` has the `UpdateOverlay` fan-out arm, and `vtep_repo.allocate_vni` is called from that path. But the agent still reports `vtep_ip: ""`, the fabric datapath is disabled and fails closed in the qualified configuration (`DEPLOYMENT-ARCHITECTURE.md` §2), and there is no cross-host L2 evidence. |
@@ -323,10 +323,10 @@ architecture change to §3.1 and is part of D-MH5.
 
 ### 5.5 Node-only packaging
 
-- Split `chv-node`'s dependency on `chv-controlplane` per D2 option (c):
-  `chv-node-common` (agent, stord, nwd, runtime deps) + `chv-node` (common +
-  node systemd units) + `chv-controlplane-server` (the CP). `chv-node`
-  `Recommends:` the CP only in the all-in-one meta-package.
+- **Resolved:** the hard `chv-node` → `chv-controlplane` dependency was
+  dropped; `chv-node` declares only its runtime tools and nfpm is
+  authoritative. A `chv-node-common` split (D2 option (c)) is not planned
+  unless multi-host changes the packaging shape.
 - `scripts/install.sh` gains `--role=all-in-one|control-plane|node` and
   `--control-plane=https://cp.example:8443`; node role writes an enrollment
   bootstrap token path, not a local CA/CP config.
@@ -600,7 +600,7 @@ remains a P3 re-pin dependency, not a P0 blocker. No P1 code is started.
 
 | WP | Work | Files |
 |---|---|---|
-| P2.1 | Node-only package split (`chv-node-common`, `chv-node`, meta-package); `Recommends` not `Depends` | `packaging/nfpm/*` |
+| P2.1 | **Resolved (2026-12-11):** node-only packaging landed as a flat split — `chv-node` no longer depends on `chv-controlplane`; `dnsmasq`/`qemu-img` are hard runtime deps. A `chv-node-common` meta-package split is not planned unless multi-host changes the shape. | `packaging/nfpm/*` |
 | P2.2 | `install.sh --role` and remote enrollment (token, CP address, no local CA) | `scripts/install.sh` |
 | P2.3 | Console routing to remote nodes via `agent_ws_address`; per-node TLS/token | BFF handlers, nginx examples, `config.rs` |
 | P2.4 | CP-signed console tokens (`aud=node:<id>`) replacing the shared `jwt_secret` for cross-host | `chv-config`, agent console auth |
@@ -946,7 +946,7 @@ Ordering rules:
 - `crates/chv-storage-volvisor/` (client, types, capabilities, errors)
 - `cmd/chv-controlplane/migrations/<next-free>_node_endpoints.sql`
 - `cmd/chv-controlplane/migrations/<next-free>_volume_storage_owner.sql`
-- packaging: `chv-node-common`, meta-package, `volvisord.service`, config examples
+- packaging: `chv-node` runtime deps, `volvisord.service`, config examples
 - `scripts/integration/qual/multihost-*.sh`, `volvisor-*.sh`
 
 **Modified**

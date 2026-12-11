@@ -157,20 +157,22 @@ sudo apt-get install -f
 RPM:
 
 ```bash
-sudo rpm -U "chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
-            "chv-node-${ASSET_VERSION}-1.x86_64.rpm" \
-            "chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+# dnf resolves the node package's runtime dependencies (dnsmasq, qemu-img).
+sudo dnf install -y "./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
+                   "./chv-node-${ASSET_VERSION}-1.x86_64.rpm" \
+                   "./chvctl-${ASSET_VERSION}-1.x86_64.rpm"
 
-# If rpm reports a missing dependency, install it and retry the rpm -U:
+# If dnf reports a missing dependency, install it and re-run the command:
 # sudo dnf install -y <missing-package>
 ```
 
 `dpkg -i` installs the new package over the existing one; it does not enforce
-an upgrade order, and a downgrade is allowed but unqualified. `rpm -U`
-upgrades or installs a newer version (a downgrade needs `--oldpackage` and is
-also unqualified). Neither command seeds certificates, an admin user, or a
-bootstrap token: package installs create none of those, so on a package host
-they remain operator provisioning steps after the upgrade as well.
+an upgrade order, and a downgrade is allowed but unqualified. `dnf install
+./…rpm` upgrades or installs a newer version (a downgrade needs `dnf
+downgrade` or `rpm -U --oldpackage` and is also unqualified). Neither command seeds
+certificates, an admin user, or a bootstrap token: package installs create none
+of those, so on a package host they remain operator provisioning steps after
+the upgrade as well.
 
 ### 4. Review preserved configuration
 

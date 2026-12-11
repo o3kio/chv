@@ -3744,6 +3744,35 @@ jwt_secret = "0123456789abcdef0123456789abcdef"
     }
 
     #[test]
+    fn example_agent_toml_parses_stord_and_nwd_pass_through_fields() {
+        // Drift guard for docs/examples/agent.toml: the shipped example is
+        // copied verbatim into the package's /etc/chv/agent.toml, so these
+        // top-level keys must actually deserialize (a stray `[security]`
+        // header silently turns them into ignored sub-keys).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/examples/agent.toml"
+        );
+        let config = load_agent_config(Some(std::path::Path::new(path)))
+            .expect("docs/examples/agent.toml must parse");
+        assert_eq!(
+            config.stord_path_allowlist,
+            vec![
+                std::path::PathBuf::from("/var/lib/chv/storage"),
+                std::path::PathBuf::from("/var/lib/chv/agent/vms"),
+            ]
+        );
+        assert_eq!(
+            config.stord_config_path.as_deref(),
+            Some(std::path::Path::new("/etc/chv/stord.toml"))
+        );
+        assert_eq!(
+            config.nwd_config_path.as_deref(),
+            Some(std::path::Path::new("/etc/chv/nwd.toml"))
+        );
+    }
+
+    #[test]
     fn load_agent_config_auto_generates_secret_when_default() {
         let cfg = load_agent_config(None).expect("should succeed with auto-generated secret");
         assert_ne!(cfg.jwt_secret, "chv-dev-secret-change-in-production");

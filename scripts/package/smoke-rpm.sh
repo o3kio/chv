@@ -55,6 +55,17 @@ for img in $IMAGES; do
             source /smoke-common.sh
 
             info 'Installing packages...'
+            # `rpm -ivh` only checks dependencies; it cannot fetch them. The
+            # node package hard-depends on dnsmasq and qemu-img (AppStream),
+            # and *recommends* genisoimage (EPEL-only), so preinstall the hard
+            # set and the recommendation when EPEL is reachable.
+            dnf install -y dnsmasq qemu-img >/dev/null
+            dnf install -y epel-release >/dev/null 2>&1 || true
+            dnf install -y genisoimage >/dev/null 2>&1 || \
+                info 'genisoimage unavailable (EPEL); it is only a recommends'
+            command -v dnsmasq >/dev/null
+            command -v qemu-img >/dev/null
+
             # Install all CHV packages at once; rpm resolves inter-package dependencies.
             # The guest monitoring agent installs standalone (no
             # host-package dependency) — installing it here proves that.

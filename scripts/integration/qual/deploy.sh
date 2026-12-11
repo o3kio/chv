@@ -15,7 +15,8 @@
 #     production; must_change_password=0 for the qualification run);
 #   - authority_mode = "core-managed" (single durable CellHV Core authority);
 #   - agent runtime dir mode 0700 (Core validate_paths contract);
-#   - stord path_allowlist: agent runtime dir + images dir (operator-shaped);
+#   - stord path_allowlist: agent/vms (Core-managed disk locators); operator-
+#     shaped stord.toml keeps its own broader allowlist;
 #   - NO CHV_ALLOW_INSECURE anywhere.
 #
 # Usage:
@@ -555,8 +556,9 @@ bootstrap_token_path = "${agent_dir}/bootstrap-token"
 # #376: preserve stord's path confinement across supervisor respawns —
 # the agent writes this into the generated chv-stord.toml when it has to
 # respawn a dead stord. Mirrors the operator-shaped allowlist in
-# stord.toml below (volume locators + the seed-image dir).
-stord_path_allowlist = ["${agent_dir}", "${stord_dir}", "${images_dir}"]
+# stord.toml below (Core-managed VM disk locators under agent/vms, the
+# stord runtime dir, and the seed-image dir).
+stord_path_allowlist = ["${agent_dir}/vms", "${stord_dir}", "${images_dir}"]
 
 # #385/#379: respawn from the operator's own stord.toml (below) instead
 # of the generated config, so the backend_type / allowlist keys survive a
@@ -584,7 +586,7 @@ log_level = "${LOG_LEVEL}"
 # scenario topologies below start additional stords and must know which
 # ports are already taken (#687 made the metrics listener fatal on conflict).
 metrics_bind = "127.0.0.1:9101"
-path_allowlist = ["${agent_dir}", "${stord_dir}", "${images_dir}"]
+path_allowlist = ["${agent_dir}/vms", "${stord_dir}", "${images_dir}"]
 # #379 DP5: the standard device allowlist — dm-path tokens only, which
 # the LVM locator convention (/dev/mapper/{vg}-{vid}) is shaped to pass.
 # The check only fires for lvm/block-class opens, so the default local

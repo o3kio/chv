@@ -49,13 +49,14 @@ curl -sL "https://github.com/o3kio/chv/releases/download/nightly/chv-controlplan
 
 # Or download manually from the browser, then install:
 sudo dpkg -i chv-controlplane_*.deb chv-node_*.deb chvctl_*.deb
+sudo apt-get install -f -y
 ```
 
 #### RHEL / CentOS / Fedora
 
 ```bash
 # Download the latest .rpm files from the Nightly release page, then:
-sudo rpm -i chv-controlplane-*.rpm chv-node-*.rpm chvctl-*.rpm
+sudo dnf install -y ./chv-controlplane-*.rpm ./chv-node-*.rpm ./chvctl-*.rpm
 ```
 
 ### Option 2 — Package repository (future)
@@ -121,7 +122,7 @@ sudo apt-get install -f
 sudo apt upgrade
 
 # RHEL/CentOS/Fedora
-sudo rpm -U chv-controlplane-<version>.nightly.NEW-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-<version>.nightly.NEW-1.x86_64.rpm
 
 # Or via dnf once the repo is configured
 sudo dnf upgrade
@@ -164,7 +165,7 @@ nightly is a normal upgrade:
 
 ```bash
 # RHEL/CentOS/Fedora — stable .rpm files
-sudo rpm -U chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm chvctl-<version>-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm ./chvctl-<version>-1.x86_64.rpm
 ```
 
 ## Removing nightly packages

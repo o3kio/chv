@@ -1497,5 +1497,147 @@ class CellHvCorePackagingTests(unittest.TestCase):
             self.assertEqual(pids, ["123", "127"], f"{relative}: matcher selected {pids}")
 
 
+    def test_node_package_declares_runtime_tools_without_widening_the_agent_root(self):
+        # The node package's external tools are not extras: agent/nwd/stord
+        # invoke them on the VM-create path. genisoimage and wireguard-tools
+        # are EPEL-only on EL, so rpm must keep them soft; deb can be hard.
+        nfpm = (ROOT / "packaging/nfpm/chv-node.yaml").read_text()
+        deb = nfpm.split("  deb:", 1)[1].split("  rpm:", 1)[0]
+        rpm = nfpm.split("  rpm:", 1)[1].split("contents:", 1)[0]
+        for tool in ("dnsmasq-base", "genisoimage", "qemu-utils"):
+            self.assertIn(f"      - {tool}\n", deb, f"deb must depend on {tool}")
+        for tool in ("dnsmasq", "qemu-img"):
+            self.assertIn(f"      - {tool}\n", rpm, f"rpm must depend on {tool}")
+        self.assertNotIn("      - genisoimage\n", rpm.split("    recommends:", 1)[0])
+        self.assertIn("      - genisoimage\n", rpm.split("    recommends:", 1)[1])
+        self.assertIn("      - wireguard-tools\n", rpm.split("    recommends:", 1)[1])
+
+        # stord's API-boundary allowlist must expose only the directory it
+        # materializes VM disks in, not the agent root that also holds
+        # identity private keys and the core DB. Check the exact field
+        # lines (not a bare substring): install surfaces carry two
+        # allowlists (agent pass-through + stord config), and a regression
+        # in either one must fail.
+        surfaces = {
+            "docs/examples/agent.toml": ("stord_path_allowlist",),
+            "docs/examples/stord.toml": ("path_allowlist",),
+            "scripts/install.sh": ("stord_path_allowlist", "path_allowlist"),
+            "scripts/quick-install.sh": ("stord_path_allowlist", "path_allowlist"),
+            "packaging/container/webui-smoke-entrypoint.sh": (
+                "stord_path_allowlist",
+                "path_allowlist",
+            ),
+            "scripts/integration/qual/deploy.sh": (
+                "stord_path_allowlist",
+                "path_allowlist",
+            ),
+        }
+        for relative, fields in surfaces.items():
+            lines = (ROOT / relative).read_text().splitlines()
+            blocks = []
+            for field in fields:
+                starts = [
+                    index for index, line in enumerate(lines) if line.startswith(field + " =")
+                ]
+                self.assertEqual(
+                    len(starts), 1, f"{relative}: expected exactly one {field} field"
+                )
+                index = starts[0]
+                block = lines[index]
+                if block.rstrip().endswith("["):
+                    cursor = index + 1
+                    while cursor < len(lines) and not lines[cursor].strip().startswith("]"):
+                        block += "\n" + lines[cursor]
+                        cursor += 1
+                blocks.append(block)
+                self.assertTrue(
+                    "agent/vms" in block or "${agent_dir}/vms" in block,
+                    f"{relative}: {field} must include the agent vms dir",
+                )
+            # Parse every quoted element so a regression that inserts the
+            # agent root anywhere in the array fails, not only at the ends.
+            forbidden = {
+                "/var/lib/chv/agent",
+                "${CHV_DATA_DIR}/agent",
+                "${agent_dir}",
+            }
+            for block in blocks:
+                for value in re.findall(r'"([^"]*)"', block):
+                    self.assertNotIn(
+                        value.rstrip("/"),
+                        forbidden,
+                        f"{relative}: allowlist must not expose the agent root",
+                    )
+
+        # The postinstall must check the VMM where the agent config points,
+        # and the rpm smoke/lifecycle lanes must install hard deps before
+        # `rpm -i`/`rpm -ivh` (which cannot fetch them).
+        postinstall = (ROOT / "packaging/scripts/postinstall.sh").read_text()
+        self.assertIn("[ ! -x /usr/bin/cloud-hypervisor ]", postinstall)
+        smoke = (ROOT / "scripts/package/smoke-rpm.sh").read_text()
+        self.assertLess(
+            smoke.index("dnf install -y dnsmasq qemu-img"),
+            smoke.index("rpm -ivh /packages/"),
+            "the rpm smoke must preinstall the hard dependencies",
+        )
+        lifecycle = (ROOT / "scripts/package/lifecycle-rpm.sh").read_text()
+        self.assertLess(
+            lifecycle.index("dnf install -y dnsmasq qemu-img"),
+            lifecycle.index("rpm -i /packages/new/"),
+            "the rpm lifecycle lane must preinstall the hard dependencies",
+        )
+        kvm_smoke = (ROOT / "scripts/integration/kvm-smoke.sh").read_text()
+        self.assertLess(
+            kvm_smoke.index("dnf install -y -q dnsmasq qemu-img"),
+            kvm_smoke.index('rpm -i "$PACKAGE_DIR"/chv-controlplane-'),
+            "the KVM smoke rpm branch must preinstall the hard dependencies",
+        )
+        # Generated release/nightly/PR install snippets must resolve the node
+        # runtime deps too; `rpm -i` cannot. Pin the exact uncontinued lines
+        # so a reintroduced backslash-continued heredoc snippet fails loudly.
+        for relative, lines in (
+            (
+                ".github/workflows/release.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chv-node-${ASSET_VERSION}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chvctl-${ASSET_VERSION}-1.x86_64.rpm",
+                ),
+            ),
+            (
+                ".github/workflows/package-nightly.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                ),
+            ),
+            (
+                ".github/workflows/package-pr.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-*.rpm ./chv-node-*.rpm ./chvctl-*.rpm",
+                ),
+            ),
+        ):
+            workflow = (ROOT / relative).read_text()
+            self.assertNotIn("rpm -i", workflow, f"{relative}: must not publish rpm -i")
+            for line in lines:
+                self.assertIn(line, workflow, f"{relative}: missing {line!r}")
+
+        # The packaged agent.toml is generated verbatim from this example,
+        # and `load_agent_config` (Rust) has a matching drift test: these
+        # keys must be top-level, not silently nested under [security].
+        import tomllib
+
+        agent = tomllib.loads((ROOT / "docs/examples/agent.toml").read_text())
+        self.assertEqual(
+            agent.get("stord_path_allowlist"),
+            ["/var/lib/chv/storage", "/var/lib/chv/agent/vms"],
+        )
+        self.assertEqual(agent.get("stord_config_path"), "/etc/chv/stord.toml")
+        self.assertEqual(agent.get("nwd_config_path"), "/etc/chv/nwd.toml")
+        self.assertNotIn("stord_path_allowlist", agent.get("security", {}))
+
+
 if __name__ == "__main__":
     unittest.main()

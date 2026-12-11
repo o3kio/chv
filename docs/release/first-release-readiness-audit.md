@@ -67,7 +67,7 @@ CHV has a solid packaging and release pipeline foundation. The core build system
 | **Debian package generation** | `make package-deb` produces 3 `.deb` files with correct metadata |
 | **RPM package generation** | `make package-rpm` produces 3 `.rpm` files with correct metadata |
 | **Package metadata** | Maintainer, license, description, homepage all correct |
-| **Package dependencies** | `chv-node` correctly depends on `chv-controlplane` |
+| **Package dependencies** | `chv-node` has no dependency on `chv-controlplane`; deb/rpm runtime tools are declared per `packaging/nfpm/chv-node.yaml` |
 | **Systemd units** | All 4 unit files present; syntax is valid |
 | **Config preservation** | All configs marked `config|noreplace` in nFPM YAMLs |
 | **Maintainer script safety** | No `rm -rf /var/lib/chv`, `userdel`, `mkfs`, or `dd` commands |

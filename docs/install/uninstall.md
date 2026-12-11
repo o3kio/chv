@@ -165,9 +165,10 @@ Because data is preserved, you can reinstall CHV and resume operation:
 ```bash
 # Debian/Ubuntu
 sudo dpkg -i chv-controlplane_<version>_amd64.deb chv-node_<version>_amd64.deb chvctl_<version>_amd64.deb
+sudo apt-get install -f -y
 
 # RHEL/Rocky/Alma
-sudo rpm -i chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm chvctl-<version>-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm ./chvctl-<version>-1.x86_64.rpm
 
 # Start services
 sudo systemctl daemon-reload

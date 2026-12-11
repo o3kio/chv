@@ -123,7 +123,7 @@ Web UI in package mode".
 /etc/chv/chv.yaml                   # reference config; type: config|noreplace
 ```
 
-**Depends:** `chv-controlplane`, plus `wireguard-tools`. On `.deb`, `wireguard-tools` is a hard dependency. On `.rpm`, it is a `recommends` (it is EPEL-only on EL distributions, and a hard requirement would break installs without EPEL).
+**Depends:** the `chv-node` runtime tools only — `chv-node` has no dependency on `chv-controlplane` (a node host must not install a control plane it does not use; nfpm is authoritative). On `.deb`: `wireguard-tools`, `dnsmasq-base`, `genisoimage`, and `qemu-utils` are hard dependencies. On `.rpm`: `dnsmasq` and `qemu-img` are hard; `wireguard-tools` and `genisoimage` are `recommends` because both are EPEL-only on EL distributions, and a hard requirement would break installs without EPEL (the postinstall warns when a checked tool — `dnsmasq`, `genisoimage`, or `qemu-img` — is absent; `wireguard-tools` has no runtime check). `dnsmasq-base` ships the DHCP binary without enabling the distro `dnsmasq.service`, which would compete with `systemd-resolved` on port 53; CHV does not enable that unit. The VMM (`/usr/bin/cloud-hypervisor`) and firmware (`/var/lib/chv/hypervisor-fw`) remain pinned host artifacts provisioned by `scripts/install.sh`.
 
 > **Note:** `chvctl` is not included in `chv-node` to avoid file conflicts. Operators who want the CLI on a node should install `chvctl` separately.
 
@@ -390,6 +390,6 @@ If an upgrade fails and you need to revert:
 |-----|--------|------|
 | `chv` meta-package not implemented | Operators must install `chv-controlplane` + `chv-node` separately | Implement when single-command install is a priority |
 | No purge script | `/var/lib/chv` and `/etc/chv` remain after `apt purge` / `rpm -e` | Add `postrm` / `%postun` purge logic in a future release |
-| `chv-node` depends on `chv-controlplane` | Multi-node deployments install the control plane on every node | Revisit after node-to-control-plane topology is configurable at package level |
+| `chv-node` has no dependency on `chv-controlplane` | Node-only hosts install `chv-node` alone; a single host installs both packages | Resolved: the dependency was dropped (ADR-029 P2.1 / E00) |
 | No logrotate config | Logs in `/var/log/chv` may grow unbounded | Add `packaging/logrotate/chv` in a future release |
 | No SELinux policy | `chv-nwd` with `CAP_NET_ADMIN` may trip MLS/MCS policies | Document or provide policy module if requested by enterprise users |

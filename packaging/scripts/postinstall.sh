@@ -258,6 +258,35 @@ sync_legacy_migrations() {
 sync_legacy_migrations "[database]" /usr/share/chv/migrations
 sync_legacy_migrations "[monitoring]" /usr/share/chv/monitoring-migrations
 
+# chv-node runtime prerequisites. The packaged daemons invoke external
+# binaries that are deliberately not part of the distro package (the VMM and
+# firmware are pinned release artifacts installed by scripts/install.sh).
+# Warn instead of failing configuration — offline/chroot installs are valid and
+# install.sh provisions these — but make a missing prerequisite loud here so
+# the first VM boot is not the first signal.
+if [ -x /usr/bin/chv-agent ]; then
+    # The agent config hardcodes `/usr/bin/cloud-hypervisor`
+    # (chv-config `chv_binary_path`), so a copy elsewhere on PATH does not
+    # satisfy it — check the configured path only.
+    if [ ! -x /usr/bin/cloud-hypervisor ]; then
+        echo "chv-node: WARNING: cloud-hypervisor is not installed at /usr/bin/cloud-hypervisor;" >&2
+        echo "chv-node: VMs cannot start until the pinned VMM is installed (see docs/DEPLOYMENT.md)." >&2
+    fi
+    if [ ! -s /var/lib/chv/hypervisor-fw ]; then
+        echo "chv-node: WARNING: /var/lib/chv/hypervisor-fw is missing; firmware-boot VMs will fail." >&2
+        echo "chv-node: install the pinned rust-hypervisor-firmware (see docs/DEPLOYMENT.md)." >&2
+    fi
+    for _chv_tool in dnsmasq genisoimage qemu-img; do
+        if ! command -v "$_chv_tool" >/dev/null 2>&1; then
+            if [ "$_chv_tool" = "genisoimage" ]; then
+                echo "chv-node: WARNING: 'genisoimage' not found; it is an rpm 'recommends' (EPEL) and a deb dependency. Install epel-release + genisoimage, or VMs with NICs/user-data will skip their cloud-init seed ISO." >&2
+            else
+                echo "chv-node: WARNING: '${_chv_tool}' not found; install the chv-node package dependencies." >&2
+            fi
+        fi
+    done
+fi
+
 # Reload systemd so new service files are recognized
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true

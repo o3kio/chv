@@ -17,9 +17,12 @@ a local Unix-socket path and cannot reach a remote node. Multi-node operation is
 code-supported and unqualified; do not read the package split as a support
 claim for a distributed deployment.
 
-`chvctl` is a separate package; it is not part of `chv-node`. The `chv-node`
-package depends on `chv-controlplane`. On `.deb` it also depends on
-`wireguard-tools`; on `.rpm` that dependency is a recommendation.
+`chvctl` is a separate package; it is not part of `chv-node`. `chv-node` has
+no dependency on `chv-controlplane`: a node-only host installs `chv-node`
+alone, while a single-host install gets both packages. On `.deb` it depends on
+`wireguard-tools`, `dnsmasq-base`, `genisoimage`, and `qemu-utils`; on `.rpm`
+`dnsmasq` and `qemu-img` are hard, and `wireguard-tools`/`genisoimage` are
+recommendations (EPEL-only).
 
 `chv-monitor-agent` is a **guest** package: it installs inside VMs, shares
 nothing with the three host packages, and is never pulled in by them
@@ -82,6 +85,19 @@ and a VM without it is fully usable).
 
 The postinstall script also creates `/var/lib/chv`, `/var/log/chv`, and
 `/run/chv` with the ownership described below.
+
+`chv-node` declares its external runtime tools as dependencies: `dnsmasq-base`
+on `.deb` (the `dhcp_mode = "chv"` server, without the distro service) or
+`dnsmasq` on `.rpm`; `genisoimage` (cloud-init seed ISO); and
+`qemu-utils`/`qemu-img` (qcow2 seed conversion and resize). `genisoimage` and
+`wireguard-tools` are `recommends` on `.rpm` because they are EPEL-only. It
+does **not**
+package the VMM or the boot firmware: both are versioned external release
+artifacts installed by `scripts/install.sh` (currently Cloud Hypervisor and
+`rust-hypervisor-firmware` v0.5.0 at `/var/lib/chv/hypervisor-fw`). A
+package-only host must install them before starting VMs; the postinstall
+prints a warning when either is absent. See
+[DEPLOYMENT.md](DEPLOYMENT.md#key-files--directories).
 
 ### `chv-monitor-agent`
 
@@ -179,11 +195,11 @@ Full guide: [Debian / Ubuntu](install/debian-ubuntu.md).
 ### RHEL / Rocky / AlmaLinux (.rpm)
 
 ```bash
-# Control plane + node on the same host
-sudo rpm -i chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm
+# Control plane + node on the same host (dnf resolves the runtime deps)
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm
 
 # CLI on any management machine
-sudo rpm -i chvctl-<version>-1.x86_64.rpm
+sudo dnf install -y ./chvctl-<version>-1.x86_64.rpm
 ```
 
 Full guide: [RHEL / Rocky / AlmaLinux](install/rhel-rocky-alma.md).
@@ -268,7 +284,8 @@ sudo systemctl restart chv-agent
 
 ### .rpm upgrade
 ```bash
-sudo rpm -U chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm
+# dnf resolves the node package's runtime dependencies on upgrade too.
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm
 
 # Restart in order: control plane, then node daemons, then agent.
 sudo systemctl restart chv-controlplane

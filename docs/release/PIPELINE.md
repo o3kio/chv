@@ -114,7 +114,7 @@ scripts/build-packages.sh ──▶ nfpm package -f config.yaml -p deb/rpm
 ```
 - **Tool:** nFPM v2.41.1 (pinned in CI)
 - **Formats:** `.deb` (Debian/Ubuntu) and `.rpm` (RHEL/Rocky/Alma/Fedora)
-- **Package `chv-node` depends on `chv-controlplane`** (plus `wireguard-tools`: hard dependency in `.deb`, `recommends` in `.rpm`)
+- **Package `chv-node` has no dependency on `chv-controlplane`** (deb hard-depends `wireguard-tools`, `dnsmasq-base`, `genisoimage`, `qemu-utils`; rpm hard-depends `dnsmasq`, `qemu-img`, and recommends `wireguard-tools`/`genisoimage`)
 - Config files marked `config|noreplace` (survive upgrades)
 - Services installed but NOT auto-started
 

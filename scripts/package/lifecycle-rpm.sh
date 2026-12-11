@@ -98,6 +98,18 @@ set -euo pipefail
 export PKG_FORMAT=rpm
 source /lifecycle-common.sh
 
+info "--- Step 0: Install runtime dependencies ---"
+# `rpm -i`/`rpm -U` only check dependencies; they cannot fetch them. The
+# node package hard-depends on dnsmasq and qemu-img (AppStream), and
+# *recommends* genisoimage (EPEL-only), so preinstall the hard set and the
+# recommendation when EPEL is reachable — mirroring the rpm smoke lane.
+dnf install -y dnsmasq qemu-img >/dev/null
+dnf install -y epel-release >/dev/null 2>&1 || true
+dnf install -y genisoimage >/dev/null 2>&1 || \
+    info "genisoimage unavailable (EPEL); it is only a recommends"
+command -v dnsmasq >/dev/null
+command -v qemu-img >/dev/null
+
 info "--- Step 1: Fresh install ---"
 rpm -i /packages/new/chv-controlplane-*.rpm /packages/new/chv-node-*.rpm /packages/new/chvctl-*.rpm || true
 

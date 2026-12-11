@@ -121,11 +121,22 @@ impl DaemonSupervisor {
         // key (stord then allows all paths — the documented pre-#376
         // behavior, kept as the default so respawns never break volume
         // locators or seed paths the operator has not allowlisted).
+        //
+        // The generated config also sets stord's runtime_dir to the agent
+        // runtime dir, and legacy volume locators are relative
+        // (`<volume_id>.img`), resolving under it. Include that directory
+        // in the generated allowlist so a narrowed operator list cannot
+        // turn legacy volume opens into AccessDenied after a respawn. This
+        // only widens the *generated fallback* (historically allow-all),
+        // never an operator-supplied stord.toml.
         let stord_extra_config = if self.stord_path_allowlist.is_empty() {
             String::new()
         } else {
-            let entries: Vec<String> = self
-                .stord_path_allowlist
+            let mut roots = self.stord_path_allowlist.clone();
+            if !roots.iter().any(|root| root == &self.runtime_dir) {
+                roots.push(self.runtime_dir.clone());
+            }
+            let entries: Vec<String> = roots
                 .iter()
                 .map(|p| toml_quote(&p.to_string_lossy()))
                 .collect();
@@ -546,6 +557,42 @@ mod tests {
         supervisor.shutdown().await;
     }
 
+    // The generated stord config sets stord's runtime_dir to the agent
+    // runtime dir; legacy volume locators are relative and resolve under
+    // it. A narrowed operator allowlist must not drop that directory from
+    // the *generated fallback*, or a respawn turns legacy opens into
+    // AccessDenied.
+    #[tokio::test]
+    async fn supervisor_generated_stord_config_covers_legacy_runtime_dir() {
+        let dir = fake_daemon_dir();
+        fake_daemon_script(&dir.stord_bin, "exec sleep 10").await;
+        let allowlisted = dir.runtime_dir.join("vms");
+        let mut supervisor = DaemonSupervisor::new(
+            dir.stord_bin.clone(),
+            PathBuf::from("unused-nwd"),
+            PathBuf::from("dummy"),
+            PathBuf::from("dummy"),
+            dir.runtime_dir.clone(),
+            vec![allowlisted.clone()],
+            None,
+            None,
+        );
+        supervisor.start_stord().await.unwrap();
+        let config_path = dir.runtime_dir.join("chv-stord.toml");
+        let config = tokio::fs::read_to_string(&config_path)
+            .await
+            .expect("the supervisor writes the generated stord config");
+        assert!(
+            config.contains(&toml_quote(&allowlisted.to_string_lossy())),
+            "operator allowlist entry must survive: {config}"
+        );
+        assert!(
+            config.contains(&toml_quote(&dir.runtime_dir.to_string_lossy())),
+            "legacy relative locators resolve under the generated runtime_dir: {config}"
+        );
+        supervisor.shutdown().await;
+    }
+
     // #573: the ETXTBSY spawn retry in start_daemon is production
     // behavior (a package manager mid-write on a daemon binary during
     // a respawn) — pin it deterministically: hold the script open for
@@ -732,9 +779,14 @@ mod tests {
         supervisor.start_nwd().await.unwrap();
         let config_path = dir.runtime_dir.join("chv-stord.toml");
         let config = std::fs::read_to_string(&config_path).unwrap();
+        let expected = format!(
+            "path_allowlist = [\"/var/lib/chv/storage\", \"/var/lib/chv/images\", \"{}\"]",
+            dir.runtime_dir.display()
+        );
         assert!(
-            config.contains("path_allowlist = [\"/var/lib/chv/storage\", \"/var/lib/chv/images\"]"),
-            "generated stord config must carry the configured allowlist, got:\n{config}"
+            config.contains(&expected),
+            "generated stord config must carry the configured allowlist plus the \
+             generated runtime dir, got:\n{config}"
         );
 
         // The nwd config must NOT carry the stord allowlist.
