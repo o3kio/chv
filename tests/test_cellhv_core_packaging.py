@@ -1534,6 +1534,7 @@ class CellHvCorePackagingTests(unittest.TestCase):
         }
         for relative, fields in surfaces.items():
             lines = (ROOT / relative).read_text().splitlines()
+            blocks = []
             for field in fields:
                 starts = [
                     index for index, line in enumerate(lines) if line.startswith(field + " =")
@@ -1548,19 +1549,25 @@ class CellHvCorePackagingTests(unittest.TestCase):
                     while cursor < len(lines) and not lines[cursor].strip().startswith("]"):
                         block += "\n" + lines[cursor]
                         cursor += 1
+                blocks.append(block)
                 self.assertTrue(
                     "agent/vms" in block or "${agent_dir}/vms" in block,
                     f"{relative}: {field} must include the agent vms dir",
                 )
-            text = "\n".join(lines)
-            for pattern in (
-                '"/var/lib/chv/agent"]',
-                '"${CHV_DATA_DIR}/agent"]',
-                '["${agent_dir}",',
-            ):
-                self.assertNotIn(
-                    pattern, text, f"{relative}: allowlist must not expose the agent root"
-                )
+            # Parse every quoted element so a regression that inserts the
+            # agent root anywhere in the array fails, not only at the ends.
+            forbidden = {
+                "/var/lib/chv/agent",
+                "${CHV_DATA_DIR}/agent",
+                "${agent_dir}",
+            }
+            for block in blocks:
+                for value in re.findall(r'"([^"]*)"', block):
+                    self.assertNotIn(
+                        value.rstrip("/"),
+                        forbidden,
+                        f"{relative}: allowlist must not expose the agent root",
+                    )
 
         # The postinstall must check the VMM where the agent config points,
         # and the rpm smoke/lifecycle lanes must install hard deps before
@@ -1578,6 +1585,12 @@ class CellHvCorePackagingTests(unittest.TestCase):
             lifecycle.index("dnf install -y dnsmasq qemu-img"),
             lifecycle.index("rpm -i /packages/new/"),
             "the rpm lifecycle lane must preinstall the hard dependencies",
+        )
+        kvm_smoke = (ROOT / "scripts/integration/kvm-smoke.sh").read_text()
+        self.assertLess(
+            kvm_smoke.index("dnf install -y -q dnsmasq qemu-img"),
+            kvm_smoke.index('rpm -i "$PACKAGE_DIR"/chv-controlplane-'),
+            "the KVM smoke rpm branch must preinstall the hard dependencies",
         )
 
         # The packaged agent.toml is generated verbatim from this example,

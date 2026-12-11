@@ -501,7 +501,8 @@ An agent log line `stord_config_path unusable for respawn; falling back to the
 supervisor-generated config` means the file was unreadable, malformed, or its
 `socket_path` did not match the agent's `stord_socket`: the respawned daemon
 then runs the minimal generated config (allowlist per
-`stord_path_allowlist`, `runtime_dir` under the agent's data dir) and any
+`stord_path_allowlist` plus the agent runtime dir, which legacy relative
+locators resolve under; `runtime_dir` set under the agent's data dir) and any
 operator keys — `backend_type`, `device_allowlist`, `[migration]`, a custom
 `runtime_dir` — are NOT in effect until the file is fixed. The agent user must
 be able to read the file (both standard install surfaces grant this via

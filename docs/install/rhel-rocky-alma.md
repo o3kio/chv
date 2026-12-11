@@ -133,7 +133,8 @@ sudo dnf install ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
 ```
 
 If `dnf` cannot resolve dependencies or rejects the local files, install the
-missing dependencies first and retry with `rpm -i`:
+missing dependencies first and re-run the explicit-path `dnf install` below
+(`dnf` resolves dependencies; `rpm -i` cannot fetch them):
 
 ```bash
 # Example: openssl-libs is a hard dependency of chv-controlplane and chvctl;
@@ -171,7 +172,7 @@ that the stack is configured.
 
 ### What exists after install
 
-| Item | State after `dnf install` / `rpm -i` |
+| Item | State after `dnf install` |
 |---|---|
 | Binaries | `/usr/bin/chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, `chvctl` |
 | Units | Installed under `/lib/systemd/system/`; **not enabled or started** |
@@ -356,16 +357,17 @@ If `[webui] enabled = true`, `http://127.0.0.1:8080/` serves the UI locally.
 
 ## Upgrade
 
-Download the new packages with the same commands, then `rpm -U` over the old
-versions. Configs are preserved on upgrade; the package scripts do **not**
-restart services, so restart them when you are ready. Database migrations are
-forward-only. Back up `/var/lib/chv` and `/etc/chv` first. See
+Download the new packages with the same commands, then upgrade with
+`dnf install` over the old versions (it resolves the node package's runtime
+dependencies). Configs are preserved on upgrade; the package scripts do
+**not** restart services, so restart them when you are ready. Database
+migrations are forward-only. Back up `/var/lib/chv` and `/etc/chv` first. See
 [upgrade](upgrade.md) for the full checklist and restart order.
 
 ```bash
-sudo rpm -U chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-            chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-            chvctl-${ASSET_VERSION}-1.x86_64.rpm
+sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
 ```
 
 ## Remove
@@ -393,9 +395,9 @@ is in [uninstall](uninstall.md).
 
 Prefer the explicit-path `dnf install` command above; it can resolve
 dependencies from enabled repositories. Otherwise install the missing
-dependency and retry `rpm -i`. `openssl-libs` is a hard dependency of
-`chv-controlplane` and `chvctl`; `chv-node` pulls it in through its
-`chv-controlplane` dependency.
+dependency and retry the `dnf install`. `openssl-libs` is a hard dependency of
+`chv-controlplane` and `chvctl`; `chv-node` hard-depends on `dnsmasq` and
+`qemu-img` and does **not** depend on `chv-controlplane`.
 
 If you plan to use the network fabric, install `wireguard-tools` from EPEL
 before enabling it; it is only a recommendation on the RPM packages.

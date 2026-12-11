@@ -217,8 +217,8 @@ the [installer reference](installer-reference.md) for the full flag and path map
 
 ## 9. Upgrade and teardown
 
-Package installs upgrade forward-only (`dpkg -i` or `rpm -U` over the existing
-version); downgrade is unsupported. See [upgrade](upgrade.md) for the backup
+Package installs upgrade forward-only (`dpkg -i` plus `apt-get -f`, or
+`dnf install ./…rpm` over the existing version); downgrade is unsupported. See [upgrade](upgrade.md) for the backup
 checklist, restart order, and historical transition notes. The all-in-one
 installer has no in-place upgrade: a plain re-run refuses to proceed while
 persistent data exists, and `--wipe` is the destructive reset.

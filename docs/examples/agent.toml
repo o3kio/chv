@@ -56,7 +56,10 @@ jwt_secret = "<same-as-controlplane>"
 # behavior); deployments relying on stord's path_allowlist mirror it
 # here so a respawned stord keeps the operator's posture. Must cover
 # the volume locator dir (storage_base_dir and the dirs the agent
-# passes as volume locators) and any image/seed dirs.
+# passes as volume locators) and any image/seed dirs. The supervisor
+# also adds the agent runtime dir to the *generated fallback* allowlist:
+# legacy relative locators (`<volume_id>.img`) resolve under it, and the
+# fallback is only used when the operator stord.toml is unusable.
 stord_path_allowlist = ["/var/lib/chv/storage", "/var/lib/chv/agent/vms"]
 
 # Stord respawn config fidelity (#385). Point this at the operator's

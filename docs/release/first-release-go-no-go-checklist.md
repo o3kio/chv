@@ -40,7 +40,7 @@ Run each section in order. Do not skip sections. Each section must pass 100% bef
 - [x] B.6 `make package-rpm` produces `chvctl-0.1.0-1.x86_64.rpm`
 - [x] B.7 `dpkg -I dist/chv-controlplane_0.1.0_amd64.deb` shows maintainer `Cloud Hypervisor Contributors`
 - [x] B.8 `dpkg -I dist/chv-controlplane_0.1.0_amd64.deb` shows license `Apache-2.0`
-- [x] B.9 `dpkg -I dist/chv-node_0.1.0_amd64.deb` shows dependency on `chv-controlplane`
+- [x] B.9 `dpkg -I dist/chv-node_0.1.0_amd64.deb` shows the runtime-tool dependencies (`dnsmasq-base`, `genisoimage`, `qemu-utils`, `wireguard-tools`) and no `chv-controlplane` dependency
 - [x] B.10 Debian package contents include `/usr/lib/systemd/system/*.service`
 - [x] B.11 Debian package contents include `/etc/chv/*.toml` (marked config)
 - [x] B.12 RPM package contents include `/usr/lib/systemd/system/*.service`

@@ -353,6 +353,14 @@ install_chv() {
             apt-get install -f -y -qq 2>/dev/null || true
         elif [[ "$has_rpm" == true ]]; then
             info "Installing .rpm packages..."
+            # `rpm -i` only checks dependencies; it cannot fetch them. The
+            # node package hard-depends on dnsmasq and qemu-img, so install
+            # those first (genisoimage is an EPEL-only recommendation).
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y -q dnsmasq qemu-img >/dev/null 2>&1 || true
+                dnf install -y -q epel-release >/dev/null 2>&1 || true
+                dnf install -y -q genisoimage >/dev/null 2>&1 || true
+            fi
             rpm -i "$PACKAGE_DIR"/chv-controlplane-*.rpm "$PACKAGE_DIR"/chv-node-*.rpm "$PACKAGE_DIR"/chvctl-*.rpm || true
         else
             die "No .deb or .rpm packages found in $PACKAGE_DIR"

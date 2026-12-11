@@ -46,8 +46,9 @@ RUN apt-get update \
 # The packages (layout contract: /usr/bin binaries, /usr/share/chv/ui,
 # /usr/share/chv/migrations, /usr/share/chv/examples/chv-example.conf,
 # /etc/chv/*.toml example conffiles, chv/chv-stord users). dpkg -i then
-# apt-get -f satisfies declared deps (chv-node Depends: chv-controlplane,
-# wireguard-tools) from the distro repos — the smoke-deb.sh pattern.
+# apt-get -f satisfies declared deps (chv-node Depends: dnsmasq-base,
+# genisoimage, qemu-utils, wireguard-tools; no chv-controlplane) from the
+# distro repos — the smoke-deb.sh pattern.
 COPY chv-controlplane_*.deb chv-node_*.deb /tmp/packages/
 RUN set -eux; \
     dpkg -i /tmp/packages/*.deb \

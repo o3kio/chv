@@ -284,7 +284,8 @@ sudo systemctl restart chv-agent
 
 ### .rpm upgrade
 ```bash
-sudo rpm -U chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm
+# dnf resolves the node package's runtime dependencies on upgrade too.
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm
 
 # Restart in order: control plane, then node daemons, then agent.
 sudo systemctl restart chv-controlplane
