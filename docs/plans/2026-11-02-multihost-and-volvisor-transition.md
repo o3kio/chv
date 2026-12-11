@@ -600,7 +600,7 @@ remains a P3 re-pin dependency, not a P0 blocker. No P1 code is started.
 
 | WP | Work | Files |
 |---|---|---|
-| P2.1 | Node-only package split (`chv-node-common`, `chv-node`, meta-package); `Recommends` not `Depends` | `packaging/nfpm/*` |
+| P2.1 | **Resolved (2026-12-11):** node-only packaging landed as a flat split — `chv-node` no longer depends on `chv-controlplane`; `dnsmasq`/`qemu-img` are hard runtime deps. A `chv-node-common` meta-package split is not planned unless multi-host changes the shape. | `packaging/nfpm/*` |
 | P2.2 | `install.sh --role` and remote enrollment (token, CP address, no local CA) | `scripts/install.sh` |
 | P2.3 | Console routing to remote nodes via `agent_ws_address`; per-node TLS/token | BFF handlers, nginx examples, `config.rs` |
 | P2.4 | CP-signed console tokens (`aud=node:<id>`) replacing the shared `jwt_secret` for cross-host | `chv-config`, agent console auth |
@@ -946,7 +946,7 @@ Ordering rules:
 - `crates/chv-storage-volvisor/` (client, types, capabilities, errors)
 - `cmd/chv-controlplane/migrations/<next-free>_node_endpoints.sql`
 - `cmd/chv-controlplane/migrations/<next-free>_volume_storage_owner.sql`
-- packaging: `chv-node-common`, meta-package, `volvisord.service`, config examples
+- packaging: `chv-node` runtime deps, `volvisord.service`, config examples
 - `scripts/integration/qual/multihost-*.sh`, `volvisor-*.sh`
 
 **Modified**

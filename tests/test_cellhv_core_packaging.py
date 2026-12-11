@@ -1593,15 +1593,36 @@ class CellHvCorePackagingTests(unittest.TestCase):
             "the KVM smoke rpm branch must preinstall the hard dependencies",
         )
         # Generated release/nightly/PR install snippets must resolve the node
-        # runtime deps too; `rpm -i` cannot.
-        for relative in (
-            ".github/workflows/release.yml",
-            ".github/workflows/package-nightly.yml",
-            ".github/workflows/package-pr.yml",
+        # runtime deps too; `rpm -i` cannot. Pin the exact uncontinued lines
+        # so a reintroduced backslash-continued heredoc snippet fails loudly.
+        for relative, lines in (
+            (
+                ".github/workflows/release.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chv-node-${ASSET_VERSION}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chvctl-${ASSET_VERSION}-1.x86_64.rpm",
+                ),
+            ),
+            (
+                ".github/workflows/package-nightly.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                    "sudo dnf install -y ./chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm",
+                ),
+            ),
+            (
+                ".github/workflows/package-pr.yml",
+                (
+                    "sudo dnf install -y ./chv-controlplane-*.rpm ./chv-node-*.rpm ./chvctl-*.rpm",
+                ),
+            ),
         ):
             workflow = (ROOT / relative).read_text()
-            self.assertIn("dnf install", workflow, f"{relative}: rpm install snippet")
             self.assertNotIn("rpm -i", workflow, f"{relative}: must not publish rpm -i")
+            for line in lines:
+                self.assertIn(line, workflow, f"{relative}: missing {line!r}")
 
         # The packaged agent.toml is generated verbatim from this example,
         # and `load_agent_config` (Rust) has a matching drift test: these

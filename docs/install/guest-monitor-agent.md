@@ -58,7 +58,7 @@ it inside the VM:
 sudo dpkg -i chv-monitor-agent_<version>_amd64.deb
 
 # RHEL / Rocky / Alma guest
-sudo rpm -i chv-monitor-agent-<version>.x86_64.rpm
+sudo dnf install -y ./chv-monitor-agent-<version>.x86_64.rpm
 ```
 
 The package creates a dedicated `chv-monitor` system user, a `0700`

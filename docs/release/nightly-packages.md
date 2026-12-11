@@ -49,6 +49,7 @@ curl -sL "https://github.com/o3kio/chv/releases/download/nightly/chv-controlplan
 
 # Or download manually from the browser, then install:
 sudo dpkg -i chv-controlplane_*.deb chv-node_*.deb chvctl_*.deb
+sudo apt-get install -f -y
 ```
 
 #### RHEL / CentOS / Fedora
