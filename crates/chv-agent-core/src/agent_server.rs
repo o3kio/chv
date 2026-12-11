@@ -4116,6 +4116,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             cache.volume_handles.remove(&inner.volume_id);
             cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
             cache.observe_vm_detachment(&inner.vm_id, std::slice::from_ref(&inner.volume_id), &[]);
+            cache.forget_pre_existing_volume(&inner.vm_id, &inner.volume_id);
             self.persist_cache(&cache).await;
             cache.observed_generation.clone()
         };

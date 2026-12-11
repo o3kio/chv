@@ -515,6 +515,18 @@ pub struct NodeCache {
     pub last_certificate_rotation_unix_ms: Option<i64>,
     pub vm_generations: HashMap<String, String>,
     pub volume_generations: HashMap<String, String>,
+    /// #876 review: per-VM volumes that predate a reconcile create attempt,
+    /// mapped to the generation known for each (empty = unknown).
+    ///
+    /// Deliberately NOT stored in `volume_generations`, whose id set must
+    /// exactly match `volume_fragments` for the Core migration. A raw boot
+    /// disk has no volume fragment, so a marker there would make the cache
+    /// unimportable. This map survives a failed create's attachment unwind
+    /// (and a restart), so the retry still treats those disks as
+    /// pre-existing instead of freezing the VM's newer intent generation.
+    /// The legacy migration schema declares and ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
     pub network_generations: HashMap<String, String>,
     pub vm_fragments: HashMap<String, DesiredStateFragment>,
     pub volume_fragments: HashMap<String, DesiredStateFragment>,
@@ -564,6 +576,7 @@ impl NodeCache {
             last_certificate_rotation_unix_ms: None,
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),
+            pre_existing_volume_generations: BTreeMap::new(),
             network_generations: HashMap::new(),
             vm_fragments: HashMap::new(),
             volume_fragments: HashMap::new(),
@@ -818,11 +831,11 @@ impl NodeCache {
     /// stay unknown (visible drift). Only an id genuinely attached for the
     /// first time in this call may freeze `generation`.
     ///
-    /// "Already known" includes the known-volume registry
-    /// (`volume_generations`), even when its value is empty. A failed create
-    /// unwinds the attachment row but deliberately keeps that marker (see
-    /// [`Self::remember_volume_without_generation`]), so a retry still
-    /// treats the disk as pre-existing instead of adopting the VM's newer
+    /// "Already known" means the persisted attachment row, the managed
+    /// `volume_generations` registry, or a
+    /// [`Self::pre_existing_volume_generations`] marker. The marker survives
+    /// a failed create's unwind and restart, so a retry still treats the
+    /// boot disks as pre-existing instead of adopting the VM's newer
     /// power-op generation.
     pub fn observe_vm_attachment_first_attach_generation(
         &mut self,
@@ -836,11 +849,13 @@ impl NodeCache {
             .get(vm_id)
             .map(|state| state.volume_ids.iter().cloned().collect())
             .unwrap_or_default();
+        let marked_pre_existing = self.pre_existing_volume_generations.get(vm_id);
         let newly_attached: Vec<String> = volume_ids
             .iter()
             .filter(|volume_id| {
                 !pre_existing.contains(*volume_id)
                     && !self.volume_generations.contains_key(*volume_id)
+                    && !marked_pre_existing.is_some_and(|markers| markers.contains_key(*volume_id))
             })
             .cloned()
             .collect();
@@ -850,19 +865,58 @@ impl NodeCache {
         }
     }
 
-    /// Record an explicit "known volume, generation unknown" marker.
+    /// Record volumes that predate a reconcile create attempt and the
+    /// generation known for each (empty = unknown).
     ///
-    /// A volume that was already attached before a reconcile create attempt
-    /// must remain identifiable as pre-existing even if that attempt fails
-    /// and its unwind removes the `vm_attachments` row. The marker lives in
-    /// the known-volume registry (survives detachment and restart), reports
-    /// an empty generation — visible drift, never the VM's power-op
-    /// generation — and never overwrites a real generation.
-    pub fn remember_volume_without_generation(&mut self, volume_ids: &[String]) {
+    /// A volume already attached before the attempt must stay identifiable
+    /// as pre-existing even if the attempt fails and its unwind removes the
+    /// `vm_attachments` row. The marker lives outside `volume_generations`
+    /// (whose id set must match `volume_fragments`), survives the unwind and
+    /// restart, and preserves a known per-attachment/per-volume generation
+    /// instead of downgrading it to unknown.
+    pub fn remember_pre_existing_volumes(&mut self, vm_id: &str, volume_ids: &[String]) {
+        if volume_ids.is_empty() {
+            return;
+        }
+        let attachment_generations = self
+            .vm_attachments
+            .get(vm_id)
+            .map(|state| state.volume_generations.clone())
+            .unwrap_or_default();
+        let markers = self
+            .pre_existing_volume_generations
+            .entry(vm_id.to_string())
+            .or_default();
         for volume_id in volume_ids {
-            self.volume_generations
-                .entry(volume_id.clone())
-                .or_default();
+            let known = attachment_generations
+                .get(volume_id)
+                .filter(|generation| !generation.is_empty())
+                .or_else(|| {
+                    self.volume_generations
+                        .get(volume_id)
+                        .filter(|generation| !generation.is_empty())
+                })
+                .cloned()
+                .or_else(|| markers.get(volume_id).cloned())
+                .unwrap_or_default();
+            let entry = markers.entry(volume_id.clone()).or_default();
+            if !known.is_empty() && (entry.is_empty() || is_lower_generation(entry, &known)) {
+                *entry = known;
+            }
+        }
+    }
+
+    /// Drop a volume's pre-existing marker for one VM after a confirmed
+    /// detach, so a later genuine attach can record its own generation.
+    pub fn forget_pre_existing_volume(&mut self, vm_id: &str, volume_id: &str) {
+        let remove_vm = if let Some(markers) = self.pre_existing_volume_generations.get_mut(vm_id) {
+            markers.remove(volume_id);
+            markers.is_empty()
+        } else {
+            false
+        };
+        if remove_vm {
+            self.pre_existing_volume_generations.remove(vm_id);
         }
     }
 
@@ -894,6 +948,23 @@ impl NodeCache {
                     }
                 }
                 None => state.nics.push(nic.clone()),
+            }
+        }
+        // A pre-existing disk with a known generation keeps it even when a
+        // failed create removed the attachment row: restore it from the
+        // surviving marker so telemetry never downgrades a known generation
+        // to empty (#876 review).
+        if let Some(markers) = self.pre_existing_volume_generations.get(vm_id).cloned() {
+            for volume_id in volume_ids {
+                if let Some(generation) = markers
+                    .get(volume_id)
+                    .filter(|generation| !generation.is_empty())
+                {
+                    state
+                        .volume_generations
+                        .entry(volume_id.clone())
+                        .or_insert_with(|| generation.clone());
+                }
             }
         }
         if let Some(generation) = attach_generation {
@@ -954,6 +1025,15 @@ impl NodeCache {
     pub fn forget_volume(&mut self, volume_id: &str) {
         self.volume_handles.remove(volume_id);
         self.volume_generations.remove(volume_id);
+        let marker_vms = self
+            .pre_existing_volume_generations
+            .iter()
+            .filter(|(_, markers)| markers.contains_key(volume_id))
+            .map(|(vm_id, _)| vm_id.clone())
+            .collect::<Vec<_>>();
+        for vm_id in marker_vms {
+            self.forget_pre_existing_volume(&vm_id, volume_id);
+        }
         let attached_vms = self
             .vm_attachments
             .iter()
@@ -982,6 +1062,7 @@ impl NodeCache {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
+        self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
     }

@@ -179,11 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first time; recover/recreate (which re-open already-attached disks) and a
   pre-fix attachment with no recorded generation pass no generation, so an
   unknown one stays empty (visible drift) rather than adopting the VM's
-  current intent generation. A failed create records a known-volume,
-  generation-unknown marker that survives the unwind, so the retry still
-  treats the boot disks as pre-existing instead of freezing the newer
-  power-op generation. A confirmed detach/delete removes the volume from the
-  attachment and reported inventory before the agent acks. Succeeded
+  current intent generation. A failed create records a per-VM
+  known-volume marker, with the generation known for the disk (empty when
+  unknown), that survives the unwind and restart, so the retry still treats
+  the boot disks as pre-existing instead of freezing the newer power-op
+  generation. The marker is deliberately kept outside
+  `volume_generations` (whose ID set must match `volume_fragments` because a
+  raw boot disk has no volume fragment); the legacy NodeCache migration
+  declares and ignores it, and a known per-attachment generation is
+  preserved rather than downgraded to unknown. A confirmed detach/delete
+  removes the volume from the attachment and reported inventory before the
+  agent acks. Succeeded
   `DetachVolume` converges the observed row to `Available` (the steady
   runtime state the next agent tick reports for a known, unattached volume)
   and `DeleteVolume` to `Deleted`, both at the mutation generation with
@@ -191,8 +197,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `desired_status = 'Detached'` (what the BFF shows as intent) while the
   observed row converges to `Available`. VM and volume observed generations
   are monotonic maxima in both the cache and the legacy runtime record, so an
-  older completion cannot regress a newer one under concurrent dispatch, and
-  the VM and volume observed-state upserts reject stale lower-generation
+  older completion cannot regress a newer one under concurrent dispatch; a
+  stale runtime failure only advances backoff and never stamps `Failed` on
+  the newer generation, and the
+  VM and volume observed-state upserts reject stale lower-generation
   reports (volumes also cannot resurrect a succeeded-delete tombstone). The
   ADR-009 volume drift gauge selects through `live_volumes` so only
   succeeded-delete tombstones are excluded. Regression tests cover healthy
@@ -200,7 +208,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   telemetry struct, a genuinely lagging volume, create/start generation
   propagation, restart preservation, attachment-only and created-volume
   reporting, pre-fix caches plus a power op (rebuild, reconcile create,
-  failed-create retry, recover and re-create), out-of-order completion at the
+  failed-create retry, recover and re-create), known-generation preservation
+  through the failed-create, recover and re-create paths, the migration
+  round-trip for a raw-disk marker without a volume fragment, out-of-order
+  completion at the
   cache, runtime and store, detach/delete convergence and steady state,
   tombstone exclusion and in-flight visibility, stale telemetry resurrection,
   and attach→detach→delete.

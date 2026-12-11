@@ -417,18 +417,25 @@ impl VmRuntime {
         // that were never successfully created. A phantom record causes the
         // reconciler to skip creation and try start/stop on a non-existent VM.
         if let Some(entry) = map.get_mut(&vm_id) {
-            if !Self::is_lower_generation(&generation, &entry.observed_generation) {
-                entry.observed_generation = generation.clone();
+            let stale = Self::is_lower_generation(&generation, &entry.observed_generation);
+            if !stale {
+                entry.observed_generation = generation;
+                entry.runtime_status = "Failed".to_string();
+                entry.last_error = Some(error);
             }
-            entry.runtime_status = "Failed".to_string();
-            entry.last_error = Some(error);
+            // Backoff bookkeeping advances even for a stale completion, but
+            // the failure is attributed to the generation telemetry actually
+            // reports: a lower generation must not surface as `Failed` at the
+            // newer one (the control-plane upsert refreshes status on an
+            // equal generation).
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             let count = entry.consecutive_failures;
+            let backoff_generation = entry.observed_generation.clone();
             drop(map);
             self.failure_counts
                 .write()
                 .await
-                .insert(vm_id, (count, generation));
+                .insert(vm_id, (count, backoff_generation));
         } else {
             drop(map);
             let mut fc = self.failure_counts.write().await;
@@ -592,15 +599,26 @@ mod tests {
     #[tokio::test]
     async fn vm_runtime_record_failure_does_not_regress_generation() {
         // #876 review: a stale failure completion must not move the runtime
-        // generation backwards; it still records the failure for backoff.
+        // generation backwards or surface `Failed` at the newer generation;
+        // it still records backoff under the generation telemetry reports.
         let (rt, _mock) = test_runtime();
         rt.record_adopted("vm-gen", "9".to_string(), 2, 1024, "Running")
             .await;
         rt.record_failure("vm-gen", "8", "stale completion").await;
         let rec = rt.get("vm-gen").await.unwrap();
         assert_eq!(rec.observed_generation, "9");
-        assert_eq!(rec.runtime_status, "Failed");
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.last_error, None);
         assert_eq!(rec.consecutive_failures, 1);
+        assert_eq!(
+            rt.consecutive_failures_for_generation("vm-gen", "9").await,
+            1,
+            "backoff must be attributed to the current generation"
+        );
+        assert_eq!(
+            rt.consecutive_failures_for_generation("vm-gen", "8").await,
+            0
+        );
     }
 
     #[tokio::test]
