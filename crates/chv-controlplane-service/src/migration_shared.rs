@@ -1520,6 +1520,10 @@ pub(crate) enum ForwardRecovery {
 /// A refusal (missing ticket, fenced/suspect lease, promotion timeout) is
 /// returned for the caller to record as `NeedsAttention`; this function never
 /// guesses a rollback and never resumes the source.
+/// `(handoff_destination_node_id, handoff_epoch, state, owner_node_id, epoch)`
+/// for the live grant linked to the recovering operation.
+type HandoffGrantRow = (Option<String>, Option<i64>, String, String, i64);
+
 pub(crate) async fn forward_recover_post_cutover(
     pool: &chv_controlplane_store::StorePool,
     row: &chv_controlplane_store::MigrationRecord,
@@ -1528,10 +1532,19 @@ pub(crate) async fn forward_recover_post_cutover(
         reason: format!("invalid destination node id during forward recovery: {e}"),
     })?;
 
-    // Every volume still attached to the VM must have a live ticket owned by
-    // this operation. A missing ticket means the control plane cannot prove
-    // the destination holds the disk; completing placement would split-brain
-    // the guest.
+    // Every volume still attached to the VM must have a live grant owned by
+    // this operation. A missing grant means the control plane cannot prove the
+    // destination holds the disk; completing placement would split-brain the
+    // guest.
+    //
+    // Two durable shapes count, because the crash can land on either side of
+    // `activate`:
+    // - `handoff_prepared` (activation had not run): destination + epoch name
+    //   the grant to activate now.
+    // - `handoff_active`/`held` owned by the destination (activation committed
+    //   before the crash): the row is already the destination's write grant and
+    //   its live epoch is the epoch to prove. `handoff_operation_id` is
+    //   retained across activation for exactly this lookup.
     let attached: Vec<(String,)> = sqlx::query_as(
         "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = ? ORDER BY volume_id",
     )
@@ -1543,8 +1556,9 @@ pub(crate) async fn forward_recover_post_cutover(
     })?;
     let mut tickets = Vec::with_capacity(attached.len());
     for (volume_id,) in attached {
-        let ticket: Option<(String, i64, String)> = sqlx::query_as(
-            r#"SELECT handoff_destination_node_id, handoff_epoch, state
+        let grant: Option<HandoffGrantRow> = sqlx::query_as(
+            r#"SELECT handoff_destination_node_id, handoff_epoch, state,
+                      owner_node_id, epoch
                  FROM volume_lease
                 WHERE volume_id = ?
                   AND released_unix_ms IS NULL
@@ -1558,23 +1572,54 @@ pub(crate) async fn forward_recover_post_cutover(
         .map_err(|e| ChvError::Internal {
             reason: format!("failed to read ticket for volume {volume_id}: {e}"),
         })?;
-        let Some((ticket_destination, ticket_epoch, _state)) = ticket else {
+        let Some((ticket_destination, ticket_epoch, state, owner, live_epoch)) = grant else {
             return Ok(ForwardRecovery::Refused(format!(
-                "MIGRATION_ACTIVATION_FAILED: volume {volume_id} has no live handoff ticket \
+                "MIGRATION_ACTIVATION_FAILED: volume {volume_id} has no live handoff grant \
                  owned by operation {}",
                 row.operation_id
             )));
         };
-        if ticket_destination != row.destination_node_id {
+        let epoch = if state == "handoff_prepared" {
+            let Some(ticket_destination) = ticket_destination else {
+                return Ok(ForwardRecovery::Refused(format!(
+                    "MIGRATION_ACTIVATION_FAILED: volume {volume_id} is a prepared ticket \
+                     with no destination"
+                )));
+            };
+            if ticket_destination != row.destination_node_id {
+                return Ok(ForwardRecovery::Refused(format!(
+                    "MIGRATION_ACTIVATION_FAILED: volume {volume_id} is ticketed to \
+                     {ticket_destination}, not destination {}",
+                    row.destination_node_id
+                )));
+            }
+            match ticket_epoch.and_then(|epoch| u64::try_from(epoch).ok()) {
+                Some(epoch) => epoch,
+                None => {
+                    let reason = format!(
+                        "MIGRATION_ACTIVATION_FAILED: volume {volume_id} has a corrupt handoff epoch"
+                    );
+                    return Ok(ForwardRecovery::Refused(reason));
+                }
+            }
+        } else if matches!(state.as_str(), "handoff_active" | "held")
+            && owner == row.destination_node_id
+        {
+            // Activation committed before the crash: the ticket fields were
+            // consumed, so the destination's live epoch is the activated one.
+            match u64::try_from(live_epoch) {
+                Ok(epoch) if epoch >= 1 => epoch,
+                _ => {
+                    return Ok(ForwardRecovery::Refused(format!(
+                        "MIGRATION_ACTIVATION_FAILED: volume {volume_id} has a corrupt live epoch"
+                    )))
+                }
+            }
+        } else {
             return Ok(ForwardRecovery::Refused(format!(
-                "MIGRATION_ACTIVATION_FAILED: volume {volume_id} is ticketed to \
-                 {ticket_destination}, not destination {}",
+                "MIGRATION_ACTIVATION_FAILED: volume {volume_id} is {state} owned by {owner}, \
+                 not an activation at destination {}",
                 row.destination_node_id
-            )));
-        }
-        let Ok(epoch) = u64::try_from(ticket_epoch) else {
-            return Ok(ForwardRecovery::Refused(format!(
-                "MIGRATION_ACTIVATION_FAILED: volume {volume_id} has a corrupt handoff epoch"
             )));
         };
         let Ok(volume_id) = ResourceId::new(volume_id) else {
@@ -1907,6 +1952,11 @@ pub(crate) async fn release_stale_handoff_tickets(
 pub(crate) async fn release_orphaned_handoff_tickets(
     pool: &chv_controlplane_store::StorePool,
 ) -> usize {
+    // The candidate list is only a filter; the release repeats the orphan
+    // predicate inside one `BEGIN IMMEDIATE` transaction, so a retry that
+    // reuses the operation id and prepares its ticket between the two steps
+    // cannot lose that ticket.
+    const TERMINAL_PHASES: [&str; 4] = ["Completed", "Failed", "RolledBack", "NeedsAttention"];
     let operations: Vec<(String,)> = match sqlx::query_as(
         r#"SELECT DISTINCT l.handoff_operation_id
              FROM volume_lease l
@@ -1937,7 +1987,12 @@ pub(crate) async fn release_orphaned_handoff_tickets(
     let mut released = 0;
     for (operation_id,) in operations {
         match repo
-            .release_prepared_handoffs(&operation_id, now_ms(), "orphaned handoff ticket sweep")
+            .release_prepared_handoffs_if_orphaned(
+                &operation_id,
+                &TERMINAL_PHASES,
+                now_ms(),
+                "orphaned handoff ticket sweep",
+            )
             .await
         {
             Ok(count) => {
@@ -3060,6 +3115,127 @@ mod tests {
             "a live attempt's ticket must never be swept"
         );
         assert_eq!(live.handoff_destination_node_id, Some(dest));
+    }
+
+    /// Review finding: activation commits `owner=destination` at `E+1` and
+    /// consumes the ticket fields on the same row. If the CP dies right after
+    /// that commit, restart recovery must still prove the grant: the retained
+    /// `handoff_operation_id` links the row back to the operation, and the live
+    /// owner/epoch are the activated epoch. Treating it as a missing ticket
+    /// would terminalise a completed cutover as `NeedsAttention`.
+    #[tokio::test]
+    async fn forward_recovery_completes_when_activation_committed_before_the_crash() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        seed_node(&pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+        seed_vm(&pool, "vm-a", "node-a", true, "Running").await;
+        seed_volume(&pool, "vol-a", "vm-a", "nfs", "raw", true).await;
+
+        let operation_id = "op-fwd-activated";
+        let source = NodeId::new("node-a").unwrap();
+        let dest = NodeId::new("node-b").unwrap();
+        let volume = ResourceId::new("vol-a").unwrap();
+        let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        repo.acquire(
+            &volume,
+            &source,
+            operation_id,
+            LeasePurpose::Write,
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("source lease");
+        let tickets = repo
+            .prepare_handoff_batch(
+                std::slice::from_ref(&volume),
+                &dest,
+                operation_id,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("prepare handoff ticket");
+        let epoch = tickets[0].handoff_epoch.expect("handoff epoch");
+        // The pre-crash state machine did exactly this, then died before
+        // `complete_migration_atomically`.
+        let activated = repo
+            .activate(&volume, &dest, epoch, true, chv_common::now_unix_ms())
+            .await
+            .expect("activation commits");
+        assert_eq!(
+            activated.owner_node_id, dest,
+            "activation names the destination"
+        );
+        assert_eq!(
+            repo.get(&volume)
+                .await
+                .unwrap()
+                .unwrap()
+                .handoff_operation_id
+                .as_deref(),
+            Some(operation_id),
+            "the provenance survives activation for restart recovery"
+        );
+
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES (?, 'idem-fwd-activated', 'vm', 'vm-a', 'MigrateVm', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(operation_id)
+        .execute(&pool)
+        .await
+        .expect("insert operation");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, mode, send_invoked_at, cutover_at)
+               VALUES ('mig-fwd-activated', ?, 'vm-a', 'node-a', 'node-b',
+                       'Activating', 'shared_storage_memory',
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(operation_id)
+        .execute(&pool)
+        .await
+        .expect("insert migration row");
+
+        // The destination promotes the activated grant on its next write
+        // acquire; forward recovery waits for that durable state.
+        repo.acquire(
+            &volume,
+            &dest,
+            "op-dest-alive",
+            LeasePurpose::Write,
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("destination promotes the activated grant");
+
+        let row = MigrationRepository::new(pool.clone())
+            .get("mig-fwd-activated")
+            .await
+            .expect("read migration row")
+            .expect("migration row exists");
+        match forward_recover_post_cutover(&pool, &row)
+            .await
+            .expect("forward recovery runs")
+        {
+            ForwardRecovery::Completed => {}
+            ForwardRecovery::Refused(reason) => panic!("forward recovery refused: {reason}"),
+        }
+        let lease = repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(lease.owner_node_id, dest);
+        assert_eq!(lease.epoch, epoch);
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        let phase: String = sqlx::query_scalar(
+            "SELECT phase FROM migrations WHERE migration_id = 'mig-fwd-activated'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "Completed");
     }
 
     /// E09-lab regression: enrollment does not write `node_desired_state`,

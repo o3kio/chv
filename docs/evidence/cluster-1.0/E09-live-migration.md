@@ -19,7 +19,7 @@ qualification and **no** blackout SLO.
 
 | Field | Value |
 |---|---|
-| Code under test | `feat/e09-lab` at `58a8dd63` (the lab-proven batch) plus the two review-fix batches. The final batch adds post-cutover forward recovery, the orphan-ticket sweep, the synchronous admission gate (`FAILED_PRECONDITION`/409), destination export identity, unattributed/stale Running rejection, in-flight anti-affinity reservation, deterministic-refusal retry policy, and reaper pre-send cleanup. Everything after `58a8dd63` is covered by the unit/integration gates below; it was **not** re-run on the lab (it changes no phase semantics). |
+| Code under test | `feat/e09-lab` at `58a8dd63` (the lab-proven batch) plus the three review-fix batches. The final batch adds post-cutover forward recovery, the orphan-ticket sweep, the synchronous admission gate (`FAILED_PRECONDITION`/409), destination export identity, unattributed/stale Running rejection, in-flight anti-affinity reservation, deterministic-refusal retry policy, and reaper pre-send cleanup; the third batch closes the reaper-vs-send, activation-provenance, orphan-release, and replay-before-freshness races (§3.3). Everything after `58a8dd63` is covered by the unit/integration gates below; it was **not** re-run on the lab (it changes no phase semantics). |
 | CP binary under test | sha256 `d0fac82e…` (built from the pre-commit working tree of `58a8dd63`) |
 | agent binary (both nodes) | sha256 `95acea45…` |
 | Cloud Hypervisor (both nodes) | stock `v53.0`, sha256 `448af3d4…` |
@@ -203,6 +203,19 @@ durable check refuses:
 | restart wiring: forward attempt precedes the NeedsAttention fallback and the reason records both | `migration::tests::restart_recovery_attempts_forward_recovery_before_needs_attention` |
 | pre-send reap resolves a shared row to `RolledBack`, releases its ticket, and never queues a resume | `migration_reaper::tests::shared_pre_send_reap_rolls_back_and_releases_the_ticket` |
 | orphan sweep releases tickets of terminal/missing migrations and never a live attempt's ticket — including when a replay left a second, terminal row for the same operation id | `migration_shared::tests::orphan_sweep_releases_only_terminal_migrations_tickets` |
+
+### 3.3 Ownership races found in the third review batch
+
+Four windows could still defeat the recovery rules above. Each fix is a
+guard that makes the decision and the write atomic, plus a test that fails
+without the guard:
+
+| Window | Fix | Test |
+|---|---|---|
+| The reaper classifies a shared row as pre-send, then the state machine writes `send_invoked_at` and enters the send path; the reaper's guarded UPDATE still matched the stale snapshot and rolled the migration back under a live send. | `mark_send_invoked` refreshes `updated_at`, and the reaper's terminal UPDATE re-checks the marker state it classified on (`send_invoked_at IS NULL` pre-send, `IS NOT NULL` post-send). Cleanup runs only after that UPDATE lands. | `migration_reaper::tests::pre_send_reap_loses_to_a_send_marker_written_after_the_scan` |
+| `activate` consumed the handoff ticket fields, so a crash after activation but before completion left no way to link the destination's grant back to the operation; forward recovery refused and terminalised a completed cutover. | `handoff_operation_id` is retained across activation (inert: authority is state/owner/epoch) and recovery accepts a `handoff_active`/`held` row owned by the destination at the activated epoch. | `migration_shared::tests::forward_recovery_completes_when_activation_committed_before_the_crash` |
+| The orphan sweep selected orphans and released tickets in two statements; a `RestartPreSend` retry reusing the operation id could prepare its ticket in between and lose it. | `release_prepared_handoffs_if_orphaned` repeats the "no non-terminal row for this operation" predicate inside the same `BEGIN IMMEDIATE` transaction as the release. | `volume_lease::tests::orphan_guarded_release_refuses_while_any_row_for_the_operation_is_active` |
+| The synchronous preflight ran before the idempotency lookup, so a lost response became an unreplayable 409 once a heartbeat or inventory went stale. | A caller token that already identifies an accepted `MigrateVm` for this VM short-circuits the freshness-sensitive preflight; the replay path then enforces the same configuration and status checks as before. | `tests::test_lifecycle_migrate_vm_replays_an_accepted_shared_request` |
 
 ## 4. Deviations (lab-only, must not ship)
 

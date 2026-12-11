@@ -945,7 +945,16 @@ impl MigrationReaper {
                    agent_cancel_pending = CASE WHEN ? = 'NeedsAttention' THEN 0 ELSE 1 END
                WHERE migration_id = ?
                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
-                 AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')"#,
+                 AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')
+                 -- The classification above came from the scan snapshot. A
+                 -- source send released after that snapshot must not be
+                 -- terminalised as `RolledBack`/`Failed`: re-check the marker
+                 -- the classification depended on, in the same statement that
+                 -- writes the terminal phase.
+                 AND (
+                       (? = 1 AND send_invoked_at IS NOT NULL)
+                    OR (? = 0 AND send_invoked_at IS NULL)
+                 )"#,
         )
         .bind(terminal_phase)
         .bind(&error_msg)
@@ -954,6 +963,8 @@ impl MigrationReaper {
         .bind(terminal_phase)
         .bind(&row.migration_id)
         .bind(format!("-{}", self.stall_timeout_secs))
+        .bind(i64::from(post_send))
+        .bind(i64::from(post_send))
         .execute(&self.pool)
         .await
         .map_err(|e| ChvError::Internal {
@@ -1713,6 +1724,61 @@ mod tests {
             resume.as_deref(),
             Some("blocked"),
             "shared storage must never be auto-resumed"
+        );
+    }
+
+    /// Review finding: the reaper classifies from a scan snapshot. If the
+    /// source send marker is written between that scan and the guarded UPDATE,
+    /// a pre-send classification must not roll the migration back — the source
+    /// is already in the send path and the only legal outcome is
+    /// `NeedsAttention` (or forward completion by the state machine).
+    #[tokio::test]
+    async fn pre_send_reap_loses_to_a_send_marker_written_after_the_scan() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_migration(&pool, "marker-race", "Transferring", -10_800, -3_600).await;
+        sqlx::query(
+            "UPDATE migrations SET mode = 'shared_storage_memory', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = 'marker-race'",
+        )
+        .execute(&pool)
+        .await
+        .expect("simulate a marker written after the scan");
+
+        // Snapshot shape the scan produced *before* the marker landed.
+        let snapshot = StuckMigrationRow {
+            migration_id: "marker-race".into(),
+            operation_id: "op-marker-race".into(),
+            vm_id: "vm-marker-race".into(),
+            source_node_id: "source-node".into(),
+            destination_node_id: "dest-node".into(),
+            mode: "shared_storage_memory".into(),
+            phase: "Transferring".into(),
+            started_at: String::new(),
+            last_progress_at: String::new(),
+            interrupted_from_phase: None,
+            interrupted_at: None,
+            reaper_resume_state: None,
+            reaper_resume_attempts: 0,
+            started_age_secs: 10_800,
+            stalled_secs: 3_600,
+            send_invoked_at: None,
+        };
+
+        let reaper = test_reaper(pool.clone(), 60);
+        let reaped = reaper
+            .fail_migration(&snapshot)
+            .await
+            .expect("the guarded update should run");
+        assert!(
+            !reaped,
+            "a pre-send classification must not land after the send marker"
+        );
+        assert_eq!(
+            migration_phase(&pool, "marker-race").await,
+            "Transferring",
+            "the state machine still owns the row"
         );
     }
 

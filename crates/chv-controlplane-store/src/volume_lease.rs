@@ -613,7 +613,14 @@ SET
     expires_unix_ms = ?,
     handoff_destination_node_id = NULL,
     handoff_epoch = NULL,
-    handoff_operation_id = NULL,
+    -- Review finding: `handoff_operation_id` is deliberately retained. It is
+    -- not authority (state/owner/epoch govern), but it is the only durable
+    -- provenance that this row was activated by that migration. Startup
+    -- forward recovery must recognise an activation that committed before the
+    -- crash; without it the ticket is unlinkable and D-CL2 rule 7 would
+    -- terminalise a completed cutover. Inert everywhere else: prepare keys on
+    -- `handoff_destination_node_id`, ticket release keys on
+    -- destination+epoch, and the orphan sweep filters `handoff_prepared`.
     handoff_prepared_unix_ms = NULL,
     handoff_released_unix_ms = NULL,
     handoff_release_reason = NULL
@@ -1086,6 +1093,69 @@ impl VolumeLeaseRepository {
                 .await?;
             released += usize::try_from(result.rows_affected()).unwrap_or(0);
         }
+        Ok(released)
+    }
+
+    /// Review finding: release the prepared handoffs of `operation_id` **only
+    /// while no row of `migrations` for that operation is non-terminal**.
+    ///
+    /// The orphan sweep must not decide in one statement and release in
+    /// another: a retry can reuse the operation id and prepare its ticket in
+    /// between, and the release below is scoped only by operation id + state.
+    /// The `NOT EXISTS` guard is part of the same `BEGIN IMMEDIATE`
+    /// transaction, so the decision and the write cannot interleave.
+    ///
+    /// `terminal_phases` is the caller's terminality policy (`MigrationPhase`
+    /// lives in the service crate); the placeholder list is generated, never
+    /// interpolated from data.
+    pub async fn release_prepared_handoffs_if_orphaned(
+        &self,
+        operation_id: &str,
+        terminal_phases: &[&str],
+        now_unix_ms: i64,
+        reason: &str,
+    ) -> Result<usize, VolumeLeaseError> {
+        if terminal_phases.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = terminal_phases
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let orphan_sql = format!(
+            r#"SELECT volume_id, handoff_destination_node_id, handoff_epoch
+               FROM volume_lease
+               WHERE released_unix_ms IS NULL AND state = 'handoff_prepared'
+                 AND handoff_released_unix_ms IS NULL
+                 AND handoff_operation_id = ?
+                 AND NOT EXISTS (
+                       SELECT 1 FROM migrations m
+                        WHERE m.operation_id = ?
+                          AND m.phase NOT IN ({placeholders})
+                 )"#
+        );
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(orphan_sql))
+            .bind(operation_id)
+            .bind(operation_id);
+        for phase in terminal_phases {
+            query = query.bind(*phase);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        let mut released = 0;
+        for (volume_id, destination, epoch) in rows {
+            let result = sqlx::query(RELEASE_HANDOFF_TICKET_SQL)
+                .bind(now_unix_ms)
+                .bind(reason)
+                .bind(&volume_id)
+                .bind(&destination)
+                .bind(epoch)
+                .execute(&mut *tx)
+                .await?;
+            released += usize::try_from(result.rows_affected()).unwrap_or(0);
+        }
+        tx.commit().await?;
         Ok(released)
     }
 
@@ -2852,5 +2922,92 @@ mod tests {
             assert_eq!(live.handoff_operation_id, None);
             assert_eq!(live.handoff_released_unix_ms, Some(1_300));
         }
+    }
+
+    /// Review finding: the orphan sweep's decision and its release must not
+    /// interleave with a retry that reuses the operation id. The guarded
+    /// release repeats the "no non-terminal row for this operation" predicate
+    /// inside the same transaction as the UPDATE.
+    #[tokio::test]
+    async fn orphan_guarded_release_refuses_while_any_row_for_the_operation_is_active() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-src").await;
+        seed_node(&db.pool, "node-dst").await;
+        seed_volume(&db.pool, "vol-1").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        repo.acquire(
+            &volume("vol-1"),
+            &node("node-src"),
+            "op-reap",
+            LeasePurpose::Write,
+            1_000,
+        )
+        .await
+        .expect("source claim");
+        repo.prepare_handoff_batch(&[volume("vol-1")], &node("node-dst"), "op-reap", 1_100)
+            .await
+            .expect("ticket");
+
+        sqlx::query(r#"INSERT INTO vms (vm_id, display_name) VALUES ('vm-reap', 'vm-reap')"#)
+            .execute(&db.pool)
+            .await
+            .expect("insert vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-reap', 'idem-reap', 'vm', 'vm-reap', 'MigrateVm', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert operation");
+        for (migration_id, phase) in [
+            ("mig-reap-old", "RolledBack"),
+            ("mig-reap-live", "Prepared"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO migrations
+                       (migration_id, operation_id, vm_id, source_node_id,
+                        destination_node_id, phase, mode)
+                   VALUES (?, 'op-reap', 'vm-reap', 'node-src', 'node-dst', ?,
+                           'shared_storage_memory')"#,
+            )
+            .bind(migration_id)
+            .bind(phase)
+            .execute(&db.pool)
+            .await
+            .expect("insert migration row");
+        }
+
+        const TERMINAL: [&str; 4] = ["Completed", "Failed", "RolledBack", "NeedsAttention"];
+        assert_eq!(
+            repo.release_prepared_handoffs_if_orphaned("op-reap", &TERMINAL, 1_200, "sweep")
+                .await
+                .expect("guarded release"),
+            0,
+            "a live row for the operation protects the ticket"
+        );
+        assert_eq!(
+            repo.get(&volume("vol-1")).await.unwrap().unwrap().state,
+            LeaseState::HandoffPrepared
+        );
+
+        sqlx::query(
+            "UPDATE migrations SET phase = 'RolledBack' WHERE migration_id = 'mig-reap-live'",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("terminalise the second row");
+        assert_eq!(
+            repo.release_prepared_handoffs_if_orphaned("op-reap", &TERMINAL, 1_300, "sweep")
+                .await
+                .expect("guarded release"),
+            1,
+            "with every row terminal the ticket is reclaimed"
+        );
+        let live = repo.get(&volume("vol-1")).await.unwrap().unwrap();
+        assert_eq!(live.state, LeaseState::Held);
+        assert_eq!(live.handoff_released_unix_ms, Some(1_300));
     }
 }

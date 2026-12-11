@@ -347,10 +347,16 @@ impl MigrationRepository {
         &self,
         migration_id: &str,
     ) -> Result<SendInvocation, StoreError> {
+        // This transition also refreshes `updated_at`. The reaper re-checks
+        // staleness in its guarded UPDATE, so a marker written after the
+        // candidate scan must make the row look fresh; the marker predicate in
+        // the reaper (`send_invoked_at IS NULL`) is the second half of the
+        // guard that keeps a pre-send classification from racing the send.
         let result = sqlx::query(
             r#"
             UPDATE migrations
-               SET send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+               SET send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE migration_id = ?
                AND send_invoked_at IS NULL
                AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')

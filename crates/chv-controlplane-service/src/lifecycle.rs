@@ -3375,6 +3375,37 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
+        // `chv-live-migration-v1` §6.1: an idempotent replay must return the
+        // operation it already accepted, even if the freshness-sensitive
+        // admission checks would now refuse. Heartbeats, inventory and
+        // observed state can expire while a caller retries a lost response;
+        // running the preflight first would turn a successful accept into an
+        // unreplayable 409. Only a genuinely new request runs the preflight.
+        // `meta.operation_id` is the caller's idempotency token; the journal
+        // stores it as `request:<token>` and assigns its own operation id.
+        let replay_of_accepted_request = if meta.operation_id.trim().is_empty() {
+            false
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                r#"SELECT 1
+                     FROM operations
+                    WHERE idempotency_key = ?
+                      AND operation_type = 'MigrateVm'
+                      AND resource_kind = 'vm'
+                      AND resource_id = ?"#,
+            )
+            .bind(format!("request:{}", meta.operation_id.trim()))
+            .bind(vm_id.as_str())
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to look up the replayed migration operation: {e}"
+                ))
+            })?
+            .is_some()
+        };
+
         // E09 (ADR-033 §4 check 14, contract §3.3/§5.2): every deterministic
         // shared-storage admission check runs here, read-only, before the
         // operation is journaled. A refusal is then `FAILED_PRECONDITION`/409
@@ -3382,11 +3413,11 @@ impl LifecycleService for LifecycleServiceImplementation {
         // — and the dispatcher must not retry it. The state machine re-runs
         // the same checks at dispatch as the fenced TOCTOU recheck.
         //
-        // Like the placement gate above, this also runs on a replay: an
-        // idempotent replay is accepted only while the original request is
-        // still admissible, which is the same rule the placement check
-        // already enforces.
-        if shared_storage {
+        // An idempotent replay of an already-accepted request skips these
+        // checks (see `replay_of_accepted_request` above): freshness can
+        // expire while the caller retries, and §6.1 requires the replay to
+        // return the accepted operation.
+        if shared_storage && !replay_of_accepted_request {
             crate::migration_shared::preflight_shared_request(
                 self.operation_repo.pool(),
                 self.migration_network_cidr,

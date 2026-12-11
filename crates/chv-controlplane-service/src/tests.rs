@@ -4963,6 +4963,58 @@ async fn test_lifecycle_migrate_vm_rejects_shared_mode_with_pause_first() {
     );
 }
 
+/// `chv-live-migration-v1` §6.1: a replay of an accepted shared request must
+/// return that operation even when the environment is no longer admissible.
+/// Freshness (heartbeat, inventory, observed state) can expire while a caller
+/// retries a lost response; running the preflight first turned a successful
+/// accept into an unreplayable 409.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_replays_an_accepted_shared_request() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    sqlx::query(
+        r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, correlation_id, requested_at)
+           VALUES ('MigrateVm-accepted', 'request:replay-token', 'vm', 'vm-656',
+                   'MigrateVm', 'Accepted',
+                   'source=node-656-a:dest=node-656-b:mode=shared_storage_memory',
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the accepted operation");
+
+    // No `[migration] network_cidr`: a *new* shared request would be refused
+    // synchronously (previous test). The replay must not run that gate.
+    let service = lifecycle_service_for_migration_test(&pool);
+    let mut request = migrate_vm_request(
+        "node-656-a",
+        Some(proto::MigrationConfig {
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            ..Default::default()
+        }),
+    );
+    request.meta.as_mut().unwrap().operation_id = "replay-token".into();
+
+    let ack = service
+        .migrate_vm(request)
+        .await
+        .expect("an accepted operation must be replayable");
+    assert_eq!(
+        ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some("MigrateVm-accepted"),
+        "the replay returns the operation it already accepted"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "a replay must not journal a second operation");
+}
+
 /// A self-migration is rejected before journaling. The BFF enforces this,
 /// but the direct RPC must not accept an operation the state machine can
 /// never dispatch as source → destination.
