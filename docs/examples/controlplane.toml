@@ -263,3 +263,21 @@ sweep_interval_secs = 86400
 max_rows = 1000000
 outbox_dispatch_interval_secs = 1
 outbox_retention_days = 7
+
+# E03 access-mode VLANs (ADR-032). Fail-closed: while disabled, the network
+# API refuses every VLAN/L2 access-mode field (`VLAN_INVALID`-class 400 or
+# `FeatureDisabled` 501) and legacy bridge networks are unchanged. Enabling it
+# exposes the `vlan_id`/`uplink_iface`/`l2_segment_id`/`mtu`/`dhcp_mode`/
+# `migratable`/`untagged`/`role` fields. Keep the gate consistent with the
+# agents' and nwd's `[network]` gate; a node that does not advertise
+# `vlan-access` is never chosen for an access-mode network.
+[network]
+# default_uplink = "bond0"
+
+[network.vlan]
+enabled = false
+
+# [[network.uplinks]]
+# name = "bond0"
+# roles = ["tenant"]
+# mtu = 9000

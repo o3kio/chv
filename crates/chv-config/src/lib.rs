@@ -138,12 +138,79 @@ impl StorageFeatures {
     }
 }
 
+/// One operator-declared uplink that may carry access-mode VLAN subinterfaces
+/// (ADR-032 §2, E03). `roles` limits which network roles may use it: nwd
+/// refuses a network whose role is not listed (an empty list means "any").
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct NetworkUplinkConfig {
+    /// Host interface name (physical NIC or bond).
+    pub name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Optional declared MTU. nwd measures the live MTU; this is an
+    /// operator-intent assertion checked against it.
+    #[serde(default)]
+    pub mtu: Option<u32>,
+}
+
 /// `[network]` feature gates. `[network.vlan] enabled = true` opts into
 /// access-mode VLAN networks (ADR-032/E03).
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct NetworkFeatures {
     #[serde(default)]
     pub vlan: FeatureGate,
+    /// Uplinks that may carry VLAN subinterfaces (`[[network.uplinks]]`).
+    /// Empty is valid and means no VLAN network can be realized on this host
+    /// (fail closed): the control plane still records intent, and nwd refuses
+    /// realization with `UPLINK_MISSING`.
+    #[serde(default)]
+    pub uplinks: Vec<NetworkUplinkConfig>,
+    /// Uplink used when a VLAN network does not name one. Optional; a tagged
+    /// network that names neither this nor `uplink_iface` is refused.
+    #[serde(default)]
+    pub default_uplink: Option<String>,
+}
+
+impl NetworkFeatures {
+    /// Validate the `[network]` section: unique, non-empty uplink names and
+    /// sane MTUs. Called by every config loader that already validates its
+    /// feature sections.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for uplink in &self.uplinks {
+            let name = uplink.name.trim();
+            if name.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "network.uplinks[].name must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(name.to_string()) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.uplinks declares {name:?} more than once"
+                )));
+            }
+            if let Some(mtu) = uplink.mtu {
+                if !(1280..=9000).contains(&mtu) {
+                    return Err(ConfigError::Invalid(format!(
+                        "network.uplinks[{name}].mtu {mtu} is outside 1280-9000"
+                    )));
+                }
+            }
+        }
+        if let Some(default) = self.default_uplink.as_deref().map(str::trim) {
+            if default.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "network.default_uplink must not be empty (omit it instead)".to_string(),
+                ));
+            }
+            if !seen.contains(default) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.default_uplink {default:?} is not declared in network.uplinks"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[migration]` feature gates for node-local consumers. The control plane
@@ -1321,6 +1388,7 @@ pub fn load_nwd_config(path: Option<&Path>) -> Result<NwdConfig, ConfigError> {
         let text = std::fs::read_to_string(p)?;
         cfg = toml::from_str(&text)?;
     }
+    cfg.network.validate()?;
     Ok(cfg)
 }
 
@@ -1626,6 +1694,7 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     cfg.validate_secrets()?;
     cfg.validate_deployment()?;
     cfg.storage.validate()?;
+    cfg.network.validate()?;
     cfg.validate_migration()?;
     Ok(cfg)
 }
@@ -3088,6 +3157,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     cfg.validate_secrets()?;
     cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
     cfg.storage.validate()?;
+    cfg.network.validate()?;
     cfg.migration.validate()?;
     cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
@@ -4521,6 +4591,87 @@ jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
             cfg.migration.parsed_advertise_address().unwrap(),
             Some(std::net::Ipv4Addr::new(10, 44, 0, 2))
         );
+    }
+
+    #[test]
+    fn network_uplinks_parse_and_validate() {
+        let cfg: NwdConfig = toml::from_str(
+            r#"
+socket_path = "/run/chv/nwd/api.sock"
+runtime_dir = "/run/chv/nwd"
+log_level = "info"
+[network]
+default_uplink = "bond0"
+[network.vlan]
+enabled = true
+[[network.uplinks]]
+name = "bond0"
+roles = ["tenant", "storage"]
+mtu = 9000
+[[network.uplinks]]
+name = "eno2"
+roles = ["migration"]
+"#,
+        )
+        .expect("parse nwd config with uplinks");
+        assert!(cfg.network.vlan.enabled);
+        assert_eq!(cfg.network.default_uplink.as_deref(), Some("bond0"));
+        assert_eq!(cfg.network.uplinks.len(), 2);
+        assert_eq!(cfg.network.uplinks[0].name, "bond0");
+        assert_eq!(cfg.network.uplinks[0].mtu, Some(9000));
+        assert_eq!(cfg.network.uplinks[0].roles, vec!["tenant", "storage"]);
+        assert_eq!(cfg.network.uplinks[1].mtu, None);
+
+        // The default (fail-closed) section is valid and empty.
+        NetworkFeatures::default().validate().unwrap();
+    }
+
+    #[test]
+    fn network_uplink_config_validation_fails_closed() {
+        let uplink = |name: &str, mtu: Option<u32>| NetworkUplinkConfig {
+            name: name.to_string(),
+            roles: Vec::new(),
+            mtu,
+        };
+        let features = |uplinks: Vec<NetworkUplinkConfig>, default: Option<&str>| NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks,
+            default_uplink: default.map(str::to_string),
+        };
+
+        assert!(features(vec![uplink("eno1", Some(1500))], Some("eno1"))
+            .validate()
+            .is_ok());
+
+        // Duplicate names (after trimming) are ambiguous.
+        let err = features(vec![uplink("eno1", None), uplink(" eno1 ", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+
+        // An empty name is not a host interface.
+        let err = features(vec![uplink("  ", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // MTU outside the supported range.
+        for mtu in [1279, 9001] {
+            let err = features(vec![uplink("eno1", Some(mtu))], None)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("mtu"), "{err}");
+        }
+
+        // The default uplink must be declared; an empty value is not "unset".
+        let err = features(vec![uplink("eno1", None)], Some("eno2"))
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("not declared"), "{err}");
+        let err = features(vec![uplink("eno1", None)], Some("  "))
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
     }
 
     #[test]

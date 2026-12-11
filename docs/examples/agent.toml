@@ -112,3 +112,20 @@ stord_config_path = "/etc/chv/stord.toml"
 # able to read the file (the standard install ships nwd.toml as
 # root:chv 0640).
 nwd_config_path = "/etc/chv/nwd.toml"
+
+# E03 access-mode VLANs (ADR-032). The agent advertises `vlan-access` in its
+# inventory (so placement only schedules VLAN networks onto capable nodes)
+# when `network.vlan.enabled` is true. Keep this block in sync with nwd.toml:
+# the gate here is advertisement, while nwd performs the actual realization
+# and refuses the same topology when its own gate is off. Declared uplink
+# MTUs are advertised as migration facts (`vlan-uplink:<name>:mtu=<n>`).
+[network]
+# default_uplink = "bond0"
+
+[network.vlan]
+enabled = false
+
+# [[network.uplinks]]
+# name = "bond0"
+# roles = ["tenant"]
+# mtu = 9000

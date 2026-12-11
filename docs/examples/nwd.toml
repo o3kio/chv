@@ -9,5 +9,21 @@ log_level = "info"
 # scraping remotely, and firewall it.
 metrics_bind = "127.0.0.1:9102"
 
+# E03 access-mode VLANs (ADR-032). Fail-closed: disabled by default, and nwd
+# refuses every tagged/cluster-scoped topology until `network.vlan.enabled` is
+# true. Each uplink must be a physical NIC or bond (never a bridge/tap/veth);
+# when `mtu` is declared, nwd measures the live MTU and refuses a network that
+# needs more. An empty uplink list means no VLAN network can be realized here.
+[network]
+# default_uplink = "bond0"     # used when a network names no uplink
+
+[network.vlan]
+enabled = false
+
+# [[network.uplinks]]
+# name = "bond0"
+# roles = ["tenant"]           # management | migration | storage | tenant
+# mtu = 9000
+
 # Bridge topology (bridge name, CIDR, upstream interface) is configured at runtime
 # via gRPC topology specs from the control plane, not in this config file.
