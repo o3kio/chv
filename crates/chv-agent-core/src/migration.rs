@@ -32,6 +32,36 @@ const TRIGGER_ADMISSION_RETRY_BASE_DELAY: std::time::Duration =
     std::time::Duration::from_millis(250);
 const TRIGGER_ADMISSION_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// E09 B1 (ADR-033 §5 step 3, contract §4 rule 7): the durable source intent
+/// is written **immediately before** `send-migration` and persisted with the
+/// node cache.
+///
+/// It must not be written earlier: a failure during disk pre-copy is provably
+/// pre-send, and recording then would make a later automatic restart of a
+/// still-authoritative source impossible after a crash. It must not be written
+/// later either: once `send-migration` is invoked the source may already be
+/// streaming, so a restart that resumed the guest would create a second
+/// divergent copy after cutover.
+pub struct SourceIntentSink {
+    cache: Arc<Mutex<crate::cache::NodeCache>>,
+    cache_path: Option<std::path::PathBuf>,
+    destination_node_id: String,
+}
+
+impl SourceIntentSink {
+    pub fn new(
+        cache: Arc<Mutex<crate::cache::NodeCache>>,
+        cache_path: Option<std::path::PathBuf>,
+        destination_node_id: String,
+    ) -> Self {
+        Self {
+            cache,
+            cache_path,
+            destination_node_id,
+        }
+    }
+}
+
 /// The role this agent plays in a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationRole {
@@ -724,6 +754,7 @@ pub async fn source_migration_with_disk_precopy(
     progress_reporter: Option<ProgressReporter>,
     cancel_token: CancellationToken,
     transfer: Arc<TransferWindow>,
+    intent: Option<SourceIntentSink>,
 ) -> Result<(), String> {
     info!(
         vm_id = %vm_id,
@@ -754,26 +785,38 @@ pub async fn source_migration_with_disk_precopy(
     // Phase boundary 1: before stord connect.
     check_cancel!("pre-stord-connect");
 
-    // Phase 1: Disk pre-copy
-    let mut stord_client = match StordClient::connect(Path::new(&disk_config.stord_socket)).await {
-        Ok(client) => client,
-        Err(e) => {
-            error!(
-                vm_id = %vm_id,
-                operation_id = %operation_id,
-                error = %e,
-                "source agent: failed to connect to local stord for disk pre-copy"
-            );
-            return Err(format!(
-                "disk pre-copy failed: cannot connect to stord: {e}"
-            ));
-        }
+    // Phase 1: Disk pre-copy. Shared-storage mode moves memory only, so the
+    // volume list is empty and there is no stord work at all. Do not even
+    // connect: a shared migration must not depend on stord being running,
+    // prepared, or reachable (E09 review M1).
+    let mut stord_client = if disk_config.volumes.is_empty() {
+        None
+    } else {
+        Some(
+            match StordClient::connect(Path::new(&disk_config.stord_socket)).await {
+                Ok(client) => client,
+                Err(e) => {
+                    error!(
+                        vm_id = %vm_id,
+                        operation_id = %operation_id,
+                        error = %e,
+                        "source agent: failed to connect to local stord for disk pre-copy"
+                    );
+                    return Err(format!(
+                        "disk pre-copy failed: cannot connect to stord: {e}"
+                    ));
+                }
+            },
+        )
     };
 
     let mut volume_migrations: Vec<(String, String)> = Vec::new();
     // (volume_id, migration_id)
 
     if !disk_config.volumes.is_empty() {
+        let stord_client = stord_client
+            .as_mut()
+            .expect("stord client is connected for a non-empty disk migration");
         info!(
             vm_id = %vm_id,
             operation_id = %operation_id,
@@ -804,7 +847,7 @@ pub async fn source_migration_with_disk_precopy(
             );
 
             let migration_id = match trigger_disk_migration_with_admission_retry(
-                &mut stord_client,
+                stord_client,
                 volume,
                 &disk_config.dest_stord_endpoint,
                 &migration_authorization,
@@ -845,7 +888,7 @@ pub async fn source_migration_with_disk_precopy(
         // drives the pause/resume handshake with stord and best-effort
         // resumes the VM on every post-pause failure path.
         run_disk_precopy_poll(
-            &mut stord_client,
+            stord_client,
             &volume_migrations,
             std::time::Duration::from_secs(5),
             disk_config.pause_first,
@@ -888,6 +931,7 @@ pub async fn source_migration_with_disk_precopy(
         progress_reporter.as_ref(),
         &mut pause_guard,
         &transfer,
+        intent.as_ref(),
     )
     .await
 }
@@ -910,6 +954,7 @@ async fn send_memory_migration(
     progress_reporter: Option<&ProgressReporter>,
     pause_guard: &mut PausedVmGuard,
     transfer: &TransferWindow,
+    intent: Option<&SourceIntentSink>,
 ) -> Result<(), String> {
     // Phase 2: Memory migration
     info!(
@@ -947,6 +992,44 @@ async fn send_memory_migration(
         pause_guard.resume_if_paused().await;
         return Err("migration cancelled before memory migration".to_string());
     }
+
+    // E09 B1: the durable intent MUST be on disk before `send-migration` can
+    // reach the VMM. If it cannot be persisted, fail closed *pre-send*: undo
+    // the in-memory record, end the transfer window, and resume a source the
+    // disk phase may have paused. Nothing has been sent, so this is safe.
+    if let Some(sink) = intent {
+        let persisted = {
+            let mut cache = sink.cache.lock().await;
+            cache.record_migration_intent(
+                vm_id,
+                operation_id,
+                &sink.destination_node_id,
+                chv_common::now_unix_ms(),
+            );
+            match &sink.cache_path {
+                Some(path) => cache.save(path).await.map_err(|e| e.to_string()),
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = persisted {
+            tracing::error!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                error = %e,
+                "source agent: failed to persist the migration intent; refusing send-migration"
+            );
+            {
+                let mut cache = sink.cache.lock().await;
+                cache.clear_migration_intent_for(vm_id, operation_id);
+            }
+            transfer.end();
+            pause_guard.resume_if_paused().await;
+            return Err(format!(
+                "failed to persist the migration intent before send-migration: {e}"
+            ));
+        }
+    }
+
     let send_result = vm_runtime
         .send_migration(vm_id, destination_url, Some(operation_id))
         .await;
@@ -993,7 +1076,46 @@ async fn send_memory_migration(
             // leave the VM paused for the reaper / operator (the sealed window
             // keeps the cancel unconfirmed).
             settle_paused_source_after_send_failure(&e, pause_guard, vm_id, operation_id).await;
+            // E09 B1: the durable intent exists to stop this node from being
+            // the source of two streams. When the VMM answers definitively, it
+            // is no longer sending and the source has just been resumed as the
+            // writer, so the handoff cannot complete: keeping the intent would
+            // permanently refuse every later dispatch for this VM on this
+            // node. It is kept on an unknown outcome, where the transfer may
+            // still be live, and on success, where the point of no return was
+            // crossed.
+            if source_should_resume_after_send_failure(&e) {
+                if let Some(sink) = intent {
+                    clear_persisted_migration_intent(sink, vm_id, operation_id).await;
+                }
+            }
             Err(format!("memory migration failed: {e}"))
+        }
+    }
+}
+
+/// Clear this node's durable migration intent if `operation_id` still owns it.
+///
+/// Operation-scoped: a stale task that finishes late must never clear a newer
+/// attempt's intent. A failed persistence is logged and left fail-closed (the
+/// on-disk intent keeps blocking automatic starts until the next write).
+async fn clear_persisted_migration_intent(
+    sink: &SourceIntentSink,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    let mut cache = sink.cache.lock().await;
+    if !cache.clear_migration_intent_for(vm_id, operation_id) {
+        return;
+    }
+    if let Some(path) = sink.cache_path.as_ref() {
+        if let Err(e) = cache.save(path).await {
+            tracing::warn!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                error = %e,
+                "source agent: cleared the in-memory migration intent but could not persist it"
+            );
         }
     }
 }
@@ -1828,6 +1950,7 @@ mod tests {
                 None,
                 &mut guard,
                 &transfer,
+                None,
             )
             .await
             .expect_err("the mock must report an unknown outcome");
@@ -1961,6 +2084,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect("the mock send succeeds");
@@ -1991,6 +2115,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect_err("the mock reports a definitive failure");
@@ -2004,6 +2129,183 @@ mod tests {
             rt.get("vm-1").await.unwrap().runtime_status,
             "Running",
             "a definitive failure must resume the source"
+        );
+    }
+
+    /// Review B1: the source intent must be durable on disk before the VMM
+    /// send is invoked, so an agent restart cannot resurrect the source.
+    #[tokio::test]
+    async fn source_send_persists_the_migration_intent_before_dispatch() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect("the mock send succeeds");
+
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("the intent was persisted");
+        let intent = persisted
+            .migration_intent("vm-1")
+            .expect("the intent survives a restart");
+        assert_eq!(intent.operation_id, "op-1");
+        assert_eq!(intent.destination_node_id, "node-2");
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "the in-memory intent matches the durable one"
+        );
+    }
+
+    /// If the intent cannot be persisted, the send must not start. The
+    /// in-memory intent is rolled back and a paused source is resumed.
+    #[tokio::test]
+    async fn source_send_refuses_when_the_intent_cannot_be_persisted() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory as the cache path makes `save` fail deterministically.
+        let unwritable = dir.path().join("cache-dir");
+        std::fs::create_dir(&unwritable).expect("create directory");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(unwritable), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        let err = send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("an unpersisted intent must refuse the send");
+        assert!(
+            err.contains("failed to persist the migration intent"),
+            "{err}"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_none(),
+            "the failed record must not linger in memory"
+        );
+        assert!(!transfer.in_progress(), "the window must be ended");
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "nothing was sent, so the paused source is resumed"
+        );
+    }
+
+    /// B1: a definitive send failure resumes the source as the writer, so the
+    /// intent must stop refusing later dispatches; the clear is durable and
+    /// operation-scoped.
+    #[tokio::test]
+    async fn definitive_send_failure_clears_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_definitive_failure.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports a definitive failure");
+
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "the source is the writer again"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_none(),
+            "a definitive failure must clear the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_none(),
+            "the cleared intent must be durable"
+        );
+    }
+
+    /// B1: an unknown outcome keeps the intent — the source may still be
+    /// streaming, so no later dispatch may start a second one.
+    #[tokio::test]
+    async fn unknown_send_outcome_keeps_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_timeout.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports an unknown outcome");
+
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "an unknown outcome must keep the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_some(),
+            "an unknown outcome must keep the durable intent"
         );
     }
 
@@ -2027,6 +2329,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect_err("a pre-armed cancel must not start send-migration");

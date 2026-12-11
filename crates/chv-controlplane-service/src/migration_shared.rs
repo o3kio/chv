@@ -8,7 +8,7 @@
 //! terminal.
 //!
 //! The ordering below is normative (`live-migration-cluster-spec` §5.1 and
-//! `chv-live-migration-v1` §4 rules 3/6/7/8):
+//! `chv-live-migration-v1` §4 rules 3/5/6/7/8):
 //!
 //! 1. preflight (shared export, raw, migratable, O_DIRECT, shared memory,
 //!    isolated migration network, destination schedulable, no in-flight
@@ -152,10 +152,22 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// A deterministic preflight/protocol refusal.
+///
+/// The contract (`chv-live-migration-v1` §5.2) maps every preflight refusal to
+/// `FAILED_PRECONDITION` (HTTP 409), so the error variant is `Conflict`, not
+/// `InvalidArgument`. The stable `MIGRATION_*` code stays the first token of
+/// the rendered message, which the orchestrator lifts into the operation's
+/// `error_code`.
 fn refusal(code: &str, reason: impl std::fmt::Display) -> ChvError {
-    ChvError::InvalidArgument {
-        field: "migration".to_string(),
-        reason: format!("{code}: {reason}"),
+    metrics::counter!(
+        "chv_migration_preflight_refusal_total",
+        "code" => code.to_string()
+    )
+    .increment(1);
+    ChvError::Conflict {
+        resource: "migration".to_string(),
+        id: format!("{code}: {reason}"),
     }
 }
 
@@ -181,6 +193,13 @@ pub(crate) async fn execute_shared_storage_migration(
     let node_pool = orchestrator.node_clients();
     let transport = orchestrator.agent_transport_config();
 
+    // Admission ordering (review M2 / ADR-033 §4 check 14): the journal insert
+    // that owns this attempt already ran in the orchestrator and is itself the
+    // atomic admission decision (`create_migration_record` +
+    // `ux_migrations_one_active_per_vm`). Everything from here on is either a
+    // read-only preflight or a side effect that only runs after preflight has
+    // passed; no volume, ticket, agent, or VM is touched before `shared_preflight`
+    // and `validate_preconditions` both succeed.
     if let Err(e) = validate_preconditions(pool, state).await {
         // The row is journaled and this task owns it; a preflight refusal is
         // deterministic, so leave a terminal RolledBack row rather than one
@@ -284,7 +303,19 @@ async fn run_shared_state_machine(
         volumes = prepared.len(),
         "handoff tickets committed; source keeps write authority until cutover"
     );
-    transition_phase(pool, state, MigrationPhase::Prepared).await?;
+    if let Err(e) = transition_phase(pool, state, MigrationPhase::Prepared).await {
+        // H3: a journal write failure after the ticket commit must not leak
+        // live `handoff_prepared` rows until the reaper notices.
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            None,
+            &format!("failed to record Prepared after committing tickets: {e}"),
+        )
+        .await;
+        return Err(e);
+    }
 
     let dest_node = NodeId::new(&state.dest_node_id).map_err(|e| ChvError::Internal {
         reason: format!("invalid destination node id: {e}"),
@@ -482,7 +513,17 @@ async fn run_shared_state_machine(
         "destination receiver listening"
     );
 
-    transition_phase(pool, state, MigrationPhase::Transferring).await?;
+    if let Err(e) = transition_phase(pool, state, MigrationPhase::Transferring).await {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("failed to record Transferring before the source dispatch: {e}"),
+        )
+        .await;
+        return Err(e);
+    }
 
     // Last rollback-safe cancel point: the source has not been dispatched.
     if is_cancel_requested(pool, &state.migration_id).await? {
@@ -542,10 +583,43 @@ async fn run_shared_state_machine(
 
     // Point of no return: the durable marker MUST exist before the RPC can
     // reach the agent. If the write fails, nothing has been sent and rollback
-    // remains sound.
+    // remains sound. A marker that already exists (another writer or an
+    // earlier incarnation of this task) is NOT permission to send again:
+    // fail closed to NeedsAttention.
     let repo = MigrationRepository::new(pool.clone());
-    let marked = match repo.mark_send_invoked(&state.migration_id).await {
-        Ok(marked) => marked,
+    match repo.mark_send_invoked(&state.migration_id).await {
+        Ok(chv_controlplane_store::SendInvocation::Marked) => {}
+        Ok(chv_controlplane_store::SendInvocation::AlreadyMarked) => {
+            let reason = "MIGRATION_CUTOVER_UNKNOWN: the send-invoked marker was already set; \
+                          refusing a second source dispatch";
+            mark_needs_attention(pool, state, reason).await?;
+            return Err(ChvError::Conflict {
+                resource: "migration".to_string(),
+                id: format!(
+                    "MIGRATION_CUTOVER_UNKNOWN: {} is already in the send path; \
+                     source dispatch refused",
+                    state.migration_id
+                ),
+            });
+        }
+        Ok(chv_controlplane_store::SendInvocation::TerminalOrMissing) => {
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                "migration row ended before the source dispatch",
+            )
+            .await;
+            return Err(ChvError::Conflict {
+                resource: "migration".to_string(),
+                id: format!(
+                    "MIGRATION_PRECONDITION_FAILED: {} is no longer owned by this task; \
+                     source dispatch refused",
+                    state.migration_id
+                ),
+            });
+        }
         Err(e) => {
             // Nothing was dispatched yet, so rollback is still sound. Do not
             // leak the prepared tickets to expiry on a store hiccup.
@@ -561,23 +635,6 @@ async fn run_shared_state_machine(
                 reason: format!("failed to record the send-invoked marker: {e}"),
             });
         }
-    };
-    if !marked {
-        rollback_before_send(
-            orchestrator,
-            state,
-            &prepared,
-            Some(&mut dest_client),
-            "migration row ended before the source dispatch",
-        )
-        .await;
-        return Err(ChvError::Conflict {
-            resource: "migration".to_string(),
-            id: format!(
-                "{} is no longer owned by this task; source dispatch refused",
-                state.migration_id
-            ),
-        });
     }
 
     let mut source_dispatch_config = state.config.to_proto();
@@ -735,80 +792,43 @@ async fn prepare_handoff_tickets(
         reason: format!("invalid destination node id: {e}"),
     })?;
     let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
-    let mut prepared: Vec<PreparedTicket> = Vec::with_capacity(volumes.len());
-    for volume in volumes {
-        match repo
-            .acquire(
-                &volume.volume_id,
-                &dest_node,
-                &state.operation_id,
-                chv_controlplane_store::LeasePurpose::HandoffPrepare,
-                now_ms(),
-            )
-            .await
-        {
-            Ok(lease) => {
-                let handoff_epoch = lease.handoff_epoch.ok_or_else(|| ChvError::Internal {
-                    reason: format!(
-                        "MIGRATION_LEASE_CONFLICT: volume {} prepared without a handoff epoch",
-                        volume.volume_id
-                    ),
-                })?;
-                prepared.push(PreparedTicket {
-                    volume_id: volume.volume_id.clone(),
-                    handoff_epoch,
-                });
-            }
-            Err(chv_controlplane_store::VolumeLeaseError::Database(e)) => {
-                release_partial_tickets(&repo, &dest_node, &prepared, state).await;
-                return Err(ChvError::BackendUnavailable {
-                    backend: "controlplane-store".to_string(),
-                    reason: format!("volume lease commit for {} failed: {e}", volume.volume_id),
-                });
-            }
-            Err(e) => {
-                release_partial_tickets(&repo, &dest_node, &prepared, state).await;
-                return Err(ChvError::Conflict {
-                    resource: "volume".to_string(),
-                    id: format!(
-                        "MIGRATION_LEASE_CONFLICT: volume {} cannot commit E+1: {e}",
-                        volume.volume_id
-                    ),
-                });
-            }
+    let volume_ids: Vec<ResourceId> = volumes.iter().map(|v| v.volume_id.clone()).collect();
+    // ADR-033 §5 step 2: one transaction commits every ticket or none. A
+    // partial commit would block the retry and, before ticket ownership, was
+    // indistinguishable from another attempt's ticket to the same
+    // destination.
+    let leases = match repo
+        .prepare_handoff_batch(&volume_ids, &dest_node, &state.operation_id, now_ms())
+        .await
+    {
+        Ok(leases) => leases,
+        Err(chv_controlplane_store::VolumeLeaseError::Database(e)) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!("volume lease batch commit failed: {e}"),
+            });
         }
+        Err(e) => {
+            return Err(refusal(
+                "MIGRATION_LEASE_CONFLICT",
+                format!("cannot commit E+1 for every volume: {e}"),
+            ));
+        }
+    };
+    let mut prepared = Vec::with_capacity(leases.len());
+    for lease in leases {
+        let handoff_epoch = lease.handoff_epoch.ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "MIGRATION_LEASE_CONFLICT: volume {} prepared without a handoff epoch",
+                lease.volume_id
+            ),
+        })?;
+        prepared.push(PreparedTicket {
+            volume_id: lease.volume_id,
+            handoff_epoch,
+        });
     }
     Ok(prepared)
-}
-
-/// Release tickets committed before a later volume's commit failed. Rollback
-/// must never leave a live `handoff_prepared` row behind: it would block a
-/// retry (and a third node's ticket) until expiry.
-async fn release_partial_tickets(
-    repo: &chv_controlplane_store::VolumeLeaseRepository,
-    dest_node: &NodeId,
-    prepared: &[PreparedTicket],
-    state: &MigrationState,
-) {
-    for ticket in prepared {
-        if let Err(e) = repo
-            .release(
-                &ticket.volume_id,
-                dest_node,
-                ticket.handoff_epoch,
-                now_ms(),
-                "migration ticket commit aborted",
-            )
-            .await
-        {
-            warn!(
-                migration_id = %state.migration_id,
-                volume_id = %ticket.volume_id,
-                error = %e,
-                "failed to release a partially committed handoff ticket"
-            );
-        }
-    }
 }
 
 /// `(vms.node_id, hv_memory_shared, hv_memory_hugepages, desired_power_state)`.
@@ -1349,12 +1369,17 @@ async fn wait_for_destination_promotion(
 /// The source keeps renewing its own live row, so an abandoned
 /// `handoff_prepared` ticket never expires on its own and would refuse every
 /// later migration (`MIGRATION_LEASE_CONFLICT`) until the source VM stops.
-/// Only a ticket that names this migration's destination is released; a
-/// different destination's live ticket is never touched.
+///
+/// H4: only a ticket that names this migration's operation (or a pre-0087
+/// ticket, which cannot name any) is released. Matching on the destination
+/// node alone let a reaper for attempt N release the live ticket of attempt
+/// N+1 to the same destination, which surfaced as `NFS_LEASE_INVALID` at
+/// activation.
 pub(crate) async fn release_stale_handoff_tickets(
     pool: &chv_controlplane_store::StorePool,
     vm_id: &str,
     dest_node_id: &str,
+    operation_id: &str,
 ) {
     let Ok(dest_node) = NodeId::new(dest_node_id) else {
         return;
@@ -1395,6 +1420,14 @@ pub(crate) async fn release_stale_handoff_tickets(
         };
         if lease.state != chv_controlplane_store::LeaseState::HandoffPrepared
             || lease.handoff_destination_node_id.as_ref() != Some(&dest_node)
+        {
+            continue;
+        }
+        // A different migration's live ticket is never touched.
+        if lease
+            .handoff_operation_id
+            .as_deref()
+            .is_some_and(|owner| owner != operation_id)
         {
             continue;
         }
@@ -1477,8 +1510,46 @@ async fn rollback_before_send(
     );
     let dest_node = NodeId::new(&state.dest_node_id).ok();
     let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
-    for ticket in prepared {
-        if let Some(node) = dest_node.as_ref() {
+    // H3/H4: release by ticket owner, not by a local `prepared` list. This is
+    // idempotent and also cleans a ticket committed by an earlier incarnation
+    // of this task that this process cannot see. A failed single release must
+    // not stop the remaining ones; the reaper repeats the same scoped sweep.
+    match repo
+        .release_prepared_handoffs(
+            &state.operation_id,
+            now_ms(),
+            "migration rollback before send",
+        )
+        .await
+    {
+        Ok(0) => {}
+        Ok(released) => info!(
+            migration_id = %state.migration_id,
+            released,
+            "released prepared handoff tickets during rollback"
+        ),
+        Err(e) => warn!(
+            migration_id = %state.migration_id,
+            error = %e,
+            "failed to release prepared handoff tickets during rollback"
+        ),
+    }
+    // Belt and braces for a pre-0087 NULL-owner ticket: release the exact
+    // epochs this task prepared. Only a ticket the scoped sweep could not
+    // match (it names no owner) is touched, so this never fights the sweep.
+    if let Some(node) = dest_node.as_ref() {
+        for ticket in prepared {
+            let live = match repo.get(&ticket.volume_id).await {
+                Ok(Some(live)) => live,
+                _ => continue,
+            };
+            if live.state != chv_controlplane_store::LeaseState::HandoffPrepared
+                || live.handoff_destination_node_id.as_ref() != Some(node)
+                || live.handoff_epoch != Some(ticket.handoff_epoch)
+                || live.handoff_operation_id.is_some()
+            {
+                continue;
+            }
             if let Err(e) = repo
                 .release(
                     &ticket.volume_id,
@@ -1547,6 +1618,27 @@ async fn resolve_failed_after_timeout(
     let phase = if matches!(post_send, Some(Some(_))) {
         MigrationPhase::NeedsAttention
     } else {
+        // H3: a timeout before the send marker leaves this task with no live
+        // owner. Release the tickets it committed by operation ownership;
+        // the reaper performs the same scoped sweep if this write races a
+        // crash. The destination standby definition is left to the retry's
+        // `create_vm` replacement path (it is not a live VM, so check 15
+        // does not treat it as a conflict).
+        let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        if let Err(e) = repo
+            .release_prepared_handoffs(
+                &state.operation_id,
+                now_ms(),
+                "migration total-timeout before send",
+            )
+            .await
+        {
+            warn!(
+                migration_id = %state.migration_id,
+                error = %e,
+                "failed to release handoff tickets after a pre-send timeout"
+            );
+        }
         MigrationPhase::RolledBack
     };
     transition_phase(pool, state, phase).await
@@ -1756,12 +1848,15 @@ mod tests {
         migration_state("vm-a")
     }
 
+    /// Contract §5.2: a preflight refusal maps to `FAILED_PRECONDITION`
+    /// (HTTP 409), never to `InvalidArgument` (400).
     #[test]
-    fn refusal_prefixes_the_contract_code() {
+    fn refusal_prefixes_the_contract_code_and_is_a_409_conflict() {
         let error = refusal("MIGRATION_LEASE_CONFLICT", "volume v is held");
         match error {
-            ChvError::InvalidArgument { reason, .. } => {
-                assert!(reason.starts_with("MIGRATION_LEASE_CONFLICT: "), "{reason}");
+            ChvError::Conflict { resource, id } => {
+                assert_eq!(resource, "migration");
+                assert!(id.starts_with("MIGRATION_LEASE_CONFLICT: "), "{id}");
             }
             other => panic!("unexpected error {other:?}"),
         }
@@ -2115,8 +2210,18 @@ mod tests {
             "a third node must not get a prepared ticket: {refused:?}"
         );
 
+        // Review H4: a reap belonging to another attempt to the same
+        // destination must never release this live ticket.
+        release_stale_handoff_tickets(&pool, &state.vm_id, "node-b", "op-other-attempt").await;
+        let live = lease_repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(
+            live.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "a different operation's cleanup must not release a live ticket"
+        );
+
         // Crash/reap cleanup releases exactly the abandoned ticket.
-        release_stale_handoff_tickets(&pool, &state.vm_id, "node-b").await;
+        release_stale_handoff_tickets(&pool, &state.vm_id, "node-b", &state.operation_id).await;
         let live = lease_repo.get(&volume).await.unwrap().unwrap();
         assert_eq!(
             live.state,
@@ -2165,7 +2270,7 @@ mod tests {
             let err =
                 validate_receiver_url(&plan, bad).expect_err(&format!("{bad} must be refused"));
             assert!(
-                matches!(err, ChvError::InvalidArgument { .. }),
+                matches!(err, ChvError::Conflict { .. }),
                 "{bad}: unexpected error {err:?}"
             );
         }
@@ -2189,6 +2294,91 @@ mod tests {
         crate::migration::validate_preconditions(&pool, &state)
             .await
             .expect("a missing desired-state row must default to TenantReady");
+    }
+
+    /// Contract §5.1 (`MIGRATION_ANTI_AFFINITY`, ADR-033 §4 check 14):
+    /// migrating onto a node that already runs another member of the VM's
+    /// anti-affinity group is refused before any side effect. The placement
+    /// commit is atomic with `Completed` and does not re-check the group, so
+    /// without this the violation would only surface after the guest moved.
+    #[tokio::test]
+    async fn preflight_refuses_an_anti_affinity_violation_on_the_destination() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        crate::migration::validate_preconditions(&pool, &state)
+            .await
+            .expect("a VM in no group is admitted");
+
+        sqlx::query("INSERT INTO anti_affinity_groups (group_id, name) VALUES ('web', 'web')")
+            .execute(&pool)
+            .await
+            .expect("insert anti-affinity group");
+        // The other member is already placed on the destination.
+        seed_vm(&pool, "vm-b", "node-b", true, "Running").await;
+        for vm in ["vm-a", "vm-b"] {
+            sqlx::query("INSERT INTO anti_affinity_members (vm_id, group_id) VALUES (?, 'web')")
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("insert group member");
+        }
+
+        let error = crate::migration::validate_preconditions(&pool, &state)
+            .await
+            .expect_err("a same-group member on the destination must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_ANTI_AFFINITY"),
+            "{error}"
+        );
+        assert!(
+            matches!(error, ChvError::Conflict { .. }),
+            "a preflight refusal is a 409"
+        );
+    }
+
+    /// Contract §4 rule 3: at most one non-terminal migration per VM, enforced
+    /// by the store rather than by a check-then-act handler query (review H5).
+    #[tokio::test]
+    async fn one_non_terminal_migration_per_vm_is_store_enforced() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-shared-test', 'idem-op-shared-test', 'vm', 'vm-a',
+                       'MigrateVm', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(&pool)
+        .await
+        .expect("insert parent operation");
+
+        crate::migration::create_migration_record(&pool, &state)
+            .await
+            .expect("first attempt is admitted");
+
+        let mut second = state.clone();
+        second.migration_id = "mig-second".to_string();
+        let refused = crate::migration::create_migration_record(&pool, &second)
+            .await
+            .expect_err("a second non-terminal row must be refused");
+        assert!(
+            matches!(refused, ChvError::Conflict { .. }),
+            "unexpected refusal {refused:?}"
+        );
+        assert!(
+            refused.to_string().contains("MIGRATION_IN_PROGRESS"),
+            "{refused}"
+        );
+
+        sqlx::query("UPDATE migrations SET phase = 'RolledBack' WHERE migration_id = ?")
+            .bind(&state.migration_id)
+            .execute(&pool)
+            .await
+            .expect("terminalise the first attempt");
+        crate::migration::create_migration_record(&pool, &second)
+            .await
+            .expect("a terminal row no longer blocks admission");
     }
 
     /// A re-dispatched `MigrateVm` must never restart a migration that may
@@ -2281,6 +2471,12 @@ mod tests {
             MigrationRetryDisposition::Terminal,
             "the send marker alone makes the row terminal"
         );
+        // H5: one non-terminal row per VM is a store invariant, so finish the
+        // sent row before journaling another attempt for the same VM.
+        sqlx::query("UPDATE migrations SET phase = 'Completed' WHERE migration_id = 'mig-sent'")
+            .execute(&pool)
+            .await
+            .expect("terminalise the sent row");
 
         seed_row(&pool, "mig-in-flight", "Prepared", None).await;
         assert_eq!(

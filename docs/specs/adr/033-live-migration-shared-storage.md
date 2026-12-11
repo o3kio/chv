@@ -225,7 +225,11 @@ records the mechanism. The ordering MUST be:
    source agent durably records `migration_intent(vm_id, operation_id,
    destination)`. Reconciliation and the reaper MUST NEVER resume or restart a
    VM with an unresolved intent. This is what prevents a lost CP from
-   resurrecting the source after cutover.
+   resurrecting the source after cutover. The intent is cleared only when the
+   VMM answers definitively that the send failed and the source is confirmed
+   `Running` again (the node is the writer, nothing was handed off), when this
+   node is explicitly chosen as the destination for the VM, or when the VM is
+   deleted. It is never cleared after a successful send or an unknown outcome.
 4. **Start `send_migration` on the source while the VM is still running.**
    Cloud Hypervisor performs the iterative memory pre-copy and pauses the VM
    itself for the final stop-and-copy round

@@ -90,7 +90,7 @@ pub use migration_endpoints::{
 };
 pub use migrations::{
     is_terminal_phase, InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord,
-    MigrationRepository, PendingAgentCancel,
+    MigrationRepository, PendingAgentCancel, SendInvocation,
 };
 pub use monitoring_agents::{
     AgentAuthError, AgentCredential, AgentOsMetadata, ClaimConsumeError, ConsumedClaim,

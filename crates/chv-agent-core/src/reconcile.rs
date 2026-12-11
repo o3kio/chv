@@ -146,7 +146,7 @@ fn log_lease_fenced_skip(vm_id: &str, fence: &crate::cache::LeaseFence) {
     );
 }
 
-/// E09 (contract §4 rule 8, `live-migration-cluster-spec` §5.6): never
+/// E09 (contract §4 rules 6 and 7, `live-migration-cluster-spec` §5.6): never
 /// auto-start a VM that is a migration standby or whose source already handed
 /// it off.
 ///
@@ -159,13 +159,25 @@ fn log_lease_fenced_skip(vm_id: &str, fence: &crate::cache::LeaseFence) {
 /// cache: the caller still creates/re-attaches the standby VM and must not
 /// delete it or record a failure.
 async fn log_lease_hold_skip(cache: &Arc<tokio::sync::Mutex<NodeCache>>, vm_id: &str) -> bool {
-    let (prepared, handed_off) = {
+    let (prepared, handed_off, intent) = {
         let cache = cache.lock().await;
         (
             cache.vm_has_prepared_hint(vm_id),
             cache.vm_has_handed_off_hint(vm_id),
+            cache
+                .migration_intent(vm_id)
+                .map(|intent| intent.operation_id.clone()),
         )
     };
+    if let Some(operation_id) = intent {
+        warn!(
+            marker = "MIGRATION_INTENT_UNRESOLVED",
+            vm_id = %vm_id,
+            operation_id = %operation_id,
+            "refusing to auto-start or restart a VM with an unresolved migration intent; the source may have entered send_migration"
+        );
+        return true;
+    }
     if let Some(volume_id) = prepared {
         warn!(
             marker = "NFS_LEASE_PREPARED_STANDBY",
@@ -7121,6 +7133,33 @@ mod tests {
         );
         // And no real VM landed in the adapter.
         assert!(!mock.vms.lock().expect("mock lock").contains_key("vm-junk"));
+    }
+
+    /// E09 B1 (contract §4 rule 7): an unresolved source intent outranks every
+    /// other hint and blocks the automatic start/restart path. The source may
+    /// already have entered `send_migration`, so booting the guest here would
+    /// create a second divergent copy after cutover.
+    #[tokio::test]
+    async fn unresolved_migration_intent_blocks_automatic_start() {
+        let cache = Arc::new(tokio::sync::Mutex::new(test_cache()));
+        assert!(
+            !log_lease_hold_skip(&cache, "vm-1").await,
+            "a VM with no migration hint is not skipped"
+        );
+
+        cache
+            .lock()
+            .await
+            .record_migration_intent("vm-1", "op-mig", "node-b", 1_000);
+        assert!(
+            log_lease_hold_skip(&cache, "vm-1").await,
+            "an unresolved intent must refuse the start"
+        );
+
+        // A newer destination dispatch or a delete clears the intent and
+        // restores the normal path.
+        assert!(cache.lock().await.clear_migration_intent("vm-1").is_some());
+        assert!(!log_lease_hold_skip(&cache, "vm-1").await);
     }
 
     /// Contract test: the Draining → Maintenance gate must also wait for

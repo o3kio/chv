@@ -375,6 +375,26 @@ pub struct LeaseRecordHint {
     pub handed_off: bool,
 }
 
+/// E09 (ADR-033 §5 step 3, contract §4 rule 7): a source agent's durable
+/// record that it entered the `MigrateVm` path for a VM.
+///
+/// Written **before** `send_migration` is invoked and persisted with the
+/// cache. If the agent restarts while the transfer is in flight, the intent
+/// survives and reconciliation refuses to resume or recreate the source: the
+/// old VMM may still be sending, and resuming it would run two divergent
+/// guests after cutover. It is cleared only when the VMM answered definitively
+/// that nothing was handed off and the source is the writer again, when this
+/// node is explicitly chosen as the destination, or when the VM is deleted.
+/// It is never cleared after a successful send or an unknown outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationIntent {
+    /// The control-plane operation that owns this attempt.
+    pub operation_id: String,
+    /// The destination named by the dispatch; audit context only.
+    pub destination_node_id: String,
+    pub recorded_unix_ms: i64,
+}
+
 /// The [`LeaseRecordHint::purpose`] value for a migration destination's
 /// prepared (non-writable) handoff ticket (E09).
 pub const LEASE_HINT_PURPOSE_HANDOFF_PREPARE: &str = "handoff_prepare";
@@ -476,6 +496,12 @@ pub struct NodeCache {
     /// in an old `cache.json`; `serde(default)` keeps that file loadable.
     #[serde(default)]
     pub volume_leases: BTreeMap<String, LeaseRecordHint>,
+    /// E09 B1: durable source migration intents, keyed by vm id. Written
+    /// before `send_migration` is invoked and cleared only when the outcome
+    /// is known to be pre-send or handed off. A non-empty entry forbids every
+    /// automatic start/restart of the VM on this node.
+    #[serde(default)]
+    pub migration_intents: BTreeMap<String, MigrationIntent>,
     /// E07 D-CL1: VMs fenced by lease-loss enforcement, keyed by VM id.
     /// `serde(default)` keeps an old `cache.json` (which has no such key)
     /// loadable. Durable on purpose: a restart must not resurrect a VM that
@@ -514,6 +540,7 @@ impl NodeCache {
             vm_attachments: HashMap::new(),
             volume_handles: HashMap::new(),
             volume_leases: BTreeMap::new(),
+            migration_intents: BTreeMap::new(),
             lease_fenced_vms: BTreeMap::new(),
             pending_control_plane: Vec::new(),
             last_error: None,
@@ -747,6 +774,7 @@ impl NodeCache {
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
+        self.migration_intents.remove(vm_id);
     }
 
     pub fn vm_attachment_state(&self, vm_id: &str) -> Option<&VmAttachmentState> {
@@ -790,6 +818,57 @@ impl NodeCache {
                 })
                 .cloned()
         })
+    }
+
+    /// E09 B1: record the durable source migration intent for `vm_id`.
+    ///
+    /// Overwrites any previous intent: a second dispatch for the same VM is a
+    /// control-plane bug, and the newest operation is the one whose cleanup
+    /// must be able to clear it.
+    pub fn record_migration_intent(
+        &mut self,
+        vm_id: &str,
+        operation_id: &str,
+        destination_node_id: &str,
+        recorded_unix_ms: i64,
+    ) {
+        self.migration_intents.insert(
+            vm_id.to_string(),
+            MigrationIntent {
+                operation_id: operation_id.to_string(),
+                destination_node_id: destination_node_id.to_string(),
+                recorded_unix_ms,
+            },
+        );
+    }
+
+    /// The unresolved migration intent for `vm_id`, if any.
+    pub fn migration_intent(&self, vm_id: &str) -> Option<&MigrationIntent> {
+        self.migration_intents.get(vm_id)
+    }
+
+    /// Clear `vm_id`'s intent only if it belongs to `operation_id`. Returns
+    /// whether an entry was removed. A stale task that finishes late must
+    /// never clear a newer attempt's intent.
+    pub fn clear_migration_intent_for(&mut self, vm_id: &str, operation_id: &str) -> bool {
+        let matches = self
+            .migration_intents
+            .get(vm_id)
+            .is_some_and(|intent| intent.operation_id == operation_id);
+        if matches {
+            self.migration_intents.remove(vm_id);
+        }
+        matches
+    }
+
+    /// Clear `vm_id`'s intent unconditionally and return what was removed.
+    ///
+    /// Used when this node is explicitly chosen as a migration **destination**
+    /// for the VM: the control plane has reassigned ownership, so any intent
+    /// this node recorded as the source is obsolete and must not block the
+    /// received guest's later restarts.
+    pub fn clear_migration_intent(&mut self, vm_id: &str) -> Option<MigrationIntent> {
+        self.migration_intents.remove(vm_id)
     }
 
     /// VM ids this cache records as attached to `volume_id` (E07.3
@@ -969,6 +1048,37 @@ impl NodeCache {
             }
         }
         out
+    }
+
+    /// E09 H6: the attached `nfs` volumes on `vm_id` whose applied disk spec
+    /// is **not** opened with `direct=true`.
+    ///
+    /// Shared-storage migration requires O_DIRECT on every migratable disk
+    /// (`chv-live-migration-v1` §3, `MIGRATION_DISK_BUFFERED_IO`): a buffered
+    /// source can leave dirty page-cache pages on its host that the
+    /// destination, reading the same export through its own client cache,
+    /// would never see. The control plane computes `direct=true` from the
+    /// volume row, but the agent must refuse on what it actually applied —
+    /// a VM created before that invariant (or reconciled from an older
+    /// fragment) must not be handed off as if it were direct.
+    pub fn buffered_nfs_volumes(&self, vm_id: &str) -> Vec<String> {
+        let Some(frag) = self.vm_fragments.get(vm_id) else {
+            return Vec::new();
+        };
+        let Ok(raw) = std::str::from_utf8(&frag.spec_json) else {
+            return Vec::new();
+        };
+        let Ok(spec) = crate::spec::VmSpec::from_json(raw) else {
+            return Vec::new();
+        };
+        let mut buffered: Vec<String> = spec
+            .disks
+            .into_iter()
+            .filter(|disk| disk.nfs.is_some() && disk.direct != Some(true))
+            .map(|disk| disk.volume_id)
+            .collect();
+        buffered.sort();
+        buffered
     }
 
     /// Project a single Core `VmDefinition` into the legacy compatibility VM
@@ -2222,6 +2332,53 @@ mod tests {
                 ("vm-1".to_string(), "vol-2".to_string())
             ]
         );
+    }
+
+    /// Review H6: the agent refuses on the disk spec it actually applied, not
+    /// on the control plane's claim that the disk is O_DIRECT.
+    #[test]
+    fn buffered_nfs_volumes_reports_every_non_direct_migratable_disk() {
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment("vm", "vm-1", DesiredStateFragment {
+            id: "vm-1".to_string(),
+            kind: "vm".to_string(),
+            generation: "1".to_string(),
+            spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-buffered","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true}},{"volume_id":"vol-direct","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-local","direct":false}],"nics":[]}"#.to_vec(),
+            policy_json: vec![],
+            updated_at: "2024-01-01T00:00:00Z".to_string(),
+            updated_by: "cp".to_string(),
+        });
+        assert_eq!(
+            cache.buffered_nfs_volumes("vm-1"),
+            vec!["vol-buffered".to_string()],
+            "only an nfs disk without direct=true is a buffered shared disk"
+        );
+        assert!(cache.buffered_nfs_volumes("vm-absent").is_empty());
+    }
+
+    /// Review B1: the deterministic/operation-scoped clearing helpers never
+    /// let a late task clear a newer attempt's intent.
+    #[test]
+    fn migration_intent_is_operation_scoped_and_destination_clears_are_unconditional() {
+        let mut cache = NodeCache::new("node-1");
+        cache.record_migration_intent("vm-1", "op-old", "node-b", 1_000);
+        assert!(
+            !cache.clear_migration_intent_for("vm-1", "op-other"),
+            "another operation must not clear the intent"
+        );
+        assert!(cache.migration_intent("vm-1").is_some());
+        assert!(
+            cache.clear_migration_intent_for("vm-1", "op-old"),
+            "the owning operation clears it"
+        );
+        assert!(cache.migration_intent("vm-1").is_none());
+
+        cache.record_migration_intent("vm-1", "op-source", "node-b", 2_000);
+        let stale = cache
+            .clear_migration_intent("vm-1")
+            .expect("a destination adoption clears any stale source intent");
+        assert_eq!(stale.operation_id, "op-source");
+        assert!(cache.migration_intent("vm-1").is_none());
     }
 
     #[test]

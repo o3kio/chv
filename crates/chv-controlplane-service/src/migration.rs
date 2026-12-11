@@ -468,6 +468,7 @@ impl MigrationRegistry {
                             self.repository.pool(),
                             &row.vm_id,
                             &row.destination_node_id,
+                            &row.operation_id,
                         )
                         .await;
                     }
@@ -796,10 +797,44 @@ pub(crate) async fn validate_preconditions(
     })?;
 
     if let Some((existing_id, existing_phase)) = active_migration {
-        return Err(ChvError::BadRequest {
-            reason: format!(
-                "VM '{}' already has an active migration '{}' in phase '{}'",
+        return Err(ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: format!(
+                "MIGRATION_IN_PROGRESS: VM '{}' already has an active migration '{}' in phase '{}'",
                 state.vm_id, existing_id, existing_phase
+            ),
+        });
+    }
+
+    // Check 4: the destination must not already host another member of this
+    // VM's hard anti-affinity group (`MIGRATION_ANTI_AFFINITY`). Placement is
+    // committed atomically with the terminal `Completed` transition (contract
+    // §4 rule 9) and `commit_placement_on` only fences the generation, so a
+    // group violation discovered there would be a post-cutover incident. This
+    // is the last point where it can be refused before the guest moves.
+    let anti_affinity_conflict: Option<String> = sqlx::query_scalar(
+        r#"SELECT other.vm_id
+             FROM anti_affinity_members me
+             JOIN anti_affinity_members other
+               ON other.group_id = me.group_id AND other.vm_id != me.vm_id
+             JOIN vms v ON v.vm_id = other.vm_id
+            WHERE me.vm_id = ? AND v.node_id = ?
+            LIMIT 1"#,
+    )
+    .bind(&state.vm_id)
+    .bind(&state.dest_node_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to query anti-affinity membership for vm: {e}"),
+    })?;
+    if let Some(other) = anti_affinity_conflict {
+        return Err(ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: format!(
+                "MIGRATION_ANTI_AFFINITY: destination '{}' already hosts '{}', a member of the \
+                 same anti-affinity group as '{}'",
+                state.dest_node_id, other, state.vm_id
             ),
         });
     }
@@ -2092,6 +2127,13 @@ pub async fn request_migration_cancel(
 }
 
 /// Create a migration record in the database.
+///
+/// Admission is the journal write. The contract requires at most one
+/// non-terminal migration per VM, enforced in the store; the preflight check
+/// is a check-then-act race, so the insert itself must refuse when another
+/// live row exists. `INSERT ... WHERE NOT EXISTS` is one SQLite statement
+/// under the write lock and `ux_migrations_one_active_per_vm` is the hard
+/// backstop.
 pub async fn create_migration_record(
     pool: &StorePool,
     state: &MigrationState,
@@ -2099,9 +2141,15 @@ pub async fn create_migration_record(
     // `mode` is durable at journal time and must never change afterwards
     // (contract §4 rule 1): recovery, the reaper, and progress handling all
     // branch on it.
-    sqlx::query(
+    let result = sqlx::query(
         r#"INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase, mode)
-           VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+           SELECT ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM migrations
+                 WHERE vm_id = ?
+                   AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                   AND migration_id != ?
+            )"#,
     )
     .bind(&state.migration_id)
     .bind(&state.operation_id)
@@ -2110,11 +2158,54 @@ pub async fn create_migration_record(
     .bind(&state.dest_node_id)
     .bind(state.phase.as_str())
     .bind(state.config.mode.as_str())
+    .bind(&state.vm_id)
+    .bind(&state.migration_id)
     .execute(pool)
     .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to create migration record: {e}"),
+    .map_err(|e| {
+        if e.as_database_error()
+            .is_some_and(|db| db.is_unique_violation())
+        {
+            ChvError::Conflict {
+                resource: "migration".to_string(),
+                id: format!(
+                    "MIGRATION_IN_PROGRESS: vm {} already has a non-terminal migration",
+                    state.vm_id
+                ),
+            }
+        } else {
+            ChvError::Internal {
+                reason: format!("failed to create migration record: {e}"),
+            }
+        }
     })?;
+    if result.rows_affected() != 1 {
+        let active: Option<(String, String)> = sqlx::query_as(
+            r#"SELECT migration_id, phase FROM migrations
+                WHERE vm_id = ?
+                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                  AND migration_id != ?
+                LIMIT 1"#,
+        )
+        .bind(&state.vm_id)
+        .bind(&state.migration_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read the conflicting migration: {e}"),
+        })?;
+        let detail = match active {
+            Some((migration_id, phase)) => format!("{migration_id} is in phase {phase}"),
+            None => "another non-terminal row exists".to_string(),
+        };
+        return Err(ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: format!(
+                "MIGRATION_IN_PROGRESS: vm {} already has a non-terminal migration ({detail})",
+                state.vm_id
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -2144,6 +2235,20 @@ pub(crate) enum MigrationRetryDisposition {
     RestartPreSend,
     Terminal,
     InFlight,
+}
+
+/// Lift the stable `MIGRATION_*` code out of a migration error.
+///
+/// The shared state machine prefixes every refusal/failure with its contract
+/// code (`refusal()`), and the operation row is the operator-visible surface.
+/// Storing the specific code instead of the generic `MIGRATION_FAILED` is what
+/// lets the UI, alerting, and retry policy key on it.
+pub(crate) fn migration_error_code(err: &ChvError) -> String {
+    let text = err.to_string();
+    text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|token| token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+        .unwrap_or("MIGRATION_FAILED")
+        .to_string()
 }
 
 /// Read the durable row for a `MigrateVm` retry and classify it.
@@ -3241,6 +3346,28 @@ mod tests {
 
         let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
         assert!(!config.pause_first, "absence must mean false (the default)");
+    }
+
+    /// E09 M3: the operation row must carry the specific contract code, not
+    /// the generic `MIGRATION_FAILED`, so alerting and retry policy can key on
+    /// it.
+    #[test]
+    fn migration_error_code_lifts_the_contract_code_or_falls_back() {
+        let refusal = ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: "MIGRATION_LEASE_CONFLICT: volume v is held by node-b".to_string(),
+        };
+        assert_eq!(migration_error_code(&refusal), "MIGRATION_LEASE_CONFLICT");
+
+        let internal = ChvError::Internal {
+            reason: "MIGRATION_CUTOVER_UNKNOWN: activation did not complete".to_string(),
+        };
+        assert_eq!(migration_error_code(&internal), "MIGRATION_CUTOVER_UNKNOWN");
+
+        let generic = ChvError::Internal {
+            reason: "database is locked".to_string(),
+        };
+        assert_eq!(migration_error_code(&generic), "MIGRATION_FAILED");
     }
 
     /// E09 (ADR-033): the mode token rides the correlation_id and an absent

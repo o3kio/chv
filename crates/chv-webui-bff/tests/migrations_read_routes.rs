@@ -227,11 +227,13 @@ async fn seed_jwt_as(state: &AppState, role: &str) -> String {
     .expect("encode test token")
 }
 
-/// Seed one migration row — a VM on `n-1` migrating to `n-2` (the
-/// `0038_migration_operations.sql` shape; the node/vm/operation rows
-/// the migration's foreign keys reference, with `cancel_requested_at`
-/// optionally set to mirror what the admin-tier cancel route writes).
+/// Seed one migration row — VM `vm-{migration_id}` on `n-1` migrating to `n-2`
+/// (the `0038_migration_operations.sql` shape; the node/vm/operation rows the
+/// migration's foreign keys reference, with `cancel_requested_at` optionally
+/// set to mirror what the admin-tier cancel route writes). Each seeded row gets
+/// its own VM because `0087` enforces one non-terminal migration per VM.
 async fn seed_migration(state: &AppState, migration_id: &str, cancel_requested: bool) {
+    let vm_id = format!("vm-{migration_id}");
     sqlx::query(
         "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) \
          VALUES ('n-1', 'h-1', 'Node 1')",
@@ -241,18 +243,21 @@ async fn seed_migration(state: &AppState, migration_id: &str, cancel_requested: 
     .expect("seed node");
     sqlx::query(
         "INSERT OR IGNORE INTO vms (vm_id, node_id, display_name, owner_id) \
-         VALUES ('vm-1', 'n-1', 'VM 1', 'u-viewer')",
+         VALUES (?, 'n-1', ?, 'u-viewer')",
     )
+    .bind(&vm_id)
+    .bind(format!("VM {vm_id}"))
     .execute(&state.pool)
     .await
     .expect("seed vm");
     sqlx::query(
         "INSERT INTO operations \
          (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, requested_at, created_at, updated_at) \
-         VALUES (?, ?, 'vm', 'vm-1', 'MigrateVm', 'Running', 'u-viewer', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+         VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 'u-viewer', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
     .bind(format!("op-{migration_id}"))
     .bind(format!("migrations-read-{migration_id}"))
+    .bind(&vm_id)
     .execute(&state.pool)
     .await
     .expect("seed operation");
@@ -262,11 +267,12 @@ async fn seed_migration(state: &AppState, migration_id: &str, cancel_requested: 
          (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase, \
           bytes_transferred, total_bytes, convergence_round, dirty_blocks_remaining, \
           started_at, updated_at, cancel_requested_at) \
-         VALUES (?, ?, 'vm-1', 'n-1', 'n-2', 'PreCopyDisk', 500, 1000, 2, 7, \
+         VALUES (?, ?, ?, 'n-1', 'n-2', 'PreCopyDisk', 500, 1000, 2, 7, \
                  '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', ?)",
     )
     .bind(migration_id)
     .bind(format!("op-{migration_id}"))
+    .bind(&vm_id)
     .bind(if cancel_requested {
         Some("2026-01-01T00:02:00Z".to_string())
     } else {
@@ -346,7 +352,7 @@ async fn migrations_list_returns_seeded_rows_at_viewer_tier() {
     // The row shape is the migrations table's own column names — the
     // exact keys `chvctl migrate list` prints.
     let mig1 = by_id("mig-1");
-    assert_eq!(mig1["vm_id"], "vm-1");
+    assert_eq!(mig1["vm_id"], "vm-mig-1");
     assert_eq!(mig1["source_node_id"], "n-1");
     assert_eq!(mig1["destination_node_id"], "n-2");
     assert_eq!(mig1["phase"], "PreCopyDisk");
@@ -371,7 +377,7 @@ async fn migrations_get_returns_the_single_row_at_viewer_tier() {
     // list items.
     assert_eq!(body["migration_id"], "mig-1");
     assert_eq!(body["operation_id"], "op-mig-1");
-    assert_eq!(body["vm_id"], "vm-1");
+    assert_eq!(body["vm_id"], "vm-mig-1");
     assert_eq!(body["source_node_id"], "n-1");
     assert_eq!(body["destination_node_id"], "n-2");
     assert_eq!(body["phase"], "PreCopyDisk");

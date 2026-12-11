@@ -880,27 +880,43 @@ impl Harness {
     }
 
     /// A migration row for the migrate status/cancel/list rows (the
-    /// `0038_migration_operations.sql` shape): VM `vm-1` moving `n-1`
-    /// → `n-2`, referencing its own operation row. `phase` must be
+    /// `0038_migration_operations.sql` shape): VM `vm-{migration_id}` moving
+    /// `n-1` → `n-2`, referencing its own operation row. `phase` must be
     /// NON-terminal for the cancel row (`request_migration_cancel`
     /// answers `AlreadyTerminal` — still a 2xx, but the row asserts
     /// the flag actually landed).
+    ///
+    /// Each seeded row gets its own VM because `0087` enforces one
+    /// non-terminal migration per VM in the store; seeding two live rows for
+    /// one VM is exactly the state the contract forbids.
     async fn seed_migration(&self, migration_id: &str, phase: &str) {
+        let vm_id = format!("vm-{migration_id}");
+        sqlx::query(
+            "INSERT OR IGNORE INTO vms (vm_id, node_id, display_name, owner_id) \
+             VALUES (?, 'n-1', ?, 'u-operator')",
+        )
+        .bind(&vm_id)
+        .bind(format!("VM {vm_id}"))
+        .execute(&self.pool)
+        .await
+        .expect("seed migration vm");
         sqlx::query(
             "INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, requested_at, created_at, updated_at) \
-             VALUES (?, ?, 'vm', 'vm-1', 'MigrateVm', 'Running', 'u-operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+             VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 'u-operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .bind(format!("op-{migration_id}"))
         .bind(format!("contract-{migration_id}"))
+        .bind(&vm_id)
         .execute(&self.pool)
         .await
         .expect("seed migration operation");
         sqlx::query(
             "INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase, bytes_transferred, total_bytes, convergence_round, dirty_blocks_remaining) \
-             VALUES (?, ?, 'vm-1', 'n-1', 'n-2', ?, 500, 1000, 2, 7)",
+             VALUES (?, ?, ?, 'n-1', 'n-2', ?, 500, 1000, 2, 7)",
         )
         .bind(migration_id)
         .bind(format!("op-{migration_id}"))
+        .bind(&vm_id)
         .bind(phase)
         .execute(&self.pool)
         .await

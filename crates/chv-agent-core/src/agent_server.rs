@@ -5273,6 +5273,60 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     allow_insecure_unauthenticated,
                 );
 
+                // E09 B1/H6: source-side guards before any transfer starts.
+                //
+                // - An unresolved intent means an earlier dispatch may already
+                //   have entered `send-migration`; a second memory stream for
+                //   the same guest must never be started.
+                // - Shared-storage mode requires O_DIRECT on every migratable
+                //   disk (contract §5.1, `MIGRATION_DISK_BUFFERED_IO`). The CP
+                //   computes `direct=true` from the volume row, but the agent
+                //   refuses on what it actually applied: buffered page-cache
+                //   pages on the source would be invisible to the destination.
+                if inner
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.mode == proto::MigrationMode::SharedStorageMemory as i32)
+                {
+                    let (buffered, unresolved) = {
+                        let cache = self.cache.lock().await;
+                        (
+                            cache.buffered_nfs_volumes(&vm_id),
+                            cache
+                                .migration_intent(&vm_id)
+                                .map(|intent| intent.operation_id.clone()),
+                        )
+                    };
+                    if let Some(existing) = unresolved {
+                        tracing::warn!(
+                            marker = "MIGRATION_INTENT_UNRESOLVED",
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            existing_operation_id = %existing,
+                            "source agent: refusing a second source dispatch for a VM with an \
+                             unresolved migration intent"
+                        );
+                        return Err(Status::failed_precondition(format!(
+                            "MIGRATION_IN_PROGRESS: vm {vm_id} has an unresolved migration \
+                             intent ({existing}); refusing another source dispatch"
+                        )));
+                    }
+                    if !buffered.is_empty() {
+                        tracing::warn!(
+                            marker = "MIGRATION_DISK_BUFFERED_IO",
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            volumes = %buffered.join(","),
+                            "source agent: refusing shared-storage migration with a buffered disk"
+                        );
+                        return Err(Status::failed_precondition(format!(
+                            "MIGRATION_DISK_BUFFERED_IO: volumes {buffered:?} are not opened \
+                             with direct=true; shared-storage migration requires O_DIRECT on \
+                             every migratable disk"
+                        )));
+                    }
+                }
+
                 // Build a progress reporter that enqueues migration progress to the
                 // control plane via the cache's pending message queue.
                 let cache_for_reporter = self.cache.clone();
@@ -5308,6 +5362,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let node_id_for_task = my_node_id.clone();
                 let cancel_for_task = cancel_token.clone();
                 let vm_id_for_reaper = vm_id.clone();
+                // B1: the sink lets the migration future persist the durable
+                // intent immediately before `send-migration`, not here: a
+                // failure during disk pre-copy is provably pre-send.
+                let intent_sink = Some(crate::migration::SourceIntentSink::new(
+                    self.cache.clone(),
+                    self.cache_path.clone(),
+                    inner.destination_node_id.clone(),
+                ));
                 let leases_for_reaper = self.volume_leases.clone();
                 let cache_for_failure = self.cache.clone();
                 let node_id_for_failure = my_node_id.clone();
@@ -5324,6 +5386,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         Some(progress_reporter),
                         cancel_for_task,
                         transfer_for_task,
+                        intent_sink,
                     )
                     .await
                 });
@@ -5390,6 +5453,58 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 });
             }
             crate::migration::MigrationRole::Destination => {
+                // E09 B1: this node is now explicitly the destination for the
+                // VM, so any source intent it recorded earlier is obsolete.
+                // Keeping it would block every later automatic restart of the
+                // received guest after it migrated back here.
+                //
+                // It is only obsolete if this node is no longer the source: an
+                // intent whose migration task is still registered here means a
+                // send for the same guest may be in flight, and receiving into
+                // it would create the second writer this whole handoff exists
+                // to prevent. Refuse instead of clearing.
+                {
+                    let stale = {
+                        let cache = self.cache.lock().await;
+                        cache
+                            .migration_intent(&vm_id)
+                            .map(|intent| intent.operation_id.clone())
+                    };
+                    if let Some(stale) = stale {
+                        if self.migration_tasks.contains(&stale) {
+                            tracing::warn!(
+                                marker = "MIGRATION_IN_PROGRESS",
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                source_operation_id = %stale,
+                                "destination agent: refusing to receive a VM whose source \
+                                 migration task is still running on this node"
+                            );
+                            return Err(Status::failed_precondition(format!(
+                                "MIGRATION_IN_PROGRESS: vm {vm_id} is still the source of \
+                                 migration {stale} on this node; refusing to receive it"
+                            )));
+                        }
+                        let mut cache = self.cache.lock().await;
+                        if let Some(cleared) = cache.clear_migration_intent(&vm_id) {
+                            tracing::info!(
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                stale_operation_id = %cleared.operation_id,
+                                "destination agent: cleared a stale source migration intent"
+                            );
+                            if let Some(ref path) = self.cache_path {
+                                if let Err(e) = cache.save(path).await {
+                                    tracing::warn!(
+                                        vm_id = %vm_id,
+                                        error = %e,
+                                        "failed to persist the cleared migration intent"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 // Destination agent: open receive-migration socket bound
                 // exactly to `[migration] advertise_address` (E09 §5.7). The
                 // memory stream is plaintext TCP; a wildcard bind or a guessed
@@ -6544,6 +6659,53 @@ mod tests {
             !server.migration_tasks.contains("op-1"),
             "a refused destination must not register a migration task"
         );
+    }
+
+    /// E09 B1: a destination dispatch must not receive into a guest this node is
+    /// still sending. Clearing the source intent unconditionally would turn this
+    /// node into the second writer the handoff exists to prevent.
+    #[tokio::test]
+    async fn migrate_vm_destination_refuses_a_guest_still_sending_here() {
+        let server = test_server();
+        server
+            .cache
+            .lock()
+            .await
+            .record_migration_intent("vm-1", "op-source", "node-2", 1_000);
+        let task = tokio::spawn(std::future::pending::<()>());
+        server.migration_tasks.insert(
+            "op-source".to_string(),
+            task.abort_handle(),
+            CancellationToken::new(),
+        );
+
+        let req = proto::MigrateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            source_node_id: "node-2".to_string(),
+            destination_node_id: "node-1".to_string(),
+            config: None,
+        };
+        let status = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a node still sending the guest must not receive it");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("MIGRATION_IN_PROGRESS"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            server.cache.lock().await.migration_intent("vm-1").is_some(),
+            "the source intent must survive the refusal"
+        );
+
+        task.abort();
+        let _ = task.await;
     }
 
     /// The source `migrate_vm` handler must register the spawned disk+memory

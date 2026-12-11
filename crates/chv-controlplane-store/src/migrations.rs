@@ -70,6 +70,19 @@ pub struct PendingAgentCancel {
     pub agent_cancel_attempts: i64,
 }
 
+/// Result of writing the durable "source send may have been invoked" marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendInvocation {
+    /// This caller wrote the marker; it may dispatch the source send.
+    Marked,
+    /// The marker already existed on a non-terminal row. Another writer (or
+    /// an earlier incarnation of this task) may have entered the send path;
+    /// a second dispatch is forbidden.
+    AlreadyMarked,
+    /// The row is terminal or missing; nothing may be dispatched.
+    TerminalOrMissing,
+}
+
 /// Outcome of one guarded interrupt transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterruptedMigrationOutcome {
@@ -322,37 +335,49 @@ impl MigrationRepository {
     /// E09 §9.1/§9.2: durably record that the source `MigrateVm` dispatch is
     /// about to be released. Written immediately before the RPC, so recovery
     /// and the reaper can prove that "the send path was never entered" only
-    /// while this returns `false`.
+    /// while this never returned [`SendInvocation::Marked`].
     ///
-    /// Idempotent: the first writer wins and a replay leaves the original
-    /// instant intact (the marker's meaning is "at or before this moment").
-    /// A terminal row is never marked — control-plane ownership already
-    /// ended, and a late marker would only confuse the audit trail. Returns
-    /// `true` when the row now carries a marker.
-    pub async fn mark_send_invoked(&self, migration_id: &str) -> Result<bool, StoreError> {
+    /// The first writer wins and a replay leaves the original instant intact
+    /// (the marker's meaning is "at or before this moment"). A replay is
+    /// **not** permission to dispatch again: it means another writer, or an
+    /// earlier incarnation of this task, may already have entered the send
+    /// path. The caller must fail closed to `NeedsAttention` instead of
+    /// sending a second memory stream.
+    pub async fn mark_send_invoked(
+        &self,
+        migration_id: &str,
+    ) -> Result<SendInvocation, StoreError> {
         let result = sqlx::query(
             r#"
             UPDATE migrations
-               SET send_invoked_at = COALESCE(
-                       send_invoked_at,
-                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                   )
+               SET send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE migration_id = ?
+               AND send_invoked_at IS NULL
                AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             "#,
         )
         .bind(migration_id)
         .execute(&self.pool)
         .await?;
-        if result.rows_affected() > 0 {
-            return Ok(true);
+        if result.rows_affected() == 1 {
+            return Ok(SendInvocation::Marked);
         }
-        let present: Option<Option<String>> =
-            sqlx::query_scalar("SELECT send_invoked_at FROM migrations WHERE migration_id = ?")
+        let present: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT send_invoked_at, phase FROM migrations WHERE migration_id = ?")
                 .bind(migration_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(matches!(present, Some(Some(_))))
+        Ok(match present {
+            Some((Some(_), phase))
+                if !matches!(
+                    phase.as_str(),
+                    "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+                ) =>
+            {
+                SendInvocation::AlreadyMarked
+            }
+            _ => SendInvocation::TerminalOrMissing,
+        })
     }
 
     /// E09: record the control-plane-observed cutover instant (the source
@@ -592,6 +617,49 @@ mod tests {
             terminal_phase: "RolledBack".to_string(),
             error_message: "control-plane restarted".to_string(),
         }
+    }
+
+    /// Review L1: the send marker is first-writer-wins, and a replay must be
+    /// distinguishable from the fresh write so a duplicate dispatch fails
+    /// closed instead of sending a second memory stream.
+    #[tokio::test]
+    async fn mark_send_invoked_separates_fresh_from_replay_and_terminal() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+        seed_migration(
+            &test_db.pool,
+            "send",
+            "Transferring",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        assert_eq!(
+            repo.mark_send_invoked("send").await.unwrap(),
+            SendInvocation::Marked
+        );
+        assert_eq!(
+            repo.mark_send_invoked("send").await.unwrap(),
+            SendInvocation::AlreadyMarked,
+            "a replay must not be treated as permission to dispatch"
+        );
+        let marked_at: Option<String> = sqlx::query_scalar(
+            "SELECT send_invoked_at FROM migrations WHERE migration_id = 'send'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert!(marked_at.is_some(), "the first write is durable");
+
+        seed_migration(&test_db.pool, "done", "Completed", "2026-01-01T00:00:00Z").await;
+        assert_eq!(
+            repo.mark_send_invoked("done").await.unwrap(),
+            SendInvocation::TerminalOrMissing,
+            "a terminal row is never marked"
+        );
+        assert_eq!(
+            repo.mark_send_invoked("absent").await.unwrap(),
+            SendInvocation::TerminalOrMissing
+        );
     }
 
     /// The guarded transition must never rewrite a terminal row, and must not

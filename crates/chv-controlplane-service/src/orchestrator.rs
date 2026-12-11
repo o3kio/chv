@@ -2173,8 +2173,8 @@ impl Orchestrator {
                             }
                         })?,
                         status: final_status,
-                        error_code: if result.is_err() {
-                            Some("MIGRATION_FAILED".into())
+                        error_code: if let Err(e) = &result {
+                            Some(crate::migration::migration_error_code(e))
                         } else {
                             None
                         },

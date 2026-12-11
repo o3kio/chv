@@ -169,12 +169,12 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
    an unresolved intent. `send_migration` success is the point of no return:
    the CP MUST NOT resume the source afterwards, even if placement or
    activation fails (ADR-033 §5, D-CL2).
-7. The VM's networks MUST be access-mode VLANs or bridged networks with the
+8. The VM's networks MUST be access-mode VLANs or bridged networks with the
    same network identity on both hosts. NAT, overlay/VXLAN, SR-IOV, and
    passthrough are refused.
-8. Placement is committed atomically with the terminal `Completed` transition.
-9. The source volume and its backing file are **not** deleted after migration.
-   Cleanup is an operator action.
+9. Placement is committed atomically with the terminal `Completed` transition.
+10. The source volume and its backing file are **not** deleted after migration.
+    Cleanup is an operator action.
 
 ## 5. Error codes and mapping
 

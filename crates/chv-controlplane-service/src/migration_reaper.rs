@@ -239,6 +239,7 @@ impl MigrationReaper {
                     &self.pool,
                     &row.vm_id,
                     &row.destination_node_id,
+                    &row.operation_id,
                 )
                 .await;
             }
