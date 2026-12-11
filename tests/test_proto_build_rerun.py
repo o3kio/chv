@@ -29,9 +29,15 @@ class ProtoBuildRerunTests(unittest.TestCase):
         return scripts
 
     def test_every_compiled_proto_has_a_rerun_directive(self):
+        checked = 0
         for script in self.build_scripts():
             text = script.read_text(encoding="utf-8")
             relative = script.relative_to(ROOT)
+
+            # A generated crate need not compile protos itself.
+            if "compile_protos" not in text:
+                continue
+            checked += 1
 
             protos_block = re.search(r"let protos = \[(.*?)\];", text, re.S)
             self.assertIsNotNone(
@@ -62,6 +68,8 @@ class ProtoBuildRerunTests(unittest.TestCase):
                 text,
                 f"{relative}: compile_protos must consume the tracked `protos` array",
             )
+
+        self.assertGreater(checked, 0, "no build script compiled any protos")
 
 
 if __name__ == "__main__":
