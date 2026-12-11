@@ -220,6 +220,16 @@ degrades to `unknown`.
     release is a retryable `NFS_LEASE_*`/`UNAVAILABLE` refusal. The agent's
     close/release covers its own local session; a live session on another host
     is visible to the control plane only through `volume_lease`.
+    `expected_generation` is carried from the caller: the BFF requires it,
+    compares it to `volume_desired_state.desired_generation` in the same
+    `BEGIN IMMEDIATE` transaction as the tombstone (typed
+    `NFS_DESTROY_GENERATION_MISMATCH` on a mismatch), and journals it on the
+    `DeleteVolume` operation; dispatch refuses an operation without it; the
+    agent requires equality with the generation it last observed for the
+    volume and fails closed when it has no observation. A volume tombstoned
+    for deletion also refuses lease acquisition (`NFS_VOLUME_DELETING`) in the
+    same transaction as the grant, so the agent's “no local claim” release
+    cannot race a new holder.
 
 ## 5. Error codes and mapping
 
@@ -233,6 +243,8 @@ degrades to `unknown`.
 | `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder, or the claim is fenced | `StaleGeneration` | `FAILED_PRECONDITION` | No |
 | `NFS_LEASE_SUSPECT` | The live claim is suspect and needs operator reconciliation | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
 | `NFS_LEASE_INVALID` | Handoff destination equals the source, or the lease request is malformed (empty operation id, unknown purpose) | `InvalidArgument` | `INVALID_ARGUMENT` | No |
+| `NFS_VOLUME_DELETING` | A lease acquire targets a volume whose `volume_desired_state.desired_status` is `Deleting` (the tombstone is authoritative in the grant transaction) | `LeaseRefused` (`Conflict` class) | `ALREADY_EXISTS` | No; the destroy owns the volume |
+| `NFS_DESTROY_GENERATION_MISMATCH` | The caller-supplied `expected_generation` does not equal the current volume generation (BFF 409) or the agent's last observed generation (`FAILED_PRECONDITION`) | `FailedPrecondition` (agent); BFF typed 409 | `FAILED_PRECONDITION` / 409 | No; refresh and retry with the new generation |
 | `NFS_LEASE_NOT_PREPARED` | CP-internal handoff activation was requested without a live prepared ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_NOT_DESTINATION` | CP-internal handoff activation was requested by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_SOURCE_RUNNING` | CP-internal handoff activation was requested without the orchestrator's positive verification that the source stopped | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No; retry only after source-stop verification |

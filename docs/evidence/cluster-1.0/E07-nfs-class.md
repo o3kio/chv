@@ -26,12 +26,18 @@ owned volume as `suspect` and refuses all new grants/renewals/releases/
 activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
 shared read-only `nfs` mode and no attach/detach lease gating. Destroy **is**
 gated by the live CP lease at accept, at dispatch, and by the agent's
-fail-closed release (contract §4 rule 10; see "Destroy gate" below).
-The Core-managed open path now carries the validated `nfs` export identity and
-the O_DIRECT intent through the Core definition and shapes the same absolute
-locator/option map as the legacy sites; a read-only `nfs` disk is refused at
-the Core resource seam before any CP grant or stord contact (§2e).
-No multi-export support or production qualification is claimed.
+fail-closed release (contract §4 rule 10; see "Destroy gate" below). The
+contract §4 rule 10 `expected_generation` precondition is enforced end-to-end:
+the BFF requires the caller's generation and compares it to
+`volume_desired_state.desired_generation` inside the tombstone transaction,
+the operation journals it, dispatch refuses an operation without it, and the
+agent requires equality with the generation it last observed for the volume
+(an unobserved volume fails closed). The Core-managed open path now carries the
+validated `nfs` export identity and the O_DIRECT intent through the Core
+definition and shapes the same absolute locator/option map as the legacy
+sites; a read-only `nfs` disk is refused at the Core resource seam before any
+CP grant or stord contact (§2e). No multi-export support or production
+qualification is claimed.
 
 ## Environment
 
@@ -737,8 +743,13 @@ says `live_opens == 0` — a confirmed close whose CP release failed, or a grant
 whose hint-persist rollback also failed — it retries the idempotent,
 epoch-checked `release` instead of renewing. Renewing that hint would keep a
 dead lease alive and block another node. A failed retry is logged and retried
-on the next tick; it is never downgraded to renewal. A hint with no in-process
-accounting (for example one restored after a restart) is not released without a
+on the next tick; it is never downgraded to renewal. A hint restored after a
+restart gets reconstructed live-open authority at startup
+(`VolumeLeaseManager::restore_open_authority`): for every local class-`nfs`
+hint with an attachment in the rebuilt projection it records `live_opens =`
+attached count, so the attached VM is enforced by the normal ladder even though
+no in-process `grant_for_open` ran. A hint with no attachment (or no
+accounting the startup restore could justify) is not released without a
 confirmed close: it keeps being renewed, the safe direction, until reconcile
 re-attaches or releases it. This does not change the renewal cadence, and the
 self-pause path still never releases authority.
@@ -793,7 +804,12 @@ field). `reason` is `authority_lost` or `renewal_failed`.
 
 **Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
 place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
-paths), passing the process `VmRuntime` as the pauser. Core-native
+paths), passing the process `VmRuntime` as the pauser. Both the Core-managed
+and Core-native startup paths rebuild the attachment projection first and then
+call `restore_open_authority()` before the renewal worker is spawned, so a
+surviving VM's volume lease is enforceable immediately after a restart (the
+legacy path still relies on its volume reconcile for re-attach, which is why it
+does not take the startup restore). Core-native
 (`start_core_native`) builds the manager after native-only activation and
 starts the worker once with `AdapterLeasePauser` over the same
 `CloudHypervisorAdapter` the Core runtime uses; the pauser treats anything
@@ -834,6 +850,8 @@ Proved by:
 | `chv-agent-core::volume_lease_client::tests::lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume` | a never-completing lease call times out as `ControlPlaneUnavailable` naming the operation and volume |
 | `chv-agent-core::volume_lease_client::tests::timed_out_lease_rpc_releases_its_client_lock_and_is_retryable` | cancelling a timed-out lease call releases the client mutex for the next tick |
 | `chv-agent-core::reconcile::tests::reconcile_reattach_skips_a_volume_with_a_live_open` | a second reconcile pass over a live `nfs` open does not re-enter the grant or inflate `live_opens` |
+| `chv-agent-core::volume_lease_renewal::tests::restored_hint_with_attachment_enforces_without_a_local_grant` | a restored hint plus a rebuilt attachment, with no `grant_live`, still runs pause → stop → `write_unfenced` |
+| `chv-agent-core::volume_lease_renewal::tests::restore_open_authority_skips_foreign_or_unattached_hints` | startup restore only records local class-`nfs` hints that have attachments |
 
 ### Fail-closed `write_unfenced` report (E07.4, CP surface + agent invocation)
 
@@ -882,7 +900,7 @@ authority path). Wiring one in would be a new audit pipeline, so none was
 invented. The durable evidence is the `volume_lease` row (state + reason) plus
 the error log.
 
-**Agent client surface (no ladder yet).** `VolumeLeaseAuthority` and
+**Agent client surface (invoked by the enforcement ladder).** `VolumeLeaseAuthority` and
 `ControlPlaneVolumeLease` gain `report_volume_lease_violation` (wrapped in the
 4 s `LEASE_RPC_TIMEOUT` like every other lease call), and
 `VolumeLeaseManager::report_write_unfenced(volume_id, epoch, reason)` sends
@@ -928,8 +946,15 @@ Proved by:
   CP-internal; the E09 orchestrator must verify the source stopped before
   calling it. Adding an agent-facing activation RPC would be a split-brain
   regression, not a feature.
-- **Attach/detach and destroy gating**: no attach lease check and no
-  `expected_generation` destroy guard built on this row.
+- **Attach/detach and destroy gating**: no attach lease check. The destroy
+  `expected_generation` precondition (contract §4 rule 10) **is** implemented
+  end-to-end: the BFF accepts only a caller-supplied generation, compares it to
+  the current `volume_desired_state.desired_generation` in the tombstone
+  transaction (typed 409 `NFS_DESTROY_GENERATION_MISMATCH`), journals it on the
+  operation (migration `0083_operations_expected_generation.sql`), refuses a
+  `DeleteVolume` operation without it at dispatch, and the agent requires
+  equality with the generation it last observed (fail closed when unobserved).
+  It is unit/integration-tested only; no multi-host lane exercised it.
 - **Operator reconciliation**: `fenced` rows and `suspect` rows produced by a
   `write_unfenced` report have no `force-release`/override RPC; v1 deliberately
   refuses until an operator reconciles with recorded evidence.
@@ -1032,21 +1057,77 @@ plus the reconcile re-attach confirmed-close gate):
 No multi-host NFS lane was run in this wave; the “Not run” table above still
 applies unchanged.
 
+## Round-1 review fixes (2026-12-11)
+
+Unit/integration fixes for the round-1 review; no multi-host lane was run for
+them.
+
+- **B1 — restored-hint enforcement.** Core-managed and Core-native startup now
+  call `VolumeLeaseManager::restore_open_authority()` after rebuilding the
+  attachment projection and before spawning renewal. A local class-`nfs` hint
+  with attachments gets `live_opens = attached count`, so the pause → stop →
+  `write_unfenced` ladder runs for a VM that survived a restart without a
+  local `grant_for_open`. The legacy mode keeps relying on its reconcile
+  re-attach (restoring authority there would suppress the required stord
+  re-open).
+- **B2 — tombstone is authoritative to acquisition.** `VolumeLeaseRepository::
+  acquire` refuses `volume_desired_state.desired_status = 'Deleting'` inside
+  the same `BEGIN IMMEDIATE` transaction as the grant, returning
+  `NFS_VOLUME_DELETING` (service `LeaseRefused`/`Conflict`); renew of the
+  current holder is refused too. The agent's “no local claim” release no-op is
+  safe only because a volume tombstoned for deletion can no longer be
+  acquired by another node.
+- **B3 — `expected_generation` end-to-end.** The BFF requires it, compares it
+  to the pre-tombstone generation in the tombstone transaction (typed 409
+  `NFS_DESTROY_GENERATION_MISMATCH`), and journals it (`0083`); dispatch
+  refuses a `DeleteVolume` without it and passes it to the agent, which
+  requires equality with its last observed volume generation and fails closed
+  when unobserved.
+- **B4 — create does not keep the lease.** A successful standalone create
+  closes its provisioning session and releases the lease before returning; it
+  never caches the closed handle. Attach re-acquires and detach releases, so an
+  unattached volume is available to another node.
+
+| Test | Proves |
+|---|---|
+| `chv-agent-core::volume_lease_renewal::tests::restored_hint_with_attachment_enforces_without_a_local_grant` | restored hint + attachment enforces without `grant_live` |
+| `chv-agent-core::volume_lease_renewal::tests::restore_open_authority_skips_foreign_or_unattached_hints` | restore is local/class-`nfs`/attached only |
+| `chv-controlplane-store::volume_lease::tests::acquire_refuses_a_volume_tombstoned_for_deletion` | acquire refuses `Deleting` in the grant transaction |
+| `chv-controlplane-store::volume_lease::tests::deletion_tombstone_also_stops_the_current_holder_renewing` | a lapsed holder cannot renew past the tombstone |
+| `chv-webui-bff::volume_delete_route::tests::delete_requires_the_observed_generation_and_refuses_a_stale_one` | missing generation is 400; stale is typed 409 and journals nothing |
+| `chv-agent-core::agent_server::tests::delete_volume_requires_the_expected_generation_to_match` | agent requires equality and fails closed when unobserved |
+| `chv-agent-core::agent_server::tests::standalone_nfs_create_attach_detach_returns_authority_to_the_cluster` | create and detach both release; attach re-acquires; no hint/handle survives |
+
+### Verification for this wave
+
+| Command | Result |
+|---|---|
+| `cargo test -p chv-agent-core create_volume` | 11 passed |
+| `cargo test -p chv-agent-core delete_volume` | 11 passed |
+| `cargo test -p chv-agent-core volume_lease` | 52 passed |
+| `cargo test -p chv-controlplane-store volume_lease` | 15 passed |
+| `cargo test -p chv-controlplane-service` | 740 passed, 6 ignored |
+| `cargo test -p chv-webui-bff` | 526 passed across all targets |
+| `cargo test -p chv-agent` | 28 passed |
+| `cargo test -p chvctl volume_delete_row` | 1 passed |
+| UI `npm run build` and `vitest run src/lib/webui/volume-delete.test.ts` | build clean; 7 passed |
+
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
 witness**, the agent **acquire/release wiring**, the **renewal + self-pause
-loop**, and the **CP fail-closed `write_unfenced` report** are implemented and
-unit-tested. The agent stop-after-unconfirmed-pause ladder, its invocation of
-the report, and attach/detach lease gating are not. No test here exercises a
-real NFS export (the witness is tested against a temp directory as
-`nfs_mount_path`). The lanes below remain open.
+loop**, the **agent stop-after-unconfirmed-pause ladder including its
+`write_unfenced` invocation**, and the **CP fail-closed `write_unfenced`
+report** are implemented and unit/integration-tested. Attach/detach lease
+gating is not implemented. No test here exercises a real NFS export (the
+witness is tested against a temp directory as `nfs_mount_path`), and no
+3/5-node KVM lane ran. The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
 | Two-host acquire race over a real NFS export | only the SQLite/database race is proven here; no multi-host lane | E07 / E13 |
-| Attach/detach lease enforcement, destroy lease guard (E07 item 6) | acquire/release is wired, but no attach gate or `expected_generation` destroy guard exists yet | E07 / E09 |
-| Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | renewal pauses at `t_self_pause`; the 10 s stop fallback and the call to the (now implemented) CP report are not | E07 / E09 |
+| Attach/detach lease enforcement | acquire/release is wired, but no attach lease gate exists; the destroy lease checks and the `expected_generation` equality are unit/integration-tested only | E07 / E09 |
+| Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | implemented and unit-tested (pause → stop → report, including the restored-hint startup path); not exercised against a real VMM lane | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
 | 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | no multi-host KVM + NFS server here | E07 / E13 |
 | 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no multi-host KVM + NFS server here | E07 / E13 |
