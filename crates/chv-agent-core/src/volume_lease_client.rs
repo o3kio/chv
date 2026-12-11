@@ -92,6 +92,51 @@ pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded"
 /// VMs writing the volume. The control plane closes the volume as `suspect`.
 pub const VIOLATION_WRITE_UNFENCED: &str = "write_unfenced";
 
+/// Agent-side mirror of the control plane's bound on a violation `reason`.
+///
+/// `VolumeLeaseServiceImplementation::report_volume_lease_violation` refuses a
+/// reason longer than this with `INVALID_ARGUMENT`
+/// (`crates/chv-controlplane-service/src/volume_lease.rs`,
+/// `VIOLATION_REASON_MAX_BYTES`). A refused report leaves the volume's
+/// fail-closed signal unrecorded, so **no** agent path may ever send a reason
+/// above this limit.
+pub const VIOLATION_REASON_MAX_BYTES: usize = 512;
+
+/// Suffix appended to a truncated reason so operators can see it was cut.
+const VIOLATION_REASON_TRUNCATION_MARKER: &str = "…(truncated)";
+
+/// Truncate `reason` to at most `max_bytes` UTF-8 bytes **on a character
+/// boundary**, appending `…(truncated)` when anything was cut.
+///
+/// The returned string never exceeds `max_bytes`. Callers use this to keep a
+/// runtime error out of the control-plane limit without losing the marker that
+/// says which enforcement stage failed.
+pub fn bound_violation_reason(reason: &str, max_bytes: usize) -> String {
+    if reason.len() <= max_bytes {
+        return reason.to_string();
+    }
+    let marker = if VIOLATION_REASON_TRUNCATION_MARKER.len() <= max_bytes {
+        VIOLATION_REASON_TRUNCATION_MARKER
+    } else {
+        // Degenerate budget (production callers use 180/512): keep the marker
+        // itself inside the budget on a character boundary.
+        let mut end = max_bytes;
+        while end > 0 && !VIOLATION_REASON_TRUNCATION_MARKER.is_char_boundary(end) {
+            end -= 1;
+        }
+        &VIOLATION_REASON_TRUNCATION_MARKER[..end]
+    };
+    let budget = max_bytes - marker.len();
+    let mut end = budget.min(reason.len());
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(end + marker.len());
+    bounded.push_str(&reason[..end]);
+    bounded.push_str(marker);
+    bounded
+}
+
 /// Per-call deadline for the agent's volume-lease RPCs (acquire/renew/release/
 /// get/report_violation), including the lazy reconnect that precedes them.
 ///
@@ -416,13 +461,17 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
         kind: &str,
         reason: &str,
     ) -> Result<bool, ChvError> {
+        // Defensive boundary: never send a reason the control plane will refuse
+        // (D-CL1 rule 3 must stay fail-closed). The enforcement ladder already
+        // bounds each stage, so this only guards a future caller.
+        let reason = bound_violation_reason(reason, VIOLATION_REASON_MAX_BYTES);
         let request = proto::ReportVolumeLeaseViolationRequest {
             meta: request_meta(""),
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             epoch,
             kind: kind.to_string(),
-            reason: reason.to_string(),
+            reason,
         };
         let result = run_lease_rpc("report_violation", volume_id, async {
             let mut client = self.connected_client().await?;
@@ -2060,6 +2109,22 @@ impl VolumeLeaseManager {
             );
             return false;
         }
+        // Fail-closed boundary: an over-limit reason is refused by the control
+        // plane with `INVALID_ARGUMENT`, which would leave the volume's durable
+        // `suspect` signal unrecorded. The enforcement ladder already bounds
+        // each stage; this also guards any future caller.
+        let bounded_reason = bound_violation_reason(reason, VIOLATION_REASON_MAX_BYTES);
+        if bounded_reason.len() != reason.len() {
+            tracing::error!(
+                marker = "NFS_WRITE_UNFENCED",
+                volume_id,
+                epoch,
+                node_id = %self.node_id,
+                original_bytes = reason.len(),
+                limit_bytes = VIOLATION_REASON_MAX_BYTES,
+                "write_unfenced reason exceeded the control-plane bound; truncating it so the fail-closed report is still recorded"
+            );
+        }
         match self
             .authority
             .report_volume_lease_violation(
@@ -2067,7 +2132,7 @@ impl VolumeLeaseManager {
                 volume_id,
                 epoch,
                 VIOLATION_WRITE_UNFENCED,
-                reason,
+                &bounded_reason,
             )
             .await
         {
