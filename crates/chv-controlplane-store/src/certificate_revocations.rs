@@ -109,11 +109,15 @@ FROM node_certificate_revocations
 /// node-client/node-server order. A previous serial is accepted as rotation
 /// proof, so containment must denylist it too; otherwise a stolen predecessor
 /// could still rotate to a fresh, unrevoked identity.
+///
+/// Tombstoned rows are included on purpose: remediation for a node removed
+/// before every serial was revoked must still be able to deny the whole
+/// lineage. An unknown node id still yields no row and maps to `NotFound`.
 const SELECT_NODE_CERTIFICATE_SERIALS_SQL: &str = r#"
 SELECT certificate_serial, server_certificate_serial,
        previous_certificate_serial, previous_server_certificate_serial
 FROM nodes
-WHERE node_id = ? AND removed_at IS NULL
+WHERE node_id = ?
 "#;
 
 /// Every serial ever issued to the node, oldest first. The issuance history is
@@ -208,21 +212,24 @@ impl CertificateRevocationRepository {
     /// Revoke every certificate identity the node has ever been issued.
     ///
     /// Reads both current serials, both bounded predecessor serials, and the
-    /// complete issuance history from a **live** node (`removed_at IS NULL`)
-    /// inside one transaction, deduplicates them, and inserts each into
-    /// `node_certificate_revocations` with `ON CONFLICT DO NOTHING`. This is
-    /// the default compromise containment: a node that rotated repeatedly has
-    /// older, unexpired leaves that are neither current nor predecessor, and
-    /// those must stop authenticating too. A NULL node-server serial
-    /// (pre-E01.3a-2 row) is skipped, not an error.
+    /// complete issuance history inside one transaction, deduplicates them, and
+    /// inserts each into `node_certificate_revocations` with
+    /// `ON CONFLICT DO NOTHING`. This is the default compromise containment: a
+    /// node that rotated repeatedly has older, unexpired leaves that are
+    /// neither current nor predecessor, and those must stop authenticating too.
+    /// A NULL node-server serial (pre-E01.3a-2 row) is skipped, not an error.
+    ///
+    /// Tombstoned nodes are accepted so an operator can remediate a removal
+    /// that predates whole-lineage revocation; the tombstone does not delete
+    /// the recorded serials or issuance history. An unknown node id is
+    /// [`StoreError::NotFound`] and commits nothing. Explicit-serial
+    /// revocation uses [`Self::revoke`] and keeps single-serial semantics.
     ///
     /// `expires_at` is optional pruning metadata copied onto each inserted row;
     /// it never weakens the denial.
     ///
     /// Idempotent: a second call inserts nothing and reports every serial as
-    /// already revoked. A missing or tombstoned node is
-    /// [`StoreError::NotFound`] and commits nothing. Explicit-serial
-    /// revocation uses [`Self::revoke`] and keeps single-serial semantics.
+    /// already revoked.
     pub async fn revoke_node_identities(
         &self,
         node_id: &str,

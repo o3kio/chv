@@ -2,6 +2,7 @@ use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
 use chv_controlplane_types::transport::NodeTransport;
+use std::collections::HashSet;
 
 /// `node_inventory.authority_mode` values (#378) — the agent config's
 /// kebab-case authority-mode spellings, persisted verbatim by inventory
@@ -646,6 +647,35 @@ VALUES (
 )
 ON CONFLICT (certificate_serial) DO NOTHING
 "#;
+
+/// Every serial the node row records: current and bounded-predecessor client
+/// and server identities. Removal must deny all of them, not just the active
+/// client serial.
+const SELECT_NODE_REMOVAL_SERIALS_SQL: &str = r#"
+SELECT certificate_serial, server_certificate_serial,
+       previous_certificate_serial, previous_server_certificate_serial
+FROM nodes
+WHERE node_id = ?
+"#;
+
+/// Every serial ever issued to the node. A repeatedly rotated node holds
+/// older, unexpired leaves that are neither current nor predecessor; removal
+/// must deny those too or a superseded credential survives its node.
+const SELECT_NODE_REMOVAL_ISSUED_SERIALS_SQL: &str = r#"
+SELECT serial
+FROM node_certificate_issued_serials
+WHERE node_id = ?
+ORDER BY issued_at, rowid
+"#;
+
+/// `(client, server, previous_client, previous_server)` as stored on the node
+/// row for the removal transaction.
+type RemovalSerials = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 const MARK_REMOVAL_OPERATION_SUCCEEDED_SQL: &str = r#"
 UPDATE operations SET
@@ -1532,8 +1562,9 @@ impl NodeRepository {
     ///
     /// One `BEGIN IMMEDIATE` transaction performs the whole removal record:
     /// stamp `removed_at`/`removed_by`/`removed_reason`, clear the console
-    /// endpoint, set membership to `removed`, revoke the recorded
-    /// certificate serial (skip if `NULL`), pause node scheduling, fail every
+    /// endpoint, set membership to `removed`, revoke **every** recorded
+    /// certificate serial (current and predecessor client/server plus the
+    /// complete issuance history), pause node scheduling, fail every
     /// **queued** operation owned by the node or one of its VMs with
     /// `NODE_REMOVED`, and mark the removal operation itself `Succeeded`.
     ///
@@ -1637,19 +1668,50 @@ impl NodeRepository {
         .fetch_one(&mut *tx)
         .await?;
 
-        let mut revoked_serial = None;
-        if let Some(serial) = certificate_serial {
-            let reason = format!("node removed: {}", input.reason);
+        // Removal contains the whole credential lineage atomically with the
+        // tombstone: the current and predecessor client/server serials plus
+        // every serial recorded in the issuance history. Revoking only
+        // `nodes.certificate_serial` would leave a rotated predecessor (or any
+        // older unexpired leaf) able to authenticate and rotate for a node
+        // that no longer exists.
+        let recorded: Option<RemovalSerials> = sqlx::query_as(SELECT_NODE_REMOVAL_SERIALS_SQL)
+            .bind(input.node_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let history: Vec<String> = sqlx::query_scalar(SELECT_NODE_REMOVAL_ISSUED_SERIALS_SQL)
+            .bind(input.node_id.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut seen = HashSet::new();
+        let mut serials = Vec::new();
+        let recorded_serials = recorded
+            .map(|(client, server, previous_client, previous_server)| {
+                [client, server, previous_client, previous_server]
+            })
+            .unwrap_or_default();
+        for serial in recorded_serials.into_iter().flatten().chain(history) {
+            let serial = serial.trim();
+            if serial.is_empty() || !seen.insert(serial.to_string()) {
+                continue;
+            }
+            serials.push(serial.to_string());
+        }
+
+        let reason = format!("node removed: {}", input.reason);
+        for serial in &serials {
             sqlx::query(INSERT_REMOVAL_REVOCATION_SQL)
-                .bind(&serial)
+                .bind(serial)
                 .bind(input.node_id.as_str())
                 .bind(&reason)
                 .bind(input.removed_unix_ms)
                 .bind(&input.removed_by)
                 .execute(&mut *tx)
                 .await?;
-            revoked_serial = Some(serial);
         }
+        // Preserve the existing outcome contract: this is the active client
+        // serial the removal denied (or `None` when the row never recorded
+        // one), not merely the first serial in the lineage.
+        let revoked_serial = certificate_serial;
 
         sqlx::query(PAUSE_NODE_SCHEDULING_ON_REMOVAL_SQL)
             .bind(input.node_id.as_str())

@@ -3807,6 +3807,139 @@ async fn rotation_is_refused_after_revoke_node_identities() {
 }
 
 #[tokio::test]
+async fn removed_node_rejects_its_old_identity_and_volume_network_reports() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let service = ca_backed_service(&test_db);
+    let node_id = NodeId::new("node-removed-report").unwrap();
+
+    // Enroll, then rotate so the enrollment identity becomes the recorded
+    // predecessor rather than the active credential.
+    let enrolled = service
+        .enroll_node(
+            enrollment_request(
+                node_id.as_str(),
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect("enroll the node");
+    let old_client_serial = crate::parse_serial_from_der(&leaf_der(&enrolled.certificate_pem))
+        .unwrap()
+        .expect("old client serial");
+    let old_server_serial =
+        crate::parse_serial_from_der(&leaf_der(&enrolled.server_certificate_pem))
+            .unwrap()
+            .expect("old server serial");
+
+    let rotated = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some(old_client_serial.clone()),
+            false,
+            None,
+        )
+        .await
+        .expect("rotate the node identities");
+    let current_client_serial = crate::parse_serial_from_der(&leaf_der(&rotated.certificate_pem))
+        .unwrap()
+        .expect("current client serial");
+    let current_server_serial =
+        crate::parse_serial_from_der(&leaf_der(&rotated.server_certificate_pem))
+            .unwrap()
+            .expect("current server serial");
+
+    let removed = node_repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-node-removed-report".into(),
+                reason: "decommission".into(),
+                removed_by: Some("admin".into()),
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .expect("tombstone the node");
+    assert!(!removed.already_removed);
+
+    // Removal must deny the whole lineage, including the predecessor that the
+    // enrollment certificate still represents.
+    let revocation_repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    for serial in [
+        &old_client_serial,
+        &old_server_serial,
+        &current_client_serial,
+        &current_server_serial,
+    ] {
+        assert!(
+            revocation_repo.is_revoked(serial).await.unwrap(),
+            "removal must revoke {serial}"
+        );
+    }
+
+    // Authenticate with the old client certificate: the serial is parsed from
+    // the enrolled leaf exactly as the interceptor does, and the live snapshot
+    // denies it.
+    let snapshot = RevocationSnapshot::load(&revocation_repo)
+        .await
+        .expect("load the live revocation snapshot");
+    assert!(
+        snapshot.is_revoked(Some(old_client_serial.as_str())),
+        "the old client certificate must be denied after removal"
+    );
+
+    // Removed-node identity check: late reports are refused with the same
+    // typed NotFound the VM paths produce via ensure_reporting_node.
+    assert!(matches!(
+        node_repo.get_node_transport(&node_id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    let telemetry = TelemetryServiceImplementation::new(
+        NodeRepository::new(test_db.pool.clone()),
+        ObservedStateRepository::new(test_db.pool.clone()),
+        EventRepository::new(test_db.pool.clone()),
+        AlertRepository::new(test_db.pool.clone()),
+    );
+    let volume_report = telemetry
+        .report_volume_state(proto::VolumeStateReport {
+            node_id: node_id.to_string(),
+            volume_id: "vol-removed".into(),
+            runtime_status: "Ready".into(),
+            observed_generation: "0".into(),
+            health_status: "healthy".into(),
+            last_error: String::new(),
+            reported_unix_ms: 3_000,
+        })
+        .await;
+    assert!(
+        matches!(volume_report, Err(ControlPlaneServiceError::NotFound(_))),
+        "a removed node must not report volume state, got {volume_report:?}"
+    );
+    let network_report = telemetry
+        .report_network_state(proto::NetworkStateReport {
+            node_id: node_id.to_string(),
+            network_id: "net-removed".into(),
+            runtime_status: "Ready".into(),
+            observed_generation: "0".into(),
+            health_status: "healthy".into(),
+            last_error: String::new(),
+            reported_unix_ms: 3_000,
+        })
+        .await;
+    assert!(
+        matches!(network_report, Err(ControlPlaneServiceError::NotFound(_))),
+        "a removed node must not report network state, got {network_report:?}"
+    );
+}
+
+#[tokio::test]
 async fn rotation_over_tcp_without_a_usable_advertise_addr_fails_closed() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let node_repo = NodeRepository::new(test_db.pool.clone());

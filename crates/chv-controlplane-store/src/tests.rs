@@ -1022,7 +1022,7 @@ async fn test_revoke_node_identities_skips_null_server_serial() {
 }
 
 #[tokio::test]
-async fn test_revoke_node_identities_not_found_for_missing_or_tombstoned_node() {
+async fn test_revoke_node_identities_not_found_for_missing_node_and_remediates_a_tombstone() {
     let test_db = TestDb::new().await;
     let node_repo = NodeRepository::new(test_db.pool.clone());
     let repo = CertificateRevocationRepository::new(test_db.pool.clone());
@@ -1050,13 +1050,16 @@ async fn test_revoke_node_identities_not_found_for_missing_or_tombstoned_node() 
     .await
     .unwrap();
 
-    assert!(matches!(
-        repo.revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
-            .await,
-        Err(StoreError::NotFound { entity: "node", .. })
-    ));
-    assert!(!repo.is_revoked("client-a").await.unwrap());
-    assert!(!repo.is_revoked("server-a").await.unwrap());
+    // A removal recorded before whole-lineage revocation existed must still be
+    // repairable: the tombstone keeps the serials and issuance history, so
+    // comprehensive revocation applies to it too.
+    let outcome = repo
+        .revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
+        .await
+        .expect("tombstoned nodes must be remediable");
+    assert_eq!(outcome.targeted_serials, vec!["client-a", "server-a"]);
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
 }
 
 #[tokio::test]
@@ -5314,6 +5317,85 @@ async fn tombstone_node_without_certificate_serial_skips_revocation() {
     .await
     .unwrap();
     assert_eq!(count, 0, "a NULL serial has nothing to revoke");
+}
+
+#[tokio::test]
+async fn tombstone_node_revokes_current_previous_and_issued_history_serials() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes ( \
+             node_id, hostname, display_name, certificate_serial, server_certificate_serial, \
+             previous_certificate_serial, previous_server_certificate_serial \
+         ) VALUES ( \
+             'node-lineage', 'host', 'host', 'client-current', 'server-current', \
+             'client-previous', 'server-previous' \
+         )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (serial, kind) in [
+        ("client-current", "client"),
+        ("server-current", "server"),
+        ("client-previous", "client"),
+        ("server-previous", "server"),
+        ("older-client", "client"),
+        ("older-server", "server"),
+    ] {
+        sqlx::query(
+            "INSERT INTO node_certificate_issued_serials (node_id, serial, kind, issued_at) \
+             VALUES ('node-lineage', ?, ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(serial)
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = NodeRepository::new(pool.clone());
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-lineage").unwrap(),
+                operation_id: "op-remove-lineage".into(),
+                reason: "decommission".into(),
+                removed_by: Some("admin".into()),
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.revoked_serial.as_deref(), Some("client-current"));
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT certificate_serial, reason FROM node_certificate_revocations \
+         WHERE node_id = 'node-lineage'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut revoked: Vec<String> = rows.iter().map(|(serial, _)| serial.clone()).collect();
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        vec![
+            "client-current",
+            "client-previous",
+            "older-client",
+            "older-server",
+            "server-current",
+            "server-previous",
+        ],
+        "removal must deny the whole recorded lineage, not only the active client serial"
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, reason)| reason == "node removed: decommission"),
+        "every removal revocation must carry the removal reason"
+    );
 }
 
 #[tokio::test]
