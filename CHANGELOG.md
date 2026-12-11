@@ -81,10 +81,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migratable, role, and untagged. Client validation enforces VLAN 1-4094, MTU
   1280-9000, an uplink for access-mode networks, and an L2 segment for
   migratable networks. Tagged creates send `vlan_id`, `uplink_iface`,
-  `dhcp_mode`, `l2_segment_id`, `mtu`, `migratable`, `untagged`, and `role`;
-  untagged creates omit `vlan_id` and send `untagged: true`. Edit mode
-  populates the stored identity, disables `vlan_id`, `uplink_iface`,
-  `l2_segment_id`, and `role`, and sends only mutable fields. BFF refusals
+  `dhcp_mode`, `l2_segment_id` (when provided), `mtu`, `migratable`,
+  `untagged`, and `role`; untagged creates omit `vlan_id` and send
+  `untagged: true`. Edit mode populates the stored identity, disables
+  `vlan_id`, `uplink_iface`, and `role`, and sends only mutable fields; an
+  `l2_segment_id` is locked once set but may be set once from NULL. Client
+  validation also rejects CHV DHCP combined with `migratable` or an L2
+  segment, matching the BFF's `DHCP_MULTI_HOST_FORBIDDEN` refusal. BFF
+  refusals
   (`VLAN_INVALID`, `UPLINK_MISSING`, `FEATURE_DISABLED`, and related codes)
   surface in the modal error area. The network list adds VLAN and uplink
   columns; the detail page adds a read-only L2 access section with VLAN,
