@@ -107,7 +107,9 @@ configuration:
   #394 and is not claimed.
 - Shared storage is not a supported profile; NFS is a non-goal in ADR-004;
   iSCSI/Ceph are unqualified and `destroy()` refuses.
-- VLAN tagging does not exist; tenant firewall is IPv4-only.
+- VLAN tagging was absent at assessment time; E03 has since landed access-mode
+  VLAN networking (one `vlan_id` on a declared uplink, no 802.1Q trunking or
+  VLAN-aware filtering). Tenant firewall is still IPv4-only.
 - There is no HA, no backup/restore, and no rolling upgrade.
 
 The program deliberately chooses the **easiest defensible path**:
