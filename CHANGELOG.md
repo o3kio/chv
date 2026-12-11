@@ -75,6 +75,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cross-host ping, real switch 802.1Q, real dnsmasq, VLAN live migration, and
   KVM guest traffic are **not** run and are not claimed. Evidence:
   [`docs/evidence/cluster-1.0/E03-vlan-networking.md`](docs/evidence/cluster-1.0/E03-vlan-networking.md).
+- **WebUI and docs for access-mode VLAN networks (#517 follow-up).** The
+  network create/edit modal now exposes access mode (host-local bridge, tagged
+  VLAN, or untagged uplink), VLAN ID, uplink, MTU, DHCP mode, L2 segment,
+  migratable, role, and untagged. Client validation enforces VLAN 1-4094, MTU
+  1280-9000, an uplink for access-mode networks, and an L2 segment for
+  migratable networks. Tagged creates send `vlan_id`, `uplink_iface`,
+  `dhcp_mode`, `l2_segment_id`, `mtu`, `migratable`, `untagged`, and `role`;
+  untagged creates omit `vlan_id` and send `untagged: true`. Edit mode
+  populates the stored identity, disables `vlan_id`, `uplink_iface`,
+  `l2_segment_id`, and `role`, and sends only mutable fields. BFF refusals
+  (`VLAN_INVALID`, `UPLINK_MISSING`, `FEATURE_DISABLED`, and related codes)
+  surface in the modal error area. The network list adds VLAN and uplink
+  columns; the detail page adds a read-only L2 access section with VLAN,
+  uplink, segment, MTU, DHCP mode, role, untagged, and migratable. New Vitest
+  coverage pins the form fields, client range checks, exact create/update
+  payloads, identity disabling, and error display. BFF and chvctl contract
+  tests pin `vlan_id` 0 and 4095 to `VLAN_INVALID`. The chvctl CLI spec now
+  documents the real E03 create/update flags instead of claiming VLAN support
+  does not exist. Refs #517.
 - **Shared-storage live migration, lab lane (cluster-1.0 E09).** A
   memory-only migration mode for `nfs` volumes an operator has marked
   migratable: `POST /v1/vms/mutate` `action: migrate` with

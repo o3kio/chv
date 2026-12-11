@@ -16,6 +16,15 @@ export type NetworkDetailModel = {
 	dhcp_enabled: boolean;
 	ipam_mode: string;
 	is_default: boolean;
+	vlan_id: number | null;
+	uplink_iface: string | null;
+	uplink: string | null;
+	l2_segment_id: string | null;
+	mtu: number;
+	dhcp_mode: 'external' | 'chv' | 'none' | null;
+	migratable: boolean;
+	untagged: boolean;
+	role: 'management' | 'migration' | 'storage' | 'tenant' | null;
 	attached_vms: Array<{
 		vm_id: string;
 		display_name: string;
@@ -60,6 +69,15 @@ export const load: PageLoad = async ({ params }) => {
 			dhcp_enabled: false,
 			ipam_mode: '',
 			is_default: false,
+			vlan_id: null,
+			uplink_iface: null,
+			uplink: null,
+			l2_segment_id: null,
+			mtu: 1500,
+			dhcp_mode: null,
+			migratable: false,
+			untagged: false,
+			role: null,
 			attached_vms: [],
 			created_at: '',
 			last_task: '',

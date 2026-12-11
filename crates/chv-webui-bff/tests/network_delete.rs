@@ -1054,6 +1054,27 @@ async fn contradictory_untagged_flag_is_refused_on_the_route() {
 }
 
 #[tokio::test]
+async fn network_create_rejects_out_of_range_vlan_ids() {
+    let mut state = build_state().await;
+    state.network_vlan_enabled = true;
+    let token = seed_jwt(&state).await;
+
+    for vlan in [0, 4095] {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/networks/create",
+            &token,
+            &format!(
+                r#"{{"name":"vlan-{vlan}","cidr":"10.45.0.0/24","uplink_iface":"eno1","vlan_id":{vlan}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "VLAN_INVALID", "{body}");
+    }
+}
+
+#[tokio::test]
 async fn non_chv_dhcp_never_records_a_chv_scope() {
     let mut state = build_state().await;
     state.network_vlan_enabled = true;

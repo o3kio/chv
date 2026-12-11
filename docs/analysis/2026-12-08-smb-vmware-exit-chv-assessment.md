@@ -12,6 +12,13 @@
 > Met. The authoritative supported envelope is
 > [`docs/DEPLOYMENT-ARCHITECTURE.md`](../DEPLOYMENT-ARCHITECTURE.md) §7.
 
+> **Post-assessment update (2026-12-11).** Access-mode VLAN networking landed
+> after this assessment (E03, PR #896): a network may carry one `vlan_id`
+> (1-4094) on a declared uplink, and `chvctl network create` exposes `--vlan`,
+> `--uplink`, `--dhcp`, `--mtu`, `--l2-segment`, `--migratable`, `--role`, and
+> `--untagged`. Statements below that VLAN tagging does not exist describe the
+> assessed tree (`f0a505bd`) and are retained as the historical snapshot.
+
 ---
 
 ## 1. Executive summary

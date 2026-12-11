@@ -3133,6 +3133,40 @@ async fn network_create_access_mode_row() {
     );
 }
 
+/// `chvctl network create --vlan` refuses tags outside 1..4094 with the BFF's
+/// typed `VLAN_INVALID`; the values pass clap and are rejected server-side.
+#[tokio::test]
+async fn network_create_rejects_out_of_range_vlan() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    for vlan in [0u32, 4095] {
+        let err = network::execute(
+            &client,
+            network::NetworkCommands::Create {
+                name: format!("out-of-range-vlan-{vlan}"),
+                cidr: "10.67.0.0/24".to_string(),
+                vlan: Some(vlan),
+                uplink: Some("eno1".to_string()),
+                dhcp: None,
+                mtu: None,
+                l2_segment: None,
+                migratable: false,
+                role: None,
+                untagged: false,
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("VLAN 0 and 4095 must be refused");
+        assert!(
+            err.to_string().contains("VLAN_INVALID"),
+            "expected a typed VLAN_INVALID for {vlan}, got {err}"
+        );
+    }
+}
+
 /// `chvctl network update` — the L2 identity (`vlan_id`, `uplink_iface`,
 /// `l2_segment_id`, `role`) is immutable; changing it is a typed 409.
 #[tokio::test]

@@ -1,12 +1,34 @@
 <script lang="ts">
 	import Modal from '#lib/components/primitives/Modal.svelte';
-	import FormField from '#lib/components/shared/FormField.svelte';
-	import Input from '#lib/components/primitives/TextInput.svelte';
-	import Select from '#lib/components/primitives/Select.svelte';
+	import NetworkBasicsFields from './NetworkBasicsFields.svelte';
+	import NetworkAccessFields from './NetworkAccessFields.svelte';
+	import {
+		EMPTY_ACCESS_FORM,
+		accessFormFromNetwork,
+		createL2Payload,
+		isAccessFormValid,
+		isBaseFormValid,
+		updateL2Payload,
+		validateBridgeName,
+		validateCidr,
+		validateGateway,
+		validateMtu,
+		validateNetworkName,
+		validateSegment,
+		validateUplink,
+		validateVlan,
+		type AccessForm
+	} from './networkForm.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { createNetwork, updateNetwork } from '#lib/bff/networks.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
-	import type { CreateNetworkInput, NetworkDetailModel, UpdateNetworkInput } from '#lib/bff/types.ts';
+	import type {
+		CreateNetworkInput,
+		DhcpMode,
+		NetworkDetailModel,
+		NetworkRole,
+		UpdateNetworkInput
+	} from '#lib/bff/types.ts';
 
 	interface Props {
 		open?: boolean;
@@ -17,7 +39,6 @@
 
 	let { open = $bindable(false), onSuccess, editMode = false, network }: Props = $props();
 
-	// Form state
 	let name = $state('');
 	let bridgeName = $state('chvbr0');
 	let cidr = $state('10.0.0.0/24');
@@ -25,25 +46,30 @@
 	let dhcpEnabled = $state(true);
 	let ipamMode = $state('internal');
 	let isDefault = $state(false);
+	let accessMode = $state<AccessForm['accessMode']>('bridge');
+	let vlanId = $state('');
+	let uplink = $state('');
+	let mtu = $state('1500');
+	let dhcpMode = $state<DhcpMode>('external');
+	let l2Segment = $state('');
+	let migratable = $state(false);
+	let untagged = $state(false);
+	let role = $state<NetworkRole>('tenant');
 	let submitting = $state(false);
 	let formError = $state('');
 
-	// Field-specific errors
 	let nameError = $state('');
 	let bridgeNameError = $state('');
 	let cidrError = $state('');
 	let gatewayError = $state('');
+	let vlanError = $state('');
+	let uplinkError = $state('');
+	let mtuError = $state('');
+	let segmentError = $state('');
 
-	// Validation regexes
-	const nameRegex = /^[a-z0-9-]+$/;
-	const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
-	const ipRegex = /^(\d{1,3}\.){3}\d{1,3}$/;
-
-	const ipamOptions = [
-		{ value: 'internal', label: 'Internal' },
-		{ value: 'external', label: 'External', disabled: true, title: 'Not available in this release' },
-		{ value: 'none', label: 'None' }
-	];
+	function accessForm(): AccessForm {
+		return { accessMode, vlanId, uplink, mtu, dhcpMode, l2Segment, migratable, untagged, role };
+	}
 
 	function resetForm() {
 		name = '';
@@ -53,114 +79,69 @@
 		dhcpEnabled = true;
 		ipamMode = 'internal';
 		isDefault = false;
+		accessMode = EMPTY_ACCESS_FORM.accessMode;
+		vlanId = EMPTY_ACCESS_FORM.vlanId;
+		uplink = EMPTY_ACCESS_FORM.uplink;
+		mtu = EMPTY_ACCESS_FORM.mtu;
+		dhcpMode = EMPTY_ACCESS_FORM.dhcpMode;
+		l2Segment = EMPTY_ACCESS_FORM.l2Segment;
+		migratable = EMPTY_ACCESS_FORM.migratable;
+		untagged = EMPTY_ACCESS_FORM.untagged;
+		role = EMPTY_ACCESS_FORM.role;
 		formError = '';
 		nameError = '';
 		bridgeNameError = '';
 		cidrError = '';
 		gatewayError = '';
+		vlanError = '';
+		uplinkError = '';
+		mtuError = '';
+		segmentError = '';
 	}
 
-	function validateName(): boolean {
-		if (!name.trim()) {
-			nameError = 'Name is required';
-			return false;
+	function validateAccess(): boolean {
+		if (accessMode === 'bridge') {
+			vlanError = '';
+			uplinkError = '';
+			mtuError = '';
+			segmentError = '';
+			return true;
 		}
-		if (!nameRegex.test(name)) {
-			nameError = 'Name must contain only lowercase letters, numbers, and hyphens';
-			return false;
-		}
-		if (name.startsWith('-') || name.endsWith('-')) {
-			nameError = 'Name cannot start or end with a hyphen';
-			return false;
-		}
-		nameError = '';
-		return true;
-	}
-
-	function validateBridgeName(): boolean {
-		if (!bridgeName.trim()) {
-			bridgeNameError = 'Bridge name is required';
-			return false;
-		}
-		bridgeNameError = '';
-		return true;
-	}
-
-	function validateCidr(): boolean {
-		if (!cidr.trim()) {
-			cidrError = 'CIDR is required';
-			return false;
-		}
-		if (!cidrRegex.test(cidr)) {
-			cidrError = 'CIDR must be in format x.x.x.x/x (e.g., 10.0.0.0/24)';
-			return false;
-		}
-		// Validate octets are within range
-		const [ip, prefix] = cidr.split('/');
-		const octets = ip.split('.').map(Number);
-		if (octets.some((o) => o < 0 || o > 255)) {
-			cidrError = 'IP octets must be between 0 and 255';
-			return false;
-		}
-		const prefixNum = Number(prefix);
-		if (prefixNum < 0 || prefixNum > 32) {
-			cidrError = 'Prefix must be between 0 and 32';
-			return false;
-		}
-		cidrError = '';
-		return true;
-	}
-
-	function validateGateway(): boolean {
-		if (!gateway.trim()) {
-			gatewayError = 'Gateway IP is required';
-			return false;
-		}
-		if (!ipRegex.test(gateway)) {
-			gatewayError = 'Gateway must be a valid IP address (e.g., 10.0.0.1)';
-			return false;
-		}
-		// Validate octets are within range
-		const octets = gateway.split('.').map(Number);
-		if (octets.some((o) => o < 0 || o > 255)) {
-			gatewayError = 'IP octets must be between 0 and 255';
-			return false;
-		}
-		gatewayError = '';
-		return true;
+		vlanError = accessMode === 'tagged' ? validateVlan(vlanId) : '';
+		uplinkError = validateUplink(uplink);
+		mtuError = validateMtu(mtu);
+		segmentError = validateSegment(migratable, l2Segment);
+		return !vlanError && !uplinkError && !mtuError && !segmentError;
 	}
 
 	function validate(): boolean {
-		const validations = [validateName(), validateBridgeName(), validateCidr(), validateGateway()];
-		return validations.every(Boolean);
+		nameError = validateNetworkName(name);
+		bridgeNameError = validateBridgeName(bridgeName);
+		cidrError = validateCidr(cidr);
+		gatewayError = validateGateway(gateway);
+		return !nameError && !bridgeNameError && !cidrError && !gatewayError && validateAccess();
 	}
 
 	function isValid(): boolean {
-		// Quick check without setting errors - used for button disabled state
-		if (!name.trim() || !bridgeName.trim() || !cidr.trim() || !gateway.trim()) {
-			return false;
-		}
-		if (!nameRegex.test(name) || name.startsWith('-') || name.endsWith('-')) {
-			return false;
-		}
-		if (!cidrRegex.test(cidr)) return false;
-		if (!ipRegex.test(gateway)) return false;
+		return (
+			isBaseFormValid({ name, bridgeName, cidr, gateway }) && isAccessFormValid(accessForm())
+		);
+	}
 
-		// Additional validation for octets
-		const [ip] = cidr.split('/');
-		if (ip.split('.').map(Number).some((o) => o < 0 || o > 255)) return false;
-		if (gateway.split('.').map(Number).some((o) => o < 0 || o > 255)) return false;
-
-		return true;
+	function formatError(err: unknown, fallback: string): string {
+		if (!(err instanceof Error)) return fallback;
+		const code = 'code' in err && typeof err.code === 'string' ? err.code : '';
+		if (code && !err.message.includes(code)) return `${code}: ${err.message}`;
+		return err.message || fallback;
 	}
 
 	async function handleSubmit(event?: Event) {
 		event?.preventDefault();
-
 		if (!validate()) return;
 
 		submitting = true;
 		formError = '';
+		const access = accessForm();
 
 		try {
 			if (editMode && network) {
@@ -169,42 +150,37 @@
 					name: name.trim(),
 					cidr: cidr.trim(),
 					gateway: gateway.trim(),
-					dhcp_enabled: dhcpEnabled,
+					dhcp_enabled: accessMode === 'bridge' ? dhcpEnabled : dhcpMode === 'chv',
 					ipam_mode: ipamMode as 'internal' | 'external' | 'none',
-					is_default: isDefault
+					is_default: isDefault,
+					...updateL2Payload(access)
 				};
-				await mutateWithRefresh(
-					() => updateNetwork(data, getStoredToken() ?? undefined),
-					{
-						patterns: ['networks:'],
-						successMessage: `Network "${name}" updated successfully`,
-						errorMessage: 'Failed to update network',
-					}
-				);
+				await mutateWithRefresh(() => updateNetwork(data, getStoredToken() ?? undefined), {
+					patterns: ['networks:'],
+					successMessage: `Network "${name}" updated successfully`,
+					errorMessage: 'Failed to update network'
+				});
 			} else {
 				const data: CreateNetworkInput = {
 					name: name.trim(),
 					cidr: cidr.trim(),
 					gateway: gateway.trim(),
 					bridge_name: bridgeName.trim(),
-					dhcp_enabled: dhcpEnabled,
+					dhcp_enabled: accessMode === 'bridge' ? dhcpEnabled : dhcpMode === 'chv',
 					ipam_mode: ipamMode as 'internal' | 'external' | 'none',
-					is_default: isDefault
+					is_default: isDefault,
+					...createL2Payload(access)
 				};
-				await mutateWithRefresh(
-					() => createNetwork(data, getStoredToken() ?? undefined),
-					{
-						patterns: ['networks:'],
-						successMessage: `Network "${name}" created successfully`,
-						errorMessage: 'Failed to create network',
-					}
-				);
+				await mutateWithRefresh(() => createNetwork(data, getStoredToken() ?? undefined), {
+					patterns: ['networks:'],
+					successMessage: `Network "${name}" created successfully`,
+					errorMessage: 'Failed to create network'
+				});
 			}
 			open = false;
 			onSuccess?.();
 		} catch (err) {
-			const message = err instanceof Error ? err.message : (editMode ? 'Failed to update network' : 'Failed to create network');
-			formError = message;
+			formError = formatError(err, editMode ? 'Failed to update network' : 'Failed to create network');
 		} finally {
 			submitting = false;
 		}
@@ -215,11 +191,22 @@
 		if (open) {
 			if (editMode && network) {
 				name = network.name;
+				bridgeName = network.bridge_name ?? network.bridge ?? 'chvbr0';
 				cidr = network.cidr;
 				gateway = network.gateway;
 				dhcpEnabled = network.dhcp_enabled;
 				ipamMode = network.ipam_mode;
 				isDefault = network.is_default;
+				const access = accessFormFromNetwork(network);
+				accessMode = access.accessMode;
+				vlanId = access.vlanId;
+				uplink = access.uplink;
+				mtu = access.mtu;
+				dhcpMode = access.dhcpMode;
+				l2Segment = access.l2Segment;
+				migratable = access.migratable;
+				untagged = access.untagged;
+				role = access.role;
 			}
 		} else {
 			resetForm();
@@ -227,7 +214,7 @@
 	});
 </script>
 
-<Modal bind:open title={editMode ? 'Edit Network' : 'Create Network'} closeOnBackdrop={!submitting}>
+<Modal bind:open title={editMode ? 'Edit Network' : 'Create Network'} width="wide" closeOnBackdrop={!submitting}>
 	<form id="create-network-form" onsubmit={handleSubmit} class="space-y-5">
 		{#if formError}
 			<div class="rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
@@ -235,69 +222,49 @@
 			</div>
 		{/if}
 
-		<FormField label="Name" error={nameError} required labelFor="network-name">
-			<Input
-				id="network-name"
-				bind:value={name}
-				placeholder="my-network"
-				disabled={submitting}
-				onblur={validateName}
-			/>
-		</FormField>
+		<NetworkBasicsFields
+			bind:name
+			bind:bridgeName
+			bind:cidr
+			bind:gateway
+			bind:ipamMode
+			bind:dhcpEnabled
+			bind:isDefault
+			{editMode}
+			disabled={submitting}
+			showDhcpEnabled={accessMode === 'bridge'}
+			{nameError}
+			{bridgeNameError}
+			{cidrError}
+			{gatewayError}
+			onNameBlur={() => (nameError = validateNetworkName(name))}
+			onBridgeNameBlur={() => (bridgeNameError = validateBridgeName(bridgeName))}
+			onCidrBlur={() => (cidrError = validateCidr(cidr))}
+			onGatewayBlur={() => (gatewayError = validateGateway(gateway))}
+		/>
 
-		<FormField label="Bridge Name" error={bridgeNameError} required labelFor="bridge-name">
-			<Input
-				id="bridge-name"
-				bind:value={bridgeName}
-				placeholder="chvbr0"
-				disabled={submitting || editMode}
-				onblur={validateBridgeName}
-			/>
-		</FormField>
-
-		<FormField label="CIDR" error={cidrError} required labelFor="network-cidr">
-			<Input
-				id="network-cidr"
-				bind:value={cidr}
-				placeholder="10.0.0.0/24"
-				disabled={submitting}
-				onblur={validateCidr}
-			/>
-		</FormField>
-
-		<FormField label="Gateway IP" error={gatewayError} required labelFor="gateway-ip">
-			<Input
-				id="gateway-ip"
-				bind:value={gateway}
-				placeholder="10.0.0.1"
-				disabled={submitting}
-				onblur={validateGateway}
-			/>
-		</FormField>
-
-		<FormField label="IPAM Mode" helper="External IPAM is not available in this release." labelFor="ipam-mode">
-			<Select id="ipam-mode" bind:value={ipamMode} options={ipamOptions} disabled={submitting} />
-		</FormField>
-
-		<FormField label="DHCP Enabled" labelFor="dhcp-enabled">
-			<input
-				id="dhcp-enabled"
-				type="checkbox"
-				bind:checked={dhcpEnabled}
-				disabled={submitting}
-				class="h-4 w-4 rounded-sm border-gray-300 text-primary focus:ring-primary"
-			/>
-		</FormField>
-
-		<FormField label="Default Network" helper="Set as default for dev-install workloads" labelFor="is-default">
-			<input
-				id="is-default"
-				type="checkbox"
-				bind:checked={isDefault}
-				disabled={submitting}
-				class="h-4 w-4 rounded-sm border-gray-300 text-primary focus:ring-primary"
-			/>
-		</FormField>
+		<NetworkAccessFields
+			bind:accessMode
+			bind:vlanId
+			bind:uplink
+			bind:mtu
+			bind:dhcpMode
+			bind:l2Segment
+			bind:migratable
+			bind:untagged
+			bind:role
+			disabled={submitting}
+			identityDisabled={editMode}
+			{vlanError}
+			{uplinkError}
+			{mtuError}
+			{segmentError}
+			onVlanBlur={() => (vlanError = validateVlan(vlanId))}
+			onUplinkBlur={() => (uplinkError = accessMode === 'bridge' ? '' : validateUplink(uplink))}
+			onMtuBlur={() => (mtuError = accessMode === 'bridge' ? '' : validateMtu(mtu))}
+			onSegmentBlur={() =>
+				(segmentError = accessMode === 'bridge' ? '' : validateSegment(migratable, l2Segment))}
+		/>
 	</form>
 
 	{#snippet footer()}

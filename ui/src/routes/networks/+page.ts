@@ -16,6 +16,14 @@ export type NetworkListItem = {
 	dhcp_enabled: boolean;
 	ipam_mode: string;
 	is_default: boolean;
+	vlan_id: number | null;
+	uplink_iface: string | null;
+	l2_segment_id: string | null;
+	mtu: number;
+	dhcp_mode: 'external' | 'chv' | 'none' | null;
+	migratable: boolean;
+	untagged: boolean;
+	role: 'management' | 'migration' | 'storage' | 'tenant' | null;
 };
 
 export type NetworksListModel = {

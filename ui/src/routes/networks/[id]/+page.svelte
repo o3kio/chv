@@ -10,7 +10,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import InventoryTable from '#lib/components/shell/InventoryTable.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
-	import { Shield, ShieldAlert, Network, Box, Activity, Info, AlertTriangle, Pencil } from 'lucide-svelte';
+	import { Shield, ShieldAlert, Network, Cable, Box, Activity, Info, AlertTriangle, Pencil } from 'lucide-svelte';
 	import CreateNetworkModal from '#lib/components/networks/CreateNetworkModal.svelte';
 
 	let { data }: { data: PageData } = $props();
@@ -37,6 +37,29 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{ label: 'Active Policy', value: detail.policy },
 		{ label: 'Scope', value: detail.scope },
 		{ label: 'Created', value: new Date(detail.created_at).toLocaleDateString() }
+	]);
+
+	const accessModeLabel = $derived(
+		detail.vlan_id != null
+			? 'Tagged VLAN'
+			: detail.uplink_iface ||
+				  detail.l2_segment_id ||
+				  detail.migratable ||
+				  (detail.role != null && detail.role !== 'tenant')
+				? 'Untagged uplink'
+				: 'Host-local bridge'
+	);
+
+	const accessProps = $derived([
+		{ label: 'Access Mode', value: accessModeLabel },
+		{ label: 'VLAN', value: detail.vlan_id != null ? String(detail.vlan_id) : 'Untagged' },
+		{ label: 'Uplink', value: detail.uplink_iface ?? 'None' },
+		{ label: 'L2 Segment', value: detail.l2_segment_id ?? 'None' },
+		{ label: 'MTU', value: String(detail.mtu ?? 1500) },
+		{ label: 'DHCP Mode', value: detail.dhcp_mode ?? 'Unknown' },
+		{ label: 'Role', value: detail.role ?? 'Unknown' },
+		{ label: 'Untagged', value: detail.untagged ? 'Yes' : 'No' },
+		{ label: 'Migratable', value: detail.migratable ? 'Yes' : 'No' }
 	]);
 
 	const vmColumns = [
@@ -172,6 +195,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 							{ label: 'IPAM Mode', value: detail.ipam_mode }
 						]}
 					/>
+				</SectionCard>
+
+				<SectionCard title="L2 Access" icon={Cable}>
+					<PropertyGrid columns={1} properties={accessProps} />
 				</SectionCard>
 
 				<SectionCard title="Ingress Audit" icon={AlertTriangle}>
