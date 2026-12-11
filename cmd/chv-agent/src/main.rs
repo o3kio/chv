@@ -131,6 +131,17 @@ fn network_usage_lookup(config: &AgentConfig) -> Arc<dyn chv_hypervisor_api::Net
     }
 }
 
+/// Inventory cadence: the first tick after startup, then every 30 s
+/// (6 × 5 s ticks). The first report is not an optimization: the control
+/// plane marks a node's inventory stale after 45 s
+/// (`INVENTORY_STALE_AFTER_SECONDS`) and refuses placement. Waiting for
+/// tick 6 leaves a restarted but healthy node unschedulable for up to
+/// ~30 s; m4.7 leg F3 hit `PLACEMENT_UNSATISFIABLE: inventory is stale`
+/// that way after an agent SIGKILL/restart.
+fn inventory_report_due(tick_count: u64) -> bool {
+    tick_count > 0 && (tick_count - 1).is_multiple_of(6)
+}
+
 async fn start_core_managed(
     config: &AgentConfig,
     adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter>,
@@ -3022,7 +3033,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         tick_count += 1;
-        if tick_count.is_multiple_of(6) {
+        if inventory_report_due(tick_count) {
             let op_id = format!("inventory-{}", tick_count);
             // Best-effort fabric identity (ADR-021): a transient nwd outage
             // must not block the periodic inventory report; the empty
@@ -3591,6 +3602,15 @@ mod tests {
             refusal.contains(chv_agent_core::volume_lease_renewal::NFS_LEASE_FENCED_VM_MARKER),
             "refusal must carry the stable fence marker: {refusal}"
         );
+    }
+
+    #[test]
+    fn inventory_reports_on_the_first_tick_then_every_thirty_seconds() {
+        let due: Vec<u64> = (1..=19)
+            .filter(|tick_count| inventory_report_due(*tick_count))
+            .collect();
+        assert_eq!(due, vec![1, 7, 13, 19]);
+        assert!(!inventory_report_due(0));
     }
 
     #[test]
