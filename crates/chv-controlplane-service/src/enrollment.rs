@@ -650,8 +650,9 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         // Load the currently trusted serials before minting anything. A
         // missing node is NotFound (not a proof-of-possession failure); an
         // existing node with a NULL serial is a legacy row we cannot safely
-        // rotate. The previous serial is the bounded fallback for a rotation
-        // whose response was lost after the control plane committed.
+        // rotate. The previous serial is the single-use, time-bounded recovery
+        // proof for a rotation whose response was lost after the control plane
+        // committed.
         let stored = self.node_repo.get_certificate_serials(&node_id).await?;
         let stored_serial = stored.certificate_serial.clone();
         let previous_serial = stored.previous_certificate_serial.clone();
@@ -687,11 +688,33 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 ));
             }
             if uses_previous {
+                // A predecessor is recovery proof for a rotation whose
+                // response was lost, not standing authority. It is single-use
+                // (the successful rotation consumes it and promotes the
+                // displaced current credential) and only accepted while the
+                // window recorded at the displacing rotation is open.
+                let within_window = stored
+                    .previous_certificate_proof_expires_at
+                    .is_some_and(|expires| expires >= time::OffsetDateTime::now_utc());
+                if !within_window {
+                    tracing::warn!(
+                        node_id = %node_id,
+                        presented_serial = %presented,
+                        "rejecting certificate rotation: the predecessor recovery window has \
+                         closed"
+                    );
+                    return Err(ControlPlaneServiceError::PermissionDenied(
+                        "the presented certificate is a superseded predecessor whose recovery \
+                         window has closed; the current certificate must prove possession or \
+                         the node must re-enroll"
+                            .into(),
+                    ));
+                }
                 tracing::info!(
                     node_id = %node_id,
                     presented_serial = %presented,
                     active_serial = %expected,
-                    "accepting rotation proof from the immediately previous certificate serial"
+                    "accepting one recovery rotation from the immediately previous serial"
                 );
             }
 

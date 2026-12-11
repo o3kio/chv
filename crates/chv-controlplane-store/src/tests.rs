@@ -577,10 +577,16 @@ async fn test_rotate_certificate_serials_updates_both_identities() {
         serials.previous_server_certificate_serial.as_deref(),
         Some("server-a")
     );
+    assert!(
+        serials
+            .previous_certificate_proof_expires_at
+            .is_some_and(|expires| expires > time::OffsetDateTime::now_utc()),
+        "the predecessor must carry an open recovery window"
+    );
 }
 
 #[tokio::test]
-async fn test_rotation_by_the_previous_serial_keeps_that_fallback_bounded() {
+async fn test_rotation_by_the_previous_serial_consumes_it_and_promotes_the_current() {
     let test_db = TestDb::new().await;
     let repo = NodeRepository::new(test_db.pool.clone());
     let node_id = NodeId::new("node-previous-proof").unwrap();
@@ -603,8 +609,9 @@ async fn test_rotation_by_the_previous_serial_keeps_that_fallback_bounded() {
         Some("client-a")
     );
 
-    // Retry proves possession with the previous serial; the CAS still runs
-    // against the current one. The presented serial stays the fallback.
+    // Retry proves possession with the predecessor; the CAS still runs
+    // against the current one. The predecessor is consumed and the displaced
+    // current serial becomes the single predecessor.
     assert!(repo
         .rotate_certificate_serials_with_proof(
             &node_id,
@@ -620,8 +627,8 @@ async fn test_rotation_by_the_previous_serial_keeps_that_fallback_bounded() {
     assert_eq!(serials.certificate_serial.as_deref(), Some("client-new"));
     assert_eq!(
         serials.previous_certificate_serial.as_deref(),
-        Some("client-a"),
-        "a proof by the previous serial must keep that serial retryable"
+        Some("client-mid"),
+        "the predecessor is consumed; the displaced current is promoted"
     );
     assert_eq!(
         serials.server_certificate_serial.as_deref(),
@@ -632,36 +639,123 @@ async fn test_rotation_by_the_previous_serial_keeps_that_fallback_bounded() {
         Some("server-mid"),
         "server history is also exactly one predecessor"
     );
+    assert!(
+        serials
+            .previous_certificate_proof_expires_at
+            .is_some_and(|expires| expires > time::OffsetDateTime::now_utc()),
+        "the promoted predecessor gets its own open recovery window"
+    );
 
-    // Three consecutive lost responses must not wedge: the same previous
-    // serial remains acceptable while the current serial advances.
-    for attempt in 0..3 {
-        let current = repo
-            .get_certificate_serials(&node_id)
+    // Replaying the consumed superseded serial cannot mint again.
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-new",
+                "client-a",
+                "client-replayed",
+                Some("server-replayed"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a consumed predecessor must not be reusable authority"
+    );
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
             .await
             .unwrap()
             .certificate_serial
-            .unwrap();
-        assert!(repo
+            .as_deref(),
+        Some("client-new")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_previous_serial_after_the_recovery_window() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-expired").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    // Simulate a predecessor recorded long ago (or before this migration).
+    sqlx::query("UPDATE nodes SET previous_certificate_proof_expires_at = ? WHERE node_id = ?")
+        .bind("2020-01-01T00:00:00Z")
+        .bind(node_id.as_str())
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+    assert!(
+        !repo
             .rotate_certificate_serials_with_proof(
                 &node_id,
-                &current,
+                "client-mid",
                 "client-a",
-                &format!("client-new-{attempt}"),
+                "client-new",
                 Some("server-new"),
                 None,
             )
             .await
-            .unwrap());
-        assert_eq!(
-            repo.get_certificate_serials(&node_id)
-                .await
-                .unwrap()
-                .previous_certificate_serial
-                .as_deref(),
-            Some("client-a")
-        );
-    }
+            .unwrap(),
+        "an expired predecessor must not be exchangeable for a fresh certificate"
+    );
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .as_deref(),
+        Some("client-mid")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_previous_serial_without_a_window() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-nowindow").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    // A predecessor row written before 0079 has no recorded window.
+    sqlx::query("UPDATE nodes SET previous_certificate_proof_expires_at = NULL WHERE node_id = ?")
+        .bind(node_id.as_str())
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-mid",
+                "client-a",
+                "client-new",
+                Some("server-new"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a predecessor without a recorded window fails closed"
+    );
 }
 
 #[tokio::test]
@@ -776,6 +870,10 @@ async fn test_re_enrollment_clears_the_previous_serial_fallback() {
         "an identity from an older enrollment must never satisfy rotation proof"
     );
     assert_eq!(serials.previous_server_certificate_serial, None);
+    assert_eq!(
+        serials.previous_certificate_proof_expires_at, None,
+        "re-enrollment also clears the predecessor recovery window"
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,21 @@ pub const AUTHORITY_MODE_LEGACY: &str = "legacy";
 pub const AUTHORITY_MODE_CORE_MANAGED: &str = "core-managed";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 
+/// How long after a rotation a superseded (previous) client serial may prove
+/// possession of the node identity.
+///
+/// The only legitimate use is a rotation whose response was lost after the
+/// control plane committed: the agent still serves the certificate it held
+/// before that rotation and retries immediately. The window must therefore be
+/// long enough for the agent's retry loop and short enough that a stolen
+/// superseded certificate quickly stops being usable authority.
+///
+/// Agents rotate every 12 h, so 24 h (two intervals) also gives the displaced
+/// live credential a full opportunity to reclaim rotation even if an attacker
+/// consumes the predecessor first. After the window the recorded predecessor
+/// is dead and only the current serial can rotate.
+pub const PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS: i64 = 24 * 60 * 60;
+
 const UPSERT_NODE_SQL: &str = r#"
 INSERT INTO nodes (
     node_id,
@@ -52,6 +67,7 @@ ON CONFLICT (node_id) DO UPDATE SET
     -- it must never satisfy rotation proof-of-possession.
     previous_certificate_serial = NULL,
     previous_server_certificate_serial = NULL,
+    previous_certificate_proof_expires_at = NULL,
     -- The node-server serial is learned later than the node-client serial.
     -- An upsert that does not carry it (inventory/re-enrollment paths) must
     -- never wipe an already-issued server identity (ADR-029 §3).
@@ -302,10 +318,13 @@ ORDER BY issued_at, rowid
 const ROTATE_NODE_CERTIFICATE_SQL: &str = r#"
 UPDATE nodes SET
     certificate_serial = $3,
-    previous_certificate_serial = CASE
-        WHEN $5 = certificate_serial THEN certificate_serial
-        ELSE $5
-    END,
+    -- The displaced current credential becomes the single predecessor in both
+    -- cases. A current-proof rotation records the serial it just superseded;
+    -- a predecessor-proof rotation consumes that predecessor and promotes the
+    -- live credential it displaced, so a superseded serial is single-use and
+    -- the legitimate current holder is never locked out of rotation.
+    previous_certificate_serial = certificate_serial,
+    previous_certificate_proof_expires_at = strftime('%Y-%m-%dT%H:%M:%SZ','now', $6),
     server_certificate_serial = COALESCE($4, server_certificate_serial),
     previous_server_certificate_serial = CASE
         WHEN $4 IS NOT NULL THEN server_certificate_serial
@@ -315,10 +334,18 @@ UPDATE nodes SET
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE node_id = $1 AND certificate_serial = $2
   AND removed_at IS NULL
-  -- The proof must be the current serial or the single recorded predecessor.
-  -- An arbitrary or older serial is refused here even if the caller's
-  -- pre-check were bypassed.
-  AND ($5 = certificate_serial OR $5 = previous_certificate_serial)
+  -- The proof must be the current serial, or the single recorded predecessor
+  -- while its recovery window is open. An arbitrary, older, consumed, or
+  -- expired serial is refused here even if the caller's pre-check were
+  -- bypassed.
+  AND (
+      $5 = certificate_serial
+      OR (
+          $5 = previous_certificate_serial
+          AND previous_certificate_proof_expires_at IS NOT NULL
+          AND previous_certificate_proof_expires_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now')
+      )
+  )
   AND NOT EXISTS (
       SELECT 1 FROM node_certificate_revocations
       WHERE certificate_serial IN ($2, $5)
@@ -1249,7 +1276,8 @@ impl NodeRepository {
     ) -> Result<NodeCertificateSerials, StoreError> {
         let row = sqlx::query_as::<_, NodeCertificateSerials>(
             "SELECT node_id, certificate_serial, server_certificate_serial, \
-                    previous_certificate_serial, previous_server_certificate_serial \
+                    previous_certificate_serial, previous_server_certificate_serial, \
+                    previous_certificate_proof_expires_at \
              FROM nodes WHERE node_id = ? AND removed_at IS NULL",
         )
         .bind(node_id.as_str())
@@ -1323,13 +1351,15 @@ impl NodeRepository {
     /// The compare-and-swap still runs against `expected_client_serial` (the
     /// current invariant), but the proof may be the immediately previous
     /// issued serial when a prior rotation committed and its response was
-    /// lost. In that case `presented_client_serial` stays recorded as the
-    /// previous serial, so a second lost response can be retried with the same
-    /// certificate instead of wedging the node. Rotation by the current serial
-    /// records the current serial as the new predecessor.
+    /// lost. That predecessor proof is **single-use** and only valid while
+    /// `previous_certificate_proof_expires_at` is in the future: a successful
+    /// rotation consumes it and records the displaced current serial as the
+    /// next predecessor. Replaying the same superseded serial therefore
+    /// cannot mint again, and the live credential displaced by a recovery
+    /// rotation can still rotate instead of being locked out.
     ///
-    /// The store never keeps more than one predecessor and never consults it
-    /// for the CAS: only the current serial can commit. A revoked proof serial
+    /// The store never keeps more than one predecessor and never makes it the
+    /// CAS target: only the current serial can commit. A revoked proof serial
     /// is rejected by the caller and by the `NOT EXISTS` guard on the current
     /// serial.
     pub async fn rotate_certificate_serials_with_proof(
@@ -1411,12 +1441,14 @@ impl NodeRepository {
         new_client_serial: &str,
         new_server_serial: Option<&str>,
     ) -> Result<bool, StoreError> {
+        let expires_in = format!("+{PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS} seconds");
         let result = sqlx::query(ROTATE_NODE_CERTIFICATE_SQL)
             .bind(node_id.as_str())
             .bind(expected_client_serial)
             .bind(new_client_serial)
             .bind(new_server_serial)
             .bind(presented_client_serial)
+            .bind(expires_in)
             .execute(&mut *conn)
             .await?;
 
@@ -1780,6 +1812,10 @@ pub struct NodeCertificateSerials {
     /// The immediately previous node-server serial, if a rotation issued a
     /// replacement server pair.
     pub previous_server_certificate_serial: Option<String>,
+    /// End of the window in which `previous_certificate_serial` may prove
+    /// possession. `NULL` means no predecessor or an already-expired one;
+    /// rotation refuses a predecessor proof in both cases.
+    pub previous_certificate_proof_expires_at: Option<time::OffsetDateTime>,
 }
 
 /// One certificate serial the control plane issued to a node.

@@ -72,6 +72,55 @@ impl CertificateIssuer for CountingCertIssuer {
     }
 }
 
+/// Issues a scripted (client, server) serial pair per call so rotation tests
+/// can model distinct certificate generations.
+struct ScriptedCertIssuer {
+    pairs: std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+}
+
+impl ScriptedCertIssuer {
+    fn new(pairs: &[(&str, &str)]) -> Self {
+        Self {
+            pairs: std::sync::Mutex::new(
+                pairs
+                    .iter()
+                    .map(|(client, server)| ((*client).to_string(), (*server).to_string()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CertificateIssuer for ScriptedCertIssuer {
+    async fn issue_node_identities(
+        &self,
+        _node_id: &NodeId,
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        let (client, server) = self
+            .pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .expect("scripted issuer ran out of serial pairs");
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: client,
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: server,
+            },
+        })
+    }
+}
+
 fn test_app_state(pool: StorePool) -> chv_webui_bff::AppState {
     let pool_for_mutations = pool.clone();
     let pool_for_alerting = pool.clone();
@@ -2525,6 +2574,12 @@ async fn seed_node_with_dual_serials_and_transport(
 }
 
 async fn rotate_test_service() -> (EnrollmentServiceImplementation, NodeRepository) {
+    rotate_test_service_with(Arc::new(MockCertIssuer)).await
+}
+
+async fn rotate_test_service_with(
+    issuer: Arc<dyn CertificateIssuer>,
+) -> (EnrollmentServiceImplementation, NodeRepository) {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let node_repo = NodeRepository::new(test_db.pool.clone());
     let token_repo = BootstrapTokenRepository::new(test_db.pool.clone());
@@ -2532,10 +2587,29 @@ async fn rotate_test_service() -> (EnrollmentServiceImplementation, NodeReposito
     let service = EnrollmentServiceImplementation::new(
         node_repo.clone(),
         token_repo,
-        Some(Arc::new(MockCertIssuer)),
+        Some(issuer),
         vtep_repo,
     );
     (service, node_repo)
+}
+
+/// Like [`rotate_test_service_with`], but also returns the pool so a test can
+/// age the predecessor recovery window directly.
+async fn rotate_scripted_service(
+    pairs: &[(&str, &str)],
+) -> (EnrollmentServiceImplementation, NodeRepository, StorePool) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let token_repo = BootstrapTokenRepository::new(pool.clone());
+    let vtep_repo = VtepRepository::new(pool.clone());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        token_repo,
+        Some(Arc::new(ScriptedCertIssuer::new(pairs))),
+        vtep_repo,
+    );
+    (service, node_repo, pool)
 }
 
 #[tokio::test]
@@ -2648,22 +2722,17 @@ async fn test_rotate_certificate_rejects_stale_presented_serial() {
 /// A rotation the control plane committed but whose response never reached the
 /// agent leaves the agent serving the previous certificate. The next rotation
 /// must be accepted with that immediately previous serial, while the
-/// compare-and-swap still advances from the stored current serial.
+/// compare-and-swap still advances from the stored current serial. The
+/// predecessor is consumed and the displaced current becomes the predecessor.
 #[tokio::test]
 async fn test_rotate_certificate_accepts_the_immediately_previous_serial() {
-    let (service, node_repo) = rotate_test_service().await;
+    let (service, node_repo, _pool) = rotate_scripted_service(&[("client-c", "server-c")]).await;
     let node_id = NodeId::new("node-rot-prev").unwrap();
     seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
     // Committed rotation whose response was lost: the store now records the
     // new current serial and client-a as the single predecessor.
     assert!(node_repo
-        .rotate_certificate_serials(
-            &node_id,
-            "client-a",
-            "mock-serial",
-            Some("mock-server-serial"),
-            None,
-        )
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
         .await
         .unwrap());
 
@@ -2678,52 +2747,134 @@ async fn test_rotate_certificate_accepts_the_immediately_previous_serial() {
         .expect("proof with the immediately previous serial must rotate");
 
     let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
-    assert_eq!(serials.certificate_serial.as_deref(), Some("mock-serial"));
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-c"));
     assert_eq!(
         serials.previous_certificate_serial.as_deref(),
-        Some("client-a"),
-        "a proof by the previous serial must keep it retryable"
+        Some("client-b"),
+        "the consumed predecessor is replaced by the displaced current credential"
+    );
+    assert!(
+        serials
+            .previous_certificate_proof_expires_at
+            .is_some_and(|expires| expires > time::OffsetDateTime::now_utc()),
+        "the promoted predecessor carries an open recovery window"
     );
 }
 
-/// Repeated lost responses must not wedge the node: while the agent keeps
-/// presenting the same predecessor, every retry stays acceptable.
+/// The full round-1 B3 scenario: legitimately rotate A→B (response delivered),
+/// then let a holder of superseded A rotate first. A is consumed and cannot be
+/// replayed, and the legitimate holder of B can still rotate instead of being
+/// locked out.
 #[tokio::test]
-async fn test_repeated_previous_serial_proof_does_not_wedge_rotation() {
-    let (service, node_repo) = rotate_test_service().await;
-    let node_id = NodeId::new("node-rot-repeat").unwrap();
+async fn test_superseded_predecessor_is_single_use_and_cannot_lock_out_the_current_credential() {
+    let (service, node_repo, _pool) =
+        rotate_scripted_service(&[("client-c", "server-c"), ("client-d", "server-d")]).await;
+    let node_id = NodeId::new("node-b3-scenario").unwrap();
     seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
+    // Legitimate rotation whose response reached the agent: current B,
+    // predecessor A.
     assert!(node_repo
-        .rotate_certificate_serials(
-            &node_id,
-            "client-a",
-            "mock-serial",
-            Some("mock-server-serial"),
-            None,
-        )
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
         .await
         .unwrap());
 
-    for attempt in 0..3 {
-        service
-            .rotate_node_certificate(
-                rotate_certificate_request(node_id.as_str()),
-                Some("client-a".into()),
-                false,
-                None,
-            )
-            .await
-            .unwrap_or_else(|error| {
-                panic!("attempt {attempt} must not wedge on the previous serial: {error}")
-            });
-        let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
-        assert_eq!(serials.certificate_serial.as_deref(), Some("mock-serial"));
-        assert_eq!(
-            serials.previous_certificate_serial.as_deref(),
-            Some("client-a"),
-            "attempt {attempt}: the fallback stays coherent"
-        );
+    // A holder of superseded A rotates. The control plane accepts it once
+    // (inside the recovery window) but consumes A.
+    service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-a".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("the recorded predecessor is still accepted inside its window");
+    let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-c"));
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-b"),
+        "A is not kept as reusable recovery authority"
+    );
+
+    // Step 3 of the review: repeating the attack with A must fail.
+    let replay = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-a".into()),
+            false,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(replay, Err(ControlPlaneServiceError::PermissionDenied(_))),
+        "a consumed predecessor must not mint again, got {replay:?}"
+    );
+
+    // The legitimate holder of B is not locked out: B was promoted to the
+    // single predecessor and its window is open.
+    service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-b".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("the displaced live credential must still be able to rotate");
+    let serials = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-d"));
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-c")
+    );
+}
+
+/// After the recovery window closes the predecessor is dead: only the current
+/// serial can rotate, and the node recovers by re-enrollment.
+#[tokio::test]
+async fn test_rotate_certificate_rejects_a_previous_serial_after_the_recovery_window() {
+    let (service, node_repo, pool) = rotate_scripted_service(&[]).await;
+    let node_id = NodeId::new("node-rot-expired").unwrap();
+    seed_node_with_certificate_serial(&node_repo, node_id.as_str(), Some("client-a")).await;
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    sqlx::query("UPDATE nodes SET previous_certificate_proof_expires_at = ? WHERE node_id = ?")
+        .bind("2020-01-01T00:00:00Z")
+        .bind(node_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let result = service
+        .rotate_node_certificate(
+            rotate_certificate_request(node_id.as_str()),
+            Some("client-a".into()),
+            false,
+            None,
+        )
+        .await;
+    match result {
+        Err(ControlPlaneServiceError::PermissionDenied(msg)) => {
+            assert!(
+                msg.contains("recovery window"),
+                "the refusal must name the closed window; got: {msg}"
+            );
+        }
+        other => panic!("expected the closed-window refusal, got {other:?}"),
     }
+    assert_eq!(
+        node_repo
+            .get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .as_deref(),
+        Some("client-b"),
+        "a refused predecessor must not mutate the stored serial"
+    );
 }
 
 /// Only one predecessor is retained. Once a newer rotation records a different

@@ -342,11 +342,24 @@ serial can win that CAS. Because a rotation whose response was lost leaves the
 agent serving the previously issued certificate while the store already records
 the newly minted serial, the control plane also accepts proof of possession from
 the **immediately previous** issued serial (one predecessor, never a longer
-history or a containment table). When the proof uses that predecessor it stays
-recorded as the predecessor after the successful rotation, so repeated lost
-responses do not wedge the node. Re-enrollment clears the predecessor: an
-identity from an older enrollment can never satisfy rotation proof. A
-denylisted presented serial — current or previous — is refused.
+history or a containment table). That recovery proof is deliberately not
+standing authority:
+
+- It is accepted only while `nodes.previous_certificate_proof_expires_at` is in
+  the future. Every rotation stamps the displaced serial with a 24 h window (two
+  12 h rotation intervals), long enough for the agent's retry loop and the next
+  scheduled rotation, short enough that a stolen superseded certificate stops
+  working quickly.
+- A successful predecessor rotation **consumes** the predecessor. The live
+  credential that rotation displaced becomes the next predecessor, so the
+  legitimate current holder can still rotate instead of being locked out, while
+  the superseded serial itself cannot be replayed or used to mint again.
+
+After the window only the current serial can rotate; a node that lost both the
+response and the window recovers by re-enrollment. Re-enrollment clears the
+predecessor and its window: an identity from an older enrollment can never
+satisfy rotation proof. A denylisted presented serial — current or previous —
+is refused.
 
 Revoking a node's identities (`revoke_node_identities`) denylists **every
 serial ever issued to the node** in one transaction: both current
@@ -502,15 +515,18 @@ The rotation contract is covered by:
   proves resolved fallback paths are persisted without inferring enrollment;
   `prune_keeps_current_and_previous_and_removes_staging_and_discard` pins the
   bounded retention and durable leftover removal.
-- `cargo test -p chv-controlplane-store test_rotation_by_the_previous_serial_keeps_that_fallback_bounded`,
+- `cargo test -p chv-controlplane-store test_rotation_by_the_previous_serial_consumes_it_and_promotes_the_current`,
+  `test_rotation_refuses_a_previous_serial_after_the_recovery_window`,
+  `test_rotation_refuses_a_previous_serial_without_a_window`,
   `test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor`,
   `test_rotation_refuses_a_revoked_previous_serial`, and
-  `test_re_enrollment_clears_the_previous_serial_fallback` pin the bounded
-  previous-serial proof. `cargo test -p chv-controlplane-service test_rotate_certificate_accepts_the_immediately_previous_serial`,
-  `test_repeated_previous_serial_proof_does_not_wedge_rotation`, and
-  `test_rotate_certificate_rejects_an_older_than_previous_serial` prove the
-  service accepts the immediate predecessor, does not wedge on repeated lost
-  responses, and refuses anything older.
+  `test_re_enrollment_clears_the_previous_serial_fallback` pin the single-use,
+  time-bounded previous-serial proof. `cargo test -p chv-controlplane-service test_rotate_certificate_accepts_the_immediately_previous_serial`,
+  `test_superseded_predecessor_is_single_use_and_cannot_lock_out_the_current_credential`,
+  and `test_rotate_certificate_rejects_a_previous_serial_after_the_recovery_window`
+  prove the service recovers one lost response, refuses a replay, keeps the
+  displaced current credential able to rotate, and refuses an expired or older
+  predecessor.
 - The BFF router tests live in the control-plane crate:
   `revoke_certificate_default_denylists_all_identities_and_audits_each_new_serial`,
   `revoke_certificate_default_includes_superseded_generations`,

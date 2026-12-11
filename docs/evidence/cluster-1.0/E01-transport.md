@@ -197,12 +197,18 @@ keeps `current` and `previous` and fsyncs the identity directory after removals.
 
 A rotation whose response was lost after the control plane committed leaves the
 agent serving the previous certificate while the store records the new serial.
-The control plane now also accepts proof from the **immediately previous**
-issued serial (`nodes.previous_certificate_serial`, one predecessor only) while
-the compare-and-swap still runs against the current serial. A proof by the
-previous serial keeps that serial recorded as the predecessor, so repeated lost
-responses do not wedge the node; re-enrollment clears it and a revoked
-presented serial is refused.
+The control plane accepts proof from the **immediately previous** issued serial
+(`nodes.previous_certificate_serial`, one predecessor only) while the
+compare-and-swap still runs against the current serial. That recovery authority
+is single-use and time-bounded: a predecessor proof is accepted only while
+`previous_certificate_proof_expires_at` is in the future (24 h — two 12 h
+rotation intervals — recorded by the rotation that displaced it), and a
+successful predecessor rotation **consumes** the predecessor and promotes the
+displaced current credential to be the next predecessor. A superseded serial
+therefore cannot be replayed, cannot keep minting fresh identities, and cannot
+lock the live current credential out of rotation; once the window closes only
+the current serial can rotate. Re-enrollment clears the predecessor and its
+window, and a revoked presented serial is refused.
 Only after the commit does the live TCP serve loop clone the bound socket and
 present the new node-server serial; a malformed replacement is logged and the
 previous identity keeps serving (the committed generation then applies on the
@@ -237,16 +243,18 @@ Regression tests:
   keeps serving).
 - `cargo test -p chv-controlplane-store test_rotation_bumps_agent_endpoint_generation_for_pool_fencing`
   and `test_stale_rotation_does_not_bump_agent_endpoint_generation`;
-  `test_rotation_by_the_previous_serial_keeps_that_fallback_bounded`,
+  `test_rotation_by_the_previous_serial_consumes_it_and_promotes_the_current`,
+  `test_rotation_refuses_a_previous_serial_after_the_recovery_window`,
+  `test_rotation_refuses_a_previous_serial_without_a_window`,
   `test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor`,
   `test_rotation_refuses_a_revoked_previous_serial`, and
-  `test_re_enrollment_clears_the_previous_serial_fallback` pin the bounded
-  predecessor; `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
+  `test_re_enrollment_clears_the_previous_serial_fallback` pin the single-use,
+  time-bounded predecessor; `cargo test -p chv-controlplane-service rotation_changes_the_pool_key_the_next_dispatch_resolves`
   proves the next `resolve_node_endpoint` call returns the bumped pool key, and
   `test_rotate_certificate_accepts_the_immediately_previous_serial` /
-  `test_repeated_previous_serial_proof_does_not_wedge_rotation` /
-  `test_rotate_certificate_rejects_an_older_than_previous_serial` pin the
-  service-side proof window.
+  `test_superseded_predecessor_is_single_use_and_cannot_lock_out_the_current_credential` /
+  `test_rotate_certificate_rejects_a_previous_serial_after_the_recovery_window`
+  pin the service-side proof rules, including the round-1 scenario.
 
 ## 3. Revocation and refused reconnect
 

@@ -240,11 +240,15 @@ fresh credential **without** suspecting compromise.
   certificate age and calls `RotateNodeCertificate` when due. The control plane
   requires proof of possession: the presented mTLS leaf serial must equal the
   node's recorded `nodes.certificate_serial` **or the immediately previous
-  issued serial** (`nodes.previous_certificate_serial`). The compare-and-swap
-  still runs against the current serial; the previous serial only admits the
-  proof, so a rotation whose response was lost can be retried with the
-  certificate the agent is still serving. Anything older, or a revoked serial,
-  is rejected with `PermissionDenied` and no key material is minted.
+  issued serial** (`nodes.previous_certificate_serial`) while its recovery
+  window (`nodes.previous_certificate_proof_expires_at`, 24 h) is open. The
+  compare-and-swap still runs against the current serial; the previous serial
+  only admits the proof, so a rotation whose response was lost can be retried
+  with the certificate the agent is still serving. A predecessor proof is
+  single-use: the successful rotation consumes it and promotes the credential it
+  displaced, so the same superseded serial cannot mint again and cannot lock the
+  live credential out of rotation. Anything older, expired, or revoked is
+  rejected with `PermissionDenied` and no key material is minted.
 - **A revoked serial never recovers by rotation.** Revocation deliberately burns
   that serial. Re-enrollment is the only path back to service.
 
@@ -252,11 +256,17 @@ fresh credential **without** suspecting compromise.
 
 If rotation was interrupted (agent restarted mid-flight, or the control plane
 lost the response), the agent retries on the next cycle. Because the control
-plane accepts proof from the immediately previous serial, a lost response
-recovers automatically: the agent presents the certificate it still serves, the
-control plane matches it to `nodes.previous_certificate_serial`, and the CAS
-advances from the current serial. The predecessor stays recorded after such a
-successful rotation, so repeated lost responses cannot wedge the node.
+plane accepts proof from the immediately previous serial while its recovery
+window is open, a lost response recovers automatically: the agent presents the
+certificate it still serves, the control plane matches it to
+`nodes.previous_certificate_serial`, and the CAS advances from the current
+serial. The predecessor is then consumed and the displaced current credential
+becomes the next predecessor, so a replay of the superseded serial does not
+mint again and the legitimate current holder is not locked out. The trade-off
+is deliberate: if a *second* response is lost after the predecessor was
+consumed, the agent still serves the superseded certificate, which is no longer
+recovery proof — re-enroll that node. One failed delivery is recoverable; a
+consumed serial is never reusable authority.
 
 The committed `identity/current` generation is authoritative. If the agent
 committed a rotation but could not save its cache, it keeps serving the new
