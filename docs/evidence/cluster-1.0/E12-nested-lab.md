@@ -1,0 +1,259 @@
+# E12 nested lab — three L2 nodes and an L3 boot proof
+
+**Status:** lab infrastructure stood up and initial L3 proof captured. **Lab-only.**
+This is **not** production qualification, not KVM qualification, and not the
+E12 HA-lite lane. There is no NFS, shared-storage, live-migration, HA, quorum,
+fencing, 3-node cluster, or 5-node cluster claim in this file. E12 HA-lite still
+requires bare metal plus BMC/PDU and is not satisfied by this document.
+**Program:** `cluster-1.0` (lab prerequisite for the nested-KVM lanes)
+**Runbook:** [`docs/labs/nested-lab.md`](../../labs/nested-lab.md)
+**Source:** `feat/nested-lab` at `5ebc36bf` (`origin/main` at worktree creation),
+CHV `VERSION` `0.4.0`, Cloud Hypervisor v55.0.
+**Date:** 2026-12-11 (UTC)
+
+## 1. Environment
+
+| Field | Value |
+|---|---|
+| Host | AMD EPYC 9554P **L1 KVM guest** — not bare metal |
+| Host kernel | `6.8.0-155-generic` |
+| Host CPU/RAM | 32 vCPU, 62 GiB |
+| Nested KVM | `kvm_amd nested=1`; host exposes `svm` and `npt`; `/dev/kvm` present |
+| VMM | Cloud Hypervisor v55.0 static binary at `/tmp/opencode/lab/bin/cloud-hypervisor` |
+| Node OS | Ubuntu 24.04.5 cloud image, kernel `6.8.0-147-generic` |
+| Node resource | 6 vCPU, 7939 MiB RAM, 12 GiB qcow2 disk |
+| Lab root | `/tmp/opencode/lab` |
+| Worktree | `/tmp/opencode/chv-lab` |
+
+Captured host facts:
+
+```text
+date_utc=2026-12-11T20:40:02Z
+uname=Linux dev 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC ...
+nproc=32
+memory=62Gi
+kvm_amd_nested=1
+svm=1
+npt=1
+kvm_device=crw-rw---- 1 root kvm 10, 232 ... /dev/kvm
+cloud_hypervisor=cloud-hypervisor v55.0
+repo_head=5ebc36bfd4eca09a0f8ed7d1685c851ba388fc9c
+version_file=0.4.0
+```
+
+## 2. Lab network
+
+Dedicated bridges and one tap per node per network. The host's primary NIC
+(`eth0`, `10.1.199.0/24`), default route, DNS, and SSH path were not modified.
+NAT is scoped to the lab management subnet only.
+
+| Network | Host | node1 | node2 | node3 |
+|---|---|---|---|---|
+| management | `192.168.122.1/24` | `.11` | `.12` | `.13` |
+| storage | `192.168.123.1/24` | `.11` | `.12` | `.13` |
+| migration | `10.77.0.1/24` | `.11` | `.12` | `.13` |
+
+Captured host network state:
+
+```text
+br-lab-mgmt      UP  192.168.122.1/24
+br-lab-storage   UP  192.168.123.1/24
+br-lab-mig       UP  10.77.0.1/24
+tap-n1-mgmt      UP  ... <BROADCAST,MULTICAST,UP,LOWER_UP>
+tap-n1-stor      UP  ...
+tap-n1-mig       UP  ...
+tap-n2-mgmt      UP  ...
+tap-n2-stor      UP  ...
+tap-n2-mig       UP  ...
+tap-n3-mgmt      UP  ...
+tap-n3-stor      UP  ...
+tap-n3-mig       UP  ...
+-A POSTROUTING -s 192.168.122.0/24 ! -d 192.168.122.0/24 -j MASQUERADE
+net.ipv4.ip_forward = 1
+```
+
+SSH from the host works on every node with the lab key
+`/tmp/opencode/lab/id_lab`:
+
+```bash
+ssh -i /tmp/opencode/lab/id_lab ubuntu@192.168.122.11   # node1
+ssh -i /tmp/opencode/lab/id_lab ubuntu@192.168.122.12   # node2
+ssh -i /tmp/opencode/lab/id_lab ubuntu@192.168.122.13   # node3
+```
+
+## 3. Node verification
+
+`nproc`, memory, `svm`, `npt`, `kvm_amd`, `/dev/kvm`, and `KVM_CREATE_VM` were
+checked inside each node:
+
+```text
+=== node1 192.168.122.11 ===
+node1
+nproc=6
+mem_mb=7939
+svm_flag=1
+npt_flag=1
+kvm_amd               212992  0
+kvm                  1404928  1 kvm_amd
+crw-rw---- 1 root kvm 10, 232 ... /dev/kvm
+KVM_GET_API_VERSION 12
+KVM_CREATE_VM_OK fd=4
+mgmt0        UP  192.168.122.11/24
+storage0     UP  192.168.123.11/24
+migration0   UP  10.77.0.11/24
+```
+
+node2 and node3 report the same CPU/memory/KVM facts with `.12`/`.13`
+addresses. The launch required **`--cpus boot=6,nested=on,profile=host`**.
+Without `nested=on,profile=host` the node does not expose `svm`; this is the
+same fact established by the earlier probe and it is a hard requirement.
+
+Node launch command (node1 shown; repeat per node):
+
+```bash
+/tmp/opencode/lab/bin/cloud-hypervisor \
+  --cpus boot=6,nested=on,profile=host \
+  --memory size=8G \
+  --kernel /tmp/opencode/lab/vmlinuz \
+  --initramfs /tmp/opencode/lab/initrd.img \
+  --cmdline 'root=/dev/vda1 ro console=ttyS0' \
+  --disk path=/tmp/opencode/lab/node1.qcow2,image_type=qcow2 \
+  --disk path=/tmp/opencode/lab/node1/seed-node1.img,image_type=raw,readonly=on \
+  --net tap=tap-n1-mgmt,mac=52:54:00:01:00:01 \
+  --net tap=tap-n1-stor,mac=52:54:00:01:00:02 \
+  --net tap=tap-n1-mig,mac=52:54:00:01:00:03 \
+  --serial file=/tmp/opencode/lab/serial-node1.log --console off
+```
+
+## 4. L3 proof (node1)
+
+Inside node1, a minimal L3 guest booted under Cloud Hypervisor with a copy of
+the same kernel/initrd and prepared image, a distinct `instance-id`
+(`chv-lab-l3-proof-1`), **no `--net` device**, 2 vCPU and 2 GiB RAM:
+
+```bash
+sudo /tmp/opencode/l3/bin/cloud-hypervisor \
+  --cpus boot=2 --memory size=2G \
+  --kernel /tmp/opencode/l3/vmlinuz \
+  --initramfs /tmp/opencode/l3/initrd.img \
+  --cmdline 'root=/dev/vda1 ro console=ttyS0' \
+  --disk path=/tmp/opencode/l3/l3.qcow2,image_type=qcow2 \
+  --disk path=/tmp/opencode/l3/seed-l3.img,image_type=raw,readonly=on \
+  --serial file=/tmp/opencode/l3/serial-l3.log --console off
+```
+
+Captured L3 serial excerpt (`/tmp/opencode/lab/serial-l3.log`):
+
+```text
+[    0.000000] Linux version 6.8.0-147-generic ... Ubuntu 6.8.0-147.147-generic 6.8.12
+[    0.000000] Command line: root=/dev/vda1 ro console=ttyS0
+[   12.858955] systemd[1]: Detected virtualization kvm.
+Welcome to Ubuntu 24.04.5 LTS!
+l3-proof login: [   33.927308] cloud-init[847]: Cloud-init v. 26.1-0ubuntu1~24.04.1 running 'modules:final' ...
+[   34.026318] cloud-init[847]: L3_CLOUD_INIT_FINAL_DONE
+[   94.054537] cloud-init[847]: L3_POWEROFF
+[   94.140286] cloud-init[847]: Powering off.
+[   95.351014] reboot: Power down
+```
+
+This is a Linux boot completion (login prompt **and** cloud-init final), not
+just CHV startup. The guest then powered off cleanly. The L3 kernel reports
+`Hypervisor detected: KVM`, confirming it runs under the node's nested KVM.
+
+## 5. CHV install status
+
+Built from this worktree:
+
+```bash
+cargo build --workspace --release
+PATH=/tmp/opencode/lab/node22/bin:$PATH ./scripts/build-packages.sh --skip-build --format deb
+# dist/packages: chv-controlplane, chv-node, chvctl, chv-monitor-agent (0.4.0)
+```
+
+Installed the `.deb` packages and the v55 static CHV binary in the nodes:
+
+| Node | Packages | Version | Services | Agent |
+|---|---|---|---|---|
+| node1 | `chv-node`, `chv-controlplane`, `chvctl` | all `0.4.0`, `install ok installed` | `chv-stord=active`, `chv-nwd=active`, `chv-controlplane=active`, `chv-agent=active` | enrolled `node_id=node1` |
+| node2 | `chv-node`, `chvctl` | `0.4.0`, `install ok installed` | `chv-stord=active`, `chv-nwd=active` | service installed, not enrolled |
+| node3 | `chv-node`, `chvctl` | `0.4.0`, `install ok installed` | `chv-stord=active`, `chv-nwd=active` | service installed, not enrolled |
+
+Binary versions match `VERSION`:
+
+```text
+chv-agent 0.4.0 (commit 5ebc36bf, build 2026-12-11, channel stable)
+chv-nwd 0.4.0 (commit 5ebc36bf, build 2026-12-11, channel stable)
+chvctl 0.4.0
+cloud-hypervisor v55.0
+```
+
+The packaged `controlplane.toml` is a template: it has no `[tls]` block and the
+service fails closed with
+`mTLS required: set client_ca_path for client certificate verification`. That
+is the expected safe default, not a lab failure. For this run, node1 was
+configured with a lab CA/server/agent-client set, a real `jwt_secret`, a
+one-time bootstrap token seeded through `POST /internal/bootstrap-token`, and
+the bootstrap client pair at `/run/chv/agent/agent.{crt,key}`. The bootstrap
+certificate CN had to equal the configured node id (`node1`); with the initial
+`CN=chv-agent` the control plane correctly rejected the mismatch.
+
+Captured single-host enrollment evidence:
+
+```text
+{"status":"ok"}                     # GET /health
+{"status":"ok"}                     # POST /internal/bootstrap-token
+chv-agent[2693]: INFO chv_agent: enrollment complete node_id=node1 generation=g1797021558526-4cb19a00c7ad
+chv-agent[2693]: INFO chv_agent: connected to control plane
+chv-agent[2693]: INFO chv_agent: state transition from=Bootstrapping to=HostReady
+chv-agent[2693]: INFO chv_agent: state transition from=StorageReady to=NetworkReady
+```
+
+Issued identity generation is present under
+`/var/lib/chv/agent/identity/g1797021558526-4cb19a00c7ad/`
+(`client.crt`, `client.key`, `server.crt`, `server.key`, `ca.crt`,
+`enrollment.json`).
+
+The package postinstall put the `chv` service user in the `kvm` group on all
+three nodes. Captured on `.11`, `.12`, and `.13`:
+
+```text
+chv-in-kvm-group
+chv-can-read-kvm
+```
+
+**Multi-host enrollment is not claimed.** `scripts/install.sh` deliberately
+refuses `--role node|control-plane` until E01/E02 productize role-aware install
+and remote enrollment, and the packaged agent/control-plane configs are
+single-host-shaped. The E01 lane owns the multi-host PKI/enrollment path
+(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`). Node2
+and node3 have the node package installed and `stord`/`nwd` active, but their
+agents are not enrolled and no cluster state is claimed.
+
+## 6. Blockers and deviations found
+
+| Item | Resolution |
+|---|---|
+| CHV v55 rejects qcow2 overlays: `Maximum disk nesting depth exceeded` | Use standalone qcow2 disks; copy rather than overlay for the L3 disk |
+| Prepared base root partition was full (2.4 GiB) | `qemu-img resize node*.qcow2 12G`; cloud-init `growpart`/`resize2fs` expanded `/dev/vda1` to ~11 GiB |
+| Packaged control-plane config lacks `[tls]` | Fail-closed is expected; lab config adds a local CA/server/client set |
+| Bootstrap cert `CN` mismatch | Reissue bootstrap client cert with `CN=<node_id>`; enrollment then succeeds |
+| `install.sh --role node/control-plane` | Refused by design until E01/E02; single-host all-in-one install path only |
+| `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
+
+## 7. Not run / explicit non-claims
+
+- No bare-metal lane; the host is itself an L1 KVM guest.
+- No HA, quorum, fencing, BMC/PDU, or E12 HA-lite claim.
+- No NFS/shared storage, volume migration, or live migration.
+- No 3-node/5-node cluster qualification, no cross-host VLAN/MTU lane, no
+  real switch, no DHCP/DNS lease exercise.
+- Only one L3 guest was booted, inside node1, with no networking.
+- Node2/node3 agents were not enrolled; multi-host enrollment is E01/E02.
+- The node VMs are left running for follow-on lab work; they are lab state,
+  not managed product state.
+
+**Claim boundary:** three nested L2 node VMs are reachable by SSH on dedicated
+lab networks, nested KVM is usable inside them, an L3 guest boots under CHV,
+and the current CHV `0.4.0` packages (including a single-host control
+plane/agent enrollment on node1) were exercised. Nothing in this file
+qualifies the product for production.
