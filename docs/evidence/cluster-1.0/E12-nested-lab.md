@@ -1,8 +1,8 @@
 # E12 nested lab — three L2 nodes and an L3 boot proof
 
 **Status:** lab infrastructure stood up; initial L3 proof, a managed tenant
-VM boot, and the agent-restart/power/volume-boundary observations captured.
-**Lab-only.**
+VM boot, and the agent-restart/power/volume-boundary plus snapshot/clone
+accept-time-refusal observations captured. **Lab-only.**
 This is **not** production qualification, not KVM qualification, and not the
 E12 HA-lite lane. There is no NFS, shared-storage, live-migration, HA, quorum,
 fencing, 3-node cluster, or 5-node cluster claim in this file. E12 HA-lite still
@@ -260,6 +260,27 @@ storage-integrity finding and not a production conclusion.
 and fixed in #910 (restore the OS-default `SIGPIPE` disposition); the fixed
 binary exits 141 with no panic output.
 
+### 4.6 Snapshot and clone are refused at accept time
+
+The same core-managed node rejects the volume snapshot family **before** any
+task or intent is journaled, which is the #378 accept-time contract:
+
+```text
+$ chvctl volume snapshot 3159d055b2ea129801c51ffcea000f74 --name e12-snapshot-probe
+Error: API error (HTTP 400): {"code":"BAD_REQUEST","message":"volume snapshot is not supported on core-managed nodes","request_id":"9a632ecec9fcdc2e8174e266261eccea"}
+rc=1
+
+$ chvctl volume clone 3159d055b2ea129801c51ffcea000f74 --name e12-clone-probe
+Error: API error (HTTP 400): {"code":"BAD_REQUEST","message":"volume clone is not supported on core-managed nodes","request_id":"317325809e8d338bf5bcc3fe1f73ecce"}
+rc=1
+```
+
+After both attempts `chvctl task list` had zero `SnapshotVolume`/`CloneVolume`
+rows and `chvctl volume list` had no `e12-clone-probe` volume — the refusal
+happened before accept, unlike the attach/detach legacy path in §4.3. No
+snapshot, clone, restore, or delete-snapshot execution is implemented or
+claimed on a core-managed node.
+
 ## 5. CHV install status
 
 Built from this worktree:
@@ -341,6 +362,7 @@ agents are not enrolled and no cluster state is claimed.
 | `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
 | Tenant VM boot delayed by `systemd-networkd-wait-online` | nwd `chv-policy-out` drops non-DHCP egress for a statically addressed seed; the guest still reaches multi-user/login after the ~120 s timeout. No data-plane claim. |
 | Volume attach/detach on a core-managed node | BFF accepts and journals the mutation; agent dispatch fails terminally with `UNSUPPORTED_BY_AGENT` (“unsupported in core-managed mode”). Matches the #378 §7 terminal fast-fail and the M2.2b core-managed execution gate; no hotplug or resize claim. |
+| Volume snapshot/clone on a core-managed node | Refused at accept time (HTTP 400 “... is not supported on core-managed nodes”); no task or volume row is created. #378 accept-time contract; no execution claim. |
 | `chvctl … \| head` panics on a closed stdout | #909 fixed in #910: restore the default `SIGPIPE` disposition; exits 141 with no panic text. |
 
 ## 7. Not run / explicit non-claims
@@ -357,6 +379,8 @@ agents are not enrolled and no cluster state is claimed.
 - Node2/node3 agents were not enrolled; multi-host enrollment is E01/E02.
 - Volume attach/detach/resize are refused by the core-managed agent
   (`UNSUPPORTED_BY_AGENT`); no hotplug was performed.
+- No snapshot, clone, restore, or delete-snapshot execution is implemented on
+  a core-managed node; only the accept-time refusal above was exercised.
 - The node VMs are left running for follow-on lab work; they are lab state,
   not managed product state.
 
