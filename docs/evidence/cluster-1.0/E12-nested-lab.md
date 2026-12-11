@@ -1,6 +1,7 @@
 # E12 nested lab — three L2 nodes and an L3 boot proof
 
-**Status:** lab infrastructure stood up and initial L3 proof captured. **Lab-only.**
+**Status:** lab infrastructure stood up; initial L3 proof and a managed tenant
+VM boot captured. **Lab-only.**
 This is **not** production qualification, not KVM qualification, and not the
 E12 HA-lite lane. There is no NFS, shared-storage, live-migration, HA, quorum,
 fencing, 3-node cluster, or 5-node cluster claim in this file. E12 HA-lite still
@@ -160,6 +161,46 @@ This is a Linux boot completion (login prompt **and** cloud-init final), not
 just CHV startup. The guest then powered off cleanly. The L3 kernel reports
 `Hypervisor detected: KVM`, confirming it runs under the node's nested KVM.
 
+### 4.1 Managed tenant VM (CHV lifecycle path)
+
+Separately from the manual L3 proof, a tenant VM
+`81722f2205a9db541f90f6b935d3944a` was created and started through node1's CHV
+management path (`create_vm` → `start_vm`; both journaled `succeeded`). The
+guest has 2 vCPU, 2 GiB RAM, a 4 GiB raw disk, one tap
+(`tap-16a0dbde`), and a static tenant address `10.90.0.175/24`, gateway
+`10.90.0.1`, from its NoCloud seed.
+
+Captured live state:
+
+```text
+cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/81722f2205a9db541f90f6b935d3944a/vm.sock
+core.db vms: vm_id=81722f22…, resource_version=5, requested_power_state=running
+operations: create_vm succeeded; start_vm succeeded
+```
+
+The serial console (CHV serial socket) shows a complete boot — userspace,
+`multi-user.target`, `graphical.target`, cloud-init final, then a login prompt:
+
+```text
+[  OK  ] Reached target multi-user.target - Multi-User System.
+[  OK  ] Reached target graphical.target - Graphical Interface.
+[  130.316625] cloud-init[674]: Cloud-init v. 26.1-0ubuntu1~24.04.1 running 'modules:final' ...
+[  130.354942] cloud-init[674]: Cloud-init v. 26.1-0ubuntu1~24.04.1 finished ... Datasource DataSourceNoCloud [seed=/dev/vdb].
+Ubuntu 24.04.5 LTS 81722f2205a9db541f90f6b935d3944a ttyS0
+
+81722f2205a9db541f90f6b935d3944a login:
+```
+
+**Tenant data plane is gated, not qualified.** nwd installs
+`chv-cb9b332818723921fd07bf6f475e0681` with `chv-policy-in/fwd/out`; the
+`chv-policy-out` chain accepts only established/related traffic and DHCP, then
+drops everything else. Because the seed assigns a static address (no DHCP),
+guest non-DHCP egress is dropped — captured counter `63 packets / 4600 bytes`
+— and `systemd-networkd-wait-online` stalls until its ~120 s timeout before the
+login prompt appears. This is the expected default-drop/exposure policy, not a
+network-qualified path: no tenant reachability, DHCP lease, DNS, or exposure
+claim is made here.
+
 ## 5. CHV install status
 
 Built from this worktree:
@@ -239,6 +280,7 @@ agents are not enrolled and no cluster state is claimed.
 | Bootstrap cert `CN` mismatch | Reissue bootstrap client cert with `CN=<node_id>`; enrollment then succeeds |
 | `install.sh --role node/control-plane` | Refused by design until E01/E02; single-host all-in-one install path only |
 | `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
+| Tenant VM boot delayed by `systemd-networkd-wait-online` | nwd `chv-policy-out` drops non-DHCP egress for a statically addressed seed; the guest still reaches multi-user/login after the ~120 s timeout. No data-plane claim. |
 
 ## 7. Not run / explicit non-claims
 
@@ -247,13 +289,18 @@ agents are not enrolled and no cluster state is claimed.
 - No NFS/shared storage, volume migration, or live migration.
 - No 3-node/5-node cluster qualification, no cross-host VLAN/MTU lane, no
   real switch, no DHCP/DNS lease exercise.
-- Only one L3 guest was booted, inside node1, with no networking.
+- Two L3 guests were exercised: the manual networkless proof above, and one
+  managed tenant VM (static tenant address) that boots to a login prompt while
+  its data plane is dropped by nwd's default policy. No tenant connectivity,
+  DHCP/DNS lease, or exposure exercise is claimed.
 - Node2/node3 agents were not enrolled; multi-host enrollment is E01/E02.
 - The node VMs are left running for follow-on lab work; they are lab state,
   not managed product state.
 
 **Claim boundary:** three nested L2 node VMs are reachable by SSH on dedicated
 lab networks, nested KVM is usable inside them, an L3 guest boots under CHV,
-and the current CHV `0.4.0` packages (including a single-host control
-plane/agent enrollment on node1) were exercised. Nothing in this file
-qualifies the product for production.
+and one managed tenant VM boots through node1's CHV lifecycle path to a login
+prompt (tenant data plane still gated by nwd's default-drop policy). The
+current CHV `0.4.0` packages (including a single-host control plane/agent
+enrollment on node1) were exercised. Nothing in this file qualifies the
+product for production.
