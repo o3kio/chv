@@ -169,6 +169,224 @@ impl MutationService for NoopMutations {
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNetworkResponse, BffError> {
         unreachable!()
     }
+
+    async fn snapshot_vm_with_audit(
+        &self,
+        vm_id: String,
+        _destination: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: "snapshot-vm".into(),
+            vm_id,
+            summary: "snapshot accepted".into(),
+        })
+    }
+
+    async fn restore_snapshot_with_audit(
+        &self,
+        vm_id: String,
+        _source: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: "restore-vm".into(),
+            vm_id,
+            summary: "restore accepted".into(),
+        })
+    }
+
+    async fn migrate_vm_with_mode_and_audit(
+        &self,
+        vm_id: String,
+        _target_node_id: String,
+        _pause_first: bool,
+        _mode: Option<String>,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
+            accepted: true,
+            task_id: "migrate-vm".into(),
+            vm_id,
+            summary: "migrate accepted".into(),
+        })
+    }
+
+    async fn mutate_node_with_audit(
+        &self,
+        node_id: String,
+        _action: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse {
+            accepted: true,
+            task_id: "mutate-node".into(),
+            node_id,
+            summary: "node action accepted".into(),
+        })
+    }
+
+    async fn remove_node_with_audit(
+        &self,
+        node_id: String,
+        _allow_workload_stop: bool,
+        _reason: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse {
+            accepted: true,
+            task_id: "remove-node".into(),
+            node_id,
+            summary: "node removal accepted".into(),
+        })
+    }
+
+    async fn drain_node_with_audit(
+        &self,
+        node_id: String,
+        _allow_workload_stop: bool,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse {
+            accepted: true,
+            task_id: "drain-node".into(),
+            node_id,
+            summary: "drain accepted".into(),
+        })
+    }
+
+    async fn enter_maintenance_with_audit(
+        &self,
+        node_id: String,
+        _reason: String,
+        _force: bool,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateNodeResponse {
+            accepted: true,
+            task_id: "maintenance-node".into(),
+            node_id,
+            summary: "maintenance accepted".into(),
+        })
+    }
+
+    async fn restore_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse {
+            accepted: true,
+            task_id: "restore-volume".into(),
+            volume_id,
+            summary: "restore accepted".into(),
+        })
+    }
+
+    async fn delete_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse {
+            accepted: true,
+            task_id: "delete-volume-snapshot".into(),
+            volume_id,
+            summary: "delete snapshot accepted".into(),
+        })
+    }
+
+    async fn mutate_volume_with_audit(
+        &self,
+        volume_id: String,
+        _action: String,
+        _force: bool,
+        _resize_bytes: Option<u64>,
+        _vm_id: Option<String>,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse {
+            accepted: true,
+            task_id: "mutate-volume".into(),
+            volume_id,
+            summary: "volume action accepted".into(),
+        })
+    }
+
+    async fn snapshot_volume_with_audit(
+        &self,
+        volume_id: String,
+        _snapshot_name: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse {
+            accepted: true,
+            task_id: "snapshot-volume".into(),
+            volume_id,
+            summary: "snapshot accepted".into(),
+        })
+    }
+
+    async fn clone_volume_with_audit(
+        &self,
+        _source_volume_id: String,
+        target_volume_id: String,
+        _requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.commit_stub_ticket(audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse {
+            accepted: true,
+            task_id: "clone-volume".into(),
+            volume_id: target_volume_id,
+            summary: "clone accepted".into(),
+        })
+    }
+}
+
+impl NoopMutations {
+    /// Stand-in for a control-plane adapter that commits the request ticket
+    /// with a state write. The write is intentionally trivial: these routed
+    /// tests assert delivery/classification, not the store method (which the
+    /// control-plane tests cover directly).
+    async fn commit_stub_ticket(&self, audit: Option<&AuditOutboxTicket>) -> Result<(), BffError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE;")
+            .await
+            .map_err(|e| BffError::Internal(format!("begin: {e}")))?;
+        sqlx::query("UPDATE users SET role = role WHERE user_id = 'u-admin'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("state write: {e}")))?;
+        chv_webui_bff::audit::commit_adopted_mutation(tx, audit).await
+    }
 }
 
 async fn build_state() -> AppState {
@@ -809,6 +1027,185 @@ async fn routed_vm_mutate_pause_resume_delete_are_outbox_backed() {
     assert_eq!(rows.len(), 3, "one evidence row per accepted action");
     assert!(rows.iter().all(|row| row.action == "vm.mutate"));
     assert_eq!(all_rows(&state).await.len(), 3);
+}
+
+/// Minimal rows the lifecycle routes read before dispatching. The
+/// `NoopMutations` stand-in commits the ticket with a trivial write, so
+/// these tests assert handler/adapter wiring (the ticket reaches the
+/// audited service method and is committed exactly once), not the store
+/// coupling, which the control-plane tests cover directly.
+async fn seed_lifecycle_rows(state: &AppState) {
+    seed_node(state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-b', 'node-b', 'node-b')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed target node");
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, owner_id, capacity_bytes, updated_at) \
+         VALUES ('vol-routed', 'node-a', 'vol-routed', 'u-admin', 1073741824, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed volume");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abc123', 'node-a', 'abc123', 'u-admin')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    // Empty path: delete's artifact removal treats an empty stored path as
+    // nothing to remove, so the test stays off the filesystem.
+    sqlx::query(
+        "INSERT INTO vm_snapshots (snapshot_id, vm_id, name, snapshot_path, status) \
+         VALUES ('snap-routed', 'abc123', 'snap-routed', '', 'ready')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed snapshot");
+}
+
+/// #706: every remaining BFF lifecycle route must deliver the middleware's
+/// ticket to an audited service method. A dropped ticket would fall back
+/// to the direct post-hoc insert (zero outbox rows) and reopen the crash
+/// window for that surface.
+#[tokio::test]
+async fn remaining_lifecycle_routes_are_outbox_backed() {
+    let cases: &[(&str, serde_json::Value, &str)] = &[
+        (
+            "/v1/volumes/mutate",
+            serde_json::json!({
+                "volume_id": "vol-routed",
+                "action": "attach",
+                "vm_id": "abc123"
+            }),
+            "volume.mutate",
+        ),
+        (
+            "/v1/volumes/mutate",
+            serde_json::json!({"volume_id": "vol-routed", "action": "detach"}),
+            "volume.mutate",
+        ),
+        (
+            "/v1/volumes/mutate",
+            serde_json::json!({
+                "volume_id": "vol-routed",
+                "action": "resize",
+                "resize_bytes": 2147483648_u64
+            }),
+            "volume.mutate",
+        ),
+        (
+            "/v1/volumes/snapshot",
+            serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
+            "volume.snapshot",
+        ),
+        (
+            "/v1/volumes/restore-snapshot",
+            serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
+            "volume.restore_snapshot",
+        ),
+        (
+            "/v1/volumes/delete-snapshot",
+            serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
+            "volume.delete_snapshot",
+        ),
+        (
+            "/v1/volumes/clone",
+            serde_json::json!({
+                "source_volume_id": "vol-routed",
+                "target_volume_id": "vol-clone"
+            }),
+            "volume.clone",
+        ),
+        (
+            "/v1/nodes/mutate",
+            serde_json::json!({"node_id": "node-a", "action": "drain"}),
+            "node.mutate",
+        ),
+        (
+            "/v1/nodes/mutate",
+            serde_json::json!({"node_id": "node-a", "action": "pause_scheduling"}),
+            "node.mutate",
+        ),
+        (
+            "/v1/nodes/mutate",
+            serde_json::json!({"node_id": "node-a", "action": "resume_scheduling"}),
+            "node.mutate",
+        ),
+        (
+            "/v1/nodes/mutate",
+            serde_json::json!({"node_id": "node-a", "action": "enter_maintenance"}),
+            "node.mutate",
+        ),
+        (
+            "/v1/nodes/mutate",
+            serde_json::json!({"node_id": "node-a", "action": "remove", "reason": "retired"}),
+            "node.mutate",
+        ),
+        (
+            "/v1/vms/mutate",
+            serde_json::json!({
+                "vm_id": "abc123",
+                "action": "migrate",
+                "target_node_id": "node-b",
+                "pause_first": true
+            }),
+            "vm.mutate",
+        ),
+        (
+            "/v1/vms/snapshots/create",
+            serde_json::json!({"vm_id": "abc123", "name": "snap-1"}),
+            "snapshot.create",
+        ),
+        (
+            "/v1/vms/snapshots/restore",
+            serde_json::json!({"snapshot_id": "snap-routed"}),
+            "snapshot.restore",
+        ),
+        (
+            "/v1/vms/snapshots/delete",
+            serde_json::json!({"snapshot_id": "snap-routed"}),
+            "snapshot.delete",
+        ),
+    ];
+
+    for (path, body, expected_action) in cases {
+        let state = build_state().await;
+        seed_lifecycle_rows(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+
+        let response = send(&state, post_json(path, Some(&admin), body.clone())).await;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let bytes = body_bytes(response).await;
+            panic!(
+                "{path} {body}: {status} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        assert!(
+            all_rows(&state).await.is_empty(),
+            "{path} {body}: no direct row; the ticket must be adopted"
+        );
+        let outbox = outbox_rows(&state).await;
+        assert_eq!(
+            outbox.len(),
+            1,
+            "{path} {body}: exactly one committed outbox row"
+        );
+        assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+
+        dispatch_audit_outbox(&state).await;
+        let rows = rows_for_path(&state, path).await;
+        assert_eq!(rows.len(), 1, "{path} {body}: one evidence row");
+        assert_eq!(rows[0].action, *expected_action, "{path} {body}");
+        assert_eq!(rows[0].outcome, "success");
+        assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
+    }
 }
 
 #[tokio::test]

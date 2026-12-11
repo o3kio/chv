@@ -4916,7 +4916,7 @@ async fn test_lifecycle_migrate_vm_rejects_live_path_without_operation() {
         ),
     ] {
         let err = service
-            .migrate_vm(migrate_vm_request("node-656-a", config))
+            .migrate_vm(migrate_vm_request("node-656-a", config), None)
             .await
             .expect_err("live migration must fail closed");
         match err {
@@ -4951,13 +4951,16 @@ async fn test_lifecycle_migrate_vm_accepts_pause_first() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                pause_first: true,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect("pause-first migration must be accepted");
 
@@ -5001,13 +5004,16 @@ async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
         .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                mode: proto::MigrationMode::SharedStorageMemory as i32,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    mode: proto::MigrationMode::SharedStorageMemory as i32,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect("shared-storage mode without pause-first must be accepted");
 
@@ -5042,13 +5048,16 @@ async fn test_lifecycle_migrate_vm_refuses_shared_preflight_synchronously() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     let err = service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                mode: proto::MigrationMode::SharedStorageMemory as i32,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    mode: proto::MigrationMode::SharedStorageMemory as i32,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect_err("an unisolated shared migration must be refused");
     match err {
@@ -5086,14 +5095,17 @@ async fn test_lifecycle_migrate_vm_rejects_shared_mode_with_pause_first() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     let err = service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                pause_first: true,
-                mode: proto::MigrationMode::SharedStorageMemory as i32,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    mode: proto::MigrationMode::SharedStorageMemory as i32,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect_err("pause-first plus shared mode must fail closed");
     match err {
@@ -5157,7 +5169,7 @@ async fn test_lifecycle_migrate_vm_replays_an_accepted_shared_request() {
     request.meta.as_mut().unwrap().operation_id = "replay-token".into();
 
     let ack = service
-        .migrate_vm(request)
+        .migrate_vm(request, None)
         .await
         .expect("an accepted operation must be replayable");
     assert_eq!(
@@ -5191,7 +5203,7 @@ async fn test_lifecycle_migrate_vm_rejects_same_destination() {
     );
     request.destination_node_id = request.source_node_id.clone();
     let err = service
-        .migrate_vm(request)
+        .migrate_vm(request, None)
         .await
         .expect_err("source == destination must be rejected");
     match err {
@@ -5218,13 +5230,16 @@ async fn test_lifecycle_migrate_vm_rejects_vm_on_other_node() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     let err = service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                pause_first: true,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect_err("VM placement must match source_node_id");
     match err {
@@ -5266,7 +5281,7 @@ async fn test_lifecycle_migrate_vm_rejects_colon_in_node_reference() {
     );
     request.destination_node_id = "node-656-b:rack2".into();
     let err = service
-        .migrate_vm(request)
+        .migrate_vm(request, None)
         .await
         .expect_err("delimiter-bearing node reference must be rejected");
     match err {
@@ -5305,7 +5320,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_changed_configuration() {
     );
     first.meta.as_mut().unwrap().operation_id = "op-migrate-replay".into();
     service
-        .migrate_vm(first)
+        .migrate_vm(first, None)
         .await
         .expect("first request is accepted");
 
@@ -5319,7 +5334,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_changed_configuration() {
     replay.meta.as_mut().unwrap().operation_id = "op-migrate-replay".into();
     replay.destination_node_id = "node-656-b-different".into();
     let err = service
-        .migrate_vm(replay)
+        .migrate_vm(replay, None)
         .await
         .expect_err("a replay with a different destination must conflict");
     assert!(
@@ -5364,13 +5379,16 @@ async fn test_lifecycle_migrate_vm_rejects_unplaced_vm() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     let err = service
-        .migrate_vm(migrate_vm_request(
-            "node-656-a",
-            Some(proto::MigrationConfig {
-                pause_first: true,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-a",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect_err("an unplaced VM cannot be migrated");
     assert!(
@@ -5406,7 +5424,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_terminal_operation() {
     );
     request.meta.as_mut().unwrap().operation_id = "op-migrate-terminal".into();
     service
-        .migrate_vm(request.clone())
+        .migrate_vm(request.clone(), None)
         .await
         .expect("first request is accepted");
 
@@ -5416,7 +5434,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_terminal_operation() {
         .unwrap();
 
     let err = service
-        .migrate_vm(request)
+        .migrate_vm(request, None)
         .await
         .expect_err("a terminal operation must not be re-accepted");
     match err {
@@ -5463,7 +5481,7 @@ async fn test_lifecycle_migrate_vm_replay_rejects_foreign_operation() {
     );
     request.meta.as_mut().unwrap().operation_id = "op-foreign".into();
     let err = service
-        .migrate_vm(request)
+        .migrate_vm(request, None)
         .await
         .expect_err("a foreign operation id must not be re-accepted as a migration");
     match err {
@@ -5500,13 +5518,16 @@ async fn test_lifecycle_migrate_vm_rejects_node_source_mismatch() {
     let service = lifecycle_service_for_migration_test(&pool);
 
     let err = service
-        .migrate_vm(migrate_vm_request(
-            "node-656-b",
-            Some(proto::MigrationConfig {
-                pause_first: true,
-                ..Default::default()
-            }),
-        ))
+        .migrate_vm(
+            migrate_vm_request(
+                "node-656-b",
+                Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            ),
+            None,
+        )
         .await
         .expect_err("node_id must match source_node_id");
     match err {
@@ -6567,7 +6588,7 @@ async fn test_attach_volume_persists_attached_vm_id() {
         }),
     };
 
-    service.attach_volume(req).await.unwrap();
+    service.attach_volume(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
         .bind("vol-attach")
@@ -6640,7 +6661,7 @@ async fn test_attach_volume_rejects_succeeded_delete_tombstone() {
     };
 
     let err = service
-        .attach_volume(req)
+        .attach_volume(req, None)
         .await
         .expect_err("attach to a succeeded-delete tombstone must be rejected");
     assert!(
@@ -6704,7 +6725,7 @@ async fn test_detach_volume_clears_attached_vm_id() {
         force: false,
     };
 
-    service.detach_volume(req).await.unwrap();
+    service.detach_volume(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
         .bind("vol-detach")
@@ -6747,7 +6768,7 @@ async fn test_resize_volume_persists_resize_to_bytes() {
         new_size_bytes: 21474836480,
     };
 
-    service.resize_volume(req).await.unwrap();
+    service.resize_volume(req, None).await.unwrap();
 
     let row = sqlx::query("SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = ?")
         .bind("vol-resize")
@@ -6807,7 +6828,7 @@ async fn test_resize_volume_preserves_existing_volume_shape() {
         new_size_bytes: 16384,
     };
 
-    service.resize_volume(req).await.unwrap();
+    service.resize_volume(req, None).await.unwrap();
 
     let volume = sqlx::query(
         "SELECT capacity_bytes, volume_kind, storage_class FROM volumes WHERE volume_id = ?",
@@ -7262,8 +7283,8 @@ async fn test_resize_volume_payload_changes_affect_idempotency() {
         ..req_one.clone()
     };
 
-    let op_one = service.resize_volume(req_one).await.unwrap();
-    let op_two = service.resize_volume(req_two).await.unwrap();
+    let op_one = service.resize_volume(req_one, None).await.unwrap();
+    let op_two = service.resize_volume(req_two, None).await.unwrap();
 
     let op_id_one = op_one.result.unwrap().operation_id;
     let op_id_two = op_two.result.unwrap().operation_id;
@@ -7346,7 +7367,7 @@ async fn test_resize_volume_rejects_missing_volume() {
         new_size_bytes: 4096,
     };
 
-    match service.resize_volume(req).await {
+    match service.resize_volume(req, None).await {
         Err(ControlPlaneServiceError::NotFound(msg)) => {
             assert!(msg.contains("volume"), "msg: {}", msg);
         }
@@ -8194,7 +8215,10 @@ async fn clone_volume_creates_target_volume_row() {
         .unwrap();
 
     let ack = service
-        .clone_volume(clone_request("node-clone-1", "vol-src-1", "vol-dst-1"))
+        .clone_volume(
+            clone_request("node-clone-1", "vol-src-1", "vol-dst-1"),
+            None,
+        )
         .await
         .unwrap();
     let result = ack.result.expect("ack must carry result meta");
@@ -8319,7 +8343,10 @@ async fn clone_volume_rejects_existing_target() {
     // Clone onto an EXISTING target id must fail up front — the upsert
     // would otherwise overwrite the existing volume's node/capacity.
     let result = service
-        .clone_volume(clone_request("node-clone-1", "vol-src-1", "vol-dst-1"))
+        .clone_volume(
+            clone_request("node-clone-1", "vol-src-1", "vol-dst-1"),
+            None,
+        )
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
@@ -8342,7 +8369,10 @@ async fn clone_volume_rejects_missing_source() {
     let (service, pool) = clone_test_service().await;
 
     let result = service
-        .clone_volume(clone_request("node-clone-1", "vol-no-such", "vol-dst-2"))
+        .clone_volume(
+            clone_request("node-clone-1", "vol-no-such", "vol-dst-2"),
+            None,
+        )
         .await;
     match result {
         Err(ControlPlaneServiceError::NotFound(msg)) => {
@@ -8472,7 +8502,10 @@ async fn clone_volume_concurrent_same_target_yields_conflict_for_loser() {
         let service = service.clone();
         tokio::spawn(async move {
             service
-                .clone_volume(clone_request("node-clone-1", "vol-src-1", "vol-dst-1"))
+                .clone_volume(
+                    clone_request("node-clone-1", "vol-src-1", "vol-dst-1"),
+                    None,
+                )
                 .await
         })
     };
@@ -8482,7 +8515,7 @@ async fn clone_volume_concurrent_same_target_yields_conflict_for_loser() {
     }
     let b = {
         let service = service.clone();
-        tokio::spawn(async move { service.clone_volume(loser_request).await })
+        tokio::spawn(async move { service.clone_volume(loser_request, None).await })
     };
 
     // Both pre-checks have now passed (both tasks are parked on the
@@ -8553,7 +8586,7 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
         meta.operation_id = "replay-op-384".into();
     }
 
-    let first = service.clone_volume(request.clone()).await.unwrap();
+    let first = service.clone_volume(request.clone(), None).await.unwrap();
     let first_result = first.result.expect("ack must carry result meta");
     assert_eq!(first_result.status, "OK");
 
@@ -8567,7 +8600,7 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
     .unwrap();
 
     // The replay: same meta.operation_id, byte-for-byte.
-    let second = service.clone_volume(request).await.unwrap();
+    let second = service.clone_volume(request, None).await.unwrap();
     let second_result = second.result.expect("ack must carry result meta");
     assert_eq!(second_result.status, "OK", "replay must not Conflict");
     assert_eq!(
@@ -8597,6 +8630,107 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
         requested_at, requested_at_2,
         "replay must not rewrite the VDS intent row"
     );
+}
+
+/// #706 review: a clone replay that finds the target absent (a crash between
+/// the operation journal INSERT and the target transaction) materializes the
+/// target and commits the request's outbox row with it, so the ticket is
+/// marked committed. A subsequent pure no-op replay writes nothing and must
+/// leave its ticket uncommitted for the direct path.
+#[tokio::test]
+async fn clone_volume_crash_replay_couples_evidence_only_when_it_writes() {
+    use crate::audit_coupling::AdoptedAudit;
+    use chv_controlplane_store::{AuditLogInsert, AuditOutboxInsert};
+    use std::sync::atomic::AtomicBool;
+
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let mut request = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    if let Some(meta) = request.meta.as_mut() {
+        meta.operation_id = "replay-crash-op-706".into();
+    }
+
+    // First attempt journals the operation and materializes the target.
+    service.clone_volume(request.clone(), None).await.unwrap();
+    // Simulate the crash window: the journal row survives, the target
+    // transaction does not.
+    sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = 'vol-dst-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM volumes WHERE volume_id = 'vol-dst-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let audit_insert = |outbox_id: &str, audit_id: &str| AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: audit_id.into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "node-clone-1".into(),
+            actor_username: "node-clone-1".into(),
+            actor_role: "node".into(),
+            action: "CloneVolume".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/CloneVolume".into(),
+            resource_kind: Some("volume".into()),
+            resource_id: Some("vol-dst-1".into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some("replay-crash-op-706".into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    };
+
+    let crash_insert = audit_insert("ob-clone-crash", "audit-clone-crash");
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&crash_insert, &committed);
+    service
+        .clone_volume(request.clone(), Some(&audit))
+        .await
+        .expect("the crash replay materializes the target");
+    assert!(
+        committed.load(std::sync::atomic::Ordering::SeqCst),
+        "a replay that wrote the target must mark its evidence committed"
+    );
+
+    let target_exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dst-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_exists, 1, "the crash replay restores the target row");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 1,
+        "the materialization and evidence commit together"
+    );
+
+    // A pure no-op replay takes the same branch but writes nothing.
+    let noop_insert = audit_insert("ob-clone-noop", "audit-clone-noop");
+    let noop_committed = AtomicBool::new(false);
+    let noop_audit = AdoptedAudit::new(&noop_insert, &noop_committed);
+    service
+        .clone_volume(request, Some(&noop_audit))
+        .await
+        .expect("the pure replay is an idempotent success");
+    assert!(
+        !noop_committed.load(std::sync::atomic::Ordering::SeqCst),
+        "a no-op replay must leave the ticket for the direct path"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1, "a no-op replay enqueues no second row");
 }
 
 // ── #378: accept-time rejection of the volume snapshot family on
@@ -8836,7 +8970,7 @@ async fn clone_volume_rejects_core_managed_placement_node() {
     seed_volume_on_node(&pool, "vol-src-cm", "node-cm").await;
 
     let result = service
-        .clone_volume(clone_request("node-leg", "vol-src-cm", "vol-dst-cm"))
+        .clone_volume(clone_request("node-leg", "vol-src-cm", "vol-dst-cm"), None)
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
@@ -9355,7 +9489,10 @@ async fn attach_volume_rejects_class_the_volume_node_does_not_offer() {
     // must still fire against the volume's node.
     seed_node_with_storage_classes(&pool, "node-ceph", &["ceph"]).await;
     let result = service
-        .attach_volume(dp4_attach_request("node-ceph", "vol-dp4-ceph", "vm-dp4-6"))
+        .attach_volume(
+            dp4_attach_request("node-ceph", "vol-dp4-ceph", "vm-dp4-6"),
+            None,
+        )
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
@@ -9384,7 +9521,10 @@ async fn attach_volume_accepts_match_and_fails_open_on_unknowns() {
     seed_node_with_storage_classes(&pool, "node-lvm", &["lvm"]).await;
     seed_volume_with_class(&pool, "vol-dp4-lvm", Some("node-lvm"), Some("lvm")).await;
     let ack = service
-        .attach_volume(dp4_attach_request("node-lvm", "vol-dp4-lvm", "vm-dp4-7"))
+        .attach_volume(
+            dp4_attach_request("node-lvm", "vol-dp4-lvm", "vm-dp4-7"),
+            None,
+        )
         .await
         .expect("an offered class must accept");
     assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -9397,11 +9537,10 @@ async fn attach_volume_accepts_match_and_fails_open_on_unknowns() {
     seed_volume_with_class(&pool, "vol-dp4-orphan", None, Some("ceph")).await;
     seed_node_with_storage_classes(&pool, "node-local", &["local"]).await;
     let ack = service
-        .attach_volume(dp4_attach_request(
-            "node-noreport",
-            "vol-dp4-orphan",
-            "vm-dp4-8",
-        ))
+        .attach_volume(
+            dp4_attach_request("node-noreport", "vol-dp4-orphan", "vm-dp4-8"),
+            None,
+        )
         .await
         .expect("unreported classes must fail open (accept)");
     assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -9420,11 +9559,10 @@ async fn attach_volume_normalizes_legacy_localdisk_report_for_null_class() {
     seed_node_with_storage_classes(&pool, "node-legacy-probe", &["localdisk"]).await;
     seed_volume_with_class(&pool, "vol-dp4-null", Some("node-legacy-probe"), None).await;
     let ack = service
-        .attach_volume(dp4_attach_request(
-            "node-legacy-probe",
-            "vol-dp4-null",
-            "vm-dp4-9",
-        ))
+        .attach_volume(
+            dp4_attach_request("node-legacy-probe", "vol-dp4-null", "vm-dp4-9"),
+            None,
+        )
         .await
         .expect("legacy localdisk report + NULL class must accept");
     assert_eq!(ack.result.expect("ack result").status, "OK");

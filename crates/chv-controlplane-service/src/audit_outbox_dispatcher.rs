@@ -336,6 +336,66 @@ mod tests {
         (outbox, audit)
     }
 
+    /// The crash-window contract (#706): a path that commits its state and
+    /// the pre-minted outbox row in one transaction must retain the
+    /// evidence if the process dies before dispatch, and a restarted
+    /// dispatcher must replay it exactly once.
+    ///
+    /// The test writes a real state row (`operations`) and the outbox row
+    /// in one `BEGIN IMMEDIATE` transaction, commits, and then never calls
+    /// dispatch. A fresh dispatcher stands in for the post-restart process:
+    /// its first pass is the startup replay, and a second pass must be a
+    /// no-op. Deterministic — no SIGKILL needed, because the boundary the
+    /// contract cares about is "commit returned, no dispatch ran".
+    #[tokio::test]
+    async fn committed_state_and_outbox_replay_exactly_once_after_restart() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let repo = AuditOutboxRepository::new(test_db.pool.clone());
+
+        let mut tx = test_db
+            .pool
+            .begin_with("BEGIN IMMEDIATE;")
+            .await
+            .expect("begin adopted transaction");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, operation_type, status) \
+             VALUES ('op-restart', 'idem-restart', 'vm', 'CreateVm', 'Accepted')",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("state write");
+        chv_controlplane_store::audit_outbox::enqueue_on_tx(&mut tx, &input("ob-restart", 1_000))
+            .await
+            .expect("enqueue inside the state transaction");
+        tx.commit().await.expect("commit state + evidence together");
+
+        // Crash before dispatch: state is durable, evidence is pending.
+        assert_eq!(counts(&test_db.pool).await, (1, 0));
+
+        // Restart: a brand-new dispatcher drains the committed backlog.
+        let restarted = dispatcher(&repo, 7 * 86_400_000);
+        assert_eq!(
+            restarted
+                .dispatch_pass(1_000)
+                .await
+                .expect("startup replay"),
+            1
+        );
+        assert_eq!(
+            restarted.dispatch_pass(1_001).await.expect("second pass"),
+            0
+        );
+
+        assert_eq!(counts(&test_db.pool).await, (1, 1), "exactly one row");
+        let (state_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM operations WHERE operation_id = 'op-restart'")
+                .fetch_one(&test_db.pool)
+                .await
+                .expect("count state row");
+        assert_eq!(state_count, 1, "the committed state survives the restart");
+    }
+
     #[tokio::test]
     async fn dispatch_writes_exactly_one_audit_row_and_second_pass_is_noop() {
         let test_db = chv_controlplane_store::test_util::TestDb::new().await;

@@ -152,26 +152,26 @@ macro_rules! mock_lifecycle_impl {
 mock_lifecycle_impl! {
     create_vm(proto::CreateVmRequest),
     resize_vm(proto::ResizeVmRequest),
-    attach_volume(proto::AttachVolumeRequest),
-    detach_volume(proto::DetachVolumeRequest),
-    resize_volume(proto::ResizeVolumeRequest),
-    clone_volume(proto::CloneVolumeRequest),
     power_button_vm(proto::PowerButtonVmRequest),
     add_disk(proto::AddDiskRequest),
     remove_device(proto::RemoveDeviceRequest),
     add_net(proto::AddNetRequest),
     resize_disk(proto::ResizeDiskRequest),
-    snapshot_vm(proto::SnapshotVmRequest),
-    restore_snapshot(proto::RestoreSnapshotRequest),
     coredump_vm(proto::CoredumpVmRequest),
     start_network(proto::StartNetworkRequest),
     stop_network(proto::StopNetworkRequest),
     restart_network(proto::RestartNetworkRequest),
-    migrate_vm(proto::MigrateVmRequest),
     update_overlay(proto::UpdateOverlayRequest),
     send_gratuitous_arp(proto::SendGratuitousArpRequest),
     resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
     ; adopted:
+    attach_volume(proto::AttachVolumeRequest),
+    detach_volume(proto::DetachVolumeRequest),
+    resize_volume(proto::ResizeVolumeRequest),
+    clone_volume(proto::CloneVolumeRequest),
+    snapshot_vm(proto::SnapshotVmRequest),
+    restore_snapshot(proto::RestoreSnapshotRequest),
+    migrate_vm(proto::MigrateVmRequest),
     stop_vm(proto::StopVmRequest),
     reboot_vm(proto::RebootVmRequest),
     delete_vm(proto::DeleteVmRequest),
@@ -1848,7 +1848,7 @@ async fn server_audit_node_transition_oversized_payload_rolls_back_the_intent() 
 }
 
 #[tokio::test]
-async fn server_audit_unadopted_lifecycle_rpc_writes_one_direct_row_and_no_outbox() {
+async fn server_audit_adopted_mock_without_enqueue_writes_one_direct_row_and_no_outbox() {
     let db = TestDb::new().await;
     let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
         .with_audit(AuditLogRepository::new(db.pool.clone()));
@@ -1865,7 +1865,7 @@ async fn server_audit_unadopted_lifecycle_rpc_writes_one_direct_row_and_no_outbo
 
     assert!(
         outbox_rows(&db.pool).await.is_empty(),
-        "unadopted RPCs never touch the outbox"
+        "a mock that ignores the ticket enqueues nothing"
     );
     let rows = audit_rows(&db.pool).await;
     assert_eq!(rows.len(), 1, "exactly one direct row, as before");
@@ -2101,6 +2101,55 @@ fn snapshot_audit_insert(
         },
         created_at_ms,
     }
+}
+
+/// #706 review: a replayed VM snapshot must not claim a second outbox row.
+/// The first request accepts the operation and commits its evidence in the
+/// acceptance transaction; the replay finds the operation already
+/// `Accepted`, so the store enqueues nothing and the adapter records that
+/// request on the direct path. The replay's ticket must stay uncommitted:
+/// otherwise the committed-but-missing check logs a false error, and an
+/// outbox lookup error would drop that replay's evidence entirely.
+#[tokio::test]
+async fn server_audit_snapshot_vm_replay_records_direct_row_only() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    let server = adopted_lifecycle_server(&db);
+
+    let call = || {
+        node_transition_request(
+            proto::SnapshotVmRequest {
+                meta: Some(node_transition_meta("node-a", "req-snapshot-replay")),
+                node_id: "node-a".into(),
+                vm_id: "vm-a".into(),
+                destination: "lab-snap".into(),
+            },
+            "node-a",
+            "req-snapshot-replay",
+        )
+    };
+
+    server
+        .snapshot_vm(call())
+        .await
+        .expect("the fresh snapshot is accepted");
+    server
+        .snapshot_vm(call())
+        .await
+        .expect("the idempotent replay is accepted");
+
+    let outbox = outbox_rows(&db.pool).await;
+    assert_eq!(outbox.len(), 1, "the replay must not enqueue a second row");
+    assert_eq!(outbox[0].parse_payload().unwrap().action, "SnapshotVm");
+
+    let direct = audit_rows(&db.pool).await;
+    assert_eq!(
+        direct.len(),
+        1,
+        "the replay is recorded on the direct path, not the outbox"
+    );
+    assert_eq!(direct[0].action, "SnapshotVm");
 }
 
 /// The VM power/lifecycle RPCs whose intent write is outbox-coupled:
@@ -2888,26 +2937,27 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
 }
 
 #[tokio::test]
-async fn server_audit_unadopted_clone_volume_writes_one_direct_row_and_no_outbox() {
+async fn server_audit_unadopted_create_vm_writes_one_direct_row_and_no_outbox() {
     let db = TestDb::new().await;
     let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
         .with_audit(AuditLogRepository::new(db.pool.clone()));
 
     let request = peer_request(
-        proto::CloneVolumeRequest {
-            meta: Some(meta("op-clone-unadopted")),
+        proto::CreateVmRequest {
+            meta: Some(meta("op-create-unadopted")),
             node_id: "node-a".into(),
-            source_volume_id: "vol-a".into(),
-            target_volume_id: "vol-b".into(),
+            vm: None,
         },
         "node-a",
     );
-    // `CloneVolume` stays post-hoc: the mock returns Unsupported, and the
+    // `CreateVm` stays post-hoc: the mock returns Unsupported, and the
     // adapter records that one direct row without touching the outbox.
+    // (The clone/attach/snapshot/migrate family is adopted; its coupling
+    // is pinned at the store tier and by the routed BFF test.)
     server
-        .clone_volume(request)
+        .create_vm(request)
         .await
-        .expect_err("the mock clone is unimplemented");
+        .expect_err("the mock create is unimplemented");
 
     assert!(
         outbox_rows(&db.pool).await.is_empty(),
@@ -2915,11 +2965,10 @@ async fn server_audit_unadopted_clone_volume_writes_one_direct_row_and_no_outbox
     );
     let rows = audit_rows(&db.pool).await;
     assert_eq!(rows.len(), 1, "exactly one direct row, as before");
-    assert_eq!(rows[0].action, "CloneVolume");
+    assert_eq!(rows[0].action, "CreateVm");
     assert_eq!(rows[0].outcome, "failed");
     assert_eq!(rows[0].status_code, 501);
-    assert_eq!(rows[0].resource_kind.as_deref(), Some("volume"));
-    assert_eq!(rows[0].resource_id.as_deref(), Some("vol-a"));
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("vm"));
 }
 
 // ---------------------------------------------------------------------------

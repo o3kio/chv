@@ -635,6 +635,7 @@ pub async fn create_volume(
 pub async fn mutate_volume(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -652,6 +653,10 @@ pub async fn mutate_volume(
     require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
     // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
     require_volume_not_deleting(&mut conn, &volume_id).await?;
+    // Do not hold a pool connection across the dispatch: the in-process
+    // adapter opens its own transaction, and a single-connection pool
+    // (tests, saturated deployments) would otherwise self-block.
+    drop(conn);
 
     let action = payload
         .get("action")
@@ -671,7 +676,15 @@ pub async fn mutate_volume(
 
     let response = state
         .mutations
-        .mutate_volume(volume_id, action, force, resize_bytes, vm_id, claims.sub)
+        .mutate_volume_with_audit(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            vm_id,
+            claims.sub,
+            ticket.as_ref(),
+        )
         .await?;
 
     state.cache.invalidate("volumes:").await;
@@ -687,6 +700,7 @@ pub async fn mutate_volume(
 pub async fn snapshot_volume(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -704,6 +718,10 @@ pub async fn snapshot_volume(
     require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
     // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
     require_volume_not_deleting(&mut conn, &volume_id).await?;
+    // Do not hold a pool connection across the dispatch: the in-process
+    // adapter opens its own transaction, and a single-connection pool
+    // (tests, saturated deployments) would otherwise self-block.
+    drop(conn);
     let snapshot_name = payload
         .get("snapshot_name")
         .and_then(|v| v.as_str())
@@ -712,7 +730,7 @@ pub async fn snapshot_volume(
 
     let response = state
         .mutations
-        .snapshot_volume(volume_id, snapshot_name, claims.sub)
+        .snapshot_volume_with_audit(volume_id, snapshot_name, claims.sub, ticket.as_ref())
         .await?;
 
     state.cache.invalidate("volumes:").await;
@@ -728,6 +746,7 @@ pub async fn snapshot_volume(
 pub async fn restore_volume_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -745,6 +764,10 @@ pub async fn restore_volume_snapshot(
     require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
     // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
     require_volume_not_deleting(&mut conn, &volume_id).await?;
+    // Do not hold a pool connection across the dispatch: the in-process
+    // adapter opens its own transaction, and a single-connection pool
+    // (tests, saturated deployments) would otherwise self-block.
+    drop(conn);
     let snapshot_name = payload
         .get("snapshot_name")
         .and_then(|v| v.as_str())
@@ -753,7 +776,7 @@ pub async fn restore_volume_snapshot(
 
     let response = state
         .mutations
-        .restore_volume_snapshot(volume_id, snapshot_name, claims.sub)
+        .restore_volume_snapshot_with_audit(volume_id, snapshot_name, claims.sub, ticket.as_ref())
         .await?;
 
     state.cache.invalidate("volumes:").await;
@@ -769,6 +792,7 @@ pub async fn restore_volume_snapshot(
 pub async fn delete_volume_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -786,6 +810,10 @@ pub async fn delete_volume_snapshot(
     require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
     // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
     require_volume_not_deleting(&mut conn, &volume_id).await?;
+    // Do not hold a pool connection across the dispatch: the in-process
+    // adapter opens its own transaction, and a single-connection pool
+    // (tests, saturated deployments) would otherwise self-block.
+    drop(conn);
     let snapshot_name = payload
         .get("snapshot_name")
         .and_then(|v| v.as_str())
@@ -794,7 +822,7 @@ pub async fn delete_volume_snapshot(
 
     let response = state
         .mutations
-        .delete_volume_snapshot(volume_id, snapshot_name, claims.sub)
+        .delete_volume_snapshot_with_audit(volume_id, snapshot_name, claims.sub, ticket.as_ref())
         .await?;
 
     state.cache.invalidate("volumes:").await;
@@ -810,6 +838,7 @@ pub async fn delete_volume_snapshot(
 pub async fn clone_volume(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -835,6 +864,8 @@ pub async fn clone_volume(
     // clone SOURCE is the volume whose backing store the destroy
     // removes, so a clone replayed against it is refused.
     require_volume_not_deleting(&mut conn, &source_volume_id).await?;
+    // Do not hold a pool connection across the dispatch (see mutate_volume).
+    drop(conn);
     let target_volume_id = payload
         .get("target_volume_id")
         .and_then(|v| v.as_str())
@@ -843,7 +874,12 @@ pub async fn clone_volume(
 
     let response = state
         .mutations
-        .clone_volume(source_volume_id, target_volume_id, claims.sub)
+        .clone_volume_with_audit(
+            source_volume_id,
+            target_volume_id,
+            claims.sub,
+            ticket.as_ref(),
+        )
         .await?;
 
     state.cache.invalidate("volumes:").await;

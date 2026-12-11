@@ -5,6 +5,10 @@ use chv_webui_bff_api::chv_webui_bff_v1::{
 
 use crate::error::BffError;
 
+// The audited twins add the request's outbox ticket to the existing
+// dispatch signatures; `mutate_volume_with_audit` is one over the lint
+// limit, and the `async_trait` expansion reports the same count.
+#[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait MutationService: Send + Sync {
     /// Start/stop/reboot a VM.
@@ -60,12 +64,45 @@ pub trait MutationService: Send + Sync {
         }
     }
 
+    /// Mode-aware migration with the request's audit-outbox ticket (#706).
+    ///
+    /// The default ignores the ticket and delegates, preserving the direct
+    /// post-hoc insert for adapters that cannot couple.
+    async fn migrate_vm_with_mode_and_audit(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.migrate_vm_with_mode(vm_id, target_node_id, pause_first, mode, requested_by)
+            .await
+    }
+
     async fn snapshot_vm(
         &self,
         vm_id: String,
         destination: String,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError>;
+
+    /// `snapshot_vm` with the request's audit-outbox ticket (#706).
+    ///
+    /// The default ignores the ticket and delegates, so test doubles that
+    /// do not model adoption keep their existing direct-write behavior. The
+    /// control-plane adapter overrides this to commit the outbox row with
+    /// the operation acceptance.
+    async fn snapshot_vm_with_audit(
+        &self,
+        vm_id: String,
+        destination: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.snapshot_vm(vm_id, destination, requested_by).await
+    }
 
     async fn restore_snapshot(
         &self,
@@ -74,12 +111,34 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError>;
 
+    /// `restore_snapshot` with the request's audit-outbox ticket (#706).
+    async fn restore_snapshot_with_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.restore_snapshot(vm_id, source, requested_by).await
+    }
+
     async fn mutate_node(
         &self,
         node_id: String,
         action: String,
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError>;
+
+    /// `mutate_node` with the request's audit-outbox ticket (#706).
+    async fn mutate_node_with_audit(
+        &self,
+        node_id: String,
+        action: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.mutate_node(node_id, action, requested_by).await
+    }
 
     /// Remove a node (destructive lifecycle change). Defaults to the legacy
     /// `mutate_node` action so test doubles keep compiling; the control-plane
@@ -95,6 +154,19 @@ pub trait MutationService: Send + Sync {
             .await
     }
 
+    /// `remove_node` with the request's audit-outbox ticket (#706).
+    async fn remove_node_with_audit(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        reason: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.remove_node(node_id, allow_workload_stop, reason, requested_by)
+            .await
+    }
+
     /// Drain a node with the explicit workload-stop opt-in.
     async fn drain_node(
         &self,
@@ -103,6 +175,18 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError> {
         self.mutate_node(node_id, "drain".into(), requested_by)
+            .await
+    }
+
+    /// `drain_node` with the request's audit-outbox ticket (#706).
+    async fn drain_node_with_audit(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.drain_node(node_id, allow_workload_stop, requested_by)
             .await
     }
 
@@ -118,6 +202,19 @@ pub trait MutationService: Send + Sync {
             .await
     }
 
+    /// `enter_maintenance` with the request's audit-outbox ticket (#706).
+    async fn enter_maintenance_with_audit(
+        &self,
+        node_id: String,
+        reason: String,
+        force: bool,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.enter_maintenance(node_id, reason, force, requested_by)
+            .await
+    }
+
     async fn mutate_volume(
         &self,
         volume_id: String,
@@ -128,12 +225,39 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
 
+    /// `mutate_volume` with the request's audit-outbox ticket (#706).
+    async fn mutate_volume_with_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        vm_id: Option<String>,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.mutate_volume(volume_id, action, force, resize_bytes, vm_id, requested_by)
+            .await
+    }
+
     async fn snapshot_volume(
         &self,
         volume_id: String,
         snapshot_name: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
+
+    /// `snapshot_volume` with the request's audit-outbox ticket (#706).
+    async fn snapshot_volume_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.snapshot_volume(volume_id, snapshot_name, requested_by)
+            .await
+    }
 
     async fn restore_volume_snapshot(
         &self,
@@ -142,6 +266,18 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
 
+    /// `restore_volume_snapshot` with the request's audit-outbox ticket (#706).
+    async fn restore_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.restore_volume_snapshot(volume_id, snapshot_name, requested_by)
+            .await
+    }
+
     async fn delete_volume_snapshot(
         &self,
         volume_id: String,
@@ -149,12 +285,36 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
 
+    /// `delete_volume_snapshot` with the request's audit-outbox ticket (#706).
+    async fn delete_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.delete_volume_snapshot(volume_id, snapshot_name, requested_by)
+            .await
+    }
+
     async fn clone_volume(
         &self,
         source_volume_id: String,
         target_volume_id: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
+
+    /// `clone_volume` with the request's audit-outbox ticket (#706).
+    async fn clone_volume_with_audit(
+        &self,
+        source_volume_id: String,
+        target_volume_id: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.clone_volume(source_volume_id, target_volume_id, requested_by)
+            .await
+    }
 
     async fn mutate_network(
         &self,

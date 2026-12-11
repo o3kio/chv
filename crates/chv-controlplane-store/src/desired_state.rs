@@ -839,18 +839,11 @@ impl DesiredStateRepository {
     /// the delete's agent handler evicts the volume from its cache,
     /// so any fragment still in flight carries a generation the
     /// existing `<=` guard already refuses.
-    async fn refuse_volume_patch_if_deleting(
-        &self,
-        volume_id: &ResourceId,
-        generation: i64,
-    ) -> Result<(), StoreError> {
-        let mut conn = self.pool.acquire().await?;
-        Self::refuse_volume_patch_if_deleting_on(&mut conn, volume_id, generation).await
-    }
-
-    /// [`Self::refuse_volume_patch_if_deleting`] on an explicit connection.
+    /// Refuse a volume patch against a `Deleting` tombstone on an explicit
+    /// connection.
     ///
-    /// The adopted [`Self::set_volume_snapshot`] path must run this check
+    /// The adopted [`Self::set_volume_snapshot`], [`Self::set_volume_attachment`],
+    /// and [`Self::set_volume_resize`] paths must run this check
     /// on the SAME connection that holds its `BEGIN IMMEDIATE` write
     /// transaction. The pool-level helper would acquire a *second*
     /// connection while the first still holds the write lock: that costs a
@@ -885,8 +878,35 @@ impl DesiredStateRepository {
         })
     }
 
+    /// Persist a volume attachment intent.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the patch, its tombstone/liveness checks, and the outbox
+    /// enqueue share one `BEGIN IMMEDIATE` transaction, so the evidence
+    /// commits with the attachment change or not at all. Every other caller
+    /// passes `None` and keeps the original autocommit statement.
     pub async fn set_volume_attachment(
         &self,
+        input: &VolumeAttachmentPatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_volume_attachment_on(&mut conn, input).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_volume_attachment_on(&mut tx, input).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_volume_attachment_on(
+        conn: &mut sqlx::SqliteConnection,
         input: &VolumeAttachmentPatchInput,
     ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
@@ -898,7 +918,7 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(input.attached_vm_id.as_ref().map(ResourceId::as_str))
             .bind(input.requested_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -929,7 +949,7 @@ impl DesiredStateRepository {
                 let live: Option<i64> =
                     sqlx::query_scalar("SELECT 1 FROM live_vms WHERE vm_id = $1")
                         .bind(vm_id.as_str())
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(&mut *conn)
                         .await?;
                 if live.is_none() {
                     return Err(StoreError::NotFound {
@@ -940,16 +960,40 @@ impl DesiredStateRepository {
             }
             // #522 (review S1): a 'Deleting' tombstone blocks the
             // conflict arm (see the SQL) — refuse loudly instead of
-            // reporting a stale generation.
-            return self
-                .refuse_volume_patch_if_deleting(&input.volume_id, generation)
+            // reporting a stale generation. Runs on the same connection so
+            // the adopted transaction never opens a second one while it
+            // holds the write lock.
+            return Self::refuse_volume_patch_if_deleting_on(conn, &input.volume_id, generation)
                 .await;
         }
         Ok(())
     }
 
+    /// Persist a volume resize intent.
+    ///
+    /// `audit` follows [`Self::set_volume_attachment`].
     pub async fn set_volume_resize(
         &self,
+        input: &VolumeResizePatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_volume_resize_on(&mut conn, input).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_volume_resize_on(&mut tx, input).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_volume_resize_on(
+        conn: &mut sqlx::SqliteConnection,
         input: &VolumeResizePatchInput,
     ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
@@ -961,7 +1005,7 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(input.resize_to_bytes)
             .bind(input.requested_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -975,9 +1019,9 @@ impl DesiredStateRepository {
         if result.rows_affected() == 0 {
             // #522 (review S1): a 'Deleting' tombstone blocks the
             // conflict arm (see the SQL) — refuse loudly instead of
-            // reporting a stale generation.
-            return self
-                .refuse_volume_patch_if_deleting(&input.volume_id, generation)
+            // reporting a stale generation. Same-connection check (see
+            // `set_volume_attachment_on`).
+            return Self::refuse_volume_patch_if_deleting_on(conn, &input.volume_id, generation)
                 .await;
         }
         Ok(())
@@ -1099,11 +1143,19 @@ impl DesiredStateRepository {
     /// The general [`Self::upsert_volume`] path (agent fragment
     /// reconcile) is deliberately untouched: clone is the only writer
     /// that must not see a pre-existing target row.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present and this call actually materializes the target, the inserts
+    /// and the enqueue share the transaction, so the evidence commits with
+    /// the clone target. A no-op replay (`own_replay` with a matching row)
+    /// writes nothing and therefore enqueues nothing; the caller must let
+    /// the direct path record that request.
     pub async fn materialize_clone_target(
         &self,
         source_volume_id: &ResourceId,
         spec: &CloneTargetSpec,
         own_replay: bool,
+        audit: Option<&AuditOutboxInsert>,
     ) -> Result<CloneTargetMaterialization, StoreError> {
         // BEGIN IMMEDIATE: acquire SQLite's RESERVED lock at transaction
         // start, serializing concurrent writers from the get-go (repo
@@ -1211,6 +1263,12 @@ impl DesiredStateRepository {
                 id: spec.target_volume_id.to_string(),
                 incoming: generation,
             });
+        }
+
+        // #706: enqueue is the last fallible statement, so `Ok` from this
+        // call means the clone target and its evidence committed together.
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
         }
 
         tx.commit().await?;

@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
 use crate::BffError;
@@ -127,6 +128,7 @@ pub async fn list_vm_snapshots(
 pub async fn create_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -164,6 +166,9 @@ pub async fn create_snapshot(
         .await
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     super::vms::require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    // Do not hold a pool connection across the dispatch and the snapshot-row
+    // writes; a single-connection pool would otherwise self-block.
+    drop(conn);
 
     // Check VM power state for quiescence advisory
     let (runtime_status, health_status): (Option<String>, Option<String>) = sqlx::query_as(
@@ -218,7 +223,12 @@ pub async fn create_snapshot(
     // to `snapshot_path` for cleanup.
     let response = match state
         .mutations
-        .snapshot_vm(vm_id.clone(), snapshot_path.clone(), claims.sub.clone())
+        .snapshot_vm_with_audit(
+            vm_id.clone(),
+            snapshot_path.clone(),
+            claims.sub.clone(),
+            ticket.as_ref(),
+        )
         .await
     {
         Ok(response) => response,
@@ -398,6 +408,7 @@ async fn remove_snapshot_artifact(
 pub async fn delete_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -432,6 +443,7 @@ pub async fn delete_snapshot(
         claims.role == "admin",
     )
     .await?;
+    drop(conn);
 
     // Remove the backing artifact before the row that points at it. If the
     // removal fails, keep the row so a retry is possible; deleting the row
@@ -440,11 +452,21 @@ pub async fn delete_snapshot(
 
     crate::audit::log_mutation(&claims.sub, "delete_snapshot", "snapshot", &snapshot_id);
 
+    // #706: the row delete and its audit evidence share one commit. The
+    // artifact removal above is external work that precedes the transaction;
+    // a crash between them leaves the row (and its pointer) intact, which is
+    // the retryable shape this handler already had.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin snapshot delete: {}", e)))?;
     sqlx::query("DELETE FROM vm_snapshots WHERE snapshot_id = ?")
         .bind(&snapshot_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete snapshot: {}", e)))?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("overview").await;
 
@@ -458,6 +480,7 @@ pub async fn delete_snapshot(
 pub async fn restore_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -496,6 +519,7 @@ pub async fn restore_snapshot(
         claims.role == "admin",
     )
     .await?;
+    drop(conn);
 
     // Check VM power state — must be stopped before restoring a snapshot
     let (runtime_status, health_status): (Option<String>, Option<String>) = sqlx::query_as(
@@ -533,10 +557,11 @@ pub async fn restore_snapshot(
     // Dispatch restore operation through control plane
     let response = state
         .mutations
-        .restore_snapshot(
+        .restore_snapshot_with_audit(
             snapshot.vm_id.clone(),
             snapshot.snapshot_path.clone(),
             claims.sub.clone(),
+            ticket.as_ref(),
         )
         .await
         .map_err(|e| BffError::Internal(format!("failed to dispatch restore: {:?}", e)))?;

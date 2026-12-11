@@ -44,6 +44,27 @@ struct VolumeLookupRow {
     migratable: i64,
 }
 
+/// Build the lifecycle-service coupling for one BFF request (#706).
+///
+/// `insert` is the ticket's pre-minted row. The caller keeps it alive for
+/// the duration of the call so the returned coupling can borrow it; passing
+/// `None` (every non-adopted caller) leaves the coupling `None` and keeps
+/// the original direct-write behavior. Mirrors the inline shape `mutate_vm`
+/// has used since the power family was adopted.
+fn build_coupling<'a>(
+    audit: Option<&'a chv_webui_bff::audit::AuditOutboxTicket>,
+    insert: &'a mut Option<chv_controlplane_store::AuditOutboxInsert>,
+) -> Option<crate::audit_coupling::AdoptedAudit<'a>> {
+    *insert = audit.map(|ticket| ticket.outbox_insert());
+    match (audit, insert.as_ref()) {
+        (Some(ticket), Some(insert)) => Some(crate::audit_coupling::AdoptedAudit::new(
+            insert,
+            ticket.committed_flag(),
+        )),
+        _ => None,
+    }
+}
+
 impl ControlPlaneMutationService {
     pub fn new(pool: StorePool, lifecycle_service: Arc<dyn LifecycleService>) -> Self {
         Self {
@@ -210,7 +231,10 @@ impl ControlPlaneMutationService {
         pause_first: bool,
         mode: Option<proto::MigrationMode>,
         requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
         let mode_value = mode.map(|mode| mode as i32).unwrap_or(0);
         if !crate::migration::MigrationMode::is_valid_proto(mode_value) {
             return Err(BffError::BadRequest(format!(
@@ -264,31 +288,665 @@ impl ControlPlaneMutationService {
         );
         let ack = self
             .lifecycle_service
-            .migrate_vm(proto::MigrateVmRequest {
-                meta,
-                node_id: source_node_id.clone(),
-                vm_id: vm_id.clone(),
-                source_node_id: source_node_id.clone(),
-                destination_node_id: target_node_id,
-                // Issue #394 Option C: the operator's opt-in
-                // stop-the-world mode. The tuning fields stay 0
-                // ("use stord's defaults") — pause_first is the only
-                // field the agent currently reads. E09 adds the mode as
-                // an additive carrier.
-                config: Some(proto::MigrationConfig {
-                    dirty_threshold_blocks: 0,
-                    max_convergence_rounds: 0,
-                    block_size_bytes: 0,
-                    total_timeout_seconds: 0,
-                    pause_first,
-                    // Minted later by the orchestrator, immediately before
-                    // dispatching to the source agent (issue #663).
-                    volume_authorizations: Vec::new(),
-                    allow_insecure_unauthenticated: false,
-                    mode: mode_value,
-                    receiver_url: String::new(),
-                }),
-            })
+            .migrate_vm(
+                proto::MigrateVmRequest {
+                    meta,
+                    node_id: source_node_id.clone(),
+                    vm_id: vm_id.clone(),
+                    source_node_id: source_node_id.clone(),
+                    destination_node_id: target_node_id,
+                    // Issue #394 Option C: the operator's opt-in
+                    // stop-the-world mode. The tuning fields stay 0
+                    // ("use stord's defaults") — pause_first is the only
+                    // field the agent currently reads. E09 adds the mode as
+                    // an additive carrier.
+                    config: Some(proto::MigrationConfig {
+                        dirty_threshold_blocks: 0,
+                        max_convergence_rounds: 0,
+                        block_size_bytes: 0,
+                        total_timeout_seconds: 0,
+                        pause_first,
+                        // Minted later by the orchestrator, immediately before
+                        // dispatching to the source agent (issue #663).
+                        volume_authorizations: Vec::new(),
+                        allow_insecure_unauthenticated: false,
+                        mode: mode_value,
+                        receiver_url: String::new(),
+                    }),
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVmResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            vm_id,
+            summary: result.human_summary,
+        })
+    }
+}
+
+impl ControlPlaneMutationService {
+    async fn mutate_node_inner(
+        &self,
+        node_id: String,
+        action: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+
+        let ack = match action.as_str() {
+            "pause_scheduling" => {
+                self.lifecycle_service
+                    .pause_node_scheduling(
+                        proto::PauseNodeSchedulingRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "resume_scheduling" => {
+                self.lifecycle_service
+                    .resume_node_scheduling(
+                        proto::ResumeNodeSchedulingRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "drain" => {
+                self.lifecycle_service
+                    .drain_node(
+                        proto::DrainNodeRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            allow_workload_stop: false,
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "enter_maintenance" => {
+                self.lifecycle_service
+                    .enter_maintenance(
+                        proto::EnterMaintenanceRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            reason: "webui initiated".into(),
+                            force: false,
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "exit_maintenance" => {
+                self.lifecycle_service
+                    .exit_maintenance(
+                        proto::ExitMaintenanceRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
+        };
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateNodeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            node_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn remove_node_inner(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        reason: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .remove_node(
+                proto::RemoveNodeRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    allow_workload_stop,
+                    reason,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+    }
+
+    async fn drain_node_inner(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .drain_node(
+                proto::DrainNodeRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    allow_workload_stop,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+    }
+
+    async fn enter_maintenance_inner(
+        &self,
+        node_id: String,
+        reason: String,
+        force: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .enter_maintenance(
+                proto::EnterMaintenanceRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    reason,
+                    force,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mutate_volume_inner(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        vm_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        // Look up the volume's node_id from volumes and attachment/size from volume_desired_state/volumes.
+        let row = sqlx::query_as::<_, VolumeLookupRow>(
+            r#"
+            SELECT
+                v.node_id as node_id,
+                vds.attached_vm_id as vm_id,
+                v.capacity_bytes as size_bytes,
+                v.storage_class as storage_class,
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
+            FROM volumes v
+            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            WHERE v.volume_id = ?
+            "#,
+        )
+        .bind(&volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+
+        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
+
+        let ack = match action.as_str() {
+            "attach" => {
+                let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
+                // E07/E09: an `nfs` attach carries the same fresh export
+                // identity the create carrier sends, resolved through the
+                // shared create-path facts gate.
+                let nfs_spec = if row.storage_class.as_deref() == Some("nfs") {
+                    let record = crate::orchestrator::resolve_nfs_mount_record(
+                        &self.pool,
+                        &row.node_id,
+                        "volume attach dispatch",
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        chv_errors::ChvError::InvalidArgument { reason, .. } => {
+                            BffError::BadRequest(reason)
+                        }
+                        other => BffError::Internal(other.to_string()),
+                    })?;
+                    Some(crate::node_client::NfsSpec {
+                        mount_path: record.mount_path,
+                        fsid: record.fsid,
+                        image_type: row.image_type.clone().unwrap_or_else(|| "raw".to_string()),
+                        migratable: row.migratable != 0,
+                    })
+                } else {
+                    None
+                };
+                self.lifecycle_service
+                    .attach_volume(
+                        proto::AttachVolumeRequest {
+                            meta,
+                            node_id: row.node_id.clone(),
+                            volume: Some(proto::VolumeMutationSpec {
+                                volume_id: volume_id.clone(),
+                                vm_id: target_vm_id,
+                                // #379 PR 2 (A9): the volume's class rides the
+                                // attach mutation — the same producer shape as
+                                // the orchestrator's A8 dispatch
+                                // (`volume_attach_spec_json`): `{}` for a
+                                // NULL-class volume (PR 3 correction — parses
+                                // at the agent's A4 seam, still key-free),
+                                // `{"backend_class": …}` when the volume
+                                // carries a class. #533: the volume's KIND
+                                // rides it too, so a standalone ('data')
+                                // volume's attach opens at the #513 create
+                                // carrier's `{volume_id}.img` locator — not
+                                // the A4 bare-id default's second file.
+                                volume_spec_json: crate::node_client::volume_attach_spec_json(
+                                    &volume_id,
+                                    row.storage_class.as_deref(),
+                                    row.volume_kind.as_deref(),
+                                    nfs_spec.as_ref(),
+                                ),
+                            }),
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "detach" => {
+                // The explicit `vm_id` wins over the stored attachment, the
+                // same precedence as attach: after a failed node dispatch the
+                // CP has already cleared `attached_vm_id`, but stord's session
+                // still names the VM, and only an explicit id can detach it
+                // (#711 fifth review).
+                let target_vm_id = vm_id.or_else(|| row.vm_id.clone()).unwrap_or_default();
+                self.lifecycle_service
+                    .detach_volume(
+                        proto::DetachVolumeRequest {
+                            meta,
+                            node_id: row.node_id.clone(),
+                            vm_id: target_vm_id,
+                            volume_id: volume_id.clone(),
+                            force,
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            "resize" => {
+                let new_size = resize_bytes.ok_or_else(|| {
+                    BffError::BadRequest("resize_bytes is required for resize action".into())
+                })?;
+                self.lifecycle_service
+                    .resize_volume(
+                        proto::ResizeVolumeRequest {
+                            meta,
+                            node_id: row.node_id.clone(),
+                            volume_id: volume_id.clone(),
+                            new_size_bytes: new_size,
+                        },
+                        coupling.as_ref(),
+                    )
+                    .await
+            }
+            _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
+        };
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVolumeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            volume_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn snapshot_volume_inner(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let row = sqlx::query_as::<_, VolumeLookupRow>(
+            r#"
+            SELECT
+                v.node_id as node_id,
+                vds.attached_vm_id as vm_id,
+                v.capacity_bytes as size_bytes,
+                v.storage_class as storage_class,
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
+            FROM volumes v
+            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            WHERE v.volume_id = ?
+            "#,
+        )
+        .bind(&volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+
+        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .snapshot_volume(
+                proto::SnapshotVolumeRequest {
+                    meta,
+                    node_id: row.node_id.clone(),
+                    volume_id: volume_id.clone(),
+                    snapshot_name,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVolumeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            volume_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn restore_volume_snapshot_inner(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let row = sqlx::query_as::<_, VolumeLookupRow>(
+            r#"
+            SELECT
+                v.node_id as node_id,
+                vds.attached_vm_id as vm_id,
+                v.capacity_bytes as size_bytes,
+                v.storage_class as storage_class,
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
+            FROM volumes v
+            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            WHERE v.volume_id = ?
+            "#,
+        )
+        .bind(&volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+
+        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .restore_volume(
+                proto::RestoreVolumeRequest {
+                    meta,
+                    node_id: row.node_id.clone(),
+                    volume_id: volume_id.clone(),
+                    snapshot_name,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVolumeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            volume_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn delete_volume_snapshot_inner(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let row = sqlx::query_as::<_, VolumeLookupRow>(
+            r#"
+            SELECT
+                v.node_id as node_id,
+                vds.attached_vm_id as vm_id,
+                v.capacity_bytes as size_bytes,
+                v.storage_class as storage_class,
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
+            FROM volumes v
+            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            WHERE v.volume_id = ?
+            "#,
+        )
+        .bind(&volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+
+        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .delete_volume_snapshot(
+                proto::DeleteVolumeSnapshotRequest {
+                    meta,
+                    node_id: row.node_id.clone(),
+                    volume_id: volume_id.clone(),
+                    snapshot_name,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVolumeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            volume_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn clone_volume_inner(
+        &self,
+        source_volume_id: String,
+        target_volume_id: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let row = sqlx::query_as::<_, VolumeLookupRow>(
+            r#"
+            SELECT
+                v.node_id as node_id,
+                vds.attached_vm_id as vm_id,
+                v.capacity_bytes as size_bytes,
+                v.storage_class as storage_class,
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
+            FROM volumes v
+            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
+            WHERE v.volume_id = ?
+            "#,
+        )
+        .bind(&source_volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
+        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", source_volume_id)))?;
+
+        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .clone_volume(
+                proto::CloneVolumeRequest {
+                    meta,
+                    node_id: row.node_id.clone(),
+                    source_volume_id: source_volume_id.clone(),
+                    target_volume_id: target_volume_id.clone(),
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVolumeResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            volume_id: target_volume_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn snapshot_vm_inner(
+        &self,
+        vm_id: String,
+        destination: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let node_id =
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
+                .bind(&vm_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .snapshot_vm(
+                proto::SnapshotVmRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    vm_id: vm_id.clone(),
+                    destination,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVmResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            vm_id,
+            summary: result.human_summary,
+        })
+    }
+
+    async fn restore_snapshot_inner(
+        &self,
+        vm_id: String,
+        source: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let node_id =
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
+                .bind(&vm_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+
+        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        let ack = self
+            .lifecycle_service
+            .restore_snapshot(
+                proto::RestoreSnapshotRequest {
+                    meta,
+                    node_id: node_id.clone(),
+                    vm_id: vm_id.clone(),
+                    source,
+                },
+                coupling.as_ref(),
+            )
             .await;
 
         let ack = Self::map_ack(ack)?;
@@ -466,7 +1124,7 @@ impl MutationService for ControlPlaneMutationService {
     ) -> Result<MutateVmResponse, BffError> {
         // Legacy/absent mode: no `mode` is carried, so the #656 gate and the
         // journaled correlation_id stay byte-identical to the pre-E09 path.
-        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, None, requested_by)
+        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, None, requested_by, None)
             .await
     }
 
@@ -492,8 +1150,41 @@ impl MutationService for ControlPlaneMutationService {
                 )))
             }
         };
-        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, mode, requested_by)
+        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, mode, requested_by, None)
             .await
+    }
+
+    /// [`MutationService::migrate_vm_with_mode_and_audit`]: the mode-aware
+    /// entry point with the request's audit-outbox ticket committed by the
+    /// operation acceptance (#706).
+    async fn migrate_vm_with_mode_and_audit(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mode = match mode.as_deref().map(str::trim) {
+            None | Some("") | Some("local_precopy") => None,
+            Some("shared_storage_memory") => Some(proto::MigrationMode::SharedStorageMemory),
+            Some(other) => {
+                return Err(BffError::BadRequest(format!(
+                    "unknown migration mode '{other}': expected local_precopy or \
+                     shared_storage_memory"
+                )))
+            }
+        };
+        self.migrate_vm_mode_aware(
+            vm_id,
+            target_node_id,
+            pause_first,
+            mode,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn snapshot_vm(
@@ -502,37 +1193,19 @@ impl MutationService for ControlPlaneMutationService {
         destination: String,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
-        let node_id =
-            // #792: a succeeded-delete tombstone is not mutable.
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
-                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+        self.snapshot_vm_inner(vm_id, destination, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .snapshot_vm(proto::SnapshotVmRequest {
-                meta,
-                node_id: node_id.clone(),
-                vm_id: vm_id.clone(),
-                destination,
-            })
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVmResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            vm_id,
-            summary: result.human_summary,
-        })
+    async fn snapshot_vm_with_audit(
+        &self,
+        vm_id: String,
+        destination: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.snapshot_vm_inner(vm_id, destination, requested_by, audit)
+            .await
     }
 
     async fn restore_snapshot(
@@ -541,37 +1214,19 @@ impl MutationService for ControlPlaneMutationService {
         source: String,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
-        let node_id =
-            // #792: a succeeded-delete tombstone is not mutable.
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
-                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+        self.restore_snapshot_inner(vm_id, source, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .restore_snapshot(proto::RestoreSnapshotRequest {
-                meta,
-                node_id: node_id.clone(),
-                vm_id: vm_id.clone(),
-                source,
-            })
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVmResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            vm_id,
-            summary: result.human_summary,
-        })
+    async fn restore_snapshot_with_audit(
+        &self,
+        vm_id: String,
+        source: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.restore_snapshot_inner(vm_id, source, requested_by, audit)
+            .await
     }
 
     async fn mutate_node(
@@ -580,81 +1235,19 @@ impl MutationService for ControlPlaneMutationService {
         action: String,
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError> {
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
+        self.mutate_node_inner(node_id, action, requested_by, None)
+            .await
+    }
 
-        let ack = match action.as_str() {
-            "pause_scheduling" => {
-                self.lifecycle_service
-                    .pause_node_scheduling(
-                        proto::PauseNodeSchedulingRequest {
-                            meta,
-                            node_id: node_id.clone(),
-                        },
-                        None,
-                    )
-                    .await
-            }
-            "resume_scheduling" => {
-                self.lifecycle_service
-                    .resume_node_scheduling(
-                        proto::ResumeNodeSchedulingRequest {
-                            meta,
-                            node_id: node_id.clone(),
-                        },
-                        None,
-                    )
-                    .await
-            }
-            "drain" => {
-                self.lifecycle_service
-                    .drain_node(
-                        proto::DrainNodeRequest {
-                            meta,
-                            node_id: node_id.clone(),
-                            allow_workload_stop: false,
-                        },
-                        None,
-                    )
-                    .await
-            }
-            "enter_maintenance" => {
-                self.lifecycle_service
-                    .enter_maintenance(
-                        proto::EnterMaintenanceRequest {
-                            meta,
-                            node_id: node_id.clone(),
-                            reason: "webui initiated".into(),
-                            force: false,
-                        },
-                        None,
-                    )
-                    .await
-            }
-            "exit_maintenance" => {
-                self.lifecycle_service
-                    .exit_maintenance(
-                        proto::ExitMaintenanceRequest {
-                            meta,
-                            node_id: node_id.clone(),
-                        },
-                        None,
-                    )
-                    .await
-            }
-            _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
-        };
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateNodeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            node_id,
-            summary: result.human_summary,
-        })
+    async fn mutate_node_with_audit(
+        &self,
+        node_id: String,
+        action: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.mutate_node_inner(node_id, action, requested_by, audit)
+            .await
     }
 
     async fn remove_node(
@@ -664,20 +1257,20 @@ impl MutationService for ControlPlaneMutationService {
         reason: String,
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError> {
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .remove_node(
-                proto::RemoveNodeRequest {
-                    meta,
-                    node_id: node_id.clone(),
-                    allow_workload_stop,
-                    reason,
-                },
-                None,
-            )
-            .await;
-        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+        self.remove_node_inner(node_id, allow_workload_stop, reason, requested_by, None)
+            .await
+    }
+
+    async fn remove_node_with_audit(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        reason: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.remove_node_inner(node_id, allow_workload_stop, reason, requested_by, audit)
+            .await
     }
 
     async fn drain_node(
@@ -686,19 +1279,19 @@ impl MutationService for ControlPlaneMutationService {
         allow_workload_stop: bool,
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError> {
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .drain_node(
-                proto::DrainNodeRequest {
-                    meta,
-                    node_id: node_id.clone(),
-                    allow_workload_stop,
-                },
-                None,
-            )
-            .await;
-        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+        self.drain_node_inner(node_id, allow_workload_stop, requested_by, None)
+            .await
+    }
+
+    async fn drain_node_with_audit(
+        &self,
+        node_id: String,
+        allow_workload_stop: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.drain_node_inner(node_id, allow_workload_stop, requested_by, audit)
+            .await
     }
 
     async fn enter_maintenance(
@@ -708,20 +1301,20 @@ impl MutationService for ControlPlaneMutationService {
         force: bool,
         requested_by: String,
     ) -> Result<MutateNodeResponse, BffError> {
-        let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .enter_maintenance(
-                proto::EnterMaintenanceRequest {
-                    meta,
-                    node_id: node_id.clone(),
-                    reason,
-                    force,
-                },
-                None,
-            )
-            .await;
-        Self::node_ack_response(Self::map_ack(ack)?, node_id)
+        self.enter_maintenance_inner(node_id, reason, force, requested_by, None)
+            .await
+    }
+
+    async fn enter_maintenance_with_audit(
+        &self,
+        node_id: String,
+        reason: String,
+        force: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNodeResponse, BffError> {
+        self.enter_maintenance_inner(node_id, reason, force, requested_by, audit)
+            .await
     }
 
     async fn mutate_volume(
@@ -733,131 +1326,38 @@ impl MutationService for ControlPlaneMutationService {
         vm_id: Option<String>,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        // Look up the volume's node_id from volumes and attachment/size from volume_desired_state/volumes.
-        let row = sqlx::query_as::<_, VolumeLookupRow>(
-            r#"
-            SELECT
-                v.node_id as node_id,
-                vds.attached_vm_id as vm_id,
-                v.capacity_bytes as size_bytes,
-                v.storage_class as storage_class,
-                v.volume_kind as volume_kind,
-                v.image_type as image_type,
-                v.migratable as migratable
-            FROM volumes v
-            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-            WHERE v.volume_id = ?
-            "#,
-        )
-        .bind(&volume_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
-        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
-
-        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
-
-        let ack = match action.as_str() {
-            "attach" => {
-                let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
-                // E07/E09: an `nfs` attach carries the same fresh export
-                // identity the create carrier sends, resolved through the
-                // shared create-path facts gate.
-                let nfs_spec = if row.storage_class.as_deref() == Some("nfs") {
-                    let record = crate::orchestrator::resolve_nfs_mount_record(
-                        &self.pool,
-                        &row.node_id,
-                        "volume attach dispatch",
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        chv_errors::ChvError::InvalidArgument { reason, .. } => {
-                            BffError::BadRequest(reason)
-                        }
-                        other => BffError::Internal(other.to_string()),
-                    })?;
-                    Some(crate::node_client::NfsSpec {
-                        mount_path: record.mount_path,
-                        fsid: record.fsid,
-                        image_type: row.image_type.clone().unwrap_or_else(|| "raw".to_string()),
-                        migratable: row.migratable != 0,
-                    })
-                } else {
-                    None
-                };
-                self.lifecycle_service
-                    .attach_volume(proto::AttachVolumeRequest {
-                        meta,
-                        node_id: row.node_id.clone(),
-                        volume: Some(proto::VolumeMutationSpec {
-                            volume_id: volume_id.clone(),
-                            vm_id: target_vm_id,
-                            // #379 PR 2 (A9): the volume's class rides the
-                            // attach mutation — the same producer shape as
-                            // the orchestrator's A8 dispatch
-                            // (`volume_attach_spec_json`): `{}` for a
-                            // NULL-class volume (PR 3 correction — parses
-                            // at the agent's A4 seam, still key-free),
-                            // `{"backend_class": …}` when the volume
-                            // carries a class. #533: the volume's KIND
-                            // rides it too, so a standalone ('data')
-                            // volume's attach opens at the #513 create
-                            // carrier's `{volume_id}.img` locator — not
-                            // the A4 bare-id default's second file.
-                            volume_spec_json: crate::node_client::volume_attach_spec_json(
-                                &volume_id,
-                                row.storage_class.as_deref(),
-                                row.volume_kind.as_deref(),
-                                nfs_spec.as_ref(),
-                            ),
-                        }),
-                    })
-                    .await
-            }
-            "detach" => {
-                // The explicit `vm_id` wins over the stored attachment, the
-                // same precedence as attach: after a failed node dispatch the
-                // CP has already cleared `attached_vm_id`, but stord's session
-                // still names the VM, and only an explicit id can detach it
-                // (#711 fifth review).
-                let target_vm_id = vm_id.or_else(|| row.vm_id.clone()).unwrap_or_default();
-                self.lifecycle_service
-                    .detach_volume(proto::DetachVolumeRequest {
-                        meta,
-                        node_id: row.node_id.clone(),
-                        vm_id: target_vm_id,
-                        volume_id: volume_id.clone(),
-                        force,
-                    })
-                    .await
-            }
-            "resize" => {
-                let new_size = resize_bytes.ok_or_else(|| {
-                    BffError::BadRequest("resize_bytes is required for resize action".into())
-                })?;
-                self.lifecycle_service
-                    .resize_volume(proto::ResizeVolumeRequest {
-                        meta,
-                        node_id: row.node_id.clone(),
-                        volume_id: volume_id.clone(),
-                        new_size_bytes: new_size,
-                    })
-                    .await
-            }
-            _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
-        };
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVolumeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
+        self.mutate_volume_inner(
             volume_id,
-            summary: result.human_summary,
-        })
+            action,
+            force,
+            resize_bytes,
+            vm_id,
+            requested_by,
+            None,
+        )
+        .await
+    }
+
+    async fn mutate_volume_with_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        vm_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.mutate_volume_inner(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            vm_id,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn snapshot_volume(
@@ -866,52 +1366,19 @@ impl MutationService for ControlPlaneMutationService {
         snapshot_name: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        let row = sqlx::query_as::<_, VolumeLookupRow>(
-            r#"
-            SELECT
-                v.node_id as node_id,
-                vds.attached_vm_id as vm_id,
-                v.capacity_bytes as size_bytes,
-                v.storage_class as storage_class,
-                v.volume_kind as volume_kind,
-                v.image_type as image_type,
-                v.migratable as migratable
-            FROM volumes v
-            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-            WHERE v.volume_id = ?
-            "#,
-        )
-        .bind(&volume_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
-        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+        self.snapshot_volume_inner(volume_id, snapshot_name, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .snapshot_volume(
-                proto::SnapshotVolumeRequest {
-                    meta,
-                    node_id: row.node_id.clone(),
-                    volume_id: volume_id.clone(),
-                    snapshot_name,
-                },
-                None,
-            )
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVolumeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            volume_id,
-            summary: result.human_summary,
-        })
+    async fn snapshot_volume_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.snapshot_volume_inner(volume_id, snapshot_name, requested_by, audit)
+            .await
     }
 
     async fn restore_volume_snapshot(
@@ -920,52 +1387,19 @@ impl MutationService for ControlPlaneMutationService {
         snapshot_name: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        let row = sqlx::query_as::<_, VolumeLookupRow>(
-            r#"
-            SELECT
-                v.node_id as node_id,
-                vds.attached_vm_id as vm_id,
-                v.capacity_bytes as size_bytes,
-                v.storage_class as storage_class,
-                v.volume_kind as volume_kind,
-                v.image_type as image_type,
-                v.migratable as migratable
-            FROM volumes v
-            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-            WHERE v.volume_id = ?
-            "#,
-        )
-        .bind(&volume_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
-        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+        self.restore_volume_snapshot_inner(volume_id, snapshot_name, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .restore_volume(
-                proto::RestoreVolumeRequest {
-                    meta,
-                    node_id: row.node_id.clone(),
-                    volume_id: volume_id.clone(),
-                    snapshot_name,
-                },
-                None,
-            )
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVolumeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            volume_id,
-            summary: result.human_summary,
-        })
+    async fn restore_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.restore_volume_snapshot_inner(volume_id, snapshot_name, requested_by, audit)
+            .await
     }
 
     async fn delete_volume_snapshot(
@@ -974,52 +1408,19 @@ impl MutationService for ControlPlaneMutationService {
         snapshot_name: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        let row = sqlx::query_as::<_, VolumeLookupRow>(
-            r#"
-            SELECT
-                v.node_id as node_id,
-                vds.attached_vm_id as vm_id,
-                v.capacity_bytes as size_bytes,
-                v.storage_class as storage_class,
-                v.volume_kind as volume_kind,
-                v.image_type as image_type,
-                v.migratable as migratable
-            FROM volumes v
-            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-            WHERE v.volume_id = ?
-            "#,
-        )
-        .bind(&volume_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
-        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", volume_id)))?;
+        self.delete_volume_snapshot_inner(volume_id, snapshot_name, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .delete_volume_snapshot(
-                proto::DeleteVolumeSnapshotRequest {
-                    meta,
-                    node_id: row.node_id.clone(),
-                    volume_id: volume_id.clone(),
-                    snapshot_name,
-                },
-                None,
-            )
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVolumeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            volume_id,
-            summary: result.human_summary,
-        })
+    async fn delete_volume_snapshot_with_audit(
+        &self,
+        volume_id: String,
+        snapshot_name: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.delete_volume_snapshot_inner(volume_id, snapshot_name, requested_by, audit)
+            .await
     }
 
     async fn clone_volume(
@@ -1028,49 +1429,19 @@ impl MutationService for ControlPlaneMutationService {
         target_volume_id: String,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        let row = sqlx::query_as::<_, VolumeLookupRow>(
-            r#"
-            SELECT
-                v.node_id as node_id,
-                vds.attached_vm_id as vm_id,
-                v.capacity_bytes as size_bytes,
-                v.storage_class as storage_class,
-                v.volume_kind as volume_kind,
-                v.image_type as image_type,
-                v.migratable as migratable
-            FROM volumes v
-            JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
-            WHERE v.volume_id = ?
-            "#,
-        )
-        .bind(&source_volume_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up volume: {}", e)))?
-        .ok_or_else(|| BffError::NotFound(format!("volume {} not found", source_volume_id)))?;
+        self.clone_volume_inner(source_volume_id, target_volume_id, requested_by, None)
+            .await
+    }
 
-        let meta = Some(self.build_meta(row.node_id.clone(), requested_by).await?);
-        let ack = self
-            .lifecycle_service
-            .clone_volume(proto::CloneVolumeRequest {
-                meta,
-                node_id: row.node_id.clone(),
-                source_volume_id: source_volume_id.clone(),
-                target_volume_id: target_volume_id.clone(),
-            })
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVolumeResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            volume_id: target_volume_id,
-            summary: result.human_summary,
-        })
+    async fn clone_volume_with_audit(
+        &self,
+        source_volume_id: String,
+        target_volume_id: String,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.clone_volume_inner(source_volume_id, target_volume_id, requested_by, audit)
+            .await
     }
 
     async fn mutate_network(
@@ -1267,6 +1638,7 @@ mod tests {
         async fn attach_volume(
             &self,
             request: proto::AttachVolumeRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             let operation_id = request
                 .meta
@@ -1279,6 +1651,7 @@ mod tests {
         async fn detach_volume(
             &self,
             request: proto::DetachVolumeRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             let operation_id = request
                 .meta
@@ -1291,6 +1664,7 @@ mod tests {
         async fn resize_volume(
             &self,
             _request: proto::ResizeVolumeRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no resize_volume in the A9 tests")
         }
@@ -1318,6 +1692,7 @@ mod tests {
         async fn clone_volume(
             &self,
             _request: proto::CloneVolumeRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no clone_volume in the A9 tests")
         }
@@ -1410,12 +1785,14 @@ mod tests {
         async fn snapshot_vm(
             &self,
             _request: proto::SnapshotVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no snapshot_vm in the A9 tests")
         }
         async fn restore_snapshot(
             &self,
             _request: proto::RestoreSnapshotRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no restore_snapshot in the A9 tests")
         }
@@ -1446,6 +1823,7 @@ mod tests {
         async fn migrate_vm(
             &self,
             request: proto::MigrateVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             let operation_id = request
                 .meta
@@ -1607,6 +1985,7 @@ mod tests {
                 false,
                 Some(proto::MigrationMode::SharedStorageMemory),
                 "test-user".to_string(),
+                None,
             )
             .await
             .expect("shared-storage mode without pause-first must be accepted");
@@ -1644,6 +2023,7 @@ mod tests {
                 true,
                 Some(proto::MigrationMode::SharedStorageMemory),
                 "test-user".to_string(),
+                None,
             )
             .await
             .expect_err("pause-first plus shared mode must fail closed");
@@ -2254,6 +2634,214 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(op_status, "Failed");
+    }
+
+    /// #706 review: every new `_with_audit` adapter seam must actually pass
+    /// the coupling through to the lifecycle method. A regression that drops
+    /// `coupling.as_ref()` would still return success and leave the ticket
+    /// uncommitted, so assert the committed flag and the outbox row per
+    /// family (volume mutation, clone, node lifecycle, migrate).
+    fn audit_ticket(
+        action: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> chv_webui_bff::audit::AuditOutboxTicket {
+        use chv_controlplane_store::AuditLogInsert;
+        chv_webui_bff::audit::AuditOutboxTicket::from_payload(AuditLogInsert {
+            occurred_at_ms: 1,
+            actor_id: "user-1".into(),
+            actor_username: "user-1".into(),
+            actor_role: "operator".into(),
+            action: action.into(),
+            method: "POST".into(),
+            path: "/api/v1/mutate".into(),
+            resource_kind: Some(resource_kind.into()),
+            resource_id: Some(resource_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        })
+    }
+
+    async fn outbox_rows(pool: &StorePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn seed_volume(pool: &StorePool, node_id: &str, volume_id: &str) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES (?, ?, ?, 1024)",
+        )
+        .bind(volume_id)
+        .bind(node_id)
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status) \
+             VALUES (?, 1, 'Pending')",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_resize_commits_the_ticket_with_the_intent() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-vol", "vol-resize").await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-resize");
+
+        service
+            .mutate_volume_with_audit(
+                "vol-resize".into(),
+                "resize".into(),
+                false,
+                Some(4096),
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted resize must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the volume intent transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let resize: Option<i64> = sqlx::query_scalar(
+            "SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = 'vol-resize'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize, Some(4096), "the resize intent was written");
+    }
+
+    #[tokio::test]
+    async fn clone_volume_commits_the_ticket_with_the_target_transaction() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-clone", "vol-source").await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.clone", "volume", "vol-clone-target");
+
+        service
+            .clone_volume_with_audit(
+                "vol-source".into(),
+                "vol-clone-target".into(),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted clone must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the clone target transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-clone-target'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 1, "the target volume was materialized");
+    }
+
+    #[tokio::test]
+    async fn mutate_node_pause_commits_the_ticket_with_the_intent() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-pause', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_desired_state \
+             (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+             VALUES ('node-pause', 1, 'TenantReady', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let ticket = audit_ticket("node.mutate", "node", "node-pause");
+
+        service
+            .mutate_node_with_audit(
+                "node-pause".into(),
+                "pause_scheduling".into(),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted node pause must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the node intent transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let paused: Option<i64> = sqlx::query_scalar(
+            "SELECT scheduling_paused FROM node_desired_state WHERE node_id = 'node-pause'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(paused, Some(1), "the pause intent was written");
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_commits_the_ticket_with_the_acceptance() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-mig', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-mig', 'vm-mig', 'node-mig')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let ticket = audit_ticket("vm.migrate", "vm", "vm-mig");
+
+        service
+            .migrate_vm_mode_aware(
+                "vm-mig".into(),
+                "node-mig-b".into(),
+                true,
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted stop-the-world migrate must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the acceptance transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
     }
 
     /// #384: the clone race loser surfaces as `Conflict` at the BFF

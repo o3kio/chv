@@ -119,7 +119,9 @@ pub use observed_state::{
     NetworkObservedStateInput, NodeObservedStateInput, ObservedStateRepository, VmMetricsInput,
     VmObservedStateInput, VolumeObservedStateInput,
 };
-pub use operations::{OperationCreateInput, OperationRepository, OperationStatusUpdateInput};
+pub use operations::{
+    AdoptedAcceptance, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
+};
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
     PlacementRepository, PlacementRequest, POLICY_EXPLICIT, POLICY_IMPLICIT,

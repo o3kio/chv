@@ -67,19 +67,30 @@ pub trait LifecycleService: Send + Sync {
         request: proto::ResizeVmRequest,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the volume attachment intent write and the outbox enqueue
+    /// share one transaction, so the evidence commits with the state
+    /// change or not at all. The operation row and its `OperationStarted`
+    /// event are earlier, separate commits (residual window documented in
+    /// `docs/specs/component/audit-log.md`).
     async fn attach_volume(
         &self,
         request: proto::AttachVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::attach_volume`].
     async fn detach_volume(
         &self,
         request: proto::DetachVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::attach_volume`].
     async fn resize_volume(
         &self,
         request: proto::ResizeVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
@@ -108,9 +119,14 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the clone target materialization and the outbox enqueue
+    /// share one transaction. A no-op replay writes no state, so it
+    /// enqueues nothing and falls back to the direct path.
     async fn clone_volume(
         &self,
         request: proto::CloneVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
@@ -206,14 +222,21 @@ pub trait LifecycleService: Send + Sync {
         request: proto::ResizeDiskRequest,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the request's operation acceptance and the outbox enqueue
+    /// share one transaction. The operation journal INSERT and its
+    /// `OperationStarted` event are earlier commits.
     async fn snapshot_vm(
         &self,
         request: proto::SnapshotVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
+    /// `audit` follows [`Self::snapshot_vm`].
     async fn restore_snapshot(
         &self,
         request: proto::RestoreSnapshotRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn coredump_vm(
@@ -239,9 +262,14 @@ pub trait LifecycleService: Send + Sync {
     /// Fail-closed stop-the-world gate: `pause_first` must be explicit and
     /// true. Both the BFF and this direct control-plane RPC reject the live
     /// path before creating an operation (issue #656).
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the operation acceptance and the outbox enqueue share one
+    /// transaction. The `MigrateVm` journal INSERT (with its correlation
+    /// discriminator) and its `OperationStarted` event are earlier commits.
     async fn migrate_vm(
         &self,
         request: proto::MigrateVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn update_overlay(
@@ -969,6 +997,40 @@ impl LifecycleServiceImplementation {
             })
     }
 
+    /// [`Self::accept_operation`] coupled to the request's audit row (#706).
+    ///
+    /// The guard UPDATE and the enqueue share one transaction. The coupling
+    /// is marked only when this call transitioned the row and enqueued the
+    /// evidence; a pure accepted replay leaves the ticket uncommitted so the
+    /// direct path records that request (and never logs a false "missing
+    /// outbox row" error, nor loses the evidence if the outbox check fails).
+    async fn accept_operation_adopted(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let acceptance = self
+            .operation_repo
+            .accept_if_pending_adopted(
+                operation_id,
+                Self::now_ms(),
+                audit.map(AdoptedAudit::insert),
+            )
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to update operation status: {}",
+                    e
+                ))
+            })?;
+        if acceptance.enqueued {
+            if let Some(audit) = audit {
+                audit.mark_committed();
+            }
+        }
+        Ok(acceptance.accepted)
+    }
+
     async fn operation_failed_with_code(
         &self,
         operation_id: &OperationId,
@@ -1126,6 +1188,54 @@ impl LifecycleServiceImplementation {
         self.persist_intent_and_accept_adopted_inner(operation_id, audit, false, persist)
             .await
             .map(|_| ())
+    }
+
+    /// [`Self::persist_intent_and_accept_adopted`] for a store call that may
+    /// legitimately write nothing (an idempotent replay). The closure reports
+    /// whether it actually wrote; the ticket is marked committed only in that
+    /// case, so a replay that materialized state after an earlier crash stays
+    /// coupled while a pure no-op replay falls through to the adapter's
+    /// direct audit row.
+    async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        match persist().await {
+            Ok(written) => {
+                if written {
+                    if let Some(audit) = audit {
+                        audit.mark_committed();
+                    }
+                }
+                let accepted = self.accept_operation(operation_id).await?;
+                if !accepted
+                    && self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                {
+                    return Err(Self::node_removed_during_admission());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_operation(operation_id, &err).await?;
+                Err(err)
+            }
+        }
     }
 
     /// [`Self::persist_intent_and_accept_adopted`] for cleanup-class
@@ -1747,6 +1857,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn attach_volume(
         &self,
         request: proto::AttachVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1818,17 +1929,20 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_volume_attachment(&VolumeAttachmentPatchInput {
-                    volume_id: volume_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    attached_vm_id: Some(vm_id),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_volume_attachment(
+                    &VolumeAttachmentPatchInput {
+                        volume_id: volume_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        attached_vm_id: Some(vm_id),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -1839,6 +1953,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn detach_volume(
         &self,
         request: proto::DetachVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1856,17 +1971,20 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_volume_attachment(&VolumeAttachmentPatchInput {
-                    volume_id: volume_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    attached_vm_id: None,
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_volume_attachment(
+                    &VolumeAttachmentPatchInput {
+                        volume_id: volume_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        attached_vm_id: None,
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -1877,6 +1995,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn resize_volume(
         &self,
         request: proto::ResizeVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -1893,17 +2012,20 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_volume_resize(&VolumeResizePatchInput {
-                    volume_id: volume_id.clone(),
-                    desired_generation,
-                    desired_status: None,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    resize_to_bytes: Some(request.new_size_bytes as i64),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_volume_resize(
+                    &VolumeResizePatchInput {
+                        volume_id: volume_id.clone(),
+                        desired_generation,
+                        desired_status: None,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        resize_to_bytes: Some(request.new_size_bytes as i64),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -2060,6 +2182,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn clone_volume(
         &self,
         request: proto::CloneVolumeRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -2168,27 +2291,51 @@ impl LifecycleService for LifecycleServiceImplementation {
         // existing row matches this operation's shape; anything else is
         // a racing different request and fails closed with Conflict.
         let requested_by = Self::normalize_requested_by(&meta);
-        self.persist_intent_and_accept(&operation_id, || {
-            let spec = chv_controlplane_store::CloneTargetSpec {
-                target_volume_id: target_volume_id.clone(),
-                placement_node_id: Some(placement_node_id.clone()),
-                display_name: target_volume_id.as_str().to_string(),
-                desired_generation,
-                requested_by: requested_by.clone(),
-                requested_unix_ms: Self::now_ms(),
-            };
-            async move {
+        let spec = chv_controlplane_store::CloneTargetSpec {
+            target_volume_id: target_volume_id.clone(),
+            placement_node_id: Some(placement_node_id.clone()),
+            display_name: target_volume_id.as_str().to_string(),
+            desired_generation,
+            requested_by,
+            requested_unix_ms: Self::now_ms(),
+        };
+        if operation_created {
+            // A fresh clone materializes the target and enqueues the row in
+            // one transaction, so the evidence commits with the state.
+            self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
                 self.desired_state_repo
                     .materialize_clone_target(
                         &source_volume_id,
                         &spec,
-                        /* own_replay: */ !operation_created,
+                        /* own_replay: */ false,
+                        audit.map(AdoptedAudit::insert),
                     )
                     .await
                     .map(|_| ())
-            }
-        })
-        .await?;
+            })
+            .await?;
+        } else {
+            // Idempotent replay: usually the target already exists, so this
+            // call writes no state and enqueues nothing. A replay can still
+            // materialize the target when an earlier attempt crashed between
+            // the operation journal INSERT and the target transaction; that
+            // write must be coupled like a fresh one, so pass the audit and
+            // mark the ticket committed only when the store reports it
+            // created the target. A pure no-op replay keeps the ticket
+            // uncommitted and the middleware records the request directly.
+            self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
+                self.desired_state_repo
+                    .materialize_clone_target(
+                        &source_volume_id,
+                        &spec,
+                        /* own_replay: */ true,
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+                    .map(|materialization| materialization.created)
+            })
+            .await?;
+        }
 
         Ok(Self::ok_ack(&operation_id, "clone volume accepted"))
     }
@@ -3035,6 +3182,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn snapshot_vm(
         &self,
         request: proto::SnapshotVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -3067,7 +3215,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "snapshot vm accepted"))
     }
@@ -3075,6 +3223,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn restore_snapshot(
         &self,
         request: proto::RestoreSnapshotRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -3107,7 +3256,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "restore snapshot accepted"))
     }
@@ -3252,6 +3401,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn migrate_vm(
         &self,
         request: proto::MigrateVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         // Issue #656: this RPC is reachable directly, not only through the
         // BFF/CLI gate. Live/concurrent-write migration stays fail-closed
@@ -3552,7 +3702,12 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )));
             }
         } else {
-            self.accept_operation(&operation_id).await?;
+            // #706: a fresh migration accepts its operation and enqueues the
+            // evidence row in one transaction. The replay branch above is a
+            // guarded re-accept of an already-journaled operation; it writes
+            // no new audit-coupled state, so the middleware records the
+            // replay request directly.
+            self.accept_operation_adopted(&operation_id, audit).await?;
         }
 
         Ok(Self::ok_ack(&operation_id, "migrate vm accepted"))
