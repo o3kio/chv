@@ -77,6 +77,35 @@ pub fn build_destination_url(dest_host: &str, port: u16) -> String {
     format!("tcp://{}:{}", dest_host, port)
 }
 
+/// E09: choose the source's destination URL.
+///
+/// The destination agent binds a receiver socket and reports its URL in the
+/// `MigrateVm` ack; the CP forwards a non-empty value in
+/// `MigrationConfig.receiver_url`. An empty value (legacy CP or a peer that
+/// did not bind) keeps the fixed-port fallback, so pre-E09 dispatches are
+/// byte-identical.
+pub fn resolve_destination_url(dest_host: &str, config_receiver_url: &str) -> String {
+    if config_receiver_url.is_empty() {
+        build_destination_url(dest_host, DEFAULT_MIGRATION_PORT)
+    } else {
+        config_receiver_url.to_string()
+    }
+}
+
+/// E09: the source arm's destination URL, read from the dispatched
+/// `MigrationConfig.receiver_url` (the destination agent's bound endpoint).
+pub fn resolve_source_destination_url(
+    dest_host: &str,
+    config: Option<&proto::MigrationConfig>,
+) -> String {
+    resolve_destination_url(
+        dest_host,
+        config
+            .map(|config| config.receiver_url.as_str())
+            .unwrap_or(""),
+    )
+}
+
 /// Extract the destination host address from the MigrateVmRequest.
 /// The control plane populates the `destination_node_id` which maps to a known
 /// agent address. For now, we expect the meta.target_node_id to encode enough
@@ -1053,6 +1082,47 @@ mod tests {
     fn build_destination_url_format() {
         let url = build_destination_url("192.168.1.10", 49155);
         assert_eq!(url, "tcp://192.168.1.10:49155");
+    }
+
+    #[test]
+    fn resolve_destination_url_prefers_the_supplied_receiver_url() {
+        assert_eq!(
+            resolve_destination_url("node-b", "tcp://0.0.0.0:49177"),
+            "tcp://0.0.0.0:49177",
+            "a supplied receiver URL must win over the fixed-port fallback"
+        );
+        assert_eq!(
+            resolve_destination_url("node-b", ""),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an empty receiver URL keeps the legacy fallback"
+        );
+    }
+
+    /// E09: the source arm consumes the receiver URL carried on the
+    /// dispatched config. An absent config or an empty field is the legacy
+    /// fixed-port path.
+    #[test]
+    fn resolve_source_destination_url_reads_the_dispatched_config() {
+        let config = proto::MigrationConfig {
+            receiver_url: "tcp://10.1.2.3:49201".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_source_destination_url("node-b", Some(&config)),
+            "tcp://10.1.2.3:49201",
+            "the source must use the destination's bound receiver URL"
+        );
+        assert_eq!(
+            resolve_source_destination_url("node-b", None),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an absent config keeps the legacy fallback"
+        );
+        let empty = proto::MigrationConfig::default();
+        assert_eq!(
+            resolve_source_destination_url("node-b", Some(&empty)),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an empty receiver URL keeps the legacy fallback"
+        );
     }
 
     #[test]

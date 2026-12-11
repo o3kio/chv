@@ -38,6 +38,10 @@ struct VolumeLookupRow {
     /// locator is the create carrier's `{volume_id}.img` — the same
     /// discriminator the #522 delete's kind gate rides.
     volume_kind: Option<String>,
+    /// E07/E09: the volume's recorded image format and migratability,
+    /// carried in the `nfs` attach block (same shape as create).
+    image_type: Option<String>,
+    migratable: i64,
 }
 
 impl ControlPlaneMutationService {
@@ -180,6 +184,121 @@ impl ControlPlaneMutationService {
             accepted: result.status == "OK",
             task_id: result.operation_id,
             node_id,
+            summary: result.human_summary,
+        })
+    }
+}
+
+impl ControlPlaneMutationService {
+    /// E09 Phase 1 (ADR-033 §3): the mode-aware BFF migrate gate. `mode` is
+    /// the request's proto mode; `None` is the legacy absent mode. The HTTP
+    /// route still calls the trait's [`MutationService::migrate_vm`] (which
+    /// always passes `None`), so legacy callers are byte-identical; this
+    /// entry point is the plumbing the shared-mode route will adopt.
+    ///
+    /// Gate semantics:
+    /// - absent/`local_precopy`: the #656 gate is unchanged —
+    ///   `pause_first=true` is required.
+    /// - `shared_storage_memory`: `pause_first` is accepted only when
+    ///   false; `pause_first=true` is refused with
+    ///   `MIGRATION_PAUSE_FIRST_UNSUPPORTED`.
+    pub async fn migrate_vm_with_mode(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<proto::MigrationMode>,
+        requested_by: String,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mode_value = mode.map(|mode| mode as i32).unwrap_or(0);
+        if !crate::migration::MigrationMode::is_valid_proto(mode_value) {
+            return Err(BffError::BadRequest(format!(
+                "unknown migration mode {mode_value}: expected \
+                 MIGRATION_MODE_LOCAL_PRECOPY or MIGRATION_MODE_SHARED_STORAGE_MEMORY"
+            )));
+        }
+        let shared_storage = mode_value == proto::MigrationMode::SharedStorageMemory as i32;
+        if shared_storage {
+            if pause_first {
+                return Err(BffError::ClusterApi {
+                    // `chv-live-migration-v1` §5.1 lists this code among the
+                    // preflight refusals, and the contract maps those to
+                    // FAILED_PRECONDITION/409. Keep the code and the status
+                    // together here so the two surfaces cannot drift.
+                    status: 409,
+                    code: chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED.to_string(),
+                    message: "pause_first=true is not supported with \
+                              mode=shared_storage_memory; shared-storage migration transfers \
+                              memory only, so pause-first has no disk copy to protect. Send \
+                              pause_first=true only with mode=local_precopy"
+                        .into(),
+                });
+            }
+        } else if !pause_first {
+            return Err(BffError::BadRequest(
+                "live/concurrent-write migration is not supported until #394 is proven; \
+                 set pause_first=true (stop-the-world)"
+                    .to_string(),
+            ));
+        }
+
+        let source_node_id =
+            // #792: a succeeded-delete tombstone is not mutable.
+            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
+                .bind(&vm_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
+                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
+
+        if source_node_id == target_node_id {
+            return Err(BffError::BadRequest(
+                "target_node_id must differ from current node".into(),
+            ));
+        }
+
+        let meta = Some(
+            self.build_meta(source_node_id.clone(), requested_by)
+                .await?,
+        );
+        let ack = self
+            .lifecycle_service
+            .migrate_vm(proto::MigrateVmRequest {
+                meta,
+                node_id: source_node_id.clone(),
+                vm_id: vm_id.clone(),
+                source_node_id: source_node_id.clone(),
+                destination_node_id: target_node_id,
+                // Issue #394 Option C: the operator's opt-in
+                // stop-the-world mode. The tuning fields stay 0
+                // ("use stord's defaults") — pause_first is the only
+                // field the agent currently reads. E09 adds the mode as
+                // an additive carrier.
+                config: Some(proto::MigrationConfig {
+                    dirty_threshold_blocks: 0,
+                    max_convergence_rounds: 0,
+                    block_size_bytes: 0,
+                    total_timeout_seconds: 0,
+                    pause_first,
+                    // Minted later by the orchestrator, immediately before
+                    // dispatching to the source agent (issue #663).
+                    volume_authorizations: Vec::new(),
+                    allow_insecure_unauthenticated: false,
+                    mode: mode_value,
+                    receiver_url: String::new(),
+                }),
+            })
+            .await;
+
+        let ack = Self::map_ack(ack)?;
+        let result = ack
+            .result
+            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
+
+        Ok(MutateVmResponse {
+            accepted: result.status == "OK",
+            task_id: result.operation_id,
+            vm_id,
             summary: result.human_summary,
         })
     }
@@ -344,75 +463,10 @@ impl MutationService for ControlPlaneMutationService {
         pause_first: bool,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
-        // Issue #656: live/concurrent-write migration is not supported
-        // until #394 is proven. Fail closed at the user-facing API before
-        // any lookup or lifecycle dispatch; do NOT silently coerce false
-        // to true (that would claim a stop-the-world pause the operator
-        // did not request).
-        if !pause_first {
-            return Err(BffError::BadRequest(
-                "live/concurrent-write migration is not supported until #394 is proven; \
-                 set pause_first=true (stop-the-world)"
-                    .to_string(),
-            ));
-        }
-
-        let source_node_id =
-            // #792: a succeeded-delete tombstone is not mutable.
-            sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?
-                .ok_or_else(|| BffError::NotFound(format!("vm {} not found", vm_id)))?;
-
-        if source_node_id == target_node_id {
-            return Err(BffError::BadRequest(
-                "target_node_id must differ from current node".into(),
-            ));
-        }
-
-        let meta = Some(
-            self.build_meta(source_node_id.clone(), requested_by)
-                .await?,
-        );
-        let ack = self
-            .lifecycle_service
-            .migrate_vm(proto::MigrateVmRequest {
-                meta,
-                node_id: source_node_id.clone(),
-                vm_id: vm_id.clone(),
-                source_node_id: source_node_id.clone(),
-                destination_node_id: target_node_id,
-                // Issue #394 Option C: the operator's opt-in
-                // stop-the-world mode. The tuning fields stay 0
-                // ("use stord's defaults") — pause_first is the only
-                // field the agent currently reads.
-                config: Some(proto::MigrationConfig {
-                    dirty_threshold_blocks: 0,
-                    max_convergence_rounds: 0,
-                    block_size_bytes: 0,
-                    total_timeout_seconds: 0,
-                    pause_first,
-                    // Minted later by the orchestrator, immediately before
-                    // dispatching to the source agent (issue #663).
-                    volume_authorizations: Vec::new(),
-                    allow_insecure_unauthenticated: false,
-                }),
-            })
-            .await;
-
-        let ack = Self::map_ack(ack)?;
-        let result = ack
-            .result
-            .ok_or_else(|| BffError::Internal("missing ack result".into()))?;
-
-        Ok(MutateVmResponse {
-            accepted: result.status == "OK",
-            task_id: result.operation_id,
-            vm_id,
-            summary: result.human_summary,
-        })
+        // Legacy/absent mode: no `mode` is carried, so the #656 gate and the
+        // journaled correlation_id stay byte-identical to the pre-E09 path.
+        self.migrate_vm_with_mode(vm_id, target_node_id, pause_first, None, requested_by)
+            .await
     }
 
     async fn snapshot_vm(
@@ -660,7 +714,9 @@ impl MutationService for ControlPlaneMutationService {
                 vds.attached_vm_id as vm_id,
                 v.capacity_bytes as size_bytes,
                 v.storage_class as storage_class,
-                v.volume_kind as volume_kind
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -677,6 +733,31 @@ impl MutationService for ControlPlaneMutationService {
         let ack = match action.as_str() {
             "attach" => {
                 let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
+                // E07/E09: an `nfs` attach carries the same fresh export
+                // identity the create carrier sends, resolved through the
+                // shared create-path facts gate.
+                let nfs_spec = if row.storage_class.as_deref() == Some("nfs") {
+                    let record = crate::orchestrator::resolve_nfs_mount_record(
+                        &self.pool,
+                        &row.node_id,
+                        "volume attach dispatch",
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        chv_errors::ChvError::InvalidArgument { reason, .. } => {
+                            BffError::BadRequest(reason)
+                        }
+                        other => BffError::Internal(other.to_string()),
+                    })?;
+                    Some(crate::node_client::NfsSpec {
+                        mount_path: record.mount_path,
+                        fsid: record.fsid,
+                        image_type: row.image_type.clone().unwrap_or_else(|| "raw".to_string()),
+                        migratable: row.migratable != 0,
+                    })
+                } else {
+                    None
+                };
                 self.lifecycle_service
                     .attach_volume(proto::AttachVolumeRequest {
                         meta,
@@ -700,6 +781,7 @@ impl MutationService for ControlPlaneMutationService {
                                 &volume_id,
                                 row.storage_class.as_deref(),
                                 row.volume_kind.as_deref(),
+                                nfs_spec.as_ref(),
                             ),
                         }),
                     })
@@ -764,7 +846,9 @@ impl MutationService for ControlPlaneMutationService {
                 vds.attached_vm_id as vm_id,
                 v.capacity_bytes as size_bytes,
                 v.storage_class as storage_class,
-                v.volume_kind as volume_kind
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -816,7 +900,9 @@ impl MutationService for ControlPlaneMutationService {
                 vds.attached_vm_id as vm_id,
                 v.capacity_bytes as size_bytes,
                 v.storage_class as storage_class,
-                v.volume_kind as volume_kind
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -868,7 +954,9 @@ impl MutationService for ControlPlaneMutationService {
                 vds.attached_vm_id as vm_id,
                 v.capacity_bytes as size_bytes,
                 v.storage_class as storage_class,
-                v.volume_kind as volume_kind
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -920,7 +1008,9 @@ impl MutationService for ControlPlaneMutationService {
                 vds.attached_vm_id as vm_id,
                 v.capacity_bytes as size_bytes,
                 v.storage_class as storage_class,
-                v.volume_kind as volume_kind
+                v.volume_kind as volume_kind,
+                v.image_type as image_type,
+                v.migratable as migratable
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -1053,14 +1143,32 @@ mod tests {
     #[test]
     fn volume_attach_spec_json_carries_only_the_class() {
         assert_eq!(
-            volume_attach_spec_json("vol-a9", Some("lvm"), None),
+            volume_attach_spec_json("vol-a9", Some("lvm"), None, None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "a class-carrying embedded volume produces exactly the backend_class key"
         );
         assert_eq!(
-            volume_attach_spec_json("vol-a9", None, None),
+            volume_attach_spec_json("vol-a9", None, None, None),
             b"{}".to_vec(),
             "a NULL-class embedded volume emits the empty JSON object so the agent's A4 parse succeeds and takes the defaults"
+        );
+    }
+
+    /// E07/E09: an `nfs` attach carries exactly the create carrier's `nfs`
+    /// block (`mount_path`, `fsid`, `image_type`, `migratable`) and nothing
+    /// else changes.
+    #[test]
+    fn volume_attach_spec_json_carries_the_nfs_block() {
+        let nfs = crate::node_client::NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "raw".into(),
+            migratable: true,
+        };
+        assert_eq!(
+            volume_attach_spec_json("vol-nfs", Some("nfs"), None, Some(&nfs)),
+            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "an nfs attach carries the export identity and its format"
         );
     }
 
@@ -1082,6 +1190,7 @@ mod tests {
                 node_observed_generation: "1".to_string(),
                 error_code: String::new(),
                 human_summary: "attach volume accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }
     }
@@ -1428,6 +1537,105 @@ mod tests {
         assert!(
             request.config.as_ref().is_some_and(|c| c.pause_first),
             "the stop-the-world flag must be forwarded"
+        );
+        assert_eq!(
+            request.config.as_ref().expect("config").mode,
+            proto::MigrationMode::Unspecified as i32,
+            "the legacy path must not carry a mode"
+        );
+    }
+
+    /// E09 (ADR-033 §3): shared-storage mode is admitted with
+    /// `pause_first=false` and carried on the lifecycle config.
+    #[tokio::test]
+    async fn migrate_vm_with_shared_mode_accepts_pause_first_false() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-e09', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-e09', 'vm-e09', 'node-e09')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let migrate_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: migrate_calls.clone(),
+            }),
+        );
+
+        service
+            .migrate_vm_with_mode(
+                "vm-e09".to_string(),
+                "node-e09-b".to_string(),
+                false,
+                Some(proto::MigrationMode::SharedStorageMemory),
+                "test-user".to_string(),
+            )
+            .await
+            .expect("shared-storage mode without pause-first must be accepted");
+
+        let calls = migrate_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly one MigrateVm dispatch");
+        let config = calls[0].config.as_ref().expect("config");
+        assert_eq!(
+            config.mode,
+            proto::MigrationMode::SharedStorageMemory as i32,
+            "the shared mode must ride the lifecycle config"
+        );
+        assert!(!config.pause_first);
+    }
+
+    /// E09 (ADR-033 §3): `pause_first=true` with shared mode is refused
+    /// with the contract code, before any VM lookup or dispatch.
+    #[tokio::test]
+    async fn migrate_vm_with_shared_mode_refuses_pause_first_true() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let migrate_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: migrate_calls.clone(),
+            }),
+        );
+
+        let err = service
+            .migrate_vm_with_mode(
+                "vm-does-not-exist".to_string(),
+                "n-2".to_string(),
+                true,
+                Some(proto::MigrationMode::SharedStorageMemory),
+                "test-user".to_string(),
+            )
+            .await
+            .expect_err("pause-first plus shared mode must fail closed");
+        match err {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!(
+                    status, 409,
+                    "chv-live-migration-v1 5.1 maps this code to FAILED_PRECONDITION/409"
+                );
+                assert_eq!(
+                    code,
+                    chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED
+                );
+            }
+            other => panic!("expected the typed contract refusal, got {other:?}"),
+        }
+        assert!(
+            migrate_calls.lock().unwrap().is_empty(),
+            "a refused request must not dispatch a lifecycle RPC"
         );
     }
 

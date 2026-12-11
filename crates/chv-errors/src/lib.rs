@@ -158,6 +158,10 @@ impl ErrorCode {
     pub const CONFLICT: &str = "CONFLICT";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const NFS_LEASE: &str = "NFS_LEASE";
+    /// E09 (ADR-033 §3 / `chv-live-migration-v1` §5.1): `pause_first=true`
+    /// was sent with `mode=shared_storage_memory`. Request-validation
+    /// refusal; the legacy `local_precopy` gate keeps its existing 400.
+    pub const MIGRATION_PAUSE_FIRST_UNSUPPORTED: &str = "MIGRATION_PAUSE_FIRST_UNSUPPORTED";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
     pub const IO: &str = "IO_ERROR";
     pub const TIMEOUT: &str = "TIMEOUT";

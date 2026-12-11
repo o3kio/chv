@@ -1050,6 +1050,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1231,6 +1232,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                             .clone(),
                         error_code: "".to_string(),
                         human_summary: format!("{:?}", accepted.disposition),
+                        receiver_url: String::new(),
                     }),
                 }));
             }
@@ -1275,6 +1277,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                                 .clone(),
                             error_code: "".to_string(),
                             human_summary: "create already converged".to_string(),
+                            receiver_url: String::new(),
                         }),
                     }));
                 }
@@ -1325,6 +1328,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -1363,6 +1367,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "vm desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1445,6 +1450,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1503,6 +1509,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     "volume {} generation {} observed",
                     inner.volume_id, inner.generation
                 ),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1760,6 +1767,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1796,6 +1804,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "desired state version acknowledged".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1855,6 +1864,7 @@ async fn dispatch_create_redrive(
             node_observed_generation: server.cache.lock().await.observed_generation.clone(),
             error_code: "".to_string(),
             human_summary: format!("{:?}", accepted.disposition),
+            receiver_url: String::new(),
         }),
     })
 }
@@ -2018,6 +2028,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -2430,6 +2441,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -2646,6 +2658,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                                 node_observed_generation: observed_generation,
                                 error_code: "".to_string(),
                                 human_summary: "volume created".to_string(),
+                                receiver_url: String::new(),
                             }),
                         }));
                     }
@@ -2744,6 +2757,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3028,6 +3042,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3143,6 +3158,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         "network policy unchanged (generation {requested_generation} is stale; \
                          generation {last_applied} is already applied)"
                     ),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3200,6 +3216,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network policy applied".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3267,6 +3284,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3309,6 +3327,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm started".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3356,6 +3375,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3383,6 +3403,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm stopped".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3446,6 +3467,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3469,6 +3491,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "vm rebooted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3516,6 +3539,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3561,6 +3585,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3603,6 +3628,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3658,6 +3684,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume attached".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3747,6 +3774,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume detached".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3827,6 +3855,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3877,6 +3906,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3927,6 +3957,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot restored".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3977,6 +4008,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4031,6 +4063,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume cloned".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4058,6 +4091,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node scheduling paused".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4085,6 +4119,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node scheduling resumed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4112,6 +4147,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node draining".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4139,6 +4175,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node entering maintenance".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4166,6 +4203,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node exiting maintenance".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4218,6 +4256,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm paused".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4280,6 +4319,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm resumed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4319,6 +4359,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm power button pressed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4367,6 +4408,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "disk added".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4406,6 +4448,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "device removed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4454,6 +4497,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network interface added".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4498,6 +4542,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "disk resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4537,6 +4582,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm snapshot taken".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4576,6 +4622,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "snapshot restored".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4615,6 +4662,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm coredump complete".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4678,6 +4726,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network started".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4721,6 +4770,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network stopped".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4787,6 +4837,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network restarted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4851,14 +4902,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         let vm_id = inner.vm_id.clone();
         let vm_runtime = self.vm_runtime.clone();
+        // E09: only the destination arm binds a receiver socket; its bound
+        // URL rides the ack so the CP can hand it to the source. Every
+        // other ack (and the source arm) leaves it empty.
+        let mut receiver_url_for_ack = String::new();
 
         match role {
             crate::migration::MigrationRole::Source => {
                 // Source agent: initiate disk pre-copy then send-migration.
                 let dest_host = crate::migration::extract_destination_host(&inner);
-                let dest_port = crate::migration::DEFAULT_MIGRATION_PORT;
-                let destination_url =
-                    crate::migration::build_destination_url(&dest_host, dest_port);
+                // E09: prefer the destination agent's bound receiver URL
+                // carried by the CP in the config; an empty value keeps the
+                // legacy fixed-port fallback.
+                let destination_url = crate::migration::resolve_source_destination_url(
+                    &dest_host,
+                    inner.config.as_ref(),
+                );
 
                 // Build disk pre-copy config from attached volumes in cache.
                 let (volumes, dest_stord_endpoint) = {
@@ -5020,6 +5079,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         ))
                     })?;
                 let receiver_url = crate::migration::build_receiver_url(port);
+                receiver_url_for_ack = receiver_url.clone();
 
                 tracing::info!(
                     vm_id = %vm_id,
@@ -5087,6 +5147,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: format!("migration accepted as {:?}", role),
+                receiver_url: receiver_url_for_ack,
             }),
         }))
     }
@@ -5150,6 +5211,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "overlay updated".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5258,6 +5320,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: format!("{:?}", resolved.disposition),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5304,6 +5367,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "gratuitous ARP sent".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5972,9 +6036,22 @@ mod tests {
             destination_node_id: "node-1".to_string(),
             config: None,
         };
-        proto::lifecycle_service_server::LifecycleService::migrate_vm(&server, Request::new(req))
-            .await
-            .expect("the destination must ACK the migration");
+        let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("the destination must ACK the migration");
+
+        let result = ack
+            .into_inner()
+            .result
+            .expect("the destination ack must carry result metadata");
+        assert!(
+            result.receiver_url.starts_with("tcp://0.0.0.0:"),
+            "the destination ack must carry its bound receiver URL, got {:?}",
+            result.receiver_url
+        );
 
         assert!(
             server.migration_tasks.contains("op-1"),

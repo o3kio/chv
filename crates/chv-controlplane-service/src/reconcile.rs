@@ -335,6 +335,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: "node desired state applied".into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -455,6 +456,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: "vm desired state applied".into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -603,6 +605,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: "volume desired state applied".into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -779,6 +782,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: "network desired state applied".into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -907,6 +911,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                 node_observed_generation: request.observed_generation,
                 error_code: "".into(),
                 human_summary: "desired state version acknowledged".into(),
+                receiver_url: String::new(),
             }),
         })
     }

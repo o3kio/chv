@@ -381,6 +381,7 @@ impl LifecycleServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: summary.into(),
+                receiver_url: String::new(),
             }),
         }
     }
@@ -3242,8 +3243,37 @@ impl LifecycleService for LifecycleServiceImplementation {
         // touching state, creating an operation, or dispatching anything.
         // Do NOT coerce false to true: that would claim a stop-the-world
         // pause the caller did not request.
+        //
+        // E09 (ADR-033 §3): `shared_storage_memory` is admitted without
+        // pause-first (no disk copy exists to pause for) but MUST refuse
+        // `pause_first=true` with the contract code. An absent/UNSPECIFIED
+        // mode keeps the legacy local-precopy gate byte-identically.
+        let mode_value = request.config.as_ref().map(|c| c.mode).unwrap_or(0);
+        if !crate::migration::MigrationMode::is_valid_proto(mode_value) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "unknown migration mode {mode_value}: expected \
+                 MIGRATION_MODE_LOCAL_PRECOPY or MIGRATION_MODE_SHARED_STORAGE_MEMORY"
+            )));
+        }
         let pause_first = request.config.as_ref().is_some_and(|c| c.pause_first);
-        if !pause_first {
+        let shared_storage = mode_value == proto::MigrationMode::SharedStorageMemory as i32;
+        if shared_storage {
+            if pause_first {
+                return Err(ControlPlaneServiceError::ClusterApi {
+                    // `chv-live-migration-v1` §5.1 lists this code among the
+                    // preflight refusals, and the contract maps those to
+                    // FAILED_PRECONDITION/409. Keep the code and the status
+                    // together here so the two surfaces cannot drift.
+                    status: 409,
+                    code: chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED.to_string(),
+                    message: "pause_first=true is not supported with \
+                              mode=shared_storage_memory; shared-storage migration transfers \
+                              memory only, so pause-first has no disk copy to protect. Send \
+                              pause_first=true only with mode=local_precopy"
+                        .into(),
+                });
+            }
+        } else if !pause_first {
             return Err(ControlPlaneServiceError::InvalidArgument(
                 "live/concurrent-write migration is not supported until #394 is proven; \
                  set pause_first=true (stop-the-world)"
@@ -3334,11 +3364,15 @@ impl LifecycleService for LifecycleServiceImplementation {
         // optional `pause_first=true` key); the orchestrator rebuilds the
         // config from it via `from_correlation_id`. Dropping the key here
         // would silently downgrade the request to quiescent-assumed.
+        let mode_suffix = crate::migration::MigrationMode::from_proto(mode_value)
+            .map(|mode| format!(":mode={}", mode.as_str()))
+            .unwrap_or_default();
         let correlation_id = format!(
-            "source={}:dest={}{}",
+            "source={}:dest={}{}{}",
             request.source_node_id,
             request.destination_node_id,
-            if pause_first { ":pause_first=true" } else { "" }
+            if pause_first { ":pause_first=true" } else { "" },
+            mode_suffix,
         );
         // Write the discriminator in the same INSERT as the operation. The
         // migration state machine reads source/dest/config from

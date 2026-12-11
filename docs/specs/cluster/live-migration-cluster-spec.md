@@ -148,6 +148,95 @@ this wave's acceptance criteria.
 6. **Clock:** the guest sees a wall-clock jump if the blackout crosses a second;
    CHV performs no time sync. Documented, not fixed.
 
+### 5.6 Standby open and the lease witness (storage mechanics)
+
+The destination VM definition must exist before `receive-migration`, so the
+destination opens every volume while the source still holds write authority at
+`E`. The storage contract (§4 rules 3 and 5) makes that legal only under a
+`handoff_prepared` ticket and only without write authority; this section pins
+how the two sides implement it. No second transport and no new agent-facing
+lease RPC are introduced: activation stays control-plane internal (D-CL1).
+
+1. **Ticket first.** Before any destination contact the CP commits
+   `handoff_prepared(E+1)` for every attached volume. The destination agent
+   acquires that ticket over the existing `AcquireVolumeLease` with purpose
+   `handoff_prepare`; the returned grant names the source epoch `E`, this node
+   as `handoff_destination_node_id`, and `handoff_epoch = E+1`.
+2. **Standby open carries no grant and writes nothing.** The destination opens
+   each volume with `standby = true` in the stord open request and **no**
+   `VolumeLeaseGrant`: a standby create carries no epoch (contract §4 rule 3).
+   The destination agent refuses the standby open unless its own
+   `AcquireVolumeLease(handoff_prepare)` call returned the ticket for this
+   node; stord cannot read the control plane, so the agent is the enforcement
+   point and stord treats the witness as forensic, not authority (the same
+   trust split every other `nfs` open uses). stord requires a readable witness
+   in `held` or `handoff_prepared` — `fenced`/`suspect` refuse — and returns a
+   normal attachment handle **without writing, rewriting, or deleting the
+   witness**. This is what "a standby create carries no epoch" means: the
+   witness keeps the source's `held@E` record, so a rolled-back transfer needs
+   no witness repair and the source is never fenced by its own destination.
+   Presenting `E+1` on a write grant here would look like the next epoch to
+   stord and would fence the still-live source; the flag exists so no caller
+   can do that by accident. Nothing is writable by policy because no guest
+   vCPU runs; the deployment relies on the guest not being booted, exactly as
+   the contract states.
+3. **Activation is observed, never granted to the agent.** After cutover the CP
+   verifies the source is quiesced (observed `Paused` or `Stopped`; the store
+   parameter is `source_confirmed_stopped`, but contract §4 rule 7 accepts a
+   confirmed pause because the safety property is "guest vCPUs quiesced") and
+   calls the internal `activate(destination, E+1)`. The row becomes
+   `handoff_active`, owned by the destination at `E+1`. The destination agent
+   discovers activation by retrying `AcquireVolumeLease(purpose=write)` for its
+   prepared hints: before activation the source still owns `E` and the call is
+   `NFS_LEASE_HELD`; after activation the same owner sees an idempotent renewal
+   at `E+1`, which **promotes the row once to `held`** and turns the prepared
+   hint into a write hint (renewal, release, and start authority all require
+   `held`; without the promotion a migrated VM could never be explicitly
+   restarted). No new stord RPC is needed: the witness stays `held@E` by the
+   source until the destination's next lease-confirmed open, which presents
+   `E+1`. A witness epoch **behind** the CP grant is the accepted direction and
+   is rewritten on that open; only a witness epoch **ahead** of the grant
+   fences. The rewrite is forensic ordering, not exclusion: the CP row already
+   refuses every other grant, and the source is paused. The guest may already
+   be running (the CH receiver resumes at transfer completion); the only
+   writer is still this node.
+4. **Prepared hints are inert.** A prepared hint never renews and never counts
+   as a renewal failure episode, so it can never trigger the pause → stop →
+   `write_unfenced` ladder over a non-writable ticket. Enforcement applies only
+   to write hints. A prepared hint whose row is `fenced`, `suspect`, released,
+   or owned by another node is dropped with a warning; it pauses nothing and
+   starts nothing. Every guest-start path (`StartVm`, `RebootVm`, `ResumeVm`,
+   automatic create/recover) already requires the current **write** epoch, so a
+   VM with a prepared hint cannot be booted.
+5. **Rollback and failure.** A failure before `send_migration` deletes the
+   destination VM, closes the prepared handles (no witness change), and
+   releases the tickets (`ReleaseVolumeLease` for the prepared row); the source
+   keeps writing `E`. A failure after `send_migration` never rewrites the
+   witness unless activation succeeded, and never resumes the source (§9.2).
+6. **Steady state.** After a completed migration the witness is `held@E+1` by
+   the destination and the source holds no handle. The next epoch comparison is
+   therefore correct without any cleanup step.
+
+### 5.7 Migration network proof (D-CL7)
+
+Isolation is unconditional, so it needs a proof the CP can evaluate, not a
+toggle:
+
+- CP config `[migration] network_cidr` — the exclusive migration segment or the
+  operator tunnel's address range. **Unset means every shared migration is
+  refused** with `MIGRATION_NETWORK_UNISOLATED`; there is no default and no
+  disable switch.
+- Agent config `[migration] advertise_address` — the address the migration
+  listener binds and the only address reported in inventory. It is not derived
+  from the management or public interface.
+- Preflight refuses with `MIGRATION_NETWORK_UNISOLATED` when either side is
+  unset, when an address is outside `network_cidr`, when the two nodes report
+  the same address, or when a source/destination address is the management
+  endpoint. The destination URL is `tcp://<dest advertise_address>:<receiver
+  port>` and the receiver binds **exactly** that address, never `0.0.0.0`.
+- The nested lab sets `advertise_address` to the WireGuard peer address on each
+  node, so the plaintext memory stream only traverses the tunnel.
+
 ## 6. State machines
 
 ```text

@@ -143,6 +143,7 @@ impl MonitoringIngestImplementation {
                     outcome.to_string()
                 },
                 human_summary: summary,
+                receiver_url: String::new(),
             }),
             outcome: outcome.to_string(),
             accepted_samples,

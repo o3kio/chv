@@ -7,8 +7,9 @@ use crate::overlay::OverlayManager;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
-    HypervisorSettingsRow, NfsMountRepository, NodeRepository, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, StorePool, VolumeLeaseRepository,
+    HypervisorSettingsRow, NfsMountRecord, NfsMountRepository, NodeRepository,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, StorePool,
+    VolumeLeaseRepository,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -251,6 +252,52 @@ fn nfs_capacity_refusal(
              request a smaller volume"
         ),
     })
+}
+
+/// E07.2b/E09: the single fresh `nfs`-facts resolver for a dispatch surface.
+///
+/// Runs the same fail-closed placement gate the volume create/delete arms
+/// use (`NFS_FACTS_STALE` / `NFS_EXPORT_UNMOUNTED`) and then reads the
+/// validated mount record. The CP `AttachVolume` carrier reuses this so an
+/// `nfs` attach can never shape its export identity from a different (older
+/// or laxer) facts read than the create path.
+///
+/// A refusal is returned as `InvalidArgument { field: "nfs" }`; the
+/// create/delete callers re-map its reason through their own `refuse`
+/// closure so their error class is preserved. Store failures stay
+/// `Internal`.
+pub(crate) async fn resolve_nfs_mount_record(
+    pool: &StorePool,
+    node_id: &str,
+    surface: &str,
+) -> Result<NfsMountRecord, ChvError> {
+    let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid node id on {surface}: {e}"),
+    })?;
+    if let Some(reason) = NodeRepository::new(pool.clone())
+        .node_nfs_placement_rejection(&node, surface)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
+        })?
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "nfs".to_string(),
+            reason,
+        });
+    }
+    NfsMountRepository::new(pool.clone())
+        .get(&node)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
+        })?
+        .ok_or_else(|| ChvError::InvalidArgument {
+            field: "nfs".to_string(),
+            reason: format!(
+                "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
+            ),
+        })
 }
 
 /// Background task that polls for accepted operations and dispatches them to node agents.
@@ -1228,28 +1275,11 @@ impl Orchestrator {
         if row.volume_storage_class.as_deref() != Some("nfs") {
             return Ok(None);
         }
-        let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
-            reason: format!("invalid node id on {surface}: {e}"),
-        })?;
-        if let Some(reason) = NodeRepository::new(self.pool.clone())
-            .node_nfs_placement_rejection(&node, surface)
+        let record = resolve_nfs_mount_record(&self.pool, node_id, surface)
             .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
-            })?
-        {
-            return Err(refuse(reason));
-        }
-        let record = NfsMountRepository::new(self.pool.clone())
-            .get(&node)
-            .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
-            })?
-            .ok_or_else(|| {
-                refuse(format!(
-                    "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
-                ))
+            .map_err(|error| match error {
+                ChvError::InvalidArgument { reason, .. } => refuse(reason),
+                other => other,
             })?;
         if let Some(requested_bytes) = requested_capacity_bytes {
             if let Some(refusal) =
@@ -1482,6 +1512,26 @@ impl Orchestrator {
             "AttachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
                 let vm_id = corr.strip_prefix("vm=").unwrap_or(corr);
+                // E07/E09: an `nfs` attach carries the same fresh export
+                // identity the create carrier does, so the agent's open and
+                // lease hint cannot disagree with the dispatch that minted
+                // (or will later share) the volume.
+                let nfs_spec = if row.volume_storage_class.as_deref() == Some("nfs") {
+                    let record =
+                        resolve_nfs_mount_record(&self.pool, node_id, "volume attach dispatch")
+                            .await?;
+                    Some(AgentNfsSpec {
+                        mount_path: record.mount_path,
+                        fsid: record.fsid,
+                        image_type: row
+                            .volume_image_type
+                            .clone()
+                            .unwrap_or_else(|| "raw".to_string()),
+                        migratable: row.volume_migratable.unwrap_or(false),
+                    })
+                } else {
+                    None
+                };
                 client
                     .attach_volume(
                         node_id,
@@ -1502,6 +1552,7 @@ impl Orchestrator {
                         // file — the #522 delete's DP4 destroy targets
                         // the carrier locator exactly.
                         row.volume_kind.as_deref(),
+                        nfs_spec.as_ref(),
                     )
                     .await
             }
@@ -7965,6 +8016,7 @@ mod tests {
                 node_observed_generation: String::new(),
                 error_code: String::new(),
                 human_summary: String::new(),
+                receiver_url: String::new(),
             }),
         }
     }
@@ -8227,6 +8279,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume created".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8295,6 +8348,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "vm deleted".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8320,6 +8374,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume deleted".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8345,6 +8400,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "network policy applied".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8395,6 +8451,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume attached".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8585,6 +8642,7 @@ mod tests {
                         node_observed_generation: String::new(),
                         error_code: String::new(),
                         human_summary: "fabric plan applied".into(),
+                        receiver_url: String::new(),
                     }),
                 })),
             }

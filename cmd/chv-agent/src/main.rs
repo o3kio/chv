@@ -3654,6 +3654,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "bootstrap reported".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }

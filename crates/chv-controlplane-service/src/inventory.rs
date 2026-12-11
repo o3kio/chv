@@ -415,6 +415,7 @@ impl InventoryService for InventoryServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_INVENTORY_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -490,6 +491,7 @@ impl InventoryService for InventoryServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_VERSIONS_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }

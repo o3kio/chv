@@ -745,6 +745,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -760,6 +761,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -775,6 +777,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -790,6 +793,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -806,6 +810,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -821,6 +826,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -848,6 +854,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -869,6 +876,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -884,6 +892,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "ok".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }

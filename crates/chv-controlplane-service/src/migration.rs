@@ -76,6 +76,63 @@ impl MigrationPhase {
     }
 }
 
+/// E09 (ADR-033 D-CL2): the migration data path.
+///
+/// `LocalPrecopy` is the legacy behavior and the default for an absent
+/// mode. This plumbing only carries and validates the mode; the state
+/// machine does not branch on it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MigrationMode {
+    #[default]
+    LocalPrecopy,
+    SharedStorageMemory,
+}
+
+impl MigrationMode {
+    /// The correlation_id token (`:mode=<token>`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalPrecopy => "local_precopy",
+            Self::SharedStorageMemory => "shared_storage_memory",
+        }
+    }
+
+    /// Parse the correlation_id token. An unknown token is ignored so the
+    /// absent/legacy default applies, matching the other lenient keys in
+    /// the correlation format.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "local_precopy" => Some(Self::LocalPrecopy),
+            "shared_storage_memory" => Some(Self::SharedStorageMemory),
+            _ => None,
+        }
+    }
+
+    /// Map the proto enum value. `None` means UNSPECIFIED (legacy absent).
+    pub fn from_proto(value: i32) -> Option<Self> {
+        match value {
+            x if x == proto::MigrationMode::LocalPrecopy as i32 => Some(Self::LocalPrecopy),
+            x if x == proto::MigrationMode::SharedStorageMemory as i32 => {
+                Some(Self::SharedStorageMemory)
+            }
+            _ => None,
+        }
+    }
+
+    /// Convert to the proto enum value.
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::LocalPrecopy => proto::MigrationMode::LocalPrecopy as i32,
+            Self::SharedStorageMemory => proto::MigrationMode::SharedStorageMemory as i32,
+        }
+    }
+
+    /// Whether the proto value is a known mode (or UNSPECIFIED).
+    pub fn is_valid_proto(value: i32) -> bool {
+        value == proto::MigrationMode::Unspecified as i32 || Self::from_proto(value).is_some()
+    }
+}
+
 /// Configuration parameters for a migration operation.
 #[derive(Debug, Clone)]
 pub struct MigrationConfig {
@@ -92,6 +149,9 @@ pub struct MigrationConfig {
     /// before disk pre-copy instead of only at final sync. Not
     /// representable in the correlation-id format (defaults false there).
     pub pause_first: bool,
+    /// E09 (ADR-033): the migration mode. Carried in the correlation_id as
+    /// `:mode=<token>`; an absent suffix defaults to legacy local precopy.
+    pub mode: MigrationMode,
 }
 
 impl Default for MigrationConfig {
@@ -103,6 +163,7 @@ impl Default for MigrationConfig {
             total_timeout_seconds: 0,    // 0 = use calculated default
             timeout_multiplier: 1.0,
             pause_first: false,
+            mode: MigrationMode::LocalPrecopy,
         }
     }
 }
@@ -130,6 +191,7 @@ impl MigrationConfig {
             total_timeout_seconds: proto.total_timeout_seconds,
             timeout_multiplier: defaults.timeout_multiplier,
             pause_first: proto.pause_first,
+            mode: MigrationMode::from_proto(proto.mode).unwrap_or_default(),
         }
     }
 
@@ -144,6 +206,8 @@ impl MigrationConfig {
             // Transient dispatch data, never part of the persisted config.
             volume_authorizations: Vec::new(),
             allow_insecure_unauthenticated: false,
+            mode: self.mode.to_proto(),
+            receiver_url: String::new(),
         }
     }
 
@@ -158,6 +222,11 @@ impl MigrationConfig {
     /// would silently downgrade an operator's stop-the-world request to
     /// quiescent-assumed — the exact #394 failure mode the mode exists to
     /// close.
+    ///
+    /// E09 (ADR-033) adds an optional `mode={local_precopy|
+    /// shared_storage_memory}` key. An absent or unknown token keeps the
+    /// legacy `local_precopy` default; the state machine does not branch on
+    /// the mode yet.
     pub fn from_correlation_id(corr: &str) -> (String, String, Self) {
         let mut source_node = String::new();
         let mut dest_node = String::new();
@@ -187,6 +256,10 @@ impl MigrationConfig {
             } else if let Some(val) = part.strip_prefix("pause_first=") {
                 if val == "true" {
                     config.pause_first = true;
+                }
+            } else if let Some(val) = part.strip_prefix("mode=") {
+                if let Some(mode) = MigrationMode::parse(val) {
+                    config.mode = mode;
                 }
             }
         }
@@ -2494,6 +2567,12 @@ fn proto_phase_to_str(phase: i32) -> &'static str {
         x if x == proto::MigrationPhase::Completed as i32 => "Completed",
         x if x == proto::MigrationPhase::Failed as i32 => "Failed",
         x if x == proto::MigrationPhase::RolledBack as i32 => "RolledBack",
+        x if x == proto::MigrationPhase::PreflightPassed as i32 => "PreflightPassed",
+        x if x == proto::MigrationPhase::Prepared as i32 => "Prepared",
+        x if x == proto::MigrationPhase::Transferring as i32 => "Transferring",
+        x if x == proto::MigrationPhase::Cutover as i32 => "Cutover",
+        x if x == proto::MigrationPhase::Activating as i32 => "Activating",
+        x if x == proto::MigrationPhase::NeedsAttention as i32 => "NeedsAttention",
         _ => "Unknown",
     }
 }
@@ -2777,6 +2856,33 @@ mod tests {
         assert!(!config.pause_first, "absence must mean false (the default)");
     }
 
+    /// E09 (ADR-033): the mode token rides the correlation_id and an absent
+    /// suffix keeps the legacy local-precopy default.
+    #[test]
+    fn test_migration_config_mode_from_correlation_id() {
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=shared_storage_memory");
+        assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
+
+        let (.., config) =
+            MigrationConfig::from_correlation_id("source=a:dest=b:mode=local_precopy");
+        assert_eq!(config.mode, MigrationMode::LocalPrecopy);
+
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b");
+        assert_eq!(
+            config.mode,
+            MigrationMode::LocalPrecopy,
+            "absence must default to legacy local precopy"
+        );
+
+        let (.., config) = MigrationConfig::from_correlation_id("source=a:dest=b:mode=not_a_mode");
+        assert_eq!(
+            config.mode,
+            MigrationMode::LocalPrecopy,
+            "an unknown token must not fabricate a mode"
+        );
+    }
+
     #[test]
     fn test_migration_config_from_proto() {
         let proto_config = proto::MigrationConfig {
@@ -2787,6 +2893,8 @@ mod tests {
             pause_first: true,
             volume_authorizations: Vec::new(),
             allow_insecure_unauthenticated: false,
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            receiver_url: "tcp://10.0.0.5:49152".to_string(),
         };
         let config = MigrationConfig::from_proto(&proto_config);
 
@@ -2807,6 +2915,8 @@ mod tests {
             pause_first: false,
             volume_authorizations: Vec::new(),
             allow_insecure_unauthenticated: false,
+            mode: proto::MigrationMode::Unspecified as i32,
+            receiver_url: String::new(),
         };
         let config = MigrationConfig::from_proto(&proto_config);
         let defaults = MigrationConfig::default();
@@ -2821,6 +2931,72 @@ mod tests {
         );
         assert_eq!(config.block_size_bytes, defaults.block_size_bytes);
         assert_eq!(config.total_timeout_seconds, 0); // 0 is valid (means use calculated)
+        assert_eq!(config.mode, MigrationMode::LocalPrecopy);
+    }
+
+    /// E09: the proto mode survives the domain mapping, and the transient
+    /// `receiver_url` field survives a real prost encode/decode without
+    /// becoming part of the persisted config.
+    #[test]
+    fn test_migration_config_mode_and_receiver_url_proto_round_trip() {
+        use prost::Message;
+
+        let proto_config = proto::MigrationConfig {
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            receiver_url: "tcp://10.0.0.9:49160".to_string(),
+            ..Default::default()
+        };
+        let encoded = proto_config.encode_to_vec();
+        let decoded = proto::MigrationConfig::decode(encoded.as_slice()).expect("decode");
+        assert_eq!(
+            decoded.mode,
+            proto::MigrationMode::SharedStorageMemory as i32
+        );
+        assert_eq!(decoded.receiver_url, "tcp://10.0.0.9:49160");
+
+        let config = MigrationConfig::from_proto(&decoded);
+        assert_eq!(config.mode, MigrationMode::SharedStorageMemory);
+        let out = config.to_proto();
+        assert_eq!(out.mode, proto::MigrationMode::SharedStorageMemory as i32);
+        assert_eq!(
+            out.receiver_url, "",
+            "receiver_url is a transient dispatch field, not persisted config"
+        );
+    }
+
+    /// E09: every `MigrationPhase` value maps to a stable string. A new
+    /// variant must be added above rather than silently falling through to
+    /// "Unknown".
+    #[test]
+    fn test_proto_phase_to_str_is_exhaustive() {
+        let phases = [
+            proto::MigrationPhase::Pending,
+            proto::MigrationPhase::PrecopyDisk,
+            proto::MigrationPhase::ConvergingDisk,
+            proto::MigrationPhase::MemoryMigration,
+            proto::MigrationPhase::Paused,
+            proto::MigrationPhase::Completed,
+            proto::MigrationPhase::Failed,
+            proto::MigrationPhase::RolledBack,
+            proto::MigrationPhase::PreflightPassed,
+            proto::MigrationPhase::Prepared,
+            proto::MigrationPhase::Transferring,
+            proto::MigrationPhase::Cutover,
+            proto::MigrationPhase::Activating,
+            proto::MigrationPhase::NeedsAttention,
+        ];
+        for phase in phases {
+            let mapped = proto_phase_to_str(phase as i32);
+            assert_ne!(mapped, "Unknown", "phase {phase:?} must map");
+        }
+        assert_eq!(
+            proto_phase_to_str(proto::MigrationPhase::PreflightPassed as i32),
+            "PreflightPassed"
+        );
+        assert_eq!(
+            proto_phase_to_str(proto::MigrationPhase::NeedsAttention as i32),
+            "NeedsAttention"
+        );
     }
 
     #[test]

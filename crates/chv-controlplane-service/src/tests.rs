@@ -4735,6 +4735,87 @@ async fn test_lifecycle_migrate_vm_accepts_pause_first() {
     );
 }
 
+/// E09 (ADR-033 §3): `shared_storage_memory` is admitted without
+/// pause-first and the mode rides the correlation_id into the state machine.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect("shared-storage mode without pause-first must be accepted");
+
+    let correlation_id: String = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'MigrateVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation_id,
+        "source=node-656-a:dest=node-656-b:mode=shared_storage_memory"
+    );
+    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+    assert_eq!(
+        config.mode,
+        crate::migration::MigrationMode::SharedStorageMemory
+    );
+    assert!(!config.pause_first);
+}
+
+/// E09 (ADR-033 §3): `pause_first=true` + shared mode is refused with
+/// `MIGRATION_PAUSE_FIRST_UNSUPPORTED` before journaling.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_rejects_shared_mode_with_pause_first() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    let err = service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                pause_first: true,
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect_err("pause-first plus shared mode must fail closed");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(
+                status, 409,
+                "chv-live-migration-v1 5.1 maps this code to FAILED_PRECONDITION/409"
+            );
+            assert_eq!(
+                code,
+                chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED
+            );
+        }
+        other => panic!("expected the typed contract refusal, got {other:?}"),
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a refused shared-mode request must not journal an operation"
+    );
+}
+
 /// A self-migration is rejected before journaling. The BFF enforces this,
 /// but the direct RPC must not accept an operation the state machine can
 /// never dispatch as source → destination.

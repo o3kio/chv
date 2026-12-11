@@ -36,6 +36,20 @@ pub struct MigrationRecord {
     pub agent_cancel_attempts: i64,
     /// Why a permanently refused cancel was parked (operator-visible).
     pub agent_cancel_last_error: Option<String>,
+    /// E09 (ADR-033): `local_precopy` (legacy default) or
+    /// `shared_storage_memory`. Every pre-E09 row reads `local_precopy`.
+    pub mode: String,
+    /// Successful cutover (`send_migration`) instant, when observed.
+    pub cutover_at: Option<String>,
+    /// Guest-probe blackout, NULL until measured.
+    pub blackout_guest_ms: Option<i64>,
+    /// 1 only when the host clocks were verified before trusting the
+    /// blackout interval.
+    pub blackout_clock_verified: i64,
+    /// Snapshot of the side-effect-free preflight evidence.
+    pub preflight_report_json: Option<String>,
+    /// When the durable migration intent was recorded, before cutover.
+    pub intent_recorded_at: Option<String>,
 }
 
 /// A terminal migration row whose detached agent task may still be alive.
@@ -103,7 +117,10 @@ impl MigrationRepository {
                    completed_at, error_message, cancel_requested_at,
                    reaper_resume_state, interrupted_from_phase, interrupted_at,
                    agent_cancel_pending, agent_cancel_confirmed_at,
-                   agent_cancel_attempts, agent_cancel_last_error
+                   agent_cancel_attempts, agent_cancel_last_error,
+                   mode, cutover_at, blackout_guest_ms,
+                   blackout_clock_verified, preflight_report_json,
+                   intent_recorded_at
             FROM migrations
             WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack')
             ORDER BY started_at ASC, migration_id ASC
@@ -122,7 +139,10 @@ impl MigrationRepository {
                    completed_at, error_message, cancel_requested_at,
                    reaper_resume_state, interrupted_from_phase, interrupted_at,
                    agent_cancel_pending, agent_cancel_confirmed_at,
-                   agent_cancel_attempts, agent_cancel_last_error
+                   agent_cancel_attempts, agent_cancel_last_error,
+                   mode, cutover_at, blackout_guest_ms,
+                   blackout_clock_verified, preflight_report_json,
+                   intent_recorded_at
             FROM migrations
             WHERE migration_id = ?
             "#,
@@ -832,5 +852,38 @@ mod tests {
         let row = repo.get("row-00").await.unwrap().unwrap();
         assert_eq!(row.agent_cancel_pending, 1);
         assert!(row.agent_cancel_last_error.is_none());
+    }
+
+    /// E09 migration `0085` applies to a fresh database (every `TestDb`
+    /// runs the full migrator) and a row inserted without the new columns
+    /// reads the legacy shape: `mode='local_precopy'`, all shared-only
+    /// columns NULL, and the clock-verification flag 0.
+    #[tokio::test]
+    async fn migration_0085_defaults_legacy_rows_to_local_precopy() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+
+        seed_migration(
+            &test_db.pool,
+            "legacy-e09",
+            "Pending",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let row = repo.get("legacy-e09").await.unwrap().unwrap();
+        assert_eq!(row.mode, "local_precopy");
+        assert!(row.cutover_at.is_none());
+        assert!(row.blackout_guest_ms.is_none());
+        assert_eq!(row.blackout_clock_verified, 0);
+        assert!(row.preflight_report_json.is_none());
+        assert!(row.intent_recorded_at.is_none());
+
+        let listed = repo.list_non_terminal().await.unwrap();
+        let listed = listed
+            .iter()
+            .find(|row| row.migration_id == "legacy-e09")
+            .expect("legacy row must be listed");
+        assert_eq!(listed.mode, "local_precopy");
     }
 }
