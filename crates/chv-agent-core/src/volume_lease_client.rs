@@ -75,6 +75,9 @@ pub const REASON_PENDING_RELEASE_RETRY: &str = "pending_release_retry";
 /// Reconcile repaired an attachment by closing a cached stord session that
 /// answered `NOT_FOUND`, then released the authority it no longer held.
 pub const REASON_RECONCILE_REPAIR: &str = "reconcile_repair";
+/// A create retry repaired the previous attempt's leftover provisioning
+/// session (closed it, then released the authority that attempt held).
+pub const REASON_CREATE_PROVISIONING_REPAIR: &str = "create_provisioning_repair";
 /// A strictly newer CP grant superseded an unresolved pending release.
 pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded";
 

@@ -5,7 +5,8 @@ use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
-    VolumeLeaseManager, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
+    VolumeLeaseManager, REASON_CREATE_PROVISIONING_REPAIR, REASON_VM_DELETE, REASON_VM_STOP,
+    REASON_VOLUME_DELETE,
 };
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
@@ -2596,15 +2597,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                                 )));
                             }
                         }
-                        self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
-                            .await
-                            .map_err(|error| {
-                                Status::unavailable(format!(
+                        self.release_volume_lease(
+                            &vol.volume_id,
+                            REASON_CREATE_PROVISIONING_REPAIR,
+                        )
+                        .await
+                        .map_err(|error| {
+                            Status::unavailable(format!(
                                 "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed \
                                  but its lease release was not confirmed: {}",
                                 vol.volume_id, error
                             ))
-                            })?;
+                        })?;
                         let mut cache = self.cache.lock().await;
                         cache.volume_handles.remove(&vol.volume_id);
                         self.persist_cache(&cache).await;
@@ -8000,9 +8004,9 @@ mod tests {
             [(
                 "vol-retry-nfs".to_string(),
                 3,
-                REASON_VOLUME_DELETE.to_string()
+                REASON_CREATE_PROVISIONING_REPAIR.to_string()
             )],
-            "the repaired close releases the lease exactly once"
+            "the repaired close releases the lease exactly once, under the repair reason"
         );
         assert!(
             !manager.has_live_open("vol-retry-nfs"),

@@ -534,8 +534,10 @@ itself fails the lease is kept, because the session may still hold the export.
 Reasons in this slice: `vm_stop` (standalone detach), `vm_delete` (VM
 delete/cleanup and Core `close_volume`/detached-session close), `volume_delete`
 (standalone destroy), `reconcile_repair` (a stale cached session that reconcile
-closed before re-opening), plus `pending_release_retry` and
-`pending_release_superseded` for unresolved authority.
+closed before re-opening), `create_provisioning_repair` (a create retry that
+closed the previous attempt's leftover provisioning session before releasing),
+plus `pending_release_retry` and `pending_release_superseded` for unresolved
+authority.
 
 **Prepared-create unwind (legacy and reconcile).** The legacy
 `agent_server::create_vm` path, reconcile create/recover/recreate
