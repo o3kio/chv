@@ -1611,6 +1611,76 @@ fn submit_snapshot_volume(volume: &str, op: &str) -> SubmitMutation {
     }
 }
 
+fn submit_clone_volume(source: &str, target: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::CloneVolume {
+            source_volume_id: cellhv_core_types::VolumeId::new(source).unwrap(),
+            target_volume_id: cellhv_core_types::VolumeId::new(target).unwrap(),
+            snapshot_name: format!("snap-{op}"),
+            source_generation: ResourceVersion::new(3).unwrap(),
+        },
+    }
+}
+
+/// #706/E04 review: a clone reads its source, so it must hold the source
+/// volume's single-writer lock too — not just the target it journals. Without
+/// the source lock this clone overlaps the source snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_serializes_with_its_source_volume() {
+    struct MaxTotal {
+        active: AtomicUsize,
+        max: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for MaxTotal {
+        async fn execute(
+            &self,
+            _op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let total = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(total, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    f.authority
+        .submit(submit_clone_volume("vol-a", "vol-new", "clone-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "snap-1"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(MaxTotal {
+        active: AtomicUsize::new(0),
+        max: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 2).unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2);
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        runtime.max.load(Ordering::SeqCst),
+        1,
+        "a clone must serialize against an operation on its source volume"
+    );
+    stop(f).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_operations_serialize_by_volume() {
     struct VolumeConcurrency {

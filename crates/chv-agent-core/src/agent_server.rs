@@ -5952,6 +5952,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 "requested_by must not contain control characters",
             ));
         }
+        // Bind the request to the journal entry's subject before mutating
+        // anything: the resolver's `vm_id` is operator input, and an
+        // operation belonging to another VM must not be terminally resolved
+        // under a mismatched identity. `operation_id` is authoritative (see
+        // `ResolveInspectRequiredOperationRequest`); for a volume-subject
+        // operation there is no VM identity to compare, and refusing it
+        // would strand an inspect-required volume operation (and its lock
+        // set) with no resolution path.
+        let entry = authority
+            .operation(operation_id.clone())
+            .await
+            .map_err(map_authority_error)?;
+        if let Some(subject_vm) = entry.operation.subject.vm_id() {
+            if subject_vm != &vm_id {
+                return Err(Status::invalid_argument(format!(
+                    "operation {} belongs to VM {}, not the requested VM {}",
+                    operation_id, subject_vm, vm_id
+                )));
+            }
+        }
         let resolved = authority
             .resolve_inspect_required(operation_id, succeeded, note.to_owned())
             .await
@@ -13505,6 +13525,73 @@ mod tests {
             tonic::Code::Unimplemented,
             "resolve must stay core-routed in core-managed mode"
         );
+    }
+
+    /// A volume-subject operation has no VM identity, but the operator must
+    /// still be able to resolve it: `operation_id` is authoritative and the
+    /// proto marks `vm_id` informational. Refusing volume subjects would
+    /// strand the operation (and the source/target volume locks) forever.
+    #[tokio::test]
+    async fn resolve_inspect_required_accepts_volume_subject() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let operation_id = cellhv_core_types::OperationId::new("op-volume-resolve").unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: operation_id.clone(),
+                idempotency_scope: "resolve-tests".to_owned(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("volume-resolve")
+                    .unwrap(),
+                expected_vm_version: None,
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: "external-resolve".to_owned(),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::CloneVolume {
+                    source_volume_id: cellhv_core_types::VolumeId::new("vol-source").unwrap(),
+                    target_volume_id: cellhv_core_types::VolumeId::new("vol-target").unwrap(),
+                    snapshot_name: "snap-resolve".to_owned(),
+                    source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                },
+            })
+            .await
+            .unwrap();
+        let token = cellhv_core_operations::AttemptToken::new("attempt-volume-resolve").unwrap();
+        let execution = authority.execution_handle();
+        assert!(matches!(
+            execution
+                .claim_attempt(operation_id.clone(), token)
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        execution
+            .mark_operation_abandoned(operation_id.clone(), "ambiguous".to_owned())
+            .await
+            .unwrap();
+
+        let resp =
+            proto::lifecycle_service_server::LifecycleService::resolve_inspect_required_operation(
+                &server,
+                Request::new(proto::ResolveInspectRequiredOperationRequest {
+                    meta: Some(test_meta("9")),
+                    vm_id: "vm-informational".to_string(),
+                    operation_id: operation_id.as_str().to_string(),
+                    disposition: "failed".to_string(),
+                    note: "operator verified the clone never started".to_string(),
+                }),
+            )
+            .await
+            .expect("a volume-subject operation must be resolvable by operation id");
+        assert_eq!(resp.into_inner().result.unwrap().status, "ok");
+        assert_eq!(
+            authority.operation(operation_id).await.unwrap().operation.status,
+            cellhv_core_types::OperationStatus::Failed
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     /// The audit identity is payload too: a resolution without a

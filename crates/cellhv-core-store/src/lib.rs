@@ -3328,16 +3328,39 @@ fn persist_accepted_desired_state(
                 ));
             }
             match operation.subject {
-                OperationSubject::Vm(_) => request.expected_vm_version.ok_or_else(|| {
-                    StoreError::InvalidDomain(
-                        "VM snapshot requires an expected VM resource version".to_owned(),
-                    )
-                }),
+                OperationSubject::Vm(_) => {
+                    let expected = request.expected_vm_version.ok_or_else(|| {
+                        StoreError::InvalidDomain(
+                            "VM snapshot requires an expected VM resource version".to_owned(),
+                        )
+                    })?;
+                    // Snapshotting writes nothing, but it must still refuse a
+                    // missing VM or a stale expected version: accepting an
+                    // operation against a generation that does not exist
+                    // makes the journal lie about what was snapshotted.
+                    let vm_id = operation.vm_id().ok_or_else(|| {
+                        StoreError::InvalidDomain(
+                            "VM snapshot requires a VM subject".to_owned(),
+                        )
+                    })?;
+                    let current = vm_version(conn, vm_id)?;
+                    if current != expected {
+                        return Err(vm_version_error(conn, vm_id, expected)?);
+                    }
+                    Ok(expected)
+                }
                 OperationSubject::Volume(_) => {
+                    if request.expected_vm_version.is_some() {
+                        return Err(StoreError::InvalidDomain(
+                            "volume snapshot/clone must not carry an expected VM version"
+                                .to_owned(),
+                        ));
+                    }
                     // The idempotency ledger requires a positive version on
                     // replay. Volume operations carry their generation inside
                     // the fingerprint; 1 is a neutral journal marker that is
-                    // never applied to any VM row.
+                    // never applied to any VM row (documented in
+                    // docs/specs/cellhv-core-local-store.md).
                     ResourceVersion::new(1)
                         .map_err(|error| StoreError::InvalidDomain(error.to_string()))
                 }
@@ -6803,6 +6826,93 @@ mod tests {
     }
 
     #[test]
+    fn volume_operation_rejects_expected_vm_version() {
+        let (_directory, _path, mut store) = new_store();
+        let request = serde_json::json!({
+            "command": {"clone_volume": {
+                "source_volume_id": "vol-source",
+                "target_volume_id": "vol-target",
+                "snapshot_name": "snap-1",
+            }},
+            "expected_vm_version": null,
+        });
+        let operation =
+            volume_operation("op-volume-version", OperationKind::CloneVolume, "vol-target", &request);
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-version").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .expect_err("a volume subject must not carry a VM version");
+        assert!(
+            matches!(error, StoreError::InvalidDomain(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_vm_version_is_checked_at_acceptance() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+        let request = serde_json::json!({
+            "command": {"snapshot_vm": {"vm_id": "vm-1", "snapshot_name": "snap-1"}},
+            "expected_vm_version": 2,
+        });
+        let operation = Operation {
+            id: OperationId::new("op-snapshot-vm").unwrap(),
+            kind: OperationKind::SnapshotVm,
+            subject: OperationSubject::Vm(VmId::new("vm-1").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "snapshot-vm-tests",
+                idempotency_key: &IdempotencyKey::new("snapshot-vm-stale").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .expect_err("a stale snapshot version must be refused");
+        assert!(
+            matches!(
+                error,
+                StoreError::StaleVersion { kind: "vm", expected: 2, actual: 1, .. }
+            ),
+            "unexpected error: {error:?}"
+        );
+
+        let operation = Operation {
+            id: OperationId::new("op-snapshot-vm-none").unwrap(),
+            ..operation
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "snapshot-vm-tests",
+                idempotency_key: &IdempotencyKey::new("snapshot-vm-missing").unwrap(),
+                expected_vm_version: None,
+            })
+            .expect_err("a missing snapshot version must be refused");
+        assert!(
+            matches!(error, StoreError::InvalidDomain(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
     fn migration_0007_preserves_existing_vm_operations() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("core.db");
@@ -6820,6 +6930,27 @@ mod tests {
         conn.execute(
             "INSERT INTO operations (operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-legacy','start_vm','vm-legacy',?1,?2,'accepted',0,3)",
             params![canonical_request_fingerprint(&request).unwrap(), canonical_json(&request).unwrap()],
+        )
+        .unwrap();
+        // Child rows must survive the 0007 table rebuild with their foreign
+        // keys intact (the rebuild live-migrates, it does not cascade).
+        conn.execute(
+            "INSERT INTO operation_steps (operation_id,step_index,name,status,attempt_count) \
+             VALUES ('op-legacy',0,'start','pending',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO idempotency_keys \
+             (scope,idempotency_key,request_fingerprint,operation_id,accepted_resource_version) \
+             VALUES ('legacy','legacy-key',?1,'op-legacy',1)",
+            params![canonical_request_fingerprint(&request).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) \
+             VALUES ('ev-legacy',1,'op-legacy','vm-legacy','OperationStarted','{}')",
+            [],
         )
         .unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -6855,6 +6986,54 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        // Every child table that exists in the v1 source schema followed the
+        // rebuilt parent. (`operation_recovery_assessments` is created by
+        // migration 0003, after this source row is written; the v5-path
+        // migration tests cover its survival.)
+        for table in ["operation_steps", "idempotency_keys", "events"] {
+            let rows: i64 = store
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 1, "{table} lost its row in the 0007 rebuild");
+        }
+        let violations: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0, "the rebuild left a dangling foreign key");
+
+        // The new subject CHECKs reject both/neither and a kind that does not
+        // match the subject class.
+        let insert_subject = |kind: &str, vm_id: Option<&str>, volume_id: Option<&str>| {
+            store.conn.execute(
+                "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries) \
+                 VALUES ('bad-subject',?1,?2,?3,'fp','{}','accepted',0,3)",
+                params![kind, vm_id, volume_id],
+            )
+        };
+        assert!(
+            insert_subject("start_vm", None, None).is_err(),
+            "neither subject must be rejected"
+        );
+        assert!(
+            insert_subject("start_vm", Some("vm-legacy"), Some("vol-x")).is_err(),
+            "both subjects must be rejected"
+        );
+        assert!(
+            insert_subject("clone_volume", Some("vm-legacy"), None).is_err(),
+            "a volume kind with a VM subject must be rejected"
+        );
+        assert!(
+            insert_subject("start_vm", None, Some("vol-x")).is_err(),
+            "a VM kind with a volume subject must be rejected"
+        );
         drop(directory);
     }
 }

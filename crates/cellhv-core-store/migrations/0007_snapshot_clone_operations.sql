@@ -88,7 +88,10 @@ SELECT
     result_json, error_json, status, retry_count, max_retries, accepted_at,
     completed_at, active_attempt_token, completed_attempt_token, requested_by,
     external_operation_id, request_unix_ms, legacy_generation
-FROM operations;
+FROM operations
+-- Preserve the pre-migration rowid acceptance order: the acceptance-order
+-- queries (`latest_create_columns`) use `ORDER BY rowid DESC`.
+ORDER BY rowid;
 
 DROP TABLE operations;
 

@@ -104,7 +104,7 @@ pub enum ChvError {
     },
 
     /// E04 clone refusal: the destination lacks capacity for the copy. Maps
-    /// to `CLONE_CAPACITY` (HTTP 409).
+    /// to `CLONE_CAPACITY` (gRPC `RESOURCE_EXHAUSTED`, HTTP 429).
     #[error("clone capacity exceeded for {volume_id}: {reason}")]
     CloneCapacity { volume_id: String, reason: String },
 

@@ -166,6 +166,30 @@ impl MutationCommand {
         }
     }
 
+    /// Every subject whose single-writer lock this command needs.
+    ///
+    /// [`Self::subject`] is the idempotency/journal key (the clone target).
+    /// Execution additionally needs the **source** volume lock for a clone
+    /// (it reads the source read-only while another operation could mutate
+    /// it) and the volume lock for a snapshot. The executor serializes and
+    /// quarantine-keys on this set, never on the journal subject alone.
+    pub fn lock_subjects(&self) -> Vec<OperationSubject> {
+        match self {
+            Self::CloneVolume {
+                source_volume_id,
+                target_volume_id,
+                ..
+            } => vec![
+                OperationSubject::Volume(target_volume_id.clone()),
+                OperationSubject::Volume(source_volume_id.clone()),
+            ],
+            Self::SnapshotVolume { volume_id, .. } => {
+                vec![OperationSubject::Volume(volume_id.clone())]
+            }
+            _ => vec![self.subject()],
+        }
+    }
+
     pub fn kind(&self) -> OperationKind {
         match self {
             Self::CreateVm { .. } => OperationKind::CreateVm,
@@ -884,10 +908,21 @@ impl OperationService {
                 vm_id,
                 snapshot_name,
             } => {
-                let _ = vm_id;
                 validate_snapshot_name(snapshot_name)?;
-                // Snapshotting a VM does not change desired state or the VM
-                // resource version; it is journaled and executed only.
+                // Snapshotting does not change desired state or the VM
+                // resource version, but the journal must not accept a stale
+                // or missing generation: the store re-checks the same
+                // predicate while holding its write lock.
+                let current = self.store.get_vm(vm_id)?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
                 Ok(None)
             }
             MutationCommand::SnapshotVolume { .. } | MutationCommand::CloneVolume { .. } => {

@@ -6,8 +6,8 @@
 
 use async_trait::async_trait;
 use cellhv_core_operations::{
-    AttemptToken, ClaimResult, ExecutionHandle, OperationJournalEntry, RestartDisposition,
-    TerminalOutcome,
+    AttemptToken, CanonicalRequest, ClaimResult, ExecutionHandle, OperationJournalEntry,
+    RestartDisposition, TerminalOutcome,
 };
 use cellhv_core_types::{canonical_json, OperationId, OperationStatus, OperationSubject, VmId};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -146,8 +146,25 @@ pub struct RestartScheduleReport {
 struct Work {
     operation_id: OperationId,
     subject: OperationSubject,
+    /// Every subject whose single-writer lock this work holds. A clone holds
+    /// both its target and its source volume, not just the journal subject.
+    locks: Vec<OperationSubject>,
     attempt_token: AttemptToken,
     _permit: OwnedSemaphorePermit,
+}
+
+/// The lock set an entry needs: the canonical command's subjects (a clone
+/// includes its source) plus the journal subject as a safety union when the
+/// request envelope cannot be parsed.
+fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubject> {
+    let mut locks = match CanonicalRequest::try_from_value(&entry.request) {
+        Ok(Some(request)) => request.command.lock_subjects(),
+        _ => vec![entry.operation.subject.clone()],
+    };
+    if !locks.contains(&entry.operation.subject) {
+        locks.push(entry.operation.subject.clone());
+    }
+    locks
 }
 
 type TokenFactory = Arc<dyn Fn() -> AttemptToken + Send + Sync>;
@@ -405,7 +422,9 @@ impl JournalExecutor {
                     ready_ids.insert(restart.entry.operation.id.clone());
                 }
                 RestartDisposition::InspectRequired => {
-                    inspect_subjects.insert(restart.entry.operation.subject.clone());
+                    for subject in lock_subjects_for_entry(&restart.entry) {
+                        inspect_subjects.insert(subject);
+                    }
                     report
                         .inspect_required
                         .push(restart.entry.operation.id.clone());
@@ -441,7 +460,8 @@ impl JournalExecutor {
                 RestartDisposition::Ready => {
                     let id = restart.entry.operation.id.clone();
                     let subject = restart.entry.operation.subject.clone();
-                    if self.quarantined.contains(&subject) {
+                    let locks = lock_subjects_for_entry(&restart.entry);
+                    if locks.iter().any(|lock| self.quarantined.contains(lock)) {
                         report.quarantined.push(id);
                         continue;
                     }
@@ -460,7 +480,7 @@ impl JournalExecutor {
                             break;
                         }
                     };
-                    self.schedule(id.clone(), subject, permit)?;
+                    self.schedule(id.clone(), subject, locks, permit)?;
                     report.scheduled.push(id);
                 }
                 RestartDisposition::InspectRequired => {
@@ -480,6 +500,7 @@ impl JournalExecutor {
         &self,
         operation_id: OperationId,
         subject: OperationSubject,
+        locks: Vec<OperationSubject>,
         permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let sender = self.sender.as_ref().ok_or(ExecutorError::Closed)?;
@@ -490,6 +511,7 @@ impl JournalExecutor {
         let work = Work {
             operation_id: operation_id.clone(),
             subject,
+            locks,
             attempt_token: (self.token_factory)(),
             _permit: permit,
         };
@@ -621,15 +643,16 @@ async fn run_scheduler(
     } = state;
     let mut report = ExecutionReport::default();
     let mut pending = VecDeque::new();
-    // Serialization is per subject: two operations on the same VM serialize,
-    // and two operations on the same volume serialize, but a volume
-    // operation never waits behind an unrelated VM (or another volume).
+    // Serialization is per lock subject set: two operations sharing any VM or
+    // volume lock serialize (a clone holds its target *and* source volume),
+    // but unrelated subjects run in parallel.
     let mut active_subjects = HashSet::new();
     let mut tasks = JoinSet::new();
     let mut task_owners = std::collections::HashMap::new();
-    // Task id → owning subject, so a task that panics (whose return value is
-    // lost) still reports the subject it was executing for.
-    let mut task_subjects: std::collections::HashMap<tokio::task::Id, OperationSubject> =
+    // Task id → held locks, so a task that panics (whose return value is
+    // lost) still releases and quarantines every subject it was executing
+    // for.
+    let mut task_subjects: std::collections::HashMap<tokio::task::Id, Vec<OperationSubject>> =
         std::collections::HashMap::new();
     let mut ingress_closed = false;
 
@@ -637,7 +660,7 @@ async fn run_scheduler(
         while tasks.len() < concurrency {
             let mut dropped_by_quarantine = Vec::new();
             pending.retain(|work: &Work| {
-                if quarantined.contains(&work.subject) {
+                if work.locks.iter().any(|lock| quarantined.contains(lock)) {
                     dropped_by_quarantine.push(work.operation_id.clone());
                     false
                 } else {
@@ -655,25 +678,29 @@ async fn run_scheduler(
                     scheduled.remove(&operation_id);
                 }
             }
-            let Some(index) = pending
-                .iter()
-                .position(|work: &Work| !active_subjects.contains(&work.subject))
-            else {
+            let Some(index) = pending.iter().position(|work: &Work| {
+                !work
+                    .locks
+                    .iter()
+                    .any(|lock| active_subjects.contains(lock))
+            }) else {
                 break;
             };
             let work = pending.remove(index).expect("pending index exists");
-            active_subjects.insert(work.subject.clone());
+            for lock in &work.locks {
+                active_subjects.insert(lock.clone());
+            }
             let execution = execution.clone();
             let runtime = runtime.clone();
             let operation_id = work.operation_id.clone();
-            let work_subject = work.subject.clone();
+            let work_locks = work.locks.clone();
             let task = tasks.spawn(async move {
-                let subject = work.subject.clone();
+                let locks = work.locks.clone();
                 let result = execute_one(work, execution, runtime).await;
-                (subject, result)
+                (locks, result)
             });
             task_owners.insert(task.id(), operation_id);
-            task_subjects.insert(task.id(), work_subject);
+            task_subjects.insert(task.id(), work_locks);
         }
 
         if ingress_closed && pending.is_empty() && tasks.is_empty() {
@@ -684,10 +711,12 @@ async fn run_scheduler(
             completed = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(completed) = completed {
                     match completed {
-                        Ok((task_id, (subject, outcome))) => {
+                        Ok((task_id, (locks, outcome))) => {
                             task_owners.remove(&task_id);
                             task_subjects.remove(&task_id);
-                            active_subjects.remove(&subject);
+                            for lock in &locks {
+                                active_subjects.remove(lock);
+                            }
                             if let WorkOutcome::Failure(failure) = &outcome {
                                 // Every `Failure` outcome failure-quarantines
                                 // the VM (a claim replay is the idempotent-
@@ -727,29 +756,46 @@ async fn run_scheduler(
                                         .mark_operation_abandoned(operation_id.clone(), code)
                                         .await;
                                 }
-                                // Failure-quarantine the subject against the
-                                // ambiguous operation. A VM subject keeps the
-                                // per-VM rule; a volume subject quarantines
-                                // only that volume.
+                                // Failure-quarantine every lock subject held by
+                                // the ambiguous operation: a VM keeps the
+                                // per-VM rule, and a clone quarantines both
+                                // its target and its (read) source so no
+                                // overlapping snapshot/clone observes the
+                                // in-doubt pair. Released once the operation
+                                // reaches a terminal status.
                                 if outcome.quarantines() {
-                                    quarantined.record_failure(
-                                        failure.subject.clone(),
-                                        failure.operation_id.clone(),
-                                    );
+                                    for lock in &locks {
+                                        quarantined.record_failure(
+                                            lock.clone(),
+                                            failure.operation_id.clone(),
+                                        );
+                                    }
                                 }
                             }
                             merge_outcome(&mut report, outcome);
                         }
                         Err(error) => {
                             let operation_id = task_owners.remove(&error.id());
-                            let subject = task_subjects.remove(&error.id()).unwrap_or_else(|| {
+                            let locks = task_subjects.remove(&error.id()).unwrap_or_else(|| {
                                 // A spawned task always has an owner entry;
                                 // fall back to the null VM rather than
                                 // panicking in the scheduler loop.
-                                OperationSubject::Vm(
+                                vec![OperationSubject::Vm(
                                     VmId::new("vm-unknown").expect("fallback vm id is valid"),
-                                )
+                                )]
                             });
+                            for lock in &locks {
+                                active_subjects.remove(lock);
+                            }
+                            let subject = locks
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    OperationSubject::Vm(
+                                        VmId::new("vm-unknown")
+                                            .expect("fallback vm id is valid"),
+                                    )
+                                });
                             let code = if error.is_cancelled() { ExecutionFailureCode::TaskCancelled } else { ExecutionFailureCode::TaskPanicked };
                             report.failures.push(ExecutionFailure {
                                 operation_id: operation_id.clone(),

@@ -10,8 +10,8 @@ use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{
     BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
-    OperationKind, OperationStatus, RequestedPowerState, ResourceVersion, StorageAttachmentRef,
-    VmDefinition, VmId,
+    OperationKind, OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
@@ -87,6 +87,31 @@ fn entry(
             id: OperationId::new(op_id).expect("op id"),
             kind,
             subject: cellhv_core_types::OperationSubject::Vm(VmId::new(vm_id).expect("vm id")),
+            status: OperationStatus::Running,
+            request_fingerprint: "fingerprint".to_string(),
+            attempt_count: 1,
+            max_attempts: 3,
+        },
+        request,
+        result: None,
+        error: None,
+        request_metadata: None,
+        recovery_assessment: None,
+    }
+}
+
+/// Build a journal entry whose operation subject is a volume (snapshot/clone).
+fn volume_entry(
+    kind: OperationKind,
+    volume_id: &str,
+    op_id: &str,
+    request: serde_json::Value,
+) -> OperationJournalEntry {
+    OperationJournalEntry {
+        operation: Operation {
+            id: OperationId::new(op_id).expect("op id"),
+            kind,
+            subject: OperationSubject::Volume(VolumeId::new(volume_id).expect("volume id")),
             status: OperationStatus::Running,
             request_fingerprint: "fingerprint".to_string(),
             attempt_count: 1,
@@ -1984,6 +2009,13 @@ async fn update_attach_detach_are_unsupported() {
                 attachment_id: format!("{vm_id}-netx"),
             },
         ),
+        (
+            OperationKind::SnapshotVm,
+            MutationCommand::SnapshotVm {
+                vm_id: vm.clone(),
+                snapshot_name: "snap-vm".to_string(),
+            },
+        ),
     ];
     for (op_index, (kind, command)) in cases.into_iter().enumerate() {
         let result = h
@@ -1991,6 +2023,47 @@ async fn update_attach_detach_are_unsupported() {
             .execute(entry(
                 kind,
                 vm_id,
+                &format!("op-{}-{}", kind_name(kind), op_index),
+                envelope(command),
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Unsupported)),
+            "{kind:?} must be Unsupported, got {result:?}"
+        );
+    }
+
+    // Volume-subject commands go through the same fail-closed arm; E04 PR1
+    // journals them but executes nothing.
+    let source = VolumeId::new("vol-f-source").expect("volume id");
+    let target = VolumeId::new("vol-f-target").expect("volume id");
+    let volume_cases: Vec<(OperationKind, &str, MutationCommand)> = vec![
+        (
+            OperationKind::SnapshotVolume,
+            "vol-f-source",
+            MutationCommand::SnapshotVolume {
+                volume_id: source.clone(),
+                snapshot_name: "snap-vol".to_string(),
+                source_generation: ResourceVersion::new(1).expect("version"),
+            },
+        ),
+        (
+            OperationKind::CloneVolume,
+            "vol-f-target",
+            MutationCommand::CloneVolume {
+                source_volume_id: source,
+                target_volume_id: target,
+                snapshot_name: "snap-clone".to_string(),
+                source_generation: ResourceVersion::new(1).expect("version"),
+            },
+        ),
+    ];
+    for (op_index, (kind, subject, command)) in volume_cases.into_iter().enumerate() {
+        let result = h
+            .runtime
+            .execute(volume_entry(
+                kind,
+                subject,
                 &format!("op-{}-{}", kind_name(kind), op_index),
                 envelope(command),
             ))
@@ -2009,6 +2082,9 @@ fn kind_name(kind: OperationKind) -> &'static str {
         OperationKind::DetachVolume => "detach-volume",
         OperationKind::AttachNetwork => "attach-network",
         OperationKind::DetachNetwork => "detach-network",
+        OperationKind::SnapshotVm => "snapshot-vm",
+        OperationKind::SnapshotVolume => "snapshot-volume",
+        OperationKind::CloneVolume => "clone-volume",
         _ => "other",
     }
 }

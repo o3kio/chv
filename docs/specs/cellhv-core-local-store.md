@@ -60,7 +60,7 @@ The first migration creates these platform-neutral records:
 | `host_identity` | singleton host identifier and creation timestamp |
 | `vms` | VM identifier, stable name, accepted specification, requested and observed power state, resource version, timestamps |
 | `attachments` | stable attachment identifier, VM identifier, kind, provider/reference identity, requested and observed state |
-| `operations` | operation identifier, kind, VM identifier, fingerprint, canonical durable request intent, state, result/error, timestamps. Durable request metadata (`requested_by`, `external_operation_id`, `request_unix_ms`, `legacy_generation`) is retained per operation — `cellhv-core-operation-model.md` is authoritative for its semantics and validation |
+| `operations` | operation identifier, kind, **subject** (exactly one VM *or* volume identifier; a CHECK enforces one and only one, and the kind must match that class), fingerprint, canonical durable request intent, state, result/error, timestamps. Durable request metadata (`requested_by`, `external_operation_id`, `request_unix_ms`, `legacy_generation`) is retained per operation — `cellhv-core-operation-model.md` is authoritative for its semantics and validation |
 | `operation_steps` | schema reserved for ordered durable steps aligned with the domain step state machine |
 | `idempotency_keys` | caller scope and key mapped to one request fingerprint and operation identifier |
 | `events` | ordered operation/VM-correlated event record |
@@ -129,7 +129,11 @@ acceptance primitive canonicalizes and durably retains the platform-neutral
 request intent. It atomically commits the complete desired VM state (or delete
 tombstone), resource-version reservation, scoped idempotency mapping, accepted
 operation, and first correlated event. This is desired-state acceptance only;
-it does not execute a VM lifecycle side effect.
+it does not execute a VM lifecycle side effect. A volume-subject
+snapshot/clone operation has no VM version; its idempotency row carries the
+neutral marker `accepted_resource_version = 1`, while the volume's own
+generation is bound in the canonical request fingerprint. The marker is never
+applied to a VM row.
 
 The public Rust methods in this store crate are internal persistence
 primitives, not a public Core API and not independent lifecycle commands.

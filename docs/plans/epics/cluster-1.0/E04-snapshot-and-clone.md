@@ -65,8 +65,11 @@ Restart policy is fixed in code (`Operation::restart_policy`):
 
 - `accepted` → `Ready` (safe to (re)schedule);
 - running volume copy → `InspectRequired` (in doubt, never retried blindly);
-- running VM snapshot with the durable paused marker → best-effort VM resume,
-  then `InspectRequired` (the copy itself is never re-run blindly);
+- running VM snapshot with the durable paused marker → the classifier returns
+  `ResumePausedVmSnapshotThenInspect`, but the durable paused-marker column
+  and the resume effector land with the executor PR. Until then the sole
+  caller passes `false`, so this arm is unreachable and a running snapshot
+  maps to `InspectRequired` (the copy is never re-run blindly);
 - running without the durable restart-interruption marker → in flight in the
   live process, not a restart candidate.
 
@@ -104,7 +107,7 @@ disabled until a later E04 PR lands the executor path.
 |---|---|---|
 | `SNAPSHOT_IN_USE` | Source volume attached to a running VM without pause | `Conflict`, 409 |
 | `SNAPSHOT_UNSUPPORTED_BACKEND` | Backend cannot snapshot (e.g. remote class) | `Unimplemented`, 501 |
-| `CLONE_CAPACITY` | Destination lacks space for the copy | `ResourceExhausted`, 409 |
+| `CLONE_CAPACITY` | Destination lacks space for the copy | `ResourceExhausted`, 429 |
 | `OPERATION_IN_DOUBT` | Restart found a non-terminal op with unknown side effects | `Conflict`, 409 |
 | `STALE_GENERATION` | Operation references a superseded volume generation | `FailedPrecondition`, 409 |
 
