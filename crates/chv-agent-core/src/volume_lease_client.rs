@@ -1448,6 +1448,132 @@ impl VolumeLeaseManager {
         self.cache.lock().await.vms_attached_to_volume(volume_id)
     }
 
+    /// Verify that an explicit `StartVm`/`RebootVm` for `vm_id` may boot its
+    /// guest under the **current** epoch held by this node (D-CL1 rule 8).
+    ///
+    /// The CP `volume_lease` row is the sole arbiter. For every attached
+    /// volume whose class is `nfs` — known from the cached hint, or from the
+    /// VM fragment's disk spec when the hint is missing — and for the volume
+    /// named by the VM's durable fence (which proves the volume was `nfs` even
+    /// if the attachment projection was lost), this requires:
+    ///
+    /// * a local hint owned by this node (a missing hint is a refusal: the
+    ///   epoch cannot be proven),
+    /// * a live CP row owned by this node at exactly the hint's epoch,
+    /// * state `Held`, and
+    /// * an unexpired row.
+    ///
+    /// Any CP error propagates (fail closed). Non-`nfs` volumes are ignored,
+    /// there is exactly one `get` per `nfs` volume, and this method never
+    /// acquires, renews, or releases authority — it only reads.
+    pub async fn verify_start_authority(&self, vm_id: &str) -> Result<(), ChvError> {
+        let (mut volume_ids, hints, disk_specs, fenced_volume) = {
+            let cache = self.cache.lock().await;
+            let volume_ids = cache
+                .vm_attachment_state(vm_id)
+                .map(|state| state.volume_ids.clone())
+                .unwrap_or_default();
+            let hints = cache.volume_leases.clone();
+            let disk_specs = cache.vm_volume_disk_specs();
+            let fenced_volume = cache
+                .lease_fence(vm_id)
+                .map(|fence| fence.volume_id.clone());
+            (volume_ids, hints, disk_specs, fenced_volume)
+        };
+        // Enforcement only fences `nfs` volumes, so the fenced volume must be
+        // checked even when the attachment projection no longer names it.
+        // Otherwise losing the projection would turn a fenced boot into an
+        // unchecked one.
+        if let Some(volume_id) = &fenced_volume {
+            if !volume_ids.contains(volume_id) {
+                volume_ids.push(volume_id.clone());
+            }
+        }
+        let now_unix_ms = chv_common::now_unix_ms();
+        for volume_id in volume_ids {
+            let hint = hints.get(&volume_id);
+            let fenced = fenced_volume.as_deref() == Some(volume_id.as_str());
+            // A missing hint cannot say its class; the VM's disk spec can.
+            // When neither exists the volume is not provably `nfs`, so it is
+            // ignored (local/LVM/iSCSI have no epoch to verify) — unless the
+            // fence itself names it.
+            let backend_class = if fenced {
+                "nfs"
+            } else {
+                hint.map(|hint| hint.backend_class.as_str())
+                    .filter(|class| !class.is_empty())
+                    .or_else(|| {
+                        disk_specs
+                            .get(&(vm_id.to_string(), volume_id.clone()))
+                            .and_then(|disk| disk.backend_class.as_deref())
+                    })
+                    .unwrap_or("")
+            };
+            if backend_class != "nfs" {
+                continue;
+            }
+            let refuse = |reason: String| {
+                tracing::warn!(
+                    marker = "NFS_LEASE_FENCED",
+                    vm_id,
+                    volume_id = %volume_id,
+                    node_id = %self.node_id,
+                    reason = %reason,
+                    "refusing an explicit start/reboot: no current write authority"
+                );
+                ChvError::LeaseRefused {
+                    code: "NFS_LEASE_FENCED".to_string(),
+                    volume_id: volume_id.clone(),
+                    message: format!(
+                        "vm {vm_id} boot refused: {reason}; the current epoch is not held by this node"
+                    ),
+                }
+            };
+            let Some(hint) = hint else {
+                return Err(refuse(
+                    "no cached lease hint for an attached nfs volume, so the epoch cannot be proven"
+                        .to_string(),
+                ));
+            };
+            if hint.node_id != self.node_id {
+                return Err(refuse(format!(
+                    "cached lease hint is owned by another node ({})",
+                    hint.node_id
+                )));
+            }
+            let Some(row) = self.authority.get(&volume_id).await? else {
+                return Err(refuse(
+                    "the control plane has no live lease row".to_string(),
+                ));
+            };
+            if row.owner_node_id != self.node_id {
+                return Err(refuse(format!(
+                    "the live lease is owned by another node ({})",
+                    row.owner_node_id
+                )));
+            }
+            if row.epoch != hint.epoch {
+                return Err(refuse(format!(
+                    "the epoch moved: the live lease is at {} but this node's hint is at {}",
+                    row.epoch, hint.epoch
+                )));
+            }
+            if row.state != proto::VolumeLeaseState::Held as i32 {
+                let state = proto::VolumeLeaseState::try_from(row.state)
+                    .map(|state| state.as_str_name().to_string())
+                    .unwrap_or_else(|_| format!("UNKNOWN({})", row.state));
+                return Err(refuse(format!("the live lease state is {state}")));
+            }
+            if row.expires_unix_ms <= now_unix_ms {
+                return Err(refuse(format!(
+                    "the live lease expired at {} (now {now_unix_ms})",
+                    row.expires_unix_ms
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Reconstruct process-local live-open authority from the durable lease
     /// hints and the rebuilt VM/attachment projection after an agent restart.
     ///
@@ -1463,11 +1589,38 @@ impl VolumeLeaseManager {
     /// Only class-`nfs` hints owned by this node with at least one attached VM
     /// are reconstructed. An existing `OpenGrant` is never replaced: the
     /// legacy reconcile re-attaches through `grant_for_open`, which owns its
-    /// own accounting, so this is called only by compositions that rebuild the
-    /// projection without re-opening (core-managed and core-native).
+    /// own accounting. Every composition calls this (or
+    /// [`Self::restore_open_authority_for`]) before starting the renewal
+    /// worker: without a reconstructed live open the enforcement ladder
+    /// discards every job because `current_open_epoch` can never match.
+    ///
+    /// This no-filter variant delegates with every VM the projection records
+    /// as attached, so its behavior for the core-managed and core-native
+    /// compositions is unchanged.
     ///
     /// Returns the number of volumes whose authority was reconstructed.
     pub async fn restore_open_authority(&self) -> usize {
+        let live_vm_ids: HashSet<String> = {
+            let cache = self.cache.lock().await;
+            cache.vm_attachments.keys().cloned().collect()
+        };
+        self.restore_open_authority_for(&live_vm_ids).await
+    }
+
+    /// Reconstruct live-open authority only for volumes whose every attached
+    /// VM is in `live_vm_ids` (the VMs the runtime actually knows about).
+    ///
+    /// The legacy composition has no rebuilt Core projection: its cache can
+    /// still name an attachment to a VM that no longer exists locally. Such a
+    /// volume is deliberately left to reconcile's create/open path, which
+    /// acquires authority through `grant_for_open` exactly once; restoring it
+    /// here as well would double-count `live_opens` and could keep a stale
+    /// lease alive. A volume with no attached VM is likewise not restored.
+    ///
+    /// An existing `OpenGrant` is never replaced.
+    ///
+    /// Returns the number of volumes whose authority was reconstructed.
+    pub async fn restore_open_authority_for(&self, live_vm_ids: &HashSet<String>) -> usize {
         let hints = {
             let cache = self.cache.lock().await;
             cache.volume_leases.clone()
@@ -1481,7 +1634,7 @@ impl VolumeLeaseManager {
                 continue;
             }
             let attached = self.attached_vms(&volume_id).await;
-            if attached.is_empty() {
+            if attached.is_empty() || !attached.iter().all(|vm_id| live_vm_ids.contains(vm_id)) {
                 continue;
             }
             let mut open_epochs = lock_unpoisoned(&self.open_epochs);
@@ -1550,6 +1703,20 @@ impl VolumeLeaseManager {
             .is_some_and(|open| open.attached_vms.contains(vm_id))
     }
 
+    /// Whether this process confirmed **any** VM attachment for `volume_id`
+    /// at the current live epoch.
+    ///
+    /// A standalone volume create opens a provisioning session that is never
+    /// attached to a VM. A live open with no attachment proof is therefore the
+    /// leftover of a create whose provisioning close failed, not a VM's disk
+    /// handle; the create retry repairs it instead of opening a second
+    /// session.
+    pub fn is_attached_to_any(&self, volume_id: &str) -> bool {
+        lock_unpoisoned(&self.open_epochs)
+            .get(volume_id)
+            .is_some_and(|open| !open.attached_vms.is_empty())
+    }
+
     /// Clear the attachment confirmation for `(volume_id, vm_id)`.
     ///
     /// Called on a confirmed detach or close: the session no longer serves
@@ -1591,6 +1758,7 @@ impl VolumeLeaseManager {
                     epoch,
                     action: *action,
                     at_unix_ms,
+                    authorized_operation_id: None,
                 },
             );
         }
@@ -1801,6 +1969,8 @@ mod tests {
     struct MockAuthority {
         acquire_result: StdMutex<Option<Result<proto::VolumeLease, ChvError>>>,
         get_result: StdMutex<Option<Option<proto::VolumeLease>>>,
+        /// Fail-closed CP error surface for `verify_start_authority`.
+        get_error: StdMutex<Option<ChvError>>,
         releases: StdMutex<Vec<(String, u64, String)>>,
         acquire_calls: AtomicUsize,
         release_error: StdMutex<Option<ChvError>>,
@@ -1916,6 +2086,9 @@ mod tests {
         }
 
         async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
+            if let Some(error) = self.get_error.lock().unwrap().take() {
+                return Err(error);
+            }
             Ok(self.get_result.lock().unwrap().take().flatten())
         }
 
@@ -3120,6 +3293,211 @@ mod tests {
             unavailable,
             ChvError::ControlPlaneUnavailable { .. }
         ));
+    }
+
+    fn attach_volume(cache: &mut NodeCache, vm_id: &str, volume_id: &str) {
+        cache.observe_vm_attachment(vm_id, &[volume_id.to_string()], &[]);
+    }
+
+    fn insert_nfs_hint(cache: &mut NodeCache, volume_id: &str, node_id: &str, epoch: u64) {
+        cache.volume_leases.insert(
+            volume_id.to_string(),
+            LeaseRecordHint {
+                node_id: node_id.to_string(),
+                epoch,
+                operation_id: "op-open".to_string(),
+                expires_unix_ms: chv_common::now_unix_ms()
+                    + crate::volume_lease_renewal::LEASE_TTL_MS,
+                backend_class: "nfs".to_string(),
+                locator: format!("/mnt/chv-shared/{volume_id}.img"),
+            },
+        );
+    }
+
+    fn current_lease(volume_id: &str, node_id: &str, epoch: u64) -> proto::VolumeLease {
+        proto::VolumeLease {
+            expires_unix_ms: chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+            ..lease(volume_id, node_id, epoch)
+        }
+    }
+
+    fn authority_with_live_lease(row: Option<proto::VolumeLease>) -> Arc<MockAuthority> {
+        let authority = Arc::new(MockAuthority::default());
+        *authority.get_result.lock().unwrap() = Some(row);
+        authority
+    }
+
+    async fn start_authority_refusal(authority: Arc<MockAuthority>) -> Result<(), ChvError> {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-1");
+            insert_nfs_hint(&mut cache, "vol-1", "node-1", 7);
+        }
+        manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-1")
+            .await
+    }
+
+    fn assert_fenced(error: ChvError, needle: &str) {
+        match error {
+            ChvError::LeaseRefused {
+                code,
+                volume_id,
+                message,
+            } => {
+                assert_eq!(code, "NFS_LEASE_FENCED");
+                assert_eq!(volume_id, "vol-1");
+                assert!(
+                    message.contains(needle),
+                    "refusal must name {needle:?}: {message}"
+                );
+            }
+            other => panic!("expected LeaseRefused, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_accepts_the_current_held_epoch() {
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
+        start_authority_refusal(authority)
+            .await
+            .expect("the current epoch held by this node is accepted");
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_authority_owned_by_another_node() {
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-2", 7)));
+        assert_fenced(
+            start_authority_refusal(authority).await.unwrap_err(),
+            "another node",
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_a_newer_epoch() {
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 8)));
+        assert_fenced(
+            start_authority_refusal(authority).await.unwrap_err(),
+            "epoch moved",
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_handoff_prepared() {
+        let mut row = current_lease("vol-1", "node-1", 7);
+        row.state = proto::VolumeLeaseState::HandoffPrepared as i32;
+        let authority = authority_with_live_lease(Some(row));
+        assert_fenced(
+            start_authority_refusal(authority).await.unwrap_err(),
+            "HANDOFF_PREPARED",
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_an_expired_lease() {
+        let mut row = current_lease("vol-1", "node-1", 7);
+        row.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        let authority = authority_with_live_lease(Some(row));
+        assert_fenced(
+            start_authority_refusal(authority).await.unwrap_err(),
+            "expired",
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_a_missing_live_row() {
+        let authority = authority_with_live_lease(None);
+        assert_fenced(
+            start_authority_refusal(authority).await.unwrap_err(),
+            "no live lease row",
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_fails_closed_when_the_cp_is_unavailable() {
+        let authority = Arc::new(MockAuthority::default());
+        *authority.get_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "dial tcp: connection refused".to_string(),
+        });
+        let error = start_authority_refusal(authority).await.unwrap_err();
+        assert!(
+            matches!(error, ChvError::ControlPlaneUnavailable { .. }),
+            "a CP failure must propagate (fail closed), got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_a_missing_hint_for_an_nfs_volume() {
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-1");
+            // No lease hint, but the desired-state disk spec proves class nfs.
+            let spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+            cache.store_fragment(
+                "vm",
+                "vm-1",
+                crate::cache::DesiredStateFragment {
+                    id: "vm-1".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json,
+                    policy_json: vec![],
+                    updated_at: String::new(),
+                    updated_by: String::new(),
+                },
+            );
+        }
+        let error = manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-1")
+            .await
+            .unwrap_err();
+        assert_fenced(error, "no cached lease hint");
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_ignores_non_nfs_volumes() {
+        // No hint, no disk spec: nothing proves class nfs, so no CP read is
+        // attempted and a local/LVM VM's explicit start is unaffected.
+        let authority = Arc::new(MockAuthority::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-local");
+        }
+        manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-1")
+            .await
+            .expect("a non-nfs attachment needs no authority check");
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_checks_the_fenced_volume_without_attachment_state() {
+        // Enforcement only fences `nfs` volumes. A lost attachment projection
+        // must not turn a fenced boot into an unchecked one.
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-2", 7)));
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            insert_nfs_hint(&mut cache, "vol-1", "node-1", 7);
+            cache.record_lease_fence(
+                "vm-1",
+                crate::cache::LeaseFence {
+                    volume_id: "vol-1".to_string(),
+                    epoch: 7,
+                    action: crate::cache::LeaseFenceAction::Stopped,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                },
+            );
+        }
+        let error = manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-1")
+            .await
+            .unwrap_err();
+        assert_fenced(error, "another node");
     }
 
     #[test]

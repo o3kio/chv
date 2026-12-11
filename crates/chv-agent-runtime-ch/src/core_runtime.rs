@@ -50,6 +50,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
+/// D-CL1 rule 3, executor half: the durable lease fence consulted before an
+/// explicit `StartVm`/`RebootVm`.
+///
+/// The legacy `AgentServer` handlers consult the fence themselves, but the
+/// Core executor performs the adapter call directly. Without this oracle a
+/// fenced VM could be booted from the Core journal even though the explicit
+/// handler verified nothing. The protocol is operation-scoped: the explicit
+/// handler records the operation id it verified, `start_refusal` admits only
+/// that id, and `start_admitted` clears the fence after the adapter start
+/// succeeds. An enforcement rewrite of the fence (which always writes no
+/// authorization) invalidates a prior authorization.
+#[async_trait::async_trait]
+pub trait LeaseFenceOracle: Send + Sync {
+    /// `Some(reason)` means the executor must refuse this start/reboot
+    /// before touching the hypervisor. `None` admits it.
+    async fn start_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String>;
+
+    /// The adapter start/reboot for `operation_id` succeeded. An
+    /// implementation clears the fence only when this operation owns the
+    /// recorded authorization.
+    async fn start_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
 /// Runtime-side mirror of the `cellhv-core-types` path-safety rule.
 ///
 /// The authority-side gate lives in `VmDefinition::validate`, `StorageAttachmentRef::validate`
@@ -217,6 +240,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// [`Self::with_lvm_volume_group`] (the same stord-config source as
     /// the node's reported backend class, DP4).
     lvm_volume_group: String,
+    /// D-CL1 rule 3 executor gate. Defaults to `None`, which keeps a runtime
+    /// constructed without a composition's cache byte-identical to the
+    /// pre-round-4 behavior (tests and non-agent embedders).
+    lease_fence: Option<Arc<dyn LeaseFenceOracle>>,
 }
 
 impl CloudHypervisorCoreRuntime {
@@ -234,6 +261,7 @@ impl CloudHypervisorCoreRuntime {
             observed_attachments: Arc::new(NoObservedAttachments),
             default_backend_class: chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS.to_string(),
             lvm_volume_group: chv_hypervisor_api::resources::DEFAULT_LVM_VOLUME_GROUP.to_string(),
+            lease_fence: None,
         }
     }
 
@@ -271,6 +299,14 @@ impl CloudHypervisorCoreRuntime {
     /// derivation agree.
     pub fn with_lvm_volume_group(mut self, volume_group: impl Into<String>) -> Self {
         self.lvm_volume_group = volume_group.into();
+        self
+    }
+
+    /// Wire the durable lease-fence oracle (D-CL1 rule 3, executor half).
+    /// Without it the executor never consults the fence; the core-managed and
+    /// core-native compositions wire the NodeCache-backed oracle.
+    pub fn with_lease_fence_oracle(mut self, oracle: Arc<dyn LeaseFenceOracle>) -> Self {
+        self.lease_fence = Some(oracle);
         self
     }
 
@@ -1171,6 +1207,53 @@ impl CloudHypervisorCoreRuntime {
     }
 }
 
+impl CloudHypervisorCoreRuntime {
+    /// Consult the durable lease fence, call the adapter, then report the
+    /// admitted start. A refusal is a `Conflict` (the operation is terminally
+    /// refused, matching the explicit handler's `FAILED_PRECONDITION` family)
+    /// and never reaches the adapter. A failed adapter call never reaches
+    /// `start_admitted`, so the fence survives.
+    async fn start_with_fence(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        let vm_id = operation.operation.vm_id.as_str();
+        if let Some(oracle) = &self.lease_fence {
+            if let Some(reason) = oracle.start_refusal(vm_id, op_id).await {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id = op_id,
+                    reason,
+                    "refusing to start or reboot a lease-fenced VM in the Core executor"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        match operation.operation.kind {
+            OperationKind::StartVm => {
+                self.adapter
+                    .start_vm(vm_id, Some(op_id))
+                    .await
+                    .map_err(Self::map_err)?;
+            }
+            OperationKind::RebootVm => {
+                self.adapter
+                    .reboot_vm(vm_id, Some(op_id))
+                    .await
+                    .map_err(Self::map_err)?;
+            }
+            // `execute` calls this only for the two start-family kinds.
+            _ => return Err(RuntimeFailure::InvalidRequest),
+        }
+        if let Some(oracle) = &self.lease_fence {
+            oracle.start_admitted(vm_id, op_id).await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl CoreVmRuntime for CloudHypervisorCoreRuntime {
     async fn execute(
@@ -1182,10 +1265,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::CreateVm => self.create_vm(&operation, op_id).await,
             OperationKind::DeleteVm => self.delete_vm(&operation, op_id).await,
             OperationKind::StartVm => {
-                self.adapter
-                    .start_vm(operation.operation.vm_id.as_str(), Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+                self.start_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
             OperationKind::StopVm => {
@@ -1197,10 +1277,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 Ok(None)
             }
             OperationKind::RebootVm => {
-                self.adapter
-                    .reboot_vm(operation.operation.vm_id.as_str(), Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+                self.start_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's

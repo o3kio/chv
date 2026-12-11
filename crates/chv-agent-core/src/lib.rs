@@ -10,6 +10,7 @@ pub use cellhv_core_types as domain;
 pub mod enrollment;
 pub mod health;
 pub mod inventory;
+pub mod lease_fence_oracle;
 pub mod legacy_core_adapter;
 pub mod metrics_server;
 pub mod migration;
@@ -41,6 +42,7 @@ pub use daemon_clients::{NwdClient, StordClient};
 pub use enrollment::{BootstrapResponse, EnrollmentClient};
 pub use health::{check_host_resources, HealthAggregator, ResourcePressure};
 pub use inventory::InventoryReporter;
+pub use lease_fence_oracle::CacheLeaseFenceOracle;
 pub use metrics_server::{metrics_router, MetricsState};
 pub use nfs_advertisement::{
     nfs_inventory_report, probe_for_inventory, to_proto_facts, NfsInventoryReport,

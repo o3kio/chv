@@ -1734,6 +1734,196 @@ async fn start_stop_reboot_passthrough() {
         .expect("reboot succeeds");
 }
 
+/// D-CL1 rule 3 executor gate: records what the runtime asked and what it
+/// admitted, so a refusal can be distinguished from a silent adapter call.
+#[derive(Default)]
+struct RecordingFenceOracle {
+    fence: std::sync::Mutex<bool>,
+    authorized: std::sync::Mutex<Option<String>>,
+    refusals: std::sync::Mutex<Vec<(String, String)>>,
+    admitted: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl RecordingFenceOracle {
+    fn fenced_with_authorization(operation_id: Option<&str>) -> Arc<Self> {
+        let oracle = Arc::new(Self::default());
+        *oracle.fence.lock().unwrap() = true;
+        *oracle.authorized.lock().unwrap() = operation_id.map(str::to_string);
+        oracle
+    }
+
+    fn enforcement_rewrite(&self) {
+        *self.authorized.lock().unwrap() = None;
+    }
+
+    fn is_fenced(&self) -> bool {
+        *self.fence.lock().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::LeaseFenceOracle for RecordingFenceOracle {
+    async fn start_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        if !*self.fence.lock().unwrap() {
+            return None;
+        }
+        let authorized = self.authorized.lock().unwrap().clone();
+        if authorized.as_deref() == Some(operation_id) {
+            return None;
+        }
+        self.refusals
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+        Some(format!(
+            "NFS_LEASE_FENCED_VM: {vm_id} is fenced; {operation_id} is not authorized"
+        ))
+    }
+
+    async fn start_admitted(&self, vm_id: &str, operation_id: &str) {
+        let authorized = self.authorized.lock().unwrap().clone();
+        if authorized.as_deref() == Some(operation_id) {
+            *self.fence.lock().unwrap() = false;
+        }
+        self.admitted
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+    }
+}
+
+fn fenced_runtime(
+    h: &Harness,
+    oracle: Arc<RecordingFenceOracle>,
+) -> Arc<CloudHypervisorCoreRuntime> {
+    Arc::new(
+        CloudHypervisorCoreRuntime::new(
+            h.adapter.clone(),
+            h.controller.clone(),
+            h.runtime_dir.clone(),
+        )
+        .with_lease_fence_oracle(oracle),
+    )
+}
+
+#[tokio::test]
+async fn lease_fenced_start_and_reboot_are_refused_before_the_adapter() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(None);
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-fenced";
+
+    for (kind, command) in [
+        (
+            OperationKind::StartVm,
+            MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            },
+        ),
+        (
+            OperationKind::RebootVm,
+            MutationCommand::RebootVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            },
+        ),
+    ] {
+        let op_id = format!("op-{kind:?}");
+        let result = runtime
+            .execute(entry(kind, vm_id, &op_id, envelope(command)))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Conflict)),
+            "{kind:?} for a fenced VM must be refused with Conflict, got {result:?}"
+        );
+        assert!(
+            oracle.admitted.lock().unwrap().is_empty(),
+            "a refused {kind:?} must never reach the adapter (start_admitted is only called after a successful adapter call)"
+        );
+    }
+    assert_eq!(
+        oracle.refusals.lock().unwrap().len(),
+        2,
+        "both start-family operations consulted the oracle"
+    );
+    assert!(oracle.is_fenced(), "the fence survives a refused start");
+}
+
+#[tokio::test]
+async fn authorized_start_is_admitted_and_clears_the_fence() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-authorized"));
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-authorized";
+
+    runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-authorized",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await
+        .expect("the authorized operation is admitted");
+
+    assert_eq!(
+        oracle.admitted.lock().unwrap().as_slice(),
+        [(vm_id.to_string(), "op-authorized".to_string())],
+        "the adapter call happened before start_admitted"
+    );
+    assert!(
+        !oracle.is_fenced(),
+        "a successful authorized start clears the fence"
+    );
+
+    // A different operation is still refused after the clear only if a new
+    // fence exists; here the authorization is simply not reusable.
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-authorized"));
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let result = runtime
+        .execute(entry(
+            OperationKind::RebootVm,
+            vm_id,
+            "op-other",
+            envelope(MutationCommand::RebootVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "the authorization is scoped to one operation id"
+    );
+}
+
+#[tokio::test]
+async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-start"));
+    oracle.enforcement_rewrite();
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-rewritten";
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-start",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fence rewritten by enforcement (no authorization) must refuse the prior operation, got {result:?}"
+    );
+    assert!(oracle.admitted.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
 #[tokio::test]
 async fn update_attach_detach_are_unsupported() {
     let h = harness(None);

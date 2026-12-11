@@ -311,7 +311,15 @@ async fn start_core_managed(
         // source for exactly those pre-restart VMs.
         .with_observed_attachments(Arc::new(
             chv_agent_core::resources::NodeCacheAttachmentSource::new(cache.clone()),
-        )),
+        ))
+        // E07 round-4 (D-CL1 rule 3): the Core executor itself consults the
+        // durable lease fence, so a fenced VM cannot be started from the Core
+        // journal without the explicit handler's operation-scoped
+        // authorization.
+        .with_lease_fence_oracle(Arc::new(chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            Some(cache_path.clone()),
+        ))),
     );
     // M2.2b: wrap the single effector with the NodeCache compatibility
     // projection — Succeeded Core outcomes are projected into NodeCache and
@@ -444,7 +452,13 @@ async fn start_core_native(
         .with_network_usage(network_usage_lookup(config))
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
-        .with_lvm_volume_group(stord_backend.volume_group()),
+        .with_lvm_volume_group(stord_backend.volume_group())
+        // E07 round-4 (D-CL1 rule 3): same executor fence oracle as
+        // core-managed. core-native never persists `cache.json`.
+        .with_lease_fence_oracle(Arc::new(chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            None,
+        ))),
     );
     Ok((
         cellhv_core_runtime_owner::CoreRuntimeOwner::start(
@@ -1207,12 +1221,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `t_self_pause` of failed renewal or on definitive authority loss and
     // hard-stops a VM whose pause is unconfirmed; it never releases authority
     // and never deletes a VM. Each action records a durable per-VM lease fence
-    // that legacy reconcile refuses to start or re-create, until an explicit,
-    // successful StartVm/RebootVm or a delete lifts it. A renewal panic or hang
+    // that every automatic start/re-create/create path refuses, until an
+    // explicit, successful StartVm/RebootVm (under the current epoch) or a
+    // delete lifts it. A renewal panic or hang
     // is logged by the supervisor and cannot take the agent down.
-    // Core-managed starts the worker only after `start_core_managed` below has
-    // rebuilt the attachment projection; core-native does the same in its own
-    // composition. Legacy keeps the reconcile re-attach path.
+    // Core-managed and core-native restore live-open authority from the Core
+    // projection before starting the worker. Legacy restores only the volumes
+    // attached to VMs its runtime lists; a volume attached to an absent VM is
+    // left to reconcile's create/open path.
 
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
@@ -1248,6 +1264,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         core_owner = Some(owner);
+    } else {
+        // E07 round-4 (D-CL1 rule 3): the legacy composition also needs
+        // live-open authority for VMs that survived an agent restart.
+        // Reconcile re-attaches through `grant_for_open`, but the renewal
+        // worker starts first; without this reconstruction every failed
+        // renewal would be discarded at `current_open_epoch`. Restore only
+        // volumes whose every attached VM the runtime actually knows about;
+        // a volume attached to an absent VM is left to reconcile's
+        // create/open path so `live_opens` is not double-counted.
+        let live_vm_ids: std::collections::HashSet<String> = vm_runtime
+            .list()
+            .await
+            .into_iter()
+            .map(|record| record.vm_id)
+            .collect();
+        let restored = volume_leases.restore_open_authority_for(&live_vm_ids).await;
+        if restored > 0 {
+            info!(
+                volumes = restored,
+                live_vms = live_vm_ids.len(),
+                "restored class nfs volume lease authority for adopted VMs (legacy composition)"
+            );
+        }
     }
     chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
 

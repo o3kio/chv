@@ -14,11 +14,14 @@
 //!   live opens reached zero is authority a confirmed close could not release.
 //!   Renewing it would keep a dead lease alive and block another node, so the
 //!   worker retries the epoch-checked release instead. A hint restored after a
-//!   restart starts with no local accounting; the core-managed and core-native
-//!   startup paths reconstruct live opens from the durable hint plus the
-//!   rebuilt attachment projection (see
-//!   [`VolumeLeaseManager::restore_open_authority`]) so a surviving VM stays
-//!   enforceable, while legacy keeps renewing until reconcile re-attaches.
+//!   restart starts with no local accounting; **every** composition (legacy,
+//!   core-managed, and core-native) reconstructs live opens from the durable
+//!   hint plus the attachment projection before this worker starts (see
+//!   [`VolumeLeaseManager::restore_open_authority`] and
+//!   [`VolumeLeaseManager::restore_open_authority_for`]), so a surviving VM
+//!   stays enforceable. The legacy composition passes the VMs its runtime
+//!   actually lists; a volume attached to an absent VM is left to reconcile's
+//!   create/open path.
 //! * **Self-pause, never release.** When renewal definitively loses authority
 //!   (`NFS_LEASE_STALE`/`FENCED`/`SUSPECT`) or has not succeeded for longer
 //!   than [`LEASE_TTL_MS`] (`t_self_pause`), every VM the cache records as
@@ -1015,7 +1018,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -1636,6 +1639,99 @@ mod tests {
         assert_eq!(renewer.manager.current_open_epoch("vol-unattached"), None);
         assert_eq!(renewer.manager.current_open_epoch("vol-local"), Some(5));
         assert_eq!(renewer.manager.current_open_epoch("vol-iscsi"), None);
+    }
+
+    /// Round-4 (D-CL1 rule 3): the legacy composition has no rebuilt Core
+    /// projection, so it restores authority only for volumes whose attached
+    /// VMs the runtime actually lists. An attachment to an absent VM is left
+    /// to reconcile's create/open path (which acquires through
+    /// `grant_for_open`) so `live_opens` is not double-counted. A restored
+    /// live volume must be enforceable; a volume attached only to an absent
+    /// VM must not be.
+    #[tokio::test(start_paused = true)]
+    async fn restore_open_authority_for_restores_live_vms_and_leaves_absent_ones() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-live", hint("vol-live", 7, "nfs")).await;
+        attach(&cache, "vm-live", "vol-live").await;
+        put_hint(&cache, "vol-absent", hint("vol-absent", 4, "nfs")).await;
+        attach(&cache, "vm-absent", "vol-absent").await;
+
+        let live_vm_ids: HashSet<String> = ["vm-live".to_string()].into_iter().collect();
+        assert_eq!(
+            renewer
+                .manager
+                .restore_open_authority_for(&live_vm_ids)
+                .await,
+            1
+        );
+        assert_eq!(renewer.manager.current_open_epoch("vol-live"), Some(7));
+        assert_eq!(renewer.manager.current_open_epoch("vol-absent"), None);
+
+        for _ in 0..3 {
+            authority.push("vol-live", RenewOutcome::Unavailable);
+            authority.push("vol-absent", RenewOutcome::Unavailable);
+        }
+        let start = 500_000;
+        assert_eq!(renewer.tick(start).await.failed, 2);
+
+        let report = renewer.tick(start + LEASE_TTL_MS + 1).await;
+        assert!(report
+            .enforcement_dispatched
+            .contains(&"vol-live".to_string()));
+        assert!(report
+            .enforcement_dispatched
+            .contains(&"vol-absent".to_string()));
+
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-live").await;
+        wait_enforcement_idle(&renewer, "vol-absent").await;
+
+        assert_eq!(
+            pauser.calls(),
+            vec!["vm-live".to_string()],
+            "only the restored live attachment is enforceable; the absent VM's \
+             job is discarded as epoch-stale"
+        );
+        assert!(enforcement_confirmed(&renewer, "vol-live", "vm-live"));
+        assert!(!enforcement_confirmed(&renewer, "vol-absent", "vm-absent"));
+    }
+
+    /// A restore must never replace authority that a `grant_for_open` already
+    /// established: the open owns its own `live_opens` accounting.
+    #[tokio::test]
+    async fn restore_open_authority_for_never_replaces_an_existing_grant() {
+        let (_authority, _pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        let granted = grant_live(&renewer, "vol-1").await;
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(granted));
+
+        // The durable hint moved on, but the process still holds the grant it
+        // opened; restore must leave it untouched.
+        put_hint(&cache, "vol-1", hint("vol-1", 9, "nfs")).await;
+        let live_vm_ids: HashSet<String> = ["vm-1".to_string()].into_iter().collect();
+        assert_eq!(
+            renewer
+                .manager
+                .restore_open_authority_for(&live_vm_ids)
+                .await,
+            0
+        );
+        assert_eq!(
+            renewer.manager.current_open_epoch("vol-1"),
+            Some(granted),
+            "an existing OpenGrant is never replaced"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(9),
+            "restore does not rewrite the durable hint either"
+        );
     }
 
     #[tokio::test]

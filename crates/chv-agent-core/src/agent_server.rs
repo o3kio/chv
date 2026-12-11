@@ -291,6 +291,53 @@ impl AgentServer {
         }
     }
 
+    /// D-CL1 rule 8: an explicit start/reboot of a lease-fenced VM may only
+    /// boot under the **current** epoch held by this node.
+    ///
+    /// The fence alone says enforcement stopped the VM under some epoch; it
+    /// does not prove authority returned. This re-reads the CP `volume_lease`
+    /// row for every attached `nfs` volume before any runtime/Core call. Both
+    /// authority modes use it (the Core executor additionally consults the
+    /// fence through its own oracle). A non-fenced VM is unchanged, and the
+    /// verifier performs no acquire/renew/release.
+    async fn require_current_start_authority(
+        &self,
+        vm_id: &str,
+        fence_action: &str,
+    ) -> Result<(), Status> {
+        let fence = {
+            let cache = self.cache.lock().await;
+            cache.lease_fence(vm_id).cloned()
+        };
+        let Some(fence) = fence else {
+            return Ok(());
+        };
+        let Some(manager) = self.volume_leases.as_ref() else {
+            return Err(Status::failed_precondition(format!(
+                "NFS_LEASE_FENCED: vm {vm_id} is lease-fenced (volume {} epoch {} action {}) \
+                 and no volume lease authority is configured, so the current epoch cannot be verified",
+                fence.volume_id,
+                fence.epoch,
+                fence.action.as_str()
+            )));
+        };
+        manager
+            .verify_start_authority(vm_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    marker = "NFS_LEASE_FENCED",
+                    vm_id,
+                    fence_action,
+                    volume_id = %fence.volume_id,
+                    epoch = fence.epoch,
+                    error = %error,
+                    "explicit lifecycle action refused: the current nfs write epoch is not held by this node"
+                );
+                Status::failed_precondition(format!("NFS_LEASE_FENCED: {error}"))
+            })
+    }
+
     /// Install the inbound control-plane authentication policy (#662).
     pub fn with_agent_auth(mut self, auth: AgentAuth) -> Self {
         self.auth = auth;
@@ -1424,6 +1471,21 @@ fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status
     }
 }
 
+/// Whether a stord close error says the session is already gone.
+///
+/// `check_stord_result` maps an in-band `NOT_FOUND` to
+/// `BackendUnavailable { reason: "stord close_volume failed (code NOT_FOUND):
+/// ..." }`. The destroy path and reconcile's attachment repair treat that as
+/// "already gone" rather than a failure: the session this agent wanted to
+/// close does not exist, so the lease may be released. Any other error keeps
+/// the handle and the lease.
+fn stord_session_already_gone(error: &ChvError) -> bool {
+    matches!(
+        error,
+        ChvError::BackendUnavailable { reason, .. } if reason.contains("(code NOT_FOUND)")
+    )
+}
+
 /// Maps a control-plane `FabricPlan` (chv.controlplane.node.v1) to the nwd
 /// `FabricPlan` (chv.node.nwd.v1) for the update_overlay relay, field by
 /// field including every peer (ADR-021 plan carriage).
@@ -2064,6 +2126,85 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let mut open_options = open_options_from_spec;
         open_options.insert("size_bytes".to_string(), size_bytes.to_string());
 
+        // E07 round-4: a retried create must not open a second provisioning
+        // session. When the first attempt's close failed, the handle and the
+        // lease were kept: `live_opens == 1`, the volume is attached to no VM,
+        // and the cached handle names the stale session. Opening again would
+        // make it 2; the retry's successful close would then decrement to 1
+        // and release nothing, leaving the agent to renew the lease forever
+        // while reporting success. Repair the leftover instead: close the
+        // cached handle once, release, evict, and report the create complete.
+        if backend_class == "nfs" {
+            if let Some(manager) = self.volume_leases.as_ref() {
+                if manager.has_live_open(&vol.volume_id)
+                    && !manager.is_attached_to_any(&vol.volume_id)
+                {
+                    let cached_handle = {
+                        let cache = self.cache.lock().await;
+                        cache.volume_handles.get(&vol.volume_id).cloned()
+                    };
+                    if let Some(handle) = cached_handle {
+                        let mut stord =
+                            crate::daemon_clients::StordClient::connect(&self.stord_socket)
+                                .await
+                                .map_err(|e| {
+                                    Status::unavailable(format!("stord unavailable: {}", e))
+                                })?;
+                        match stord
+                            .close_volume(&vol.volume_id, &handle, Some(&meta.operation_id))
+                            .await
+                        {
+                            Ok(()) => {}
+                            // Already gone is success for the same reason the
+                            // destroy path and reconcile's attachment repair
+                            // treat an in-band NOT_FOUND as stale: there is no
+                            // session left to close, so the local authority is
+                            // the only thing keeping the volume leased.
+                            Err(error) if stord_session_already_gone(&error) => {
+                                tracing::warn!(
+                                    volume_id = %vol.volume_id,
+                                    handle,
+                                    error = %error,
+                                    "retried create: the leftover provisioning session was already gone"
+                                );
+                            }
+                            Err(error) => {
+                                // Keep the handle and the lease; the create
+                                // fails exactly as the first attempt did.
+                                return Err(Status::internal(format!(
+                                    "volume created but the leftover provisioning session could not \
+                                     be closed; the handle and lease are retained and the create \
+                                     must be retried or deleted: {error}"
+                                )));
+                            }
+                        }
+                        self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
+                            .await
+                            .map_err(|error| {
+                                Status::unavailable(format!(
+                                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed \
+                                     but its lease release was not confirmed: {}",
+                                    vol.volume_id, error
+                                ))
+                            })?;
+                        let mut cache = self.cache.lock().await;
+                        cache.volume_handles.remove(&vol.volume_id);
+                        self.persist_cache(&cache).await;
+                        let observed_generation = cache.observed_generation.clone();
+                        return Ok(Response::new(proto::AckResponse {
+                            result: Some(proto::ResultMeta {
+                                operation_id: meta.operation_id.clone(),
+                                status: "ok".to_string(),
+                                node_observed_generation: observed_generation,
+                                error_code: "".to_string(),
+                                human_summary: "volume created".to_string(),
+                            }),
+                        }));
+                    }
+                }
+            }
+        }
+
         // E07.3: a class-`nfs` standalone create needs the committed CP grant
         // before stord creates/opens anything. A refusal leaves no volume.
         let lease = self
@@ -2608,12 +2749,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StartVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // D-CL1 rule 8, before any runtime/Core submission in BOTH authority
+        // modes: a fenced VM may boot only under the current epoch this node
+        // holds.
+        self.require_current_start_authority(&inner.vm_id, "start")
+            .await?;
         if let Some(ref authority) = self.core_authority {
-            let inner = req.into_inner();
-            let meta = inner
-                .meta
-                .as_ref()
-                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
                 operation_id: meta.operation_id.clone(),
                 requested_by: meta.requested_by.clone(),
@@ -2633,10 +2779,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 expected_version,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let accepted = authority
-                .submit(intent.submission)
-                .await
-                .map_err(map_authority_error)?;
+            // Keep the fence (the executor clears it only after the adapter
+            // start succeeds) and scope the authorization to this operation.
+            {
+                let mut cache = self.cache.lock().await;
+                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
+                    self.persist_cache(&cache).await;
+                }
+            }
+            let accepted = match authority.submit(intent.submission).await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // The spent authorization must not admit a later start;
+                    // the fence itself stays.
+                    let mut cache = self.cache.lock().await;
+                    if cache.clear_lease_fence_authorization(&inner.vm_id) {
+                        self.persist_cache(&cache).await;
+                    }
+                    return Err(map_authority_error(error));
+                }
+            };
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -2648,11 +2810,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
-        let inner = req.into_inner();
-        let meta = inner
-            .meta
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -2771,12 +2928,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RebootVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Same rule as StartVm: verify the current epoch before either mode
+        // can submit or call the runtime.
+        self.require_current_start_authority(&inner.vm_id, "reboot")
+            .await?;
         if let Some(ref authority) = self.core_authority {
-            let inner = req.into_inner();
-            let meta = inner
-                .meta
-                .as_ref()
-                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
                 operation_id: meta.operation_id.clone(),
                 requested_by: meta.requested_by.clone(),
@@ -2797,10 +2958,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 expected_version,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let accepted = authority
-                .submit(intent.submission)
-                .await
-                .map_err(map_authority_error)?;
+            {
+                let mut cache = self.cache.lock().await;
+                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
+                    self.persist_cache(&cache).await;
+                }
+            }
+            let accepted = match authority.submit(intent.submission).await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    let mut cache = self.cache.lock().await;
+                    if cache.clear_lease_fence_authorization(&inner.vm_id) {
+                        self.persist_cache(&cache).await;
+                    }
+                    return Err(map_authority_error(error));
+                }
+            };
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -2812,11 +2985,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
-        let inner = req.into_inner();
-        let meta = inner
-            .meta
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -2912,11 +3080,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .map_err(|e| Status::not_found(e.to_string()))?;
         {
             let mut cache = self.cache.lock().await;
-            cache.remove_vm_state(&inner.vm_id);
             // A delete ends the VM, so its lease fence has nothing left to
-            // protect. Cleared explicitly here (not inside
-            // `remove_vm_state`) so no automatic reconcile path can clear it.
-            cache.clear_lease_fence(&inner.vm_id);
+            // protect. `remove_vm_state` clears it for every delete path (this
+            // handler, legacy reconcile's delete pass, and the Core
+            // projection); no automatic start/recovery path calls it.
+            cache.remove_vm_state(&inner.vm_id);
             self.persist_cache(&cache).await;
         }
         Ok(Response::new(proto::AckResponse {
@@ -5600,6 +5768,10 @@ mod tests {
         /// in-band error, modelling a backend open failure after the CP grant
         /// committed.
         fail_open: Arc<std::sync::Mutex<Option<String>>>,
+        /// When set, the next `close_volume` answers an in-band error with
+        /// this code and leaves the session row in place. Consumed on use, so
+        /// a retry sees stord's normal success.
+        fail_next_close: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     #[derive(Default)]
@@ -5751,6 +5923,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((inner.volume_id.clone(), inner.attachment_handle.clone()));
+            if let Some(code) = self.opens.fail_next_close.lock().unwrap().take() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code: code,
+                    human_summary: "simulated close failure".to_string(),
+                }));
+            }
             self.opens.sessions.lock().unwrap().retain(|s| {
                 !(s.volume_id == inner.volume_id && s.attachment_handle == inner.attachment_handle)
             });
@@ -6907,6 +7086,11 @@ mod tests {
         release_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
         releases: std::sync::Mutex<Vec<(String, u64, String)>>,
         acquires: std::sync::atomic::AtomicUsize,
+        /// Row returned by `get` (consumed once), used by the explicit
+        /// start/reboot authority verification.
+        get_result: std::sync::Mutex<Option<Option<proto::VolumeLease>>>,
+        /// Fail-closed CP error surfaced by `get`.
+        get_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
     }
 
     impl MockLeaseAuthority {
@@ -6992,7 +7176,10 @@ mod tests {
             &self,
             _volume_id: &str,
         ) -> Result<Option<proto::VolumeLease>, chv_errors::ChvError> {
-            Ok(None)
+            if let Some(error) = self.get_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            Ok(self.get_result.lock().unwrap().take().flatten())
         }
 
         async fn report_volume_lease_violation(
@@ -7160,6 +7347,136 @@ mod tests {
             ],
             "every successful create closes the session it opened"
         );
+    }
+
+    /// E07 round-4: a failed provisioning-session close keeps the handle and
+    /// `live_opens == 1`. Retrying the same create must repair that leftover
+    /// session, not open a second one (stord would be idempotent and still
+    /// have one session, so the retry's close would decrement 2→1 and release
+    /// nothing — the agent would renew the lease forever while reporting
+    /// success).
+    #[tokio::test]
+    async fn retried_create_repairs_the_leftover_provisioning_session_without_a_second_open() {
+        let authority = MockLeaseAuthority::granting(3);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#;
+
+        // Attempt 1: the open succeeds, the provisioning close fails. The
+        // handler keeps the handle and the lease and returns an error.
+        *opens.fail_next_close.lock().unwrap() = Some("CLOSE_FAILED".to_string());
+        let err = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-nfs", spec)),
+        )
+        .await
+        .expect_err("the first create fails when the provisioning close fails");
+        assert!(
+            err.message().contains("could not be closed"),
+            "attempt 1 keeps the documented close failure: {err}"
+        );
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert!(manager.has_live_open("vol-retry-nfs"));
+        assert!(!manager.is_attached_to_any("vol-retry-nfs"));
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .volume_handles
+                .contains_key("vol-retry-nfs"),
+            "attempt 1 caches the handle it could not close"
+        );
+        assert_eq!(opens.opens.lock().unwrap().len(), 1);
+
+        // Attempt 2 repairs the leftover: it closes the cached handle and
+        // releases the lease without calling open_volume again.
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-nfs", spec)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "the retry must complete the create after repairing the session: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            opens.opens.lock().unwrap().len(),
+            1,
+            "the retry must never open a second provisioning session"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [
+                ("vol-retry-nfs".to_string(), "handle-1".to_string()),
+                ("vol-retry-nfs".to_string(), "handle-1".to_string()),
+            ],
+            "attempt 1 failed its close; attempt 2 closes the same cached handle"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-retry-nfs".to_string(),
+                3,
+                REASON_VOLUME_DELETE.to_string()
+            )],
+            "the repaired close releases the lease exactly once"
+        );
+        assert!(
+            !manager.has_live_open("vol-retry-nfs"),
+            "the stranded live open is gone after the retry"
+        );
+        assert!(
+            !server
+                .cache
+                .lock()
+                .await
+                .volume_handles
+                .contains_key("vol-retry-nfs"),
+            "the repaired handle is evicted"
+        );
+    }
+
+    /// E07 round-4: an in-band `NOT_FOUND` close is "already gone", matching
+    /// the destroy path and reconcile's attachment repair. There is no session
+    /// left to close, so the lease is still released and the create succeeds.
+    #[tokio::test]
+    async fn retried_create_treats_a_not_found_close_as_already_gone() {
+        let authority = MockLeaseAuthority::granting(3);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#;
+
+        *opens.fail_next_close.lock().unwrap() = Some("CLOSE_FAILED".to_string());
+        proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-gone", spec)),
+        )
+        .await
+        .expect_err("attempt 1 fails");
+
+        *opens.fail_next_close.lock().unwrap() = Some("NOT_FOUND".to_string());
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-gone", spec)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a NOT_FOUND close means the session is already gone: {:?}",
+            resp.err()
+        );
+        assert_eq!(opens.opens.lock().unwrap().len(), 1);
+        assert_eq!(
+            authority.releases.lock().unwrap().len(),
+            1,
+            "the lease is still released when the session is already gone"
+        );
+        assert!(!server
+            .volume_leases
+            .as_ref()
+            .expect("lease manager")
+            .has_live_open("vol-retry-gone"));
     }
 
     #[tokio::test]
@@ -8871,7 +9188,132 @@ mod tests {
             epoch: 7,
             action: crate::cache::LeaseFenceAction::Paused,
             at_unix_ms: 1_700_000_000_000,
+            authorized_operation_id: None,
         }
+    }
+
+    fn current_test_lease(volume_id: &str, owner_node_id: &str, epoch: u64) -> proto::VolumeLease {
+        proto::VolumeLease {
+            volume_id: volume_id.to_string(),
+            owner_node_id: owner_node_id.to_string(),
+            epoch,
+            state: proto::VolumeLeaseState::Held as i32,
+            operation_id: "op-open".to_string(),
+            purpose: proto::VolumeLeasePurpose::Write as i32,
+            acquired_unix_ms: 1,
+            renewed_unix_ms: 1,
+            expires_unix_ms: chv_common::now_unix_ms() + 30_000,
+            handoff_destination_node_id: None,
+            handoff_epoch: None,
+            violation_reason: None,
+        }
+    }
+
+    fn insert_start_hint(cache: &mut NodeCache, volume_id: &str, epoch: u64) {
+        cache.volume_leases.insert(
+            volume_id.to_string(),
+            crate::cache::LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch,
+                operation_id: "op-open".to_string(),
+                expires_unix_ms: chv_common::now_unix_ms() + 30_000,
+                backend_class: "nfs".to_string(),
+                locator: format!("/mnt/chv-shared/{volume_id}.img"),
+            },
+        );
+    }
+
+    /// A legacy-mode server whose `vm-1` is fenced and attached to `vol-1`.
+    /// `seed_cache` runs before the manager is constructed, so a test can add
+    /// (or omit) the lease hint and the disk spec.
+    async fn fenced_start_server(
+        dir: &std::path::Path,
+        authority: Arc<MockLeaseAuthority>,
+        seed_cache: impl FnOnce(&mut NodeCache),
+    ) -> (
+        AgentServer,
+        Arc<tokio::sync::Mutex<NodeCache>>,
+        Arc<MockCloudHypervisorAdapter>,
+        std::path::PathBuf,
+    ) {
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir, adapter.clone()).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache.record_lease_fence("vm-1", test_fence());
+        seed_cache(&mut cache);
+        // Persist the seeded state first: the refusal tests reload this file to
+        // prove a refused start does not persist a fence clear.
+        let cache_path = dir.join("cache.json");
+        cache.save(&cache_path).await.expect("seed cache");
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority,
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                dir.join("stord.sock"),
+            )),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.join("stord.sock"),
+            dir.join("nwd.sock"),
+            Some(cache_path.clone()),
+            dir.to_path_buf(),
+        )
+        .with_volume_leases(manager);
+        (server, cache, adapter, cache_path)
+    }
+
+    async fn assert_start_refused_and_fence_survived(
+        server: &AgentServer,
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        cache_path: &std::path::Path,
+        needle: &str,
+    ) {
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let error =
+            proto::lifecycle_service_server::LifecycleService::start_vm(server, Request::new(req))
+                .await
+                .expect_err("the start must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_LEASE_FENCED"),
+            "the refusal must carry the contract marker: {error}"
+        );
+        assert!(
+            error.message().contains(needle),
+            "the refusal must name {needle:?}: {error}"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a refused start keeps the fence"
+        );
+        assert!(
+            cache
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.authorized_operation_id.is_none()),
+            "a refused start records no Core authorization"
+        );
+        drop(cache);
+        let reloaded = NodeCache::load(cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a refused start must not persist a fence clear"
+        );
     }
 
     /// A `VmRuntime` that actually owns `vm-1` (so the lifecycle handlers can
@@ -8905,25 +9347,19 @@ mod tests {
     /// would re-fence a VM the operator already resumed.
     #[tokio::test]
     async fn successful_start_vm_clears_and_persists_the_lease_fence() {
+        // Round-4: a fenced VM may only boot under the current epoch held by
+        // this node, so the successful path needs a real (mock) authority
+        // that returns the live held row matching the cached hint.
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join("cache.json");
-        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
-        let runtime = seeded_runtime(dir.path(), adapter).await;
-        let mut cache = NodeCache::new("node-1");
-        cache.node_state = crate::state_machine::NodeState::TenantReady
-            .as_str()
-            .to_string();
-        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
-        cache.record_lease_fence("vm-1", test_fence());
-        let cache = Arc::new(tokio::sync::Mutex::new(cache));
-        let server = AgentServer::new(
-            cache.clone(),
-            runtime,
-            dir.path().join("stord.sock"),
-            dir.path().join("nwd.sock"),
-            Some(cache_path.clone()),
-            dir.path().to_path_buf(),
-        );
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, _adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        let cache_ref = cache.clone();
 
         let req = proto::StartVmRequest {
             meta: Some(test_meta("2")),
@@ -8934,10 +9370,12 @@ mod tests {
             .await
             .expect("explicit operator start succeeds");
 
+        let cache = cache_ref.lock().await;
         assert!(
-            cache.lock().await.lease_fence("vm-1").is_none(),
+            cache.lease_fence("vm-1").is_none(),
             "a successful StartVm lifts the fence in memory"
         );
+        drop(cache);
         let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
         assert!(
             reloaded.lease_fence("vm-1").is_none(),
@@ -8945,30 +9383,224 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn fenced_start_refuses_if_authority_is_owned_by_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "another node").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped"),
+            "the runtime start must never be called"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_a_newer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(8);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 8)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "epoch moved").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_handoff_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.state = proto::VolumeLeaseState::HandoffPrepared as i32;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "HANDOFF_PREPARED")
+            .await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_an_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "expired").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_fails_closed_when_the_cp_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "dial tcp: connection refused".to_string(),
+            });
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "unavailable").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_a_missing_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                // No lease hint; the desired-state disk spec proves class nfs.
+                let spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+                cache.store_fragment(
+                    "vm",
+                    "vm-1",
+                    crate::cache::DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json,
+                        policy_json: vec![],
+                        updated_at: String::new(),
+                        updated_by: String::new(),
+                    },
+                );
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(
+            &server,
+            &cache,
+            &cache_path,
+            "no cached lease hint",
+        )
+        .await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_reboot_refuses_without_current_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, _adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        let req = proto::RebootVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::reboot_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("the reboot must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("NFS_LEASE_FENCED"), "{error}");
+        assert!(
+            cache.lock().await.lease_fence("vm-1").is_some(),
+            "a refused reboot keeps the fence"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(reloaded.lease_fence("vm-1").is_some());
+    }
+
     /// A *failed* explicit start must not lift the fence: the VM may still be
     /// executing on a volume whose authority is gone.
     #[tokio::test]
     async fn failed_start_vm_keeps_the_lease_fence() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join("cache.json");
-        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
-        let runtime = seeded_runtime(dir.path(), adapter.clone()).await;
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
         *adapter.fail_start.lock().unwrap() = true;
-        let mut cache = NodeCache::new("node-1");
-        cache.node_state = crate::state_machine::NodeState::TenantReady
-            .as_str()
-            .to_string();
-        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
-        cache.record_lease_fence("vm-1", test_fence());
-        let cache = Arc::new(tokio::sync::Mutex::new(cache));
-        let server = AgentServer::new(
-            cache.clone(),
-            runtime,
-            dir.path().join("stord.sock"),
-            dir.path().join("nwd.sock"),
-            Some(cache_path.clone()),
-            dir.path().to_path_buf(),
-        );
 
         let req = proto::StartVmRequest {
             meta: Some(test_meta("2")),

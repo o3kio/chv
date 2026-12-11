@@ -2084,6 +2084,18 @@ async fn create_one_vm(
     let span = tracing::info_span!("reconcile_create_vm", vm_id = %vm_id);
     let _enter = span.enter();
 
+    // D-CL1 rule 3: a VM that lease-loss enforcement paused or stopped must
+    // not be created or started by the automatic create pass. This input is a
+    // desired VM absent from the runtime (a fresh create, a restart replay, or
+    // a reconcile after the VM disappeared); the fence is durable and only an
+    // explicit, successful operator StartVm/RebootVm or a delete clears it.
+    // Check before any stord/nwd contact so a fenced create provisions
+    // nothing.
+    if let Some(fence) = cache.lock().await.lease_fence(&vm_id).cloned() {
+        log_lease_fenced_skip(&vm_id, &fence);
+        return;
+    }
+
     let failures = vm_runtime
         .consecutive_failures_for_generation(&vm_id, &generation)
         .await;
@@ -5944,6 +5956,7 @@ mod tests {
                     epoch: 7,
                     action,
                     at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
                 },
             );
             let mut rec = Reconciler::new_legacy(
@@ -5982,6 +5995,41 @@ mod tests {
                     epoch: 7,
                     action,
                     at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                },
+            );
+            let mut rec = Reconciler::new_legacy(
+                Arc::new(tokio::sync::Mutex::new(cache)),
+                runtime,
+                stord_socket.clone(),
+                nwd_socket.clone(),
+                dir.path().to_path_buf(),
+                Arc::new(MigrationTaskRegistry::new()),
+            )
+            .await;
+            rec.reconcile_vms().await.unwrap();
+            assert_eq!(
+                rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+                "Failed",
+                "{action:?}: the Failed-recovery branch must not re-create a fenced VM"
+            );
+
+            // Branch 3: the desired VM is absent from the runtime, so the
+            // CREATE pass (which has no runtime record to consult) would
+            // normally provision and boot it from the fragment.
+            let mock = std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            );
+            let runtime = VmRuntime::new(mock.clone());
+            let mut cache = test_cache();
+            cache.record_lease_fence(
+                "vm-1",
+                LeaseFence {
+                    volume_id: "vol-1".to_string(),
+                    epoch: 7,
+                    action,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
                 },
             );
             let mut rec = Reconciler::new_legacy(
@@ -5994,10 +6042,9 @@ mod tests {
             )
             .await;
             rec.reconcile_vms().await.unwrap();
-            assert_eq!(
-                rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
-                "Failed",
-                "{action:?}: the Failed-recovery branch must not re-create a fenced VM"
+            assert!(
+                mock.vms.lock().unwrap().get("vm-1").is_none(),
+                "{action:?}: the create pass must not provision or boot a fenced VM"
             );
         }
     }
