@@ -391,7 +391,7 @@ is in [uninstall](uninstall.md).
 
 ## Troubleshooting
 
-### `rpm -i` or `dnf` reports dependency errors
+### `dnf` reports dependency errors
 
 Prefer the explicit-path `dnf install` command above; it can resolve
 dependencies from enabled repositories. Otherwise install the missing

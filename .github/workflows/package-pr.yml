@@ -150,10 +150,11 @@ jobs:
             echo "### Install (Debian/Ubuntu)"
             echo '```bash'
             echo 'sudo dpkg -i chv-controlplane_*.deb chv-node_*.deb chvctl_*.deb'
+            echo 'sudo apt-get install -f -y'
             echo '```'
             echo ""
             echo "### Install (RHEL/CentOS/Fedora)"
             echo '```bash'
-            echo 'sudo rpm -i chv-controlplane-*.rpm chv-node-*.rpm chvctl-*.rpm'
+            echo 'sudo dnf install -y ./chv-controlplane-*.rpm ./chv-node-*.rpm ./chvctl-*.rpm'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

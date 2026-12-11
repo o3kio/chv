@@ -355,11 +355,16 @@ install_chv() {
             info "Installing .rpm packages..."
             # `rpm -i` only checks dependencies; it cannot fetch them. The
             # node package hard-depends on dnsmasq and qemu-img, so install
-            # those first (genisoimage is an EPEL-only recommendation).
+            # those first and fail hard if that preinstall cannot (unlike the
+            # best-effort EPEL-only genisoimage).
             if command -v dnf >/dev/null 2>&1; then
-                dnf install -y -q dnsmasq qemu-img >/dev/null 2>&1 || true
+                dnf install -y -q dnsmasq qemu-img >/dev/null
                 dnf install -y -q epel-release >/dev/null 2>&1 || true
                 dnf install -y -q genisoimage >/dev/null 2>&1 || true
+            elif command -v yum >/dev/null 2>&1; then
+                yum install -y -q dnsmasq qemu-img >/dev/null
+                yum install -y -q epel-release >/dev/null 2>&1 || true
+                yum install -y -q genisoimage >/dev/null 2>&1 || true
             fi
             rpm -i "$PACKAGE_DIR"/chv-controlplane-*.rpm "$PACKAGE_DIR"/chv-node-*.rpm "$PACKAGE_DIR"/chvctl-*.rpm || true
         else

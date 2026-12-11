@@ -792,13 +792,14 @@ jobs:
           sudo dpkg -i chv-controlplane_${ASSET_VERSION}_amd64.deb
           sudo dpkg -i chv-node_${ASSET_VERSION}_amd64.deb
           sudo dpkg -i chvctl_${ASSET_VERSION}_amd64.deb
+          sudo apt-get install -f -y
           \`\`\`
 
           **RHEL / CentOS / Fedora**
           \`\`\`bash
-          sudo rpm -i chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm
-          sudo rpm -i chv-node-${ASSET_VERSION}-1.x86_64.rpm
-          sudo rpm -i chvctl-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                           ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                           ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
           \`\`\`
           EOF
             else
@@ -812,13 +813,14 @@ jobs:
           sudo dpkg -i chv-controlplane_${ASSET_VERSION}_amd64.deb
           sudo dpkg -i chv-node_${ASSET_VERSION}_amd64.deb
           sudo dpkg -i chvctl_${ASSET_VERSION}_amd64.deb
+          sudo apt-get install -f -y
           \`\`\`
 
           **RHEL / CentOS / Fedora**
           \`\`\`bash
-          sudo rpm -i chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm
-          sudo rpm -i chv-node-${ASSET_VERSION}-1.x86_64.rpm
-          sudo rpm -i chvctl-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                           ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                           ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
           \`\`\`
           EOF
             fi

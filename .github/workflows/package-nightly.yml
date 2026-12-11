@@ -274,6 +274,7 @@ jobs:
           sudo dpkg -i chv-controlplane_${ASSET_VERSION_DEB}_amd64.deb
           sudo dpkg -i chv-node_${ASSET_VERSION_DEB}_amd64.deb
           sudo dpkg -i chvctl_${ASSET_VERSION_DEB}_amd64.deb
+          sudo apt-get install -f -y
           \`\`\`
 
           ### Install (RHEL / CentOS / Fedora)
@@ -281,9 +282,9 @@ jobs:
           Download the \`.rpm\` files below and install:
 
           \`\`\`bash
-          sudo rpm -i chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm
-          sudo rpm -i chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm
-          sudo rpm -i chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm \
+                           ./chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm \
+                           ./chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm
           \`\`\`
 
           ### Package Repository (future)

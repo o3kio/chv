@@ -1592,6 +1592,16 @@ class CellHvCorePackagingTests(unittest.TestCase):
             kvm_smoke.index('rpm -i "$PACKAGE_DIR"/chv-controlplane-'),
             "the KVM smoke rpm branch must preinstall the hard dependencies",
         )
+        # Generated release/nightly/PR install snippets must resolve the node
+        # runtime deps too; `rpm -i` cannot.
+        for relative in (
+            ".github/workflows/release.yml",
+            ".github/workflows/package-nightly.yml",
+            ".github/workflows/package-pr.yml",
+        ):
+            workflow = (ROOT / relative).read_text()
+            self.assertIn("dnf install", workflow, f"{relative}: rpm install snippet")
+            self.assertNotIn("rpm -i", workflow, f"{relative}: must not publish rpm -i")
 
         # The packaged agent.toml is generated verbatim from this example,
         # and `load_agent_config` (Rust) has a matching drift test: these

@@ -323,10 +323,10 @@ architecture change to §3.1 and is part of D-MH5.
 
 ### 5.5 Node-only packaging
 
-- Split `chv-node`'s dependency on `chv-controlplane` per D2 option (c):
-  `chv-node-common` (agent, stord, nwd, runtime deps) + `chv-node` (common +
-  node systemd units) + `chv-controlplane-server` (the CP). `chv-node`
-  `Recommends:` the CP only in the all-in-one meta-package.
+- **Resolved:** the hard `chv-node` → `chv-controlplane` dependency was
+  dropped; `chv-node` declares only its runtime tools and nfpm is
+  authoritative. A `chv-node-common` split (D2 option (c)) is not planned
+  unless multi-host changes the packaging shape.
 - `scripts/install.sh` gains `--role=all-in-one|control-plane|node` and
   `--control-plane=https://cp.example:8443`; node role writes an enrollment
   bootstrap token path, not a local CA/CP config.

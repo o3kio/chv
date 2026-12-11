@@ -73,12 +73,12 @@ This document is the ordered implementation checklist for `release-engineering-p
   - Installs built `.deb` packages with `dpkg -i`.
   - Asserts services are enabled (or at least units are present), `chv` user exists, `/var/lib/chv` and `/etc/chv` are created.
   - Runs `systemctl start chv-controlplane` (or validates binary can start with `--help`) in the container.
-- [ ] **Container-based install test for `.rpm`** — same as above for `fedora:latest` / `rockylinux:9` using `rpm -i`.
+- [ ] **Container-based install test for `.rpm`** — same as above for `fedora:latest` / `rockylinux:9` using `dnf install ./…rpm` (so `dnsmasq`/`qemu-img` resolve), not bare `rpm -i`.
 - [ ] **Upgrade test (`.deb`)** — install an older CHV `.deb` (e.g., download `0.1.0` release), then upgrade to the newly built packages. Verify:
   - Config files in `/etc/chv/` are preserved (`config|noreplace`).
   - Services restart (or are at least stopped then started by script logic).
   - Database/data in `/var/lib/chv/` survives.
-- [ ] **Upgrade test (`.rpm`)** — same for RPM using `rpm -U`.
+- [ ] **Upgrade test (`.rpm`)** — same for RPM using `dnf install ./…rpm` (resolves the node runtime deps).
 - [ ] **Remove/purge test (`.deb`)** — install then `apt remove` / `apt purge`. Verify:
   - Binaries are removed.
   - Config files remain on `remove`, removed on `purge`.
@@ -166,7 +166,7 @@ This document is the ordered implementation checklist for `release-engineering-p
   - [ ] Firewall and SELinux notes (if applicable).
 - [ ] **Upgrade Guide** (`docs/release/upgrade-guide.md`):
   - [ ] Standard upgrade path: `apt upgrade` / `dnf upgrade`.
-  - [ ] Manual upgrade path: download new packages, `dpkg -i` / `rpm -U`.
+  - [ ] Manual upgrade path: download new packages, `dpkg -i` + `apt-get install -f` / `dnf install ./…rpm`.
   - [ ] Pre-upgrade checklist: backup DB and configs, review changelog for breaking changes.
   - [ ] Post-upgrade verification: service status, health check command, UI accessibility.
   - [ ] Rollback instructions (link to `docs/release/rollback.md`).
