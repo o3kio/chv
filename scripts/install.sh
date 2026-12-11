@@ -1829,6 +1829,18 @@ agent_client_cert_pair_reusable() {
 generate_certs() {
     info "Generating TLS certificates..."
 
+    # Write extension files to a real temp directory. Process substitution
+    # (`-extfile <(...)`) is not safe here: when the installer re-execs through
+    # sudo, sudo closes inherited descriptors >=3, so openssl would read an
+    # already-closed /dev/fd path and silently mint a v1 or extension-less cert.
+    local ext_dir
+    ext_dir="$(mktemp -d "${TMPDIR:-/tmp}/chv-certs.XXXXXX")" \
+        || fatal "could not create a temporary directory for certificate extensions"
+    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' \
+        > "${ext_dir}/server.ext"
+    printf 'keyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:%s\n' \
+        "$CHV_NODE_ID" > "${ext_dir}/agent.ext"
+
     chown root:"$CHV_USER" "$CHV_CONFIG_DIR"/certs
     chmod 750 "$CHV_CONFIG_DIR"/certs
 
@@ -1853,7 +1865,7 @@ generate_certs() {
             -CA "$CHV_CONFIG_DIR/certs/ca.crt" -CAkey "$CHV_CONFIG_DIR/certs/ca.key" \
             -CAcreateserial -out "$CHV_CONFIG_DIR/certs/server.crt" \
             -days 825 -sha256 \
-            -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth") 2>/dev/null
+            -extfile "${ext_dir}/server.ext" 2>/dev/null
         rm -f "$CHV_CONFIG_DIR/certs/server.csr"
         chmod 640 "$CHV_CONFIG_DIR/certs/server.key"
         chmod 644 "$CHV_CONFIG_DIR/certs/server.crt"
@@ -1877,12 +1889,13 @@ generate_certs() {
             -CA "$CHV_CONFIG_DIR/certs/ca.crt" -CAkey "$CHV_CONFIG_DIR/certs/ca.key" \
             -CAcreateserial -out "$agent_crt" \
             -days 825 -sha256 \
-            -extfile <(printf 'keyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:%s' "$CHV_NODE_ID") 2>/dev/null
+            -extfile "${ext_dir}/agent.ext" 2>/dev/null
         rm -f "$CHV_CONFIG_DIR/certs/agent-client.csr"
         chmod 640 "$agent_key"
         chmod 644 "$agent_crt"
         chown root:"$CHV_USER" "$agent_key" "$agent_crt"
     fi
+    rm -rf "$ext_dir"
 }
 
 # -----------------------------------------------------------------------------

@@ -228,6 +228,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **Installer and qualification follow-ups from the #895 review.** Both
+  installers now write `openssl -extfile` contents to real temporary files
+  instead of process substitutions, which `sudo` can close when the installer
+  re-execs (descriptors >=3) and which would otherwise mint a cert without the
+  node-id SAN. `deploy.sh` refuses a symlinked `--test-dir` before writing
+  identity material or cleaning the tree, and the offline harness invariants
+  now guard both properties.
 - **A permanently refused agent report can no longer wedge the pending
   control-plane queue.** When a queued `VmStateReport` hits a deterministic
   `NOT_FOUND` — e.g. the control plane no longer has the VM row after a

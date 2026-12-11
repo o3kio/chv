@@ -110,6 +110,11 @@ esac
 if [ -z "$TEST_DIR" ]; then
     TEST_DIR="$(mktemp -d /tmp/chv-qual-XXXXXX)"
 else
+    # Reject a symlinked test dir before mkdir/find/chmod follow it. The
+    # harness writes identity material and later deletes the tree on teardown;
+    # following an attacker-controlled link would move that authority (and the
+    # cleanup) outside the operator's chosen path.
+    [ ! -L "$TEST_DIR" ] || qual_die "test directory ${TEST_DIR} must not be a symlink"
     mkdir -p "$TEST_DIR"
     if [ "$REUSE_TEST_DIR" != true ] &&
         [ -n "$(find "$TEST_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
