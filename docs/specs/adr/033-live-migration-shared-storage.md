@@ -161,6 +161,23 @@ The #656 gate exists because `pause_first=false` means a concurrent-write
 A VM is eligible for `shared` only if **all** of the following hold. Each
 failure is a typed error naming the check; none is a warning.
 
+Checks run in two tiers, and both precede every side effect (disk open,
+standby create, `receive_migration`, pause):
+
+- **Request-time** (`migrate_vm`, before the operation is journaled): every
+  check answerable from committed control-plane state without the new
+  migration row — health, placement, inventory freshness and attribution,
+  export identity, disks, NICs, migration network. A refusal is
+  `FAILED_PRECONDITION` (HTTP 409) on the request and journals nothing.
+- **Dispatch-time** (`validate_preconditions`, after the row exists and before
+  any side effect): the checks whose answer depends on that row — one active
+  migration per VM and hard anti-affinity membership. The in-flight
+  reservation for a same-group member *is* its journal row, so evaluating it
+  earlier cannot close the race.
+
+The dispatch tier repeats the request-tier checks as the fenced TOCTOU
+recheck: state may have changed between admission and dispatch.
+
 **Volumes**
 
 1. Every attached volume exists, is healthy, and has `storage_class = nfs`
