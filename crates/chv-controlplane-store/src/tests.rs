@@ -1790,6 +1790,106 @@ async fn test_upsert_volume_equal_generation_refreshes_status() {
 }
 
 #[tokio::test]
+async fn test_upsert_vm_rejects_stale_lower_generation() {
+    // #876 review: VM observed generations are monotonic, mirroring volumes.
+    // Operations on one VM dispatch concurrently, so a newer intent can
+    // report generation 9 before an older one reports 8. The stale report
+    // must not rewind the row (the agent would keep echoing it forever).
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-observed-monotonic").unwrap();
+
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, 'vm')")
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status) VALUES ($1, 9, 'Running')",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    repo.upsert_vm(&VmObservedStateInput {
+        vm_id: vm_id.clone(),
+        observed_generation: Generation::new(8),
+        runtime_status: "Stopped".into(),
+        health_status: None,
+        node_id: None,
+        cloud_hypervisor_pid: None,
+        api_socket_path: None,
+        last_error: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let (runtime, generation): (String, i64) = sqlx::query_as(
+        "SELECT runtime_status, observed_generation \
+         FROM vm_observed_state WHERE vm_id = $1",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 9, "a lower generation must not rewind the row");
+    assert_eq!(runtime, "Running", "the stale status must not be applied");
+}
+
+#[tokio::test]
+async fn test_upsert_vm_equal_generation_still_refreshes_status() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-observed-equal").unwrap();
+
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, 'vm')")
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status) VALUES ($1, 9, 'Starting')",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    repo.upsert_vm(&VmObservedStateInput {
+        vm_id: vm_id.clone(),
+        observed_generation: Generation::new(9),
+        runtime_status: "Running".into(),
+        health_status: Some("unknown".into()),
+        node_id: None,
+        cloud_hypervisor_pid: None,
+        api_socket_path: None,
+        last_error: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let runtime: String =
+        sqlx::query_scalar("SELECT runtime_status FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        runtime, "Running",
+        "an equal-generation report still refreshes the runtime status"
+    );
+}
+
+#[tokio::test]
 async fn test_upsert_network_generation_zero_preserves_acked_generation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

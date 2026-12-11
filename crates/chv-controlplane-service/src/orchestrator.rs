@@ -2249,10 +2249,17 @@ impl Orchestrator {
                     && (row.operation_type == "DetachVolume"
                         || row.operation_type == "DeleteVolume")
                 {
+                    // #876 review: a detached volume still exists and is
+                    // known to the agent, which reports it `Available` on the
+                    // next tick at the same generation. Converging to any
+                    // other steady state here (`Detached`) would be
+                    // immediately overwritten by that equal-generation
+                    // report. Deleted is different: the volume is gone and
+                    // its row is a tombstone.
                     let runtime_status = if row.operation_type == "DeleteVolume" {
                         "Deleted"
                     } else {
-                        "Detached"
+                        "Available"
                     };
                     // The detach/delete generation is the operation's desired
                     // generation. A missing/non-positive value is not invented:
@@ -6698,7 +6705,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("volume observed state");
-        assert_eq!(runtime, "Detached");
+        assert_eq!(runtime, "Available");
         assert_eq!(
             generation, 6,
             "the completion must stamp the detach generation"
@@ -10011,10 +10018,11 @@ mod tests {
         );
     }
 
-    /// #860/#876: a healthy live VM and its attached volume, both observed at
-    /// the control plane's generation, converge to zero drift. This is the
-    /// shape the agent now reports after create/start (telemetry carries the
-    /// CP generation, and attachment-only volumes are reported).
+    /// #860/#876 drift-query test: rows already observed at the control
+    /// plane's generation converge to zero drift. This exercises the query in
+    /// isolation (the rows are seeded directly); the composition of the
+    /// agent's actual telemetry shape into those rows is covered by
+    /// [`agent_telemetry_composes_to_zero_drift`].
     #[tokio::test]
     async fn healthy_live_vm_and_attached_volume_report_zero_drift() {
         let pool = create_test_pool().await;
@@ -10060,6 +10068,96 @@ mod tests {
             orchestrator.convergence_metrics.read().await.drift_count,
             0,
             "a converged live VM and volume must not contribute drift"
+        );
+    }
+
+    /// #876 review: the drift query must converge on the shape the agent
+    /// actually reports, not only on hand-seeded rows. Build the volume
+    /// report through `volume_states_for_tick`, then feed that struct's
+    /// generation and status through the production observed-state upsert
+    /// before ticking.
+    #[tokio::test]
+    async fn agent_telemetry_composes_to_zero_drift() {
+        use chv_agent_core::cache::NodeCache;
+        use chv_agent_core::telemetry::volume_states_for_tick;
+        use chv_controlplane_store::{ObservedStateRepository, VolumeObservedStateInput};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-composed", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-composed'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump vm desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-composed', 42, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert vm observed state");
+        seed_volume(&pool, "vol-composed", "node-a").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-composed', 42, 'Attached', 'vm-composed')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume desired state");
+
+        // The agent's real derivation: a disk attached by `CreateVm` exists
+        // only in `vm_attachments`; the tick freezes the attach generation
+        // and reports it Attached.
+        let mut cache = NodeCache::new("node-a");
+        cache.observe_vm_attachment_with_generation(
+            "vm-composed",
+            &["vol-composed".to_string()],
+            &[],
+            "42",
+        );
+        let reports = volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        let report = reports
+            .get("vol-composed")
+            .expect("the attached disk is reported by the agent tick");
+        assert_eq!(report.runtime_status, "Attached");
+
+        ObservedStateRepository::new(pool.clone())
+            .upsert_volume(&VolumeObservedStateInput {
+                volume_id: ResourceId::new("vol-composed").expect("volume id"),
+                observed_generation: Generation::new(
+                    report
+                        .observed_generation
+                        .parse::<u64>()
+                        .expect("the tick carries the CP generation"),
+                ),
+                runtime_status: report.runtime_status.to_string(),
+                health_status: Some("unknown".into()),
+                attached_vm_id: Some(ResourceId::new("vm-composed").expect("vm id")),
+                device_path: None,
+                export_path: None,
+                last_transition_unix_ms: None,
+                observed_unix_ms: 1_000,
+            })
+            .await
+            .expect("ingest the agent's volume report");
+
+        let orchestrator =
+            test_orchestrator(&pool, "/tmp/chv-876-compose-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            0,
+            "the agent's actual report shape must compose to zero drift"
         );
     }
 

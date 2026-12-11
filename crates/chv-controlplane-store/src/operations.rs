@@ -199,7 +199,7 @@ RETURNING volume_id, desired_generation
 /// Converge each detached volume's observed row to the generation the detach
 /// itself just minted, in the same transaction. Without this a retained
 /// volume is permanent drift; with it the observed state truthfully says
-/// "detached, at this generation" and a later attach/delete still moves it.
+/// "available, at this generation" and a later attach/delete still moves it.
 const CONVERGE_VOLUME_OBSERVED_STATE_SQL: &str = r#"
 INSERT INTO volume_observed_state (
     volume_id,
@@ -609,7 +609,11 @@ impl OperationRepository {
             sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
                 .bind(&volume_id)
                 .bind(desired_generation)
-                .bind("Detached")
+                // #876 review: `Available` is the steady runtime state the
+                // agent reports for a known, unattached volume. The desired
+                // status stays `Detached` above because that is the intent
+                // that was just applied.
+                .bind("Available")
                 .execute(&mut *tx)
                 .await?;
         }
@@ -956,7 +960,7 @@ mod tests {
         );
         assert_eq!(
             volume_observed_state(&pool).await,
-            ("Detached".to_string(), 6, None),
+            ("Available".to_string(), 6, None),
             "the retained volume's observed row is converged to the detach generation (#876)"
         );
     }
@@ -983,7 +987,7 @@ mod tests {
 
         assert_eq!(
             volume_observed_state(&pool).await,
-            ("Detached".to_string(), 6, None),
+            ("Available".to_string(), 6, None),
             "the retained volume's stale observed row is converged"
         );
     }
@@ -1069,15 +1073,15 @@ mod tests {
                 "DetachVolume",
                 "vol-complete",
                 Some(Generation::new(8)),
-                "Detached",
+                "Available",
             )
             .await
             .expect("detach completion");
         assert!(converged);
         assert_eq!(
             completed_volume_row(&pool, "op-detach-complete").await,
-            ("Succeeded".to_string(), "Detached".to_string(), 8, None),
-            "the detach must replace Attached with Detached at the detach generation"
+            ("Succeeded".to_string(), "Available".to_string(), 8, None),
+            "the detach must replace Attached with Available at the detach generation"
         );
     }
 

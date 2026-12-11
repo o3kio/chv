@@ -1573,9 +1573,16 @@ async fn prepare_vm_resources(
     stord: &mut StordClient,
     nwd: &mut NwdClient,
     vm_id: &str,
-    // The VM desired-state intent whose disks this call opens. Frozen as the
-    // volume's attach generation (#876); a later power op must not move it.
-    attach_generation: &str,
+    // The VM desired-state intent whose disks this call opens, when the
+    // caller knows it genuinely attached them for the first time. Frozen as
+    // the volume's attach generation (#876); a later power op must not move
+    // it. Recover/recreate reuse disks that were already attached, and a
+    // pre-fix cache may have no recorded per-disk generation, so those
+    // callers pass `None`: the VM's current generation is NOT the disk's
+    // attach generation, and the monotonic CP upsert would make that
+    // plausible-but-wrong value permanent. An unknown generation must stay
+    // empty (visible drift).
+    attach_generation: Option<&str>,
     vm_spec: &crate::spec::VmSpec,
     operation_id: &str,
     stord_backend: &crate::stord_backend::StordBackendInfo,
@@ -1932,13 +1939,22 @@ async fn prepare_vm_resources(
     }
 
     if !volume_ids.is_empty() || !nic_attachments.is_empty() {
+        // Record the attachment for every disk, but freeze the intent
+        // generation only for disks this call attached for the first time.
+        // A disk that predates this call keeps whatever generation it
+        // already recorded (possibly none), because the VM's current
+        // generation is not that disk's attach generation. Recover/recreate
+        // pass `None`: they reuse already-attached disks.
         let mut cache_guard = cache.lock().await;
-        cache_guard.observe_vm_attachment_with_generation(
-            vm_id,
-            &volume_ids,
-            &nic_attachments,
-            attach_generation,
-        );
+        match attach_generation {
+            Some(generation) => cache_guard.observe_vm_attachment_first_attach_generation(
+                vm_id,
+                &volume_ids,
+                &nic_attachments,
+                generation,
+            ),
+            None => cache_guard.observe_vm_attachment(vm_id, &volume_ids, &nic_attachments),
+        }
         drop(cache_guard);
         prepared.record_attachment_observed();
     }
@@ -2343,7 +2359,7 @@ async fn create_one_vm(
         &mut stord,
         &mut nwd,
         &vm_id,
-        &generation,
+        Some(&generation),
         &spec,
         &op_id,
         &stord_backend,
@@ -2582,7 +2598,9 @@ async fn reconcile_one_vm(
             &mut stord,
             &mut nwd,
             &vm_id,
-            &generation,
+            // Recovery re-opens disks that were already attached; the
+            // current VM generation is not their attach generation.
+            None,
             &spec,
             &recover_op_id,
             &stord_backend,
@@ -2712,7 +2730,10 @@ async fn reconcile_one_vm(
                     &mut stord,
                     &mut nwd,
                     &vm_id,
-                    &generation,
+                    // Re-creation re-opens disks that were already attached;
+                    // the current VM generation is not their attach
+                    // generation.
+                    None,
                     &spec,
                     &recreate_op_id,
                     &stord_backend,
@@ -4614,6 +4635,80 @@ mod tests {
             "no lease hint may survive a refused preflight: {:?}",
             cache.volume_leases
         );
+    }
+
+    /// #876 review: a pre-fix cache has an attachment for `vol-1`/`vol-2`
+    /// but no per-disk generation, and a power op has since advanced the VM
+    /// fragment to 43. Reconcile create re-opens the same disks; it must not
+    /// freeze 43 as their attach generation (their volume desired rows never
+    /// moved). The tick must report empty, so the real drift stays visible
+    /// rather than the monotonic CP upsert locking in a false convergence.
+    #[tokio::test]
+    async fn reconcile_create_does_not_freeze_the_vm_generation_for_pre_existing_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        // The power op advanced the VM fragment/intent.
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm fragment")
+            .generation = "43".to_string();
+        cache
+            .vm_generations
+            .insert("vm-1".to_string(), "43".to_string());
+        // Pre-fix attachment: disks recorded, generations missing.
+        cache.vm_attachments.insert(
+            "vm-1".to_string(),
+            crate::cache::VmAttachmentState {
+                volume_ids: vec!["vol-1".to_string(), "vol-2".to_string()],
+                volume_generations: HashMap::new(),
+                nics: Vec::new(),
+            },
+        );
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the create/recover path must actually have run"
+        );
+
+        let cache = cache.lock().await;
+        let state = cache.vm_attachment_state("vm-1").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "reconcile create must not adopt the VM's current generation for a pre-existing disk"
+        );
+        let reports = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        for volume_id in ["vol-1", "vol-2"] {
+            assert_eq!(
+                reports
+                    .get(volume_id)
+                    .map(|s| s.observed_generation.as_str()),
+                Some(""),
+                "the tick must report empty (visible drift) for {volume_id}"
+            );
+        }
     }
 
     #[tokio::test]

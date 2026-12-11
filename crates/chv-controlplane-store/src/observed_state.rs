@@ -96,6 +96,12 @@ WHERE EXISTS (
     -- tombstone, even for a report whose generation is newer.
     SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1
 )
+-- #876 review: observed generations are monotonic, exactly like volumes.
+-- Operations on one VM are dispatched concurrently, so a newer intent may
+-- report first; an older completion must not rewind the row to a stale
+-- generation the agent would then keep echoing. Equal generations still
+-- refresh status.
+AND vm_observed_state.observed_generation <= EXCLUDED.observed_generation
 "#;
 
 const UPSERT_VOLUME_OBSERVED_STATE_SQL: &str = r#"
