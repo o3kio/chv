@@ -63,8 +63,9 @@
 //! - `user delete` now sends `user_id` (§2.1/DP2) — green, end-to-end;
 //! - `task watch` polls the new `POST /v1/tasks/get` (§2.5/DP6) and the
 //!   row asserts COMPLETION of a seeded terminal task;
-//! - `network create --vlan` — the flag is removed (§2.6/DP7); the row
-//!   is now a CLI-arg-level assertion that `--vlan` no longer parses;
+//! - `network create --vlan` — E03 (#517) re-adds the flag as the real
+//!   access-mode implementation; the row pins that it parses and its values
+//!   round-trip through the BFF;
 //! - the four display-drift rows (§2.7(a)/DP10) assert the corrected
 //!   columns PRESENT;
 //! - new DP9 rows pin `vm create --node/--storage-class/
@@ -939,6 +940,9 @@ fn build_state(
     agent_runtime_dir: std::path::PathBuf,
 ) -> AppState {
     AppState {
+        // E03: the contract harness exercises the access-mode routes with the
+        // gate explicitly on. Legacy (no-L2) bodies are unaffected.
+        network_vlan_enabled: true,
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),
         event_repo: EventRepository::new(pool.clone()),
@@ -2935,6 +2939,14 @@ async fn network_create_row() {
         network::NetworkCommands::Create {
             name: "contract-net".to_string(),
             cidr: "10.60.0.0/24".to_string(),
+            vlan: None,
+            uplink: None,
+            dhcp: None,
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: None,
+            untagged: false,
         },
         &OutputFormat::Json,
     )
@@ -2973,17 +2985,11 @@ async fn network_create_row() {
     );
 }
 
-/// `chvctl network create --vlan` — the flag is REMOVED (#372 DP7,
-/// design §2.6): the capability does not exist at any layer (no
-/// `vlan_id` column, no BFF field, no UI field) and the flag was
-/// silently dropped by the server — a flag that does nothing is the
-/// exact failure mode #372 names. #517 tracks the real implementation.
-/// The pre-PR-2 row pinned the silent drop (request accepted, `vlan`
-/// read by nothing); with the field gone from the `Create` variant the
-/// row is now a CLI-arg-level assertion — clap rejects `--vlan` as an
-/// unknown argument, so the flag cannot silently do nothing ever again.
+/// `chvctl network create --vlan/--uplink/...` — E03 (#517). The former
+/// "flag removed" row (#372 DP7) is superseded: access-mode VLAN networking
+/// is now implemented, so the flags parse and the values reach the BFF.
 #[tokio::test]
-async fn network_create_vlan_flag_removed_row() {
+async fn network_create_vlan_flags_parse_and_round_trip() {
     // A tiny parser over the real `NetworkCommands` subcommand enum —
     // the same clap derive the binary mounts, driven at the arg level.
     #[derive(clap::Parser)]
@@ -2992,10 +2998,7 @@ async fn network_create_vlan_flag_removed_row() {
         command: network::NetworkCommands,
     }
 
-    // The flag no longer parses: clap errors on the unknown argument.
-    // (The parser wraps `NetworkCommands` directly, so argv starts at
-    // the `create` subcommand.)
-    let rejected = NetworkCli::try_parse_from([
+    let parsed = NetworkCli::try_parse_from([
         "chvctl",
         "create",
         "contract-vlan-net",
@@ -3003,18 +3006,354 @@ async fn network_create_vlan_flag_removed_row() {
         "10.61.0.0/24",
         "--vlan",
         "42",
-    ]);
+        "--uplink",
+        "eno1",
+        "--dhcp",
+        "external",
+        "--mtu",
+        "9000",
+        "--l2-segment",
+        "rack-a/leaf1",
+        "--role",
+        "tenant",
+    ])
+    .expect("--vlan and the E03 access-mode flags must parse");
+    match parsed.command {
+        network::NetworkCommands::Create {
+            vlan,
+            uplink,
+            dhcp,
+            mtu,
+            l2_segment,
+            migratable,
+            role,
+            untagged,
+            ..
+        } => {
+            assert_eq!(vlan, Some(42));
+            assert_eq!(uplink.as_deref(), Some("eno1"));
+            assert_eq!(dhcp.as_deref(), Some("external"));
+            assert_eq!(mtu, Some(9000));
+            assert_eq!(l2_segment.as_deref(), Some("rack-a/leaf1"));
+            assert!(!migratable);
+            assert_eq!(role.as_deref(), Some("tenant"));
+            assert!(!untagged);
+        }
+        _ => panic!("expected the create subcommand"),
+    }
+}
+
+/// `chvctl network create` with E03 access-mode fields — the values reach the
+/// BFF, persist, and come back on `networks/get`.
+#[tokio::test]
+async fn network_create_access_mode_row() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    network::execute(
+        &client,
+        network::NetworkCommands::Create {
+            name: "contract-vlan-net".to_string(),
+            cidr: "10.62.0.0/24".to_string(),
+            vlan: Some(100),
+            uplink: Some("eno1".to_string()),
+            dhcp: Some("external".to_string()),
+            mtu: Some(9000),
+            l2_segment: Some("rack-a/leaf1".to_string()),
+            migratable: false,
+            role: Some("tenant".to_string()),
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl network create with E03 fields");
+
+    let items = list_items(&client, "/v1/networks").await;
+    let net = items
+        .iter()
+        .find(|i| i.get("name").and_then(Value::as_str) == Some("contract-vlan-net"))
+        .expect("created network is visible in network list");
+    let network_id = net
+        .get("network_id")
+        .and_then(Value::as_str)
+        .expect("network list serves network_id");
+
+    let detail = client
+        .post(
+            "/v1/networks/get",
+            &serde_json::json!({ "network_id": network_id }),
+        )
+        .await
+        .expect("network detail through the harness server");
+    let detail = detail
+        .get("detail")
+        .expect("networks/get nests the payload under \"detail\"");
+
+    assert_eq!(detail.get("vlan_id").and_then(Value::as_u64), Some(100));
+    assert_eq!(
+        detail.get("uplink_iface").and_then(Value::as_str),
+        Some("eno1")
+    );
+    assert_eq!(
+        detail.get("uplink").and_then(Value::as_str),
+        Some("eno1"),
+        "the network-model contract spelling `uplink` is served too"
+    );
+    assert_eq!(
+        detail.get("bridge").and_then(Value::as_str),
+        Some(chv_common::bridge_name_for_network(network_id).as_str()),
+        "the network-model contract spelling `bridge` is served too"
+    );
+    assert_eq!(
+        detail.get("l2_segment_id").and_then(Value::as_str),
+        Some("rack-a/leaf1")
+    );
+    assert_eq!(detail.get("mtu").and_then(Value::as_u64), Some(9000));
+    assert_eq!(
+        detail.get("dhcp_mode").and_then(Value::as_str),
+        Some("external")
+    );
+    assert_eq!(
+        detail.get("migratable").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(detail.get("untagged").and_then(Value::as_bool), Some(false));
+    assert_eq!(detail.get("role").and_then(Value::as_str), Some("tenant"));
+    assert_eq!(
+        detail.get("bridge_name").and_then(Value::as_str),
+        Some(chv_common::bridge_name_for_network(network_id).as_str()),
+        "access-mode networks use the deterministic bridge"
+    );
+    assert_eq!(
+        detail.get("dhcp_enabled").and_then(Value::as_bool),
+        Some(false),
+        "external DHCP must not record a CHV DHCP server"
+    );
+}
+
+/// `chvctl network update` — the L2 identity (`vlan_id`, `uplink_iface`,
+/// `l2_segment_id`, `role`) is immutable; changing it is a typed 409.
+#[tokio::test]
+async fn network_update_refuses_identity_changes() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    network::execute(
+        &client,
+        network::NetworkCommands::Create {
+            name: "immutable-net".to_string(),
+            cidr: "10.63.0.0/24".to_string(),
+            vlan: Some(100),
+            uplink: Some("eno1".to_string()),
+            dhcp: Some("external".to_string()),
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: Some("tenant".to_string()),
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("create access-mode network");
+
+    let items = list_items(&client, "/v1/networks").await;
+    let network_id = items
+        .iter()
+        .find(|i| i.get("name").and_then(Value::as_str) == Some("immutable-net"))
+        .and_then(|i| i.get("network_id"))
+        .and_then(Value::as_str)
+        .expect("network id")
+        .to_string();
+
+    let err = network::execute(
+        &client,
+        network::NetworkCommands::Update {
+            network_id: network_id.clone(),
+            vlan: Some(200),
+            uplink: None,
+            dhcp: None,
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: None,
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("changing the VLAN tag must be refused");
     assert!(
-        rejected.is_err(),
-        "--vlan must not parse — the flag was removed (#372 DP7); got {rejected:?}",
-        rejected = rejected.err().map(|e| e.to_string())
+        err.to_string().contains("VLAN_CONFLICT"),
+        "expected a typed VLAN_CONFLICT, got {err}"
     );
 
-    // And the create without it still parses (the green wire row is
-    // `network_create_row` above).
-    let accepted =
-        NetworkCli::try_parse_from(["chvctl", "create", "contract-net", "--cidr", "10.60.0.0/24"]);
-    assert!(accepted.is_ok(), "--vlan-free create must still parse");
+    let err = network::execute(
+        &client,
+        network::NetworkCommands::Update {
+            network_id,
+            vlan: None,
+            uplink: None,
+            dhcp: None,
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: Some("migration".to_string()),
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("changing the role must be refused");
+    assert!(
+        err.to_string().contains("ROLE_IMMUTABLE"),
+        "expected a typed ROLE_IMMUTABLE, got {err}"
+    );
+}
+
+/// `chvctl network update` — non-identity L2 fields (MTU/DHCP) do update in
+/// place, and the identity is preserved. This also exercises the UPDATE SQL
+/// bind order end to end.
+#[tokio::test]
+async fn network_update_applies_non_identity_l2_fields() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    network::execute(
+        &client,
+        network::NetworkCommands::Create {
+            name: "mutable-l2-net".to_string(),
+            cidr: "10.64.0.0/24".to_string(),
+            vlan: Some(100),
+            uplink: Some("eno1".to_string()),
+            dhcp: Some("external".to_string()),
+            mtu: Some(9000),
+            l2_segment: Some("rack-a/leaf1".to_string()),
+            migratable: false,
+            role: Some("tenant".to_string()),
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("create access-mode network");
+
+    let items = list_items(&client, "/v1/networks").await;
+    let network_id = items
+        .iter()
+        .find(|i| i.get("name").and_then(Value::as_str) == Some("mutable-l2-net"))
+        .and_then(|i| i.get("network_id"))
+        .and_then(Value::as_str)
+        .expect("network id")
+        .to_string();
+
+    network::execute(
+        &client,
+        network::NetworkCommands::Update {
+            network_id: network_id.clone(),
+            vlan: None,
+            uplink: None,
+            dhcp: Some("none".to_string()),
+            mtu: Some(1500),
+            l2_segment: None,
+            migratable: false,
+            role: None,
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("MTU/DHCP are mutable, identity fields are not");
+
+    let detail = client
+        .post(
+            "/v1/networks/get",
+            &serde_json::json!({ "network_id": network_id }),
+        )
+        .await
+        .expect("network detail through the harness server");
+    let detail = detail
+        .get("detail")
+        .expect("networks/get nests the payload under \"detail\"");
+    assert_eq!(detail.get("mtu").and_then(Value::as_u64), Some(1500));
+    assert_eq!(
+        detail.get("dhcp_mode").and_then(Value::as_str),
+        Some("none")
+    );
+    assert_eq!(detail.get("vlan_id").and_then(Value::as_u64), Some(100));
+    assert_eq!(
+        detail.get("uplink_iface").and_then(Value::as_str),
+        Some("eno1")
+    );
+    assert_eq!(
+        detail.get("l2_segment_id").and_then(Value::as_str),
+        Some("rack-a/leaf1")
+    );
+    assert_eq!(detail.get("role").and_then(Value::as_str), Some("tenant"));
+}
+
+/// `chvctl network create --dhcp chv` on a VLAN network is allowed only while
+/// the cluster is single-host (contract §4.2.1); a second registered node
+/// makes it a typed 409 instead of a rogue second dnsmasq.
+#[tokio::test]
+async fn network_chv_dhcp_is_refused_on_a_multi_node_cluster() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    network::execute(
+        &client,
+        network::NetworkCommands::Create {
+            name: "single-host-vlan".to_string(),
+            cidr: "10.65.0.0/24".to_string(),
+            vlan: Some(100),
+            uplink: Some("eno1".to_string()),
+            dhcp: Some("chv".to_string()),
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: None,
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("one registered node may use CHV DHCP on a host-local VLAN");
+
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-2', 'h-2', 'Node 2')",
+    )
+    .execute(&h.pool)
+    .await
+    .expect("seed a second node");
+
+    let err = network::execute(
+        &client,
+        network::NetworkCommands::Create {
+            name: "multi-host-vlan".to_string(),
+            cidr: "10.66.0.0/24".to_string(),
+            vlan: Some(101),
+            uplink: Some("eno2".to_string()),
+            dhcp: Some("chv".to_string()),
+            mtu: None,
+            l2_segment: None,
+            migratable: false,
+            role: None,
+            untagged: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("a second node makes CHV DHCP unsafe");
+    assert!(
+        err.to_string().contains("DHCP_MULTI_HOST_FORBIDDEN"),
+        "expected a typed DHCP_MULTI_HOST_FORBIDDEN, got {err}"
+    );
 }
 
 /// `chvctl network delete` — GREEN.

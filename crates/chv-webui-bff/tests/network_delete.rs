@@ -160,6 +160,7 @@ async fn build_state() -> AppState {
         .expect("run migrations");
 
     AppState {
+        network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),
@@ -928,6 +929,7 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
                 node_id: None,
                 display_name: format!("resurrected-{net_id}"),
                 network_class: Some("bridge".into()),
+                l2: Default::default(),
                 desired_generation: Generation::new(wall_clock as u64),
                 desired_status: None,
                 requested_by: Some("agent".into()),

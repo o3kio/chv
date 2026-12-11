@@ -68,7 +68,15 @@ pub async fn list_networks(
             COALESCE(alert_counts.alerts, 0) AS alerts,
             COALESCE(nds.dhcp_enabled, 1) AS dhcp_enabled,
             COALESCE(nds.ipam_mode, 'internal') AS ipam_mode,
-            COALESCE(nds.is_default, 0) AS is_default
+            COALESCE(nds.is_default, 0) AS is_default,
+            n.vlan_id AS vlan_id,
+            n.uplink_iface AS uplink_iface,
+            n.l2_segment_id AS l2_segment_id,
+            n.mtu AS mtu,
+            n.dhcp_mode AS dhcp_mode,
+            n.migratable AS migratable,
+            n.untagged AS untagged,
+            n.role AS role
         FROM networks n
         LEFT JOIN network_observed_state nos ON n.network_id = nos.network_id
         LEFT JOIN network_desired_state nds ON n.network_id = nds.network_id
@@ -92,6 +100,7 @@ pub async fn list_networks(
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            let bridge_name = chv_common::bridge_name_for_network(&r.network_id);
             json!({
                 "network_id": r.network_id,
                 "name": r.name,
@@ -105,6 +114,17 @@ pub async fn list_networks(
                 "dhcp_enabled": r.dhcp_enabled != 0,
                 "ipam_mode": r.ipam_mode,
                 "is_default": r.is_default != 0,
+                "bridge_name": bridge_name,
+                "bridge": bridge_name.clone(),
+                "vlan_id": r.vlan_id,
+                "uplink_iface": r.uplink_iface,
+                "uplink": r.uplink_iface,
+                "l2_segment_id": r.l2_segment_id,
+                "mtu": r.mtu,
+                "dhcp_mode": r.dhcp_mode,
+                "migratable": r.migratable != 0,
+                "untagged": r.untagged != 0,
+                "role": r.role,
             })
         })
         .collect();
@@ -156,7 +176,15 @@ pub async fn get_network(
             COALESCE(nds.gateway, '') AS gateway,
             COALESCE(nds.dhcp_enabled, 1) AS dhcp_enabled,
             COALESCE(nds.ipam_mode, 'internal') AS ipam_mode,
-            COALESCE(nds.is_default, 0) AS is_default
+            COALESCE(nds.is_default, 0) AS is_default,
+            n.vlan_id AS vlan_id,
+            n.uplink_iface AS uplink_iface,
+            n.l2_segment_id AS l2_segment_id,
+            n.mtu AS mtu,
+            n.dhcp_mode AS dhcp_mode,
+            n.migratable AS migratable,
+            n.untagged AS untagged,
+            n.role AS role
         FROM networks n
         LEFT JOIN network_observed_state nos ON n.network_id = nos.network_id
         LEFT JOIN network_desired_state nds ON n.network_id = nds.network_id
@@ -225,6 +253,17 @@ pub async fn get_network(
                     "dhcp_enabled": r.dhcp_enabled != 0,
                     "ipam_mode": r.ipam_mode,
                     "is_default": r.is_default != 0,
+                    "bridge_name": chv_common::bridge_name_for_network(&r.network_id),
+                    "bridge": chv_common::bridge_name_for_network(&r.network_id),
+                    "vlan_id": r.vlan_id,
+                    "uplink_iface": r.uplink_iface,
+                    "uplink": r.uplink_iface,
+                    "l2_segment_id": r.l2_segment_id,
+                    "mtu": r.mtu,
+                    "dhcp_mode": r.dhcp_mode,
+                    "migratable": r.migratable != 0,
+                    "untagged": r.untagged != 0,
+                    "role": r.role,
                 }
             })))
         }
@@ -306,6 +345,19 @@ pub async fn create_network(
 
     let dns_scope_json = payload.get("dns_scope").map(|v| v.to_string());
 
+    let l2_overrides = parse_l2_overrides(&payload, state.network_vlan_enabled)?;
+    let l2 = resolve_l2_create(&l2_overrides, nat_rules_json.as_deref())?;
+
+    // E03: CHV DHCP is the only mode that owns a dnsmasq child. An
+    // external/none network must not record a CHV DHCP scope even if the
+    // legacy caller defaulted `dhcp_enabled` to true.
+    let dhcp_enabled = l2.dhcp_mode == "chv" && dhcp_enabled;
+    let dhcp_scope_json = if l2.dhcp_mode == "chv" {
+        dhcp_scope_json
+    } else {
+        None
+    };
+
     let network_id = chv_common::gen_resource_id();
 
     let mut tx = state
@@ -314,15 +366,31 @@ pub async fn create_network(
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
 
+    ensure_l2_uniqueness(&mut tx, &network_id, &l2).await?;
+
     sqlx::query(
         r#"
-        INSERT INTO networks (network_id, display_name, network_class, owner_id, created_at, updated_at)
-        VALUES (?, ?, 'bridge', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO networks (
+            network_id, display_name, network_class, owner_id,
+            vlan_id, uplink_iface, l2_segment_id, mtu, dhcp_mode,
+            migratable, untagged, role, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&network_id)
     .bind(&name)
+    .bind(network_class_for(&l2))
     .bind(&claims.sub)
+    .bind(l2.vlan_id.map(|v| v as i64))
+    .bind(&l2.uplink_iface)
+    .bind(&l2.l2_segment_id)
+    .bind(l2.mtu as i64)
+    .bind(&l2.dhcp_mode)
+    .bind(if l2.migratable { 1 } else { 0 })
+    .bind(if l2.untagged { 1 } else { 0 })
+    .bind(&l2.role)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert network: {}", e)))?;
@@ -639,6 +707,8 @@ pub async fn update_network(
         .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|i| i != 0)))
         .map(|d| if d { 1 } else { 0 });
     let dns_scope_json = payload.get("dns_scope").map(|v| v.to_string());
+    let l2_overrides = parse_l2_overrides(&payload, state.network_vlan_enabled)?;
+    let has_l2_update = l2_overrides != NetworkL2Overrides::default();
 
     let has_network_update = cidr.is_some()
         || gateway.is_some()
@@ -649,7 +719,8 @@ pub async fn update_network(
         || nat_rules_json.is_some()
         || dhcp_scope_json.is_some()
         || dns_enabled.is_some()
-        || dns_scope_json.is_some();
+        || dns_scope_json.is_some()
+        || has_l2_update;
 
     // BEGIN IMMEDIATE: serialize concurrent writers (the network_delete
     // precedent, operations.rs's replay discipline). Two concurrent
@@ -693,6 +764,122 @@ pub async fn update_network(
         });
     }
 
+    // E03: resolve the access-mode identity against the stored row, enforcing
+    // immutability of the L2 identity and every definition-time invariant.
+    // Old rows have the migration defaults (vlan NULL, mtu 1500, dhcp chv).
+    let existing: ExistingNetworkL2Row = sqlx::query_as(
+        r#"SELECT n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode,
+                  n.migratable, n.untagged, n.role,
+                  nds.nat_rules_json, COALESCE(nds.nat_enabled, 0)
+           FROM networks n
+           LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
+           WHERE n.network_id = ?"#,
+    )
+    .bind(&network_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read network L2 identity: {e}")))?;
+    let (
+        existing_vlan,
+        existing_uplink,
+        existing_segment,
+        existing_mtu,
+        existing_dhcp,
+        existing_migratable,
+        _existing_untagged,
+        existing_role,
+        existing_nat_json,
+        existing_nat_enabled,
+    ) = existing;
+
+    if let Some(vlan) = l2_overrides.vlan_id {
+        if existing_vlan != Some(vlan as i64) {
+            return Err(l2_conflict(
+                "VLAN_CONFLICT",
+                "vlan_id is immutable; create a new network and migrate VMs instead",
+            ));
+        }
+    }
+    if let Some(uplink) = l2_overrides.uplink_iface.as_deref() {
+        if existing_uplink
+            .as_deref()
+            .is_some_and(|current| current != uplink)
+        {
+            return Err(l2_conflict(
+                "VLAN_CONFLICT",
+                "uplink_iface is part of the network identity and is immutable",
+            ));
+        }
+    }
+    if let Some(segment) = l2_overrides.l2_segment_id.as_deref() {
+        if existing_segment
+            .as_deref()
+            .is_some_and(|current| current != segment)
+        {
+            return Err(l2_conflict(
+                "VLAN_CONFLICT",
+                "l2_segment_id is part of the network identity and is immutable",
+            ));
+        }
+    }
+    if let Some(role) = l2_overrides.role.as_deref() {
+        if existing_role != role {
+            return Err(l2_conflict(
+                "ROLE_IMMUTABLE",
+                "role is immutable after creation",
+            ));
+        }
+    }
+
+    let resolved_vlan = l2_overrides
+        .vlan_id
+        .or_else(|| existing_vlan.map(|v| v as u32));
+    let resolved_l2 = ResolvedNetworkL2 {
+        vlan_id: resolved_vlan,
+        uplink_iface: non_empty(l2_overrides.uplink_iface.clone())
+            .or_else(|| non_empty(existing_uplink.clone())),
+        l2_segment_id: non_empty(l2_overrides.l2_segment_id.clone())
+            .or_else(|| non_empty(existing_segment.clone())),
+        mtu: l2_overrides.mtu.unwrap_or(existing_mtu as u32),
+        dhcp_mode: l2_overrides
+            .dhcp_mode
+            .clone()
+            .unwrap_or_else(|| existing_dhcp.clone()),
+        migratable: l2_overrides.migratable.unwrap_or(existing_migratable != 0),
+        // Keep `untagged` coherent with `vlan_id` on every write. A legacy
+        // row (migration default 0) that gains an access-mode uplink must
+        // record that it uses the native VLAN, otherwise the row says
+        // "tagged" without a tag even though nwd realizes it untagged.
+        untagged: l2_overrides
+            .untagged
+            .unwrap_or_else(|| resolved_vlan.is_none()),
+        role: l2_overrides
+            .role
+            .clone()
+            .unwrap_or_else(|| existing_role.clone()),
+    };
+    // An update that does not touch NAT must still consider the stored policy.
+    let effective_nat = nat_rules_json.as_deref().or(existing_nat_json.as_deref());
+    let nat_present = existing_nat_enabled != 0 || effective_nat.is_some();
+    validate_resolved_l2(
+        &resolved_l2,
+        nat_present.then_some(effective_nat.unwrap_or("")),
+    )?;
+    ensure_l2_uniqueness(&mut tx, &network_id, &resolved_l2).await?;
+
+    // E03: a network that no longer uses CHV DHCP must not leave a CHV DHCP
+    // scope enabled (two DHCP servers on one L2 is forbidden).
+    let dhcp_enabled = if resolved_l2.dhcp_mode == "chv" {
+        dhcp_enabled
+    } else {
+        Some(0)
+    };
+    let dhcp_scope_json = if resolved_l2.dhcp_mode == "chv" {
+        dhcp_scope_json
+    } else {
+        None
+    };
+
     // The #355 policy operation minted by this update, if any (None
     // until the desired-state write below bumps the generation).
     let mut policy_operation_id: Option<String> = None;
@@ -704,6 +891,38 @@ pub async fn update_network(
             .execute(&mut *tx)
             .await
             .map_err(|e| BffError::Internal(format!("failed to update network name: {}", e)))?;
+    }
+
+    if has_l2_update {
+        sqlx::query(
+            r#"
+            UPDATE networks SET
+                vlan_id = COALESCE(?, vlan_id),
+                uplink_iface = COALESCE(?, uplink_iface),
+                l2_segment_id = COALESCE(?, l2_segment_id),
+                mtu = ?,
+                dhcp_mode = ?,
+                migratable = ?,
+                untagged = ?,
+                role = ?,
+                network_class = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            WHERE network_id = ?
+            "#,
+        )
+        .bind(resolved_l2.vlan_id.map(|v| v as i64))
+        .bind(&resolved_l2.uplink_iface)
+        .bind(&resolved_l2.l2_segment_id)
+        .bind(resolved_l2.mtu as i64)
+        .bind(&resolved_l2.dhcp_mode)
+        .bind(if resolved_l2.migratable { 1 } else { 0 })
+        .bind(if resolved_l2.untagged { 1 } else { 0 })
+        .bind(&resolved_l2.role)
+        .bind(network_class_for(&resolved_l2))
+        .bind(&network_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to update network L2 identity: {e}")))?;
     }
 
     if has_network_update {
@@ -1036,6 +1255,452 @@ pub(crate) async fn require_network_owner(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NetworkL2Overrides {
+    vlan_id: Option<u32>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: Option<u32>,
+    dhcp_mode: Option<String>,
+    migratable: Option<bool>,
+    untagged: Option<bool>,
+    role: Option<String>,
+}
+
+/// Fully resolved access-mode identity after defaults are applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedNetworkL2 {
+    vlan_id: Option<u32>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: u32,
+    dhcp_mode: String,
+    migratable: bool,
+    untagged: bool,
+    role: String,
+}
+
+/// Stored L2 identity plus the NAT policy needed to re-validate an update.
+type ExistingNetworkL2Row = (
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    i64,
+);
+
+fn l2_invalid(code: &str, message: impl Into<String>) -> BffError {
+    BffError::ClusterApi {
+        status: 400,
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+fn l2_conflict(code: &str, message: impl Into<String>) -> BffError {
+    BffError::ClusterApi {
+        status: 409,
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+fn field_string(payload: &Value, key: &str) -> Result<Option<String>, BffError> {
+    match payload.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| l2_invalid("INVALID_ARGUMENT", format!("{key} must be a string"))),
+    }
+}
+
+fn field_u32(payload: &Value, key: &str, code: &str) -> Result<Option<u32>, BffError> {
+    match payload.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| l2_invalid(code, format!("{key} must be an integer")))?;
+            u32::try_from(raw)
+                .map(Some)
+                .map_err(|_| l2_invalid(code, format!("{key} is out of range")))
+        }
+    }
+}
+
+fn field_bool(payload: &Value, key: &str) -> Result<Option<bool>, BffError> {
+    match payload.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .or_else(|| v.as_i64().map(|i| i != 0))
+            .map(Some)
+            .ok_or_else(|| l2_invalid("INVALID_ARGUMENT", format!("{key} must be a boolean"))),
+    }
+}
+
+/// Parse the additive E03 fields. When the feature gate is off, any VLAN/L2
+/// field is a hard `FEATURE_DISABLED` refusal (never a silent drop); the
+/// untagged legacy body remains accepted.
+fn parse_l2_overrides(payload: &Value, enabled: bool) -> Result<NetworkL2Overrides, BffError> {
+    const KEYS: [&str; 9] = [
+        "vlan_id",
+        "uplink_iface",
+        // The network-model contract spells the field `uplink`; accept it as
+        // an alias so either documented shape is real, never silently dropped.
+        "uplink",
+        "l2_segment_id",
+        "mtu",
+        "dhcp_mode",
+        "migratable",
+        "untagged",
+        "role",
+    ];
+    let any_present = KEYS
+        .iter()
+        .any(|key| payload.get(*key).map(|v| !v.is_null()).unwrap_or(false));
+    if any_present && !enabled {
+        return Err(BffError::FeatureDisabled(
+            "access-mode VLAN networking requires [network.vlan] enabled = true".into(),
+        ));
+    }
+
+    let vlan_id = field_u32(payload, "vlan_id", "VLAN_INVALID")?;
+    if let Some(vlan) = vlan_id {
+        if !(1..=4094).contains(&vlan) {
+            return Err(l2_invalid(
+                "VLAN_INVALID",
+                format!("vlan_id {vlan} is outside the valid range 1-4094"),
+            ));
+        }
+    }
+    let mtu = field_u32(payload, "mtu", "MTU_INVALID")?;
+    if let Some(mtu) = mtu {
+        if !(1280..=9000).contains(&mtu) {
+            return Err(l2_invalid(
+                "MTU_INVALID",
+                format!("mtu {mtu} is outside the valid range 1280-9000"),
+            ));
+        }
+    }
+    let dhcp_mode = field_string(payload, "dhcp_mode")?;
+    if let Some(mode) = dhcp_mode.as_deref() {
+        if !matches!(mode, "external" | "chv" | "none") {
+            return Err(l2_invalid(
+                "DHCP_MODE_INVALID",
+                format!("dhcp_mode {mode:?} is not one of external/chv/none"),
+            ));
+        }
+    }
+    let role = field_string(payload, "role")?;
+    if let Some(role) = role.as_deref() {
+        if !matches!(role, "management" | "migration" | "storage" | "tenant") {
+            return Err(l2_invalid(
+                "ROLE_INVALID",
+                format!("role {role:?} is not one of management/migration/storage/tenant"),
+            ));
+        }
+    }
+
+    Ok(NetworkL2Overrides {
+        vlan_id,
+        uplink_iface: match field_string(payload, "uplink_iface")? {
+            Some(value) => Some(value),
+            None => field_string(payload, "uplink")?,
+        },
+        l2_segment_id: field_string(payload, "l2_segment_id")?,
+        mtu,
+        dhcp_mode,
+        migratable: field_bool(payload, "migratable")?,
+        untagged: field_bool(payload, "untagged")?,
+        role,
+    })
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Placement class for the network. A node advertises `vlan-access` only when
+/// it can realize access-mode VLAN networks, so a tagged/uplinked network must
+/// bind placement to that class rather than the legacy `bridge` class. A
+/// purely host-local network keeps the historical `bridge` class.
+fn network_class_for(l2: &ResolvedNetworkL2) -> &'static str {
+    let access_mode = l2.vlan_id.is_some()
+        || l2.uplink_iface.is_some()
+        || l2.migratable
+        || l2.l2_segment_id.is_some()
+        || l2.role != "tenant";
+    if access_mode {
+        "vlan-access"
+    } else {
+        "bridge"
+    }
+}
+
+/// Apply defaults and enforce the definition-time invariants from
+/// ADR-032 §1/§3/§5/§7 and network model §4.
+fn resolve_l2_create(
+    overrides: &NetworkL2Overrides,
+    nat_rules_json: Option<&str>,
+) -> Result<ResolvedNetworkL2, BffError> {
+    let vlan_id = overrides.vlan_id;
+    let uplink_iface = non_empty(overrides.uplink_iface.clone());
+    let l2_segment_id = non_empty(overrides.l2_segment_id.clone());
+    let mtu = overrides.mtu.unwrap_or(1500);
+    let migratable = overrides.migratable.unwrap_or(false);
+    let untagged = overrides.untagged.unwrap_or(vlan_id.is_none());
+    let role = overrides
+        .role
+        .clone()
+        .unwrap_or_else(|| "tenant".to_string());
+    let dhcp_mode = overrides.dhcp_mode.clone().unwrap_or_else(|| {
+        if vlan_id.is_some() || l2_segment_id.is_some() || migratable {
+            "external".to_string()
+        } else {
+            "chv".to_string()
+        }
+    });
+
+    let resolved = ResolvedNetworkL2 {
+        vlan_id,
+        uplink_iface,
+        l2_segment_id,
+        mtu,
+        dhcp_mode,
+        migratable,
+        untagged,
+        role,
+    };
+    validate_resolved_l2(&resolved, nat_rules_json)?;
+    Ok(resolved)
+}
+
+fn validate_resolved_l2(
+    l2: &ResolvedNetworkL2,
+    nat_rules_json: Option<&str>,
+) -> Result<(), BffError> {
+    if l2.vlan_id.is_some() && l2.untagged {
+        return Err(l2_invalid(
+            "VLAN_INVALID",
+            "untagged=true is only valid when vlan_id is null",
+        ));
+    }
+    if l2.vlan_id.is_none() && !l2.untagged && (l2.l2_segment_id.is_some() || l2.migratable) {
+        return Err(l2_invalid(
+            "VLAN_INVALID",
+            "an untagged cluster network must declare untagged=true",
+        ));
+    }
+    if l2.migratable && l2.l2_segment_id.is_none() {
+        return Err(l2_invalid(
+            "L2_SEGMENT_REQUIRED",
+            "a migratable network requires an operator-declared l2_segment_id",
+        ));
+    }
+    // Every cluster-scoped network is realized through an access-mode uplink,
+    // tagged or untagged (ADR-032 §1-§2). A tagged network obviously needs one;
+    // a declared segment, migratable intent, or non-tenant role is equally an
+    // assertion that the L2 is carried by a host NIC, so accepting it without
+    // an uplink would only defer the failure to nwd after the row exists.
+    let needs_uplink =
+        l2.vlan_id.is_some() || l2.migratable || l2.l2_segment_id.is_some() || l2.role != "tenant";
+    if needs_uplink && l2.uplink_iface.is_none() {
+        return Err(l2_conflict(
+            "UPLINK_MISSING",
+            if l2.vlan_id.is_some() {
+                "a tagged network requires uplink_iface"
+            } else {
+                "an access-mode/cluster network requires uplink_iface"
+            },
+        ));
+    }
+    if l2.dhcp_mode == "chv" && l2.migratable {
+        return Err(l2_conflict(
+            "DHCP_MULTI_HOST_FORBIDDEN",
+            "a migratable network cannot use CHV DHCP (duplicate servers on one L2)",
+        ));
+    }
+    // A declared `l2_segment_id` is the operator's proof that the broadcast
+    // domain is cluster-scoped (ADR-032 §5, cluster spec §5.9). CHV dnsmasq is
+    // per-host and single-host only; a shared segment must use external (or
+    // none) DHCP even before a second host exists, because the definition is
+    // already an assertion that this L2 spans hosts.
+    if l2.dhcp_mode == "chv" && l2.l2_segment_id.is_some() {
+        return Err(l2_conflict(
+            "DHCP_MULTI_HOST_FORBIDDEN",
+            "a network declaring l2_segment_id is cluster-scoped; use external or none DHCP \
+             (CHV dnsmasq is single-host only)",
+        ));
+    }
+    if l2.migratable
+        && nat_rules_json.is_some_and(|json| {
+            !json.trim().is_empty() && json.trim() != "null" && json.trim() != "[]"
+        })
+    {
+        return Err(l2_conflict(
+            "NETWORK_UNSUPPORTED_FOR_MIGRATION",
+            "NAT is refused on migratable networks",
+        ));
+    }
+    if !(1280..=9000).contains(&l2.mtu) {
+        return Err(l2_invalid(
+            "MTU_INVALID",
+            format!("mtu {} is outside the valid range 1280-9000", l2.mtu),
+        ));
+    }
+    if !matches!(l2.dhcp_mode.as_str(), "external" | "chv" | "none") {
+        return Err(l2_invalid(
+            "DHCP_MODE_INVALID",
+            format!("dhcp_mode {:?} is invalid", l2.dhcp_mode),
+        ));
+    }
+    if !matches!(
+        l2.role.as_str(),
+        "management" | "migration" | "storage" | "tenant"
+    ) {
+        return Err(l2_invalid(
+            "ROLE_INVALID",
+            format!("role {:?} is invalid", l2.role),
+        ));
+    }
+    Ok(())
+}
+
+/// Cluster-wide uniqueness/exclusivity checks. Run inside the write
+/// transaction so two concurrent creates cannot both pass.
+async fn ensure_l2_uniqueness(
+    conn: &mut sqlx::SqliteConnection,
+    network_id: &str,
+    l2: &ResolvedNetworkL2,
+) -> Result<(), BffError> {
+    if let (Some(uplink), Some(vlan)) = (l2.uplink_iface.as_deref(), l2.vlan_id) {
+        let conflict: Option<String> = sqlx::query_scalar(
+            r#"SELECT network_id FROM networks
+               WHERE uplink_iface = ? AND vlan_id = ? AND network_id != ?"#,
+        )
+        .bind(uplink)
+        .bind(vlan as i64)
+        .bind(network_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to check VLAN uniqueness: {e}")))?;
+        if let Some(other) = conflict {
+            return Err(l2_conflict(
+                "VLAN_CONFLICT",
+                format!("uplink {uplink} VLAN {vlan} is already owned by network {other}"),
+            ));
+        }
+    }
+
+    // An untagged access network consumes the uplink's native L2 on every
+    // realizing host; a second one on the same uplink can never enslave it to
+    // a second bridge. Refuse at definition time instead of failing in nwd.
+    if let Some(uplink) = l2.uplink_iface.as_deref() {
+        if l2.vlan_id.is_none() {
+            let conflict: Option<String> = sqlx::query_scalar(
+                r#"SELECT network_id FROM networks
+                   WHERE uplink_iface = ? AND vlan_id IS NULL AND network_id != ?"#,
+            )
+            .bind(uplink)
+            .bind(network_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to check untagged uplink uniqueness: {e}"))
+            })?;
+            if let Some(other) = conflict {
+                return Err(l2_conflict(
+                    "VLAN_CONFLICT",
+                    format!(
+                        "uplink {uplink} is already the untagged access port for network {other}; \
+                         only one untagged network may use it"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Contract §4.2.1: CHV DHCP is single-host only. The placement predicate
+    // ("schedulable") needs this node's fresh evidence/inventory/health, and a
+    // registered node is a superset of schedulable nodes — so refusing when
+    // more than one node is registered is the fail-closed direction. Legacy
+    // host-local bridge networks (no access-mode identity) keep per-host
+    // dnsmasq unchanged; only cluster-scoped networks are gated here.
+    if l2.dhcp_mode == "chv" && network_class_for(l2) == "vlan-access" {
+        let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to count nodes for DHCP posture: {e}"))
+            })?;
+        if nodes > 1 {
+            return Err(l2_conflict(
+                "DHCP_MULTI_HOST_FORBIDDEN",
+                format!(
+                    "CHV DHCP is single-host only; this cluster has {nodes} nodes. \
+                     Use dhcp_mode=external or none for a cluster network"
+                ),
+            ));
+        }
+    }
+
+    if l2.dhcp_mode == "chv" {
+        if let Some(segment) = l2.l2_segment_id.as_deref() {
+            let conflict: Option<String> = sqlx::query_scalar(
+                r#"SELECT network_id FROM networks
+                   WHERE dhcp_mode = 'chv' AND l2_segment_id = ? AND network_id != ?"#,
+            )
+            .bind(segment)
+            .bind(network_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to check DHCP uniqueness: {e}")))?;
+            if let Some(other) = conflict {
+                return Err(l2_conflict(
+                    "DHCP_MULTI_HOST_FORBIDDEN",
+                    format!(
+                        "CHV DHCP is already served on L2 segment {segment:?} by network {other}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(segment) = l2.l2_segment_id.as_deref() {
+        let conflict: Option<(String, String)> = sqlx::query_as(
+            r#"SELECT network_id, role FROM networks
+               WHERE l2_segment_id = ? AND network_id != ?
+                 AND (role = 'migration' OR ? = 'migration')"#,
+        )
+        .bind(segment)
+        .bind(network_id)
+        .bind(&l2.role)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to check role exclusivity: {e}")))?;
+        if let Some((other, other_role)) = conflict {
+            return Err(l2_conflict(
+                "NETWORK_UNSUPPORTED_FOR_MIGRATION",
+                format!(
+                    "L2 segment {segment:?} is shared by network {other} (role {other_role}); \
+                     a migration network must be exclusive"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct NetworkRow {
     network_id: String,
@@ -1048,6 +1713,14 @@ struct NetworkRow {
     dhcp_enabled: i32,
     ipam_mode: String,
     is_default: i32,
+    vlan_id: Option<i64>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: i64,
+    dhcp_mode: String,
+    migratable: i64,
+    untagged: i64,
+    role: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1064,6 +1737,14 @@ struct NetworkDetailRow {
     dhcp_enabled: i32,
     ipam_mode: String,
     is_default: i32,
+    vlan_id: Option<i64>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: i64,
+    dhcp_mode: String,
+    migratable: i64,
+    untagged: i64,
+    role: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1141,4 +1822,270 @@ fn default_gateway_for_cidr(cidr: &str) -> String {
         Some(std::net::Ipv4Addr::from(host).to_string())
     }
     default_gateway_for_cidr_inner(cidr).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod l2_validation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn code(err: &BffError) -> &str {
+        match err {
+            BffError::ClusterApi { code, .. } => code,
+            other => panic!("expected a typed cluster refusal, got {other:?}"),
+        }
+    }
+
+    fn resolve(payload: Value, nat: Option<&str>) -> Result<ResolvedNetworkL2, BffError> {
+        let overrides = parse_l2_overrides(&payload, true)?;
+        resolve_l2_create(&overrides, nat)
+    }
+
+    #[test]
+    fn gate_off_refuses_any_l2_field_but_accepts_the_legacy_body() {
+        let legacy = json!({ "name": "net", "cidr": "10.0.0.0/24" });
+        let overrides = parse_l2_overrides(&legacy, false).expect("legacy body is still valid");
+        assert_eq!(overrides, NetworkL2Overrides::default());
+
+        for payload in [
+            json!({ "vlan_id": 100 }),
+            json!({ "uplink_iface": "eno1" }),
+            json!({ "l2_segment_id": "seg" }),
+            json!({ "mtu": 9000 }),
+            json!({ "dhcp_mode": "external" }),
+            json!({ "migratable": true }),
+            json!({ "untagged": true }),
+            json!({ "role": "tenant" }),
+        ] {
+            let err = parse_l2_overrides(&payload, false).unwrap_err();
+            assert!(
+                matches!(err, BffError::FeatureDisabled(_)),
+                "gate-off must refuse {payload}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_ranges_are_validated_at_parse_time() {
+        for vlan in [0, 4095, 9000] {
+            let err = parse_l2_overrides(&json!({ "vlan_id": vlan }), true).unwrap_err();
+            assert_eq!(code(&err), "VLAN_INVALID", "vlan {vlan}: {err:?}");
+        }
+        for mtu in [1279, 9001] {
+            let err = parse_l2_overrides(&json!({ "mtu": mtu }), true).unwrap_err();
+            assert_eq!(code(&err), "MTU_INVALID", "mtu {mtu}: {err:?}");
+        }
+        let err = parse_l2_overrides(&json!({ "dhcp_mode": "bogus" }), true).unwrap_err();
+        assert_eq!(code(&err), "DHCP_MODE_INVALID");
+        let err = parse_l2_overrides(&json!({ "role": "bogus" }), true).unwrap_err();
+        assert_eq!(code(&err), "ROLE_INVALID");
+        let err = parse_l2_overrides(&json!({ "vlan_id": "100" }), true).unwrap_err();
+        assert_eq!(code(&err), "VLAN_INVALID");
+    }
+
+    #[test]
+    fn tagged_create_defaults_to_external_dhcp_and_is_valid() {
+        let l2 = resolve(json!({ "vlan_id": 100, "uplink_iface": "eno1" }), None)
+            .expect("a tagged tenant network is valid");
+        assert_eq!(l2.vlan_id, Some(100));
+        assert_eq!(l2.uplink_iface.as_deref(), Some("eno1"));
+        assert_eq!(l2.mtu, 1500);
+        assert_eq!(l2.dhcp_mode, "external");
+        assert!(!l2.untagged);
+        assert!(!l2.migratable);
+        assert_eq!(l2.role, "tenant");
+    }
+
+    #[test]
+    fn untagged_tenant_defaults_to_chv_dhcp() {
+        let l2 = resolve(json!({ "name": "net" }), None).expect("legacy defaults");
+        assert_eq!(l2.vlan_id, None);
+        assert!(l2.untagged);
+        assert_eq!(l2.dhcp_mode, "chv");
+        assert_eq!(l2.mtu, 1500);
+    }
+
+    #[test]
+    fn tagged_network_without_uplink_is_a_conflict() {
+        let err = resolve(json!({ "vlan_id": 100 }), None).unwrap_err();
+        assert_eq!(code(&err), "UPLINK_MISSING");
+        assert_eq!(err_status(&err), 409);
+    }
+
+    #[test]
+    fn cluster_networks_without_an_uplink_are_refused() {
+        // A declared segment, migratable intent, and a non-tenant role all
+        // need a host NIC even when the network is untagged. Refusing here
+        // keeps nwd's UPLINK_MISSING from being the first detector.
+        for payload in [
+            json!({
+                "l2_segment_id": "rack-a", "untagged": true, "dhcp_mode": "external"
+            }),
+            json!({
+                "migratable": true, "l2_segment_id": "rack-a", "untagged": true,
+                "dhcp_mode": "external"
+            }),
+            json!({ "role": "migration", "untagged": true }),
+        ] {
+            let err = resolve(payload.clone(), None).unwrap_err();
+            assert_eq!(
+                code(&err),
+                "UPLINK_MISSING",
+                "cluster shape {payload} must name an uplink: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn untagged_flag_is_only_valid_without_a_tag() {
+        let err = resolve(
+            json!({ "vlan_id": 100, "uplink_iface": "eno1", "untagged": true }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(code(&err), "VLAN_INVALID");
+    }
+
+    #[test]
+    fn untagged_cluster_network_must_declare_untagged() {
+        // An untagged network defaults `untagged` to true, but explicitly
+        // claiming it is not untagged while carrying an L2 segment is
+        // contradictory.
+        let err = resolve(
+            json!({
+                "untagged": false,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1"
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(code(&err), "VLAN_INVALID");
+
+        let l2 = resolve(
+            json!({
+                "untagged": true,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "dhcp_mode": "external"
+            }),
+            None,
+        )
+        .expect("an explicitly untagged cluster network is valid");
+        assert!(l2.untagged);
+        assert_eq!(l2.vlan_id, None);
+    }
+
+    #[test]
+    fn migratable_requires_a_segment_and_no_chv_dhcp_or_nat() {
+        let err = resolve(json!({ "migratable": true }), None).unwrap_err();
+        assert_eq!(code(&err), "L2_SEGMENT_REQUIRED");
+
+        let err = resolve(
+            json!({
+                "migratable": true,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "chv"
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(code(&err), "DHCP_MULTI_HOST_FORBIDDEN");
+
+        let err = resolve(
+            json!({
+                "migratable": true,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "external"
+            }),
+            Some(r#"[{"proto":"tcp"}]"#),
+        )
+        .unwrap_err();
+        assert_eq!(code(&err), "NETWORK_UNSUPPORTED_FOR_MIGRATION");
+
+        // The same spec is valid once NAT is absent.
+        resolve(
+            json!({
+                "migratable": true,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "external"
+            }),
+            None,
+        )
+        .expect("no NAT is migratable");
+    }
+
+    #[test]
+    fn chv_dhcp_is_refused_on_a_declared_cluster_segment() {
+        // Non-migratable is not enough: declaring an l2_segment_id asserts a
+        // cluster-scoped L2, where a per-host dnsmasq could duplicate.
+        let err = resolve(
+            json!({
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "chv"
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(code(&err), "DHCP_MULTI_HOST_FORBIDDEN");
+
+        // The same host-local network with external DHCP is valid.
+        resolve(
+            json!({
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "external"
+            }),
+            None,
+        )
+        .expect("external DHCP on a shared segment");
+    }
+
+    #[test]
+    fn contract_uplink_alias_is_accepted_and_never_dropped() {
+        let l2 = resolve(json!({ "vlan_id": 100, "uplink": "eno1" }), None)
+            .expect("the contract spelling `uplink` is accepted");
+        assert_eq!(l2.uplink_iface.as_deref(), Some("eno1"));
+    }
+
+    #[test]
+    fn placement_class_tracks_the_advertised_capability() {
+        let legacy = resolve(json!({ "name": "net" }), None).expect("legacy");
+        assert_eq!(network_class_for(&legacy), "bridge");
+
+        for payload in [
+            json!({ "vlan_id": 100, "uplink_iface": "eno1" }),
+            json!({ "uplink_iface": "eno1", "untagged": true }),
+            json!({
+                "migratable": true,
+                "l2_segment_id": "rack-a",
+                "uplink_iface": "eno1",
+                "untagged": true,
+                "dhcp_mode": "external"
+            }),
+        ] {
+            let l2 = resolve(payload.clone(), None).expect("valid access network");
+            assert_eq!(
+                network_class_for(&l2),
+                "vlan-access",
+                "access-mode network must bind to the vlan-access class: {payload}"
+            );
+        }
+    }
+
+    fn err_status(err: &BffError) -> u16 {
+        match err {
+            BffError::ClusterApi { status, .. } => *status,
+            other => panic!("expected a typed cluster refusal, got {other:?}"),
+        }
+    }
 }

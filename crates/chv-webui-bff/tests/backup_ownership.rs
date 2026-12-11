@@ -154,6 +154,7 @@ async fn build_state() -> AppState {
     chv_controlplane_store::test_util::seed_test_users(&pool).await;
 
     AppState {
+        network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),

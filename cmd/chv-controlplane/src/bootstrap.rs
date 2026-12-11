@@ -571,6 +571,7 @@ pub async fn build_service(
     );
 
     let bff_state = chv_webui_bff::AppState {
+        network_vlan_enabled: config.network.vlan.enabled,
         pool: pool.clone(),
         node_repo: node_repo.clone(),
         operation_repo: operation_repo.clone(),
