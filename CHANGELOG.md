@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Enrollment bootstrap identities now name their node (#895).** `EnrollNode`
+  binds the inventory's asserted `node_id` to the mTLS peer certificate, but
+  the installers still minted the enrollment client certificate with a shared
+  `CN=chv-agent` (and the KVM qualification harness with `CN=qual-enroll`).
+  Every fresh install and the nightly enrollment prelude therefore failed
+  closed with `peer node_id ... does not match request node_id ...`. The
+  installers now resolve and persist the node id before minting, reuse an
+  existing recorded id on reinstall/upgrade, and mint
+  `CN=<node_id>`/`SAN=DNS:<node_id>` (replacing a legacy `CN=chv-agent` pair).
+  The qualification harness mints the same identity and waits for the issued
+  client certificate through `agent-cache.json` under
+  `identity/<generation>/` instead of the removed flat `agent.crt` layout.
+  The peer/node binding check and its negative test are unchanged.
 - **Audit-outbox adoption now covers the rest of the VM power family
   (#706).** `PauseVm`, `ResumeVm`, and `DeleteVm` on gRPC and the `pause`,
   `resume`, and `delete` actions of `POST /v1/vms/mutate` enqueue the

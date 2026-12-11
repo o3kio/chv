@@ -1718,6 +1718,55 @@ install is incomplete. Fix the control plane and re-run with --wipe."
 }
 
 # -----------------------------------------------------------------------------
+# Node identity
+# -----------------------------------------------------------------------------
+# EnrollNode binds the inventory's asserted node_id to the mTLS peer identity
+# (crates/chv-controlplane-service/src/server.rs). The installer's enrollment
+# client certificate is therefore minted with CN/SAN = this node id, not the
+# old shared CN=chv-agent value. Resolve the id before cert minting and reuse
+# any id already recorded by a previous install so a reinstall/upgrade does
+# not silently become a different node.
+resolve_node_id() {
+    if [ -n "$CHV_NODE_ID" ]; then
+        return 0
+    fi
+
+    local recorded=""
+    if [ -f "$CHV_CONFIG_DIR/agent.toml" ]; then
+        recorded="$(sed -n 's/^[[:space:]]*node_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "$CHV_CONFIG_DIR/agent.toml" | head -n1)"
+    fi
+    if [ -z "$recorded" ] && [ -f "$CHV_CONFIG_DIR/node-id" ]; then
+        recorded="$(head -n1 "$CHV_CONFIG_DIR/node-id" | tr -d '[:space:]')"
+    fi
+
+    if [ -n "$recorded" ]; then
+        CHV_NODE_ID="$recorded"
+    else
+        CHV_NODE_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16)
+    fi
+    [ -n "$CHV_NODE_ID" ] || fatal "could not determine or generate a node id"
+    info "Node ID: ${CHV_NODE_ID}"
+
+    # Persist it before any certificate is minted. The file survives the
+    # config removal in clean_previous_install; --wipe removes /etc/chv as a
+    # whole and therefore starts a genuinely new identity.
+    mkdir -p "$CHV_CONFIG_DIR"
+    printf '%s\n' "$CHV_NODE_ID" > "$CHV_CONFIG_DIR/node-id"
+    chmod 0644 "$CHV_CONFIG_DIR/node-id"
+    chown root:"$CHV_USER" "$CHV_CONFIG_DIR/node-id" 2>/dev/null || true
+}
+
+# True when the existing enrollment client cert is usable for this node.
+agent_client_cert_matches_node_id() {
+    local cert="$1" node_id="$2"
+    [ -s "$cert" ] || return 1
+    openssl x509 -in "$cert" -noout -checkhost "$node_id" >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null \
+        | grep -q "CN=${node_id}\(,\|$\)"
+}
+
+# -----------------------------------------------------------------------------
 # TLS Certificate Generation
 # -----------------------------------------------------------------------------
 generate_certs() {
@@ -1754,21 +1803,27 @@ generate_certs() {
         chown root:"$CHV_USER" "$CHV_CONFIG_DIR/certs/server.key" "$CHV_CONFIG_DIR/certs/server.crt"
     fi
 
-    # Agent client certificate (for mTLS to control plane)
-    if [ ! -f "$CHV_CONFIG_DIR/certs/agent-client.key" ]; then
-        openssl genrsa -out "$CHV_CONFIG_DIR/certs/agent-client.key" 2048 2>/dev/null
-        openssl req -new -key "$CHV_CONFIG_DIR/certs/agent-client.key" \
+    # Agent client certificate (for mTLS to control plane). The bootstrap
+    # credential must name the node id the inventory asserts; replace an old
+    # CN=chv-agent cert on upgrade instead of leaving every enrollment to fail
+    # closed at the peer/inventory binding check.
+    local agent_crt="$CHV_CONFIG_DIR/certs/agent-client.crt"
+    local agent_key="$CHV_CONFIG_DIR/certs/agent-client.key"
+    if [ ! -s "$agent_key" ] || ! agent_client_cert_matches_node_id "$agent_crt" "$CHV_NODE_ID"; then
+        rm -f "$agent_crt" "$agent_key" "$CHV_CONFIG_DIR/certs/agent-client.csr"
+        openssl genrsa -out "$agent_key" 2048 2>/dev/null
+        openssl req -new -key "$agent_key" \
             -out "$CHV_CONFIG_DIR/certs/agent-client.csr" \
-            -subj "/O=CHV/CN=chv-agent" 2>/dev/null
+            -subj "/O=CHV/CN=${CHV_NODE_ID}" 2>/dev/null
         openssl x509 -req -in "$CHV_CONFIG_DIR/certs/agent-client.csr" \
             -CA "$CHV_CONFIG_DIR/certs/ca.crt" -CAkey "$CHV_CONFIG_DIR/certs/ca.key" \
-            -CAcreateserial -out "$CHV_CONFIG_DIR/certs/agent-client.crt" \
+            -CAcreateserial -out "$agent_crt" \
             -days 825 -sha256 \
-            -extfile <(printf "keyUsage=digitalSignature\nextendedKeyUsage=clientAuth") 2>/dev/null
+            -extfile <(printf 'keyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:%s' "$CHV_NODE_ID") 2>/dev/null
         rm -f "$CHV_CONFIG_DIR/certs/agent-client.csr"
-        chmod 640 "$CHV_CONFIG_DIR/certs/agent-client.key"
-        chmod 644 "$CHV_CONFIG_DIR/certs/agent-client.crt"
-        chown root:"$CHV_USER" "$CHV_CONFIG_DIR/certs/agent-client.key" "$CHV_CONFIG_DIR/certs/agent-client.crt"
+        chmod 640 "$agent_key"
+        chmod 644 "$agent_crt"
+        chown root:"$CHV_USER" "$agent_key" "$agent_crt"
     fi
 }
 
@@ -1905,8 +1960,9 @@ EOF
 install_configs() {
     info "Installing configuration files..."
 
-    CHV_NODE_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16)
-    info "Node ID: ${CHV_NODE_ID}"
+    # The id was resolved and persisted before cert minting; keep it stable
+    # across reinstall/upgrade. This is a no-op when already set.
+    resolve_node_id
 
     JWT_SECRET=$(openssl rand -base64 32 | tr -d '=+/')
 
@@ -2661,6 +2717,11 @@ main() {
 
     install_dependencies
     setup_user_and_dirs
+    # Resolve and persist the node identity BEFORE clean_previous_install
+    # removes agent.toml and before generate_certs mints the enrollment client
+    # certificate. That certificate's CN/SAN must name the same node id the
+    # inventory asserts; EnrollNode rejects a peer cert that names another id.
+    resolve_node_id
 
 # Clean up previous installation artifacts
 #

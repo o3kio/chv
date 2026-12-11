@@ -177,10 +177,10 @@ Node identity splits into two purposes with two key pairs:
 Both carry the same `node_id`. A stolen client key cannot impersonate a node's
 server, and vice versa.
 
-The existing `/etc/chv/certs/agent-client.{crt,key}` (`CN=chv-agent`, issued
-by the installer) is the enrollment bootstrap credential, not the
-steady-state `node-client` identity. The two MUST NOT be conflated; the
-bootstrap certificate is retired once enrollment completes.
+The existing `/etc/chv/certs/agent-client.{crt,key}` (`CN=<node_id>` with
+`DNS:<node_id>` SAN, issued by the installer) is the enrollment bootstrap
+credential, not the steady-state `node-client` identity. The two MUST NOT be
+conflated; the bootstrap certificate is retired once enrollment completes.
 
 The control plane has its own client identity for dispatch:
 

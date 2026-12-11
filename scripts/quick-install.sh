@@ -914,6 +914,52 @@ install_cloud_hypervisor() {
 }
 
 # -----------------------------------------------------------------------------
+# Node identity
+# -----------------------------------------------------------------------------
+# EnrollNode binds the inventory's asserted node_id to the mTLS peer identity.
+# The enrollment client certificate must therefore carry CN/SAN = the node id,
+# not the old shared CN=chv-agent. Resolve this before cert minting and reuse
+# the id already recorded by an existing install so an upgrade stays the same
+# node.
+resolve_node_id() {
+    if [ -n "$CHV_NODE_ID" ]; then
+        return 0
+    fi
+
+    local recorded=""
+    if [ -f "${CHV_CONFIG_DIR}/agent.toml" ]; then
+        recorded="$(sed -n 's/^[[:space:]]*node_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${CHV_CONFIG_DIR}/agent.toml" | head -n1)"
+    fi
+    if [ -z "$recorded" ] && [ -f "${CHV_CONFIG_DIR}/node-id" ]; then
+        recorded="$(head -n1 "${CHV_CONFIG_DIR}/node-id" | tr -d '[:space:]')"
+    fi
+
+    if [ -n "$recorded" ]; then
+        CHV_NODE_ID="$recorded"
+    else
+        CHV_NODE_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16)
+    fi
+    [ -n "$CHV_NODE_ID" ] || fatal "could not determine or generate a node id"
+    info "Node ID: ${CHV_NODE_ID}"
+
+    # Persist before cert minting; --purge removes /etc/chv and starts fresh.
+    mkdir -p "${CHV_CONFIG_DIR}"
+    printf '%s\n' "$CHV_NODE_ID" > "${CHV_CONFIG_DIR}/node-id"
+    chmod 0644 "${CHV_CONFIG_DIR}/node-id"
+    chown root:"$CHV_USER" "${CHV_CONFIG_DIR}/node-id" 2>/dev/null || true
+}
+
+# True when the existing enrollment client cert is usable for this node.
+agent_client_cert_matches_node_id() {
+    local cert="$1" node_id="$2"
+    [ -s "$cert" ] || return 1
+    openssl x509 -in "$cert" -noout -checkhost "$node_id" >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null \
+        | grep -q "CN=${node_id}\(,\|$\)"
+}
+
+# -----------------------------------------------------------------------------
 # TLS certificates (same shapes as scripts/install.sh generate_certs)
 # -----------------------------------------------------------------------------
 generate_certs() {
@@ -951,21 +997,27 @@ generate_certs() {
         chown root:"$CHV_USER" "${CHV_CONFIG_DIR}/certs/server.key" "${CHV_CONFIG_DIR}/certs/server.crt"
     fi
 
-    # Agent client certificate (for mTLS to the control plane)
-    if [ ! -f "${CHV_CONFIG_DIR}/certs/agent-client.key" ]; then
-        openssl genrsa -out "${CHV_CONFIG_DIR}/certs/agent-client.key" 2048 2>/dev/null
-        openssl req -new -key "${CHV_CONFIG_DIR}/certs/agent-client.key" \
+    # Agent client certificate (for mTLS to the control plane). The bootstrap
+    # credential must name the node id the inventory asserts; replace an old
+    # CN=chv-agent cert on upgrade instead of leaving enrollment to fail at
+    # the peer/inventory binding check.
+    local agent_crt="${CHV_CONFIG_DIR}/certs/agent-client.crt"
+    local agent_key="${CHV_CONFIG_DIR}/certs/agent-client.key"
+    if [ ! -s "$agent_key" ] || ! agent_client_cert_matches_node_id "$agent_crt" "$CHV_NODE_ID"; then
+        rm -f "$agent_crt" "$agent_key" "${CHV_CONFIG_DIR}/certs/agent-client.csr"
+        openssl genrsa -out "$agent_key" 2048 2>/dev/null
+        openssl req -new -key "$agent_key" \
             -out "${CHV_CONFIG_DIR}/certs/agent-client.csr" \
-            -subj "/O=CHV/CN=chv-agent" 2>/dev/null
+            -subj "/O=CHV/CN=${CHV_NODE_ID}" 2>/dev/null
         openssl x509 -req -in "${CHV_CONFIG_DIR}/certs/agent-client.csr" \
             -CA "${CHV_CONFIG_DIR}/certs/ca.crt" -CAkey "${CHV_CONFIG_DIR}/certs/ca.key" \
-            -CAcreateserial -out "${CHV_CONFIG_DIR}/certs/agent-client.crt" \
+            -CAcreateserial -out "$agent_crt" \
             -days 825 -sha256 \
-            -extfile <(printf "keyUsage=digitalSignature\nextendedKeyUsage=clientAuth") 2>/dev/null
+            -extfile <(printf 'keyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:%s' "$CHV_NODE_ID") 2>/dev/null
         rm -f "${CHV_CONFIG_DIR}/certs/agent-client.csr"
-        chmod 640 "${CHV_CONFIG_DIR}/certs/agent-client.key"
-        chmod 644 "${CHV_CONFIG_DIR}/certs/agent-client.crt"
-        chown root:"$CHV_USER" "${CHV_CONFIG_DIR}/certs/agent-client.key" "${CHV_CONFIG_DIR}/certs/agent-client.crt"
+        chmod 640 "$agent_key"
+        chmod 644 "$agent_crt"
+        chown root:"$CHV_USER" "$agent_key" "$agent_crt"
     fi
 }
 
@@ -976,8 +1028,8 @@ generate_certs() {
 write_configs() {
     info "Writing configuration files..."
 
-    CHV_NODE_ID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16)
-    info "Node ID: ${CHV_NODE_ID}"
+    # Resolved and persisted before cert minting by main(); keep it stable.
+    resolve_node_id
 
     JWT_SECRET=$(openssl rand -base64 32 | tr -d '=+/')
 
@@ -1472,9 +1524,9 @@ wait_for_daemon_sockets() {
 # preserve this identity: the documented upgrade path is "re-run this
 # script", and the one-time bootstrap token was consumed by the first
 # enrollment, so deleting the cache would leave the agent unable to
-# re-enroll (it then keeps the pre-enrollment CN=chv-agent certificate and
-# every publish is rejected). Only a missing/incomplete cache or missing
-# certs trigger a fresh token below.
+# re-enroll (it would keep the pre-enrollment bootstrap certificate and
+# every publish would be rejected). Only a missing/incomplete cache or
+# missing certs trigger a fresh token below.
 agent_identity_usable() {
     local cache="${CHV_DATA_DIR}/cache/agent-cache.json"
     local cert key ca
@@ -1559,9 +1611,9 @@ start_services() {
 # with the control plane stopped (chv_sqlite_offline, #722). If the agent is
 # already running, that stop lands inside its enrollment window: the RPC
 # fails with a transport error, the agent keeps its pre-enrollment
-# certificate (CN=chv-agent) plus the configured UUID node_id, and every
-# subsequent publish is rejected as an impersonation attempt. The install
-# then completes with no enrolled node — the rc.4 quick-install defect.
+# certificate plus the configured node id, and every subsequent publish is
+# rejected as an impersonation attempt. The install then completes with no
+# enrolled node — the rc.4 quick-install defect.
 # scripts/install.sh avoids the same window with a fixed 5 s grace; starting
 # the agent after the offline writes removes the race instead of narrowing
 # it.
@@ -2101,6 +2153,9 @@ main() {
     install_artifacts
     ensure_runtime_contract
     install_cloud_hypervisor
+    # Resolve/persist the node id before minting the enrollment client cert:
+    # its CN/SAN must equal the node id the inventory asserts.
+    resolve_node_id
     generate_certs
     if [ "$FRESH_INSTALL" = "1" ]; then
         write_configs

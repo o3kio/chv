@@ -900,4 +900,58 @@ else
 fi
 rm -rf "$netns_tmp"
 
+# ---------------------------------------------------------------------------
+# Enrollment bootstrap identity (#895)
+# ---------------------------------------------------------------------------
+# EnrollNode binds the inventory's asserted node_id to the mTLS peer. The
+# shipped bootstrap credential must therefore carry CN/SAN = that node id;
+# a shared CN=chv-agent or CN=qual-enroll makes every fresh install and the
+# nightly prelude fail closed. Enrollment also publishes the issued identity
+# under runtime_dir/identity/<generation>/, so the harness must resolve the
+# client cert through agent-cache.json instead of waiting on the flat
+# runtime_dir/agent.crt legacy fallback.
+grep -qF -- '-subj "/O=CHV Qualification/CN=${NODE_ID}"' "$deploy" \
+    && pass "deploy.sh mints the enrollment client cert for the asserted node id" \
+    || fail "deploy.sh enrollment client cert is not CN=\${NODE_ID}"
+grep -qF -- 'subjectAltName = DNS:${NODE_ID}' "$deploy" \
+    && pass "deploy.sh enrollment client cert carries DNS:\${NODE_ID}" \
+    || fail "deploy.sh enrollment client cert lost the node-id subjectAltName"
+if grep -qF -- 'test -s "${agent_dir}/agent.crt"' "$deploy"; then
+    fail "deploy.sh waits on the flat legacy agent.crt instead of the published generation"
+else
+    pass "deploy.sh no longer waits on the flat legacy agent.crt"
+fi
+grep -qF 'agent-cache.json' "$deploy" \
+    && grep -qF 'certificate_path' "$deploy" \
+    && pass "deploy.sh resolves the issued client cert through agent-cache.json" \
+    || fail "deploy.sh cannot resolve certificate_path from agent-cache.json"
+
+INSTALL="${REPO_ROOT}/scripts/install.sh"
+QUICK="${REPO_ROOT}/scripts/quick-install.sh"
+for script in "$INSTALL" "$QUICK"; do
+    name="$(basename "$script")"
+    grep -qF -- '-subj "/O=CHV/CN=${CHV_NODE_ID}"' "$script" \
+        && pass "${name} mints agent-client with CN = the resolved node id" \
+        || fail "${name} agent-client cert is not CN=\${CHV_NODE_ID}"
+    grep -qF -- 'subjectAltName=DNS:%s' "$script" \
+        && grep -qF -- '"$CHV_NODE_ID"' "$script" \
+        && pass "${name} agent-client cert carries DNS:\${CHV_NODE_ID}" \
+        || fail "${name} agent-client cert lost the node-id subjectAltName"
+    if grep -qF -- '-subj "/O=CHV/CN=chv-agent"' "$script"; then
+        fail "${name} still mints the shared CN=chv-agent bootstrap identity"
+    else
+        pass "${name} no longer mints the shared CN=chv-agent identity"
+    fi
+    grep -q '^resolve_node_id()' "$script" \
+        && pass "${name} provides resolve_node_id" \
+        || fail "${name} lost resolve_node_id"
+    resolve_line="$(awk '/^main\(\) \{/{in_main=1} in_main && /^[[:space:]]*resolve_node_id$/{print NR; exit}' "$script")"
+    generate_line="$(awk '/^main\(\) \{/{in_main=1} in_main && /^[[:space:]]*generate_certs$/{print NR; exit}' "$script")"
+    if [ -n "$resolve_line" ] && [ -n "$generate_line" ] && [ "$resolve_line" -lt "$generate_line" ]; then
+        pass "${name} resolves the node id before cert minting"
+    else
+        fail "${name} does not resolve the node id before generate_certs"
+    fi
+done
+
 exit "$rc"

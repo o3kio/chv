@@ -409,11 +409,12 @@ rm -f "$certs_dir/server.csr" "$certs_dir/server.ext"
 # Pre-placed client cert used ONLY for the EnrollNode handshake.
 openssl genrsa -out "$certs_dir/enroll-client.key" 2048 2>/dev/null
 openssl req -new -key "$certs_dir/enroll-client.key" -out "$certs_dir/enroll-client.csr" \
-    -subj "/O=CHV Qualification/CN=qual-enroll" 2>/dev/null
+    -subj "/O=CHV Qualification/CN=${NODE_ID}" 2>/dev/null
 cat > "$certs_dir/enroll-client.ext" <<EOF
 basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = clientAuth
+subjectAltName = DNS:${NODE_ID}
 EOF
 openssl x509 -req -in "$certs_dir/enroll-client.csr" \
     -CA "$certs_dir/ca.crt" -CAkey "$certs_dir/ca.key" \
@@ -681,12 +682,50 @@ qual_info "starting chv-agent (authority_mode=core-managed; enrolls at startup)"
 AGENT_PID=$!
 disown "$AGENT_PID"
 
-# Enrollment evidence: the control-plane-issued node cert (NOT the pre-placed
-# enrollment client cert) must appear in the runtime dir.
-wait_for "agent enrolled (CP-issued node cert present)" 60 \
-    test -s "${agent_dir}/agent.crt" -a -s "${agent_dir}/agent.key" \
-    || { qual_error "agent enrollment did not complete — log tail:"; tail -30 "${logs_dir}/agent.log" >&2; qual_die "aborting"; }
-ISSUED_CN="$(openssl x509 -in "${agent_dir}/agent.crt" -noout -subject 2>/dev/null)"
+# Enrollment evidence: the control-plane-issued node client identity (NOT the
+# pre-placed enrollment client cert) is published as a managed generation
+# under runtime_dir/identity/<generation>/ and its path is recorded in
+# agent-cache.json. Resolve it through the cache (falling back to the
+# identity/current commit pointer) so the wait never assumes the old flat
+# runtime_dir/agent.crt layout, which enrollment no longer writes.
+enrolled_client_cert_path() {
+    local cache="${agent_dir}/agent-cache.json"
+    local cert="" generation=""
+    if [ -s "$cache" ]; then
+        cert="$(python3 - "$cache" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(0)
+value = data.get("certificate_path")
+if isinstance(value, str):
+    print(value)
+PY
+)"
+    fi
+    if [ -z "$cert" ] && [ -s "${agent_dir}/identity/current" ]; then
+        generation="$(head -n1 "${agent_dir}/identity/current" | tr -d '[:space:]')"
+        [ -n "$generation" ] && cert="${agent_dir}/identity/${generation}/client.crt"
+    fi
+    [ -n "$cert" ] && [ -s "$cert" ] || return 1
+    # The issued node-client identity must name this node; a stale cert from
+    # another layout or generation is not enrollment evidence.
+    openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null \
+        | grep -q "CN=${NODE_ID}\(,\|$\)" || return 1
+    printf '%s\n' "$cert"
+}
+wait_for "agent enrolled (CP-issued node client identity for ${NODE_ID})" 60 enrolled_client_cert_path \
+    || {
+        qual_error "agent enrollment did not complete — log tail:"
+        tail -30 "${logs_dir}/agent.log" >&2
+        qual_error "agent-cache.json: $(cat "${agent_dir}/agent-cache.json" 2>/dev/null || echo '<missing>')"
+        qual_die "aborting"
+    }
+ISSUED_CERT="$(enrolled_client_cert_path)" \
+    || qual_die "could not resolve the CP-issued client certificate for ${NODE_ID}"
+ISSUED_CN="$(openssl x509 -in "$ISSUED_CERT" -noout -subject 2>/dev/null)"
 assert_contains "issued node cert CN is the node id" "$ISSUED_CN" "CN = ${NODE_ID}" || true
 assert_file_exists "core API socket up" "${agent_dir}/core.sock" || true
 wait_for "agent gRPC socket up" 30 test -S "${agent_dir}/api.sock" \
