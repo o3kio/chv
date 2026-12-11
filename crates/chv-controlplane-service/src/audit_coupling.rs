@@ -11,12 +11,13 @@ use chv_controlplane_store::AuditOutboxInsert;
 ///
 /// Mirrors the BFF's `AuditOutboxTicket`: [`Self::insert`] is the
 /// pre-minted outbox row the service enqueues inside its final mutation
-/// transaction, and the committed flag is flipped by the service
-/// immediately after that store call returns `Ok` (i.e. the enqueue
-/// committed). The gRPC adapter's check-or-insert reads the flag to tell
-/// "nothing was enqueued" from "the evidence is durable even though the
-/// final check failed", so a check error can never produce a duplicate
-/// row.
+/// transaction, and the committed flag is flipped only when the store
+/// reports that its enqueue committed. A replay that enqueues nothing
+/// (an already-accepted operation) must not flip it: the gRPC adapter then
+/// records that request by the direct path. The adapter's check-or-insert
+/// reads the flag to tell "nothing was enqueued" from "the evidence is
+/// durable even though the final check failed", so a check error can never
+/// produce a duplicate row.
 pub struct AdoptedAudit<'a> {
     insert: &'a AuditOutboxInsert,
     committed: &'a std::sync::atomic::AtomicBool,

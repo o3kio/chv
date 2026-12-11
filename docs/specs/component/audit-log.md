@@ -887,12 +887,13 @@ The contract adoption relies on:
     deliberately enqueues nothing and is recorded by the direct path. A
     replay that finds the target absent after a crash materializes it and
     enqueues the evidence in the same transaction.
-  - `SnapshotVm` and `RestoreSnapshot` (and the BFF
-    `vm.snapshots/create` and `restore` actions) couple the **operation
-    acceptance** only. Their journal INSERT and `OperationStarted` event
-    are earlier commits; a crash between them and acceptance leaves the
-    original journal-without-evidence window. An already-accepted replay
-    performs no guarded UPDATE and is recorded by the direct path.
+  - `SnapshotVm` and `RestoreSnapshot` (and the BFF `POST
+    /v1/vms/snapshots/create` and `/v1/vms/snapshots/restore` routes) couple
+    the **operation acceptance** only. Their journal INSERT and
+    `OperationStarted` event are earlier commits; a crash between them and
+    acceptance leaves the original journal-without-evidence window. An
+    already-accepted replay performs no guarded UPDATE and is recorded by
+    the direct path.
   - `MigrateVm` (and the BFF `vm.mutate` `migrate` action) also couples
     the **operation acceptance**, but its replay branch runs an inline
     guarded `UPDATE` (`status IN ('Pending','Accepted')`) that rewrites
@@ -1078,9 +1079,11 @@ The PR 7 slice adds:
   branch commits the intent and the pre-minted outbox ids together, an
   in-transaction rejection enqueues nothing, the `None` branch commits
   with no outbox row, and a *pure no-op* clone replay writes no state and
-  enqueues nothing (an `Accepted` accept replay also enqueues nothing, but
-  the migrate replay may rewrite `updated_at`)
-  (`crates/chv-controlplane-store/src/tests.rs`);
+  enqueues nothing (an `Accepted` accept replay also enqueues nothing)
+  (`crates/chv-controlplane-store/src/tests.rs`). The `MigrateVm` replay's
+  guarded `updated_at` rewrite is service code (see
+  `crates/chv-controlplane-service/src/lifecycle.rs`), not pinned by these
+  store tests;
 - routed BFF coverage in `crates/chv-webui-bff/tests/audit_log.rs` for
   volume attach/detach/resize, clone, the volume snapshot twins, VM
   snapshot create/restore/delete, all five node transitions, and the
