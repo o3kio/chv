@@ -1686,17 +1686,23 @@ impl Orchestrator {
                         ),
                     })?;
                 // D-CL1 / contract §4 rule 10 defense in depth: the BFF
-                // accept gate read `volume_lease` in its own transaction, but
-                // a lease can be re-acquired between accept and this dispatch
-                // (a stale or racing open). Re-read the live row immediately
-                // before the destroy carrier and refuse a live, unexpired
-                // claim. Returning the refusal here (before the agent RPC)
-                // keeps the existing retry shape: `tick` treats it like any
-                // other pre-ack dispatch failure, schedules `RetryPending`
-                // with backoff, and the operation stays on the curve while
-                // the holder releases. `fenced`/`suspect`/handoff rows refuse
-                // regardless of expiry; only an expired `held` row clears,
-                // and the reliance is logged. No other arm checks leases.
+                // accept gate reads `volume_lease` and writes
+                // `desired_status = 'Deleting'` in the same `BEGIN IMMEDIATE`
+                // transaction as the operation insert, and `acquire`
+                // re-checks that tombstone inside its own `BEGIN IMMEDIATE`
+                // (refusing a later grant as `VolumeDeleting`). A lease
+                // therefore cannot be re-acquired between accept and this
+                // dispatch. This re-read is defense in depth against a policy
+                // regression or a pre-tombstone row, not a reachable acquire
+                // window. Re-read the live row immediately before the destroy
+                // carrier and refuse a live, unexpired claim. Returning the
+                // refusal here (before the agent RPC) keeps the existing retry
+                // shape: `tick` treats it like any other pre-ack dispatch
+                // failure, schedules `RetryPending` with backoff, and the
+                // operation stays on the curve while the holder releases.
+                // `fenced`/`suspect`/handoff rows refuse regardless of
+                // expiry; only an expired `held` row clears, and the reliance
+                // is logged. No other arm checks leases.
                 let volume_id =
                     ResourceId::new(row.resource_id.clone()).map_err(|e| ChvError::Internal {
                         reason: format!("invalid volume id {}: {e}", row.resource_id),

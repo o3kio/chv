@@ -26,7 +26,9 @@ owned volume as `suspect` and refuses all new grants/renewals/releases/
 activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
 shared read-only `nfs` mode and no attach/detach lease gating. Destroy **is**
 gated by the live CP lease at accept, at dispatch, and by the agent's
-fail-closed release (contract §4 rule 10; see "Destroy gate" below). The
+fail-closed release confirmation (CP release accepted, no local live open
+remaining, no cached hint surviving; contract §4 rule 10; see "Destroy gate"
+below). The
 contract §4 rule 10 `expected_generation` precondition is enforced end-to-end:
 the BFF requires the caller's generation and compares it to
 `volume_desired_state.desired_generation` inside the tombstone transaction,
@@ -583,12 +585,18 @@ lease at three points. The BFF accept route reads `volume_lease` inside its
 remediation; `fenced`/`suspect`/handoff rows refuse regardless of expiry
 (operator reconciliation); an expired `held` row clears and logs the reliance.
 The orchestrator re-reads the same row immediately before the `DeleteVolume`
-dispatch and returns a retryable `LeaseRefused`, so a lease re-acquired between
-accept and dispatch still blocks. The agent closes its cached session and sweeps
-unattached sessions, then releases its own claim; when the release is not
-confirmed it aborts before `destroy_volume` with a retryable
+dispatch and returns a retryable `LeaseRefused`; that re-check is defense in
+depth against a policy regression or a pre-tombstone row, not a reachable
+acquire window (the accept transaction's tombstone plus the store's
+`ensure_not_deleting` already refuse a post-accept grant). The agent closes its
+cached session and sweeps unattached sessions, then releases its own claim; it
+destroys only after confirming all three conditions: the CP accepted the
+release, no local live open remains, and no cached lease hint survives. When any
+condition is unconfirmed it aborts before `destroy_volume` with a retryable
 `NFS_LEASE_RELEASE_UNCONFIRMED`/`UNAVAILABLE` naming the volume. Attach and
 detach remain ungated (a running writer is the agent's pause/stop path, D-CL1).
+These gates are unit/integration-tested only; no multi-host lab run was made for
+this review wave.
 
 Residual, stated honestly: the CP sees a cross-host live session only through
 `volume_lease`. A holder that keeps renewing blocks destroy until it stops and
@@ -656,6 +664,8 @@ Proved by:
 | `chv-controlplane-service::orchestrator::tests::delete_volume_dispatch_refuses_a_live_lease_before_the_agent` | dispatch re-check refuses a live lease as a retryable `NFS_LEASE_HELD`; no agent RPC |
 | `chv-agent-core::agent_server::tests::delete_volume_refuses_destroy_when_the_lease_release_is_unconfirmed` | an unconfirmed release aborts before `destroy_volume`; retryable `NFS_LEASE_*` names the volume |
 | `chv-agent-core::agent_server::tests::delete_volume_destroys_after_a_confirmed_lease_release` | a confirmed release lets the destroy run and removes the hint |
+| `chv-agent-core::agent_server::tests::delete_volume_refuses_destroy_while_a_same_epoch_local_live_open_remains` | a best-effort `release()` that leaves another same-epoch live open aborts with `NFS_LEASE_RELEASE_UNCONFIRMED` and never destroys |
+| `chv-agent-core::agent_server::tests::delete_volume_destroys_after_the_last_local_live_open_closes` | the last local live close confirms the release, clears the hint, and lets the destroy run once |
 | `chv-controlplane-service::orchestrator::tests::build_agent_vm_spec_refuses_read_only_nfs_disk` | a read-only `nfs` disk is refused before the nfs-facts fetch and names the volume |
 | `chv-agent-core::volume_lease_client::tests::read_only_nfs_open_is_refused_without_acquiring` | the agent refuses a read-only `nfs` grant without contacting the CP; read-only non-`nfs` is unaffected |
 | `chv-agent-core::agent_server::tests::create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening` | the create seam refuses before any acquire or stord open |
@@ -919,6 +929,7 @@ Proved by:
 | `chv-controlplane-store::volume_lease::tests::migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it` | 0080 adds `violation_reason` to a 0079 database; acquire/report/get work after the upgrade |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_closes_the_volume_and_get_surfaces_the_reason` | service records, replay is idempotent, `Get` exposes state + reason, a new grant is refused `NFS_LEASE_SUSPECT` |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_rejects_an_empty_kind` | empty kind is `INVALID_ARGUMENT` and does not close the volume |
+| `chv-controlplane-service::volume_lease::tests::write_unfenced_report_rejects_over_long_kind_and_reason_without_writing` | `kind` > 64 bytes or `reason` > 512 bytes is `INVALID_ARGUMENT` naming field/limit; nothing is written |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_binds_the_asserted_node_to_the_peer_identity` | a mismatched mTLS peer is `PERMISSION_DENIED` before the store; the matching peer records |
 | `chv-agent-core::volume_lease_client::tests::report_violation_rpc_is_bounded_and_names_the_volume_and_operation` | the report call is bounded by `LEASE_RPC_TIMEOUT` and elapse is `ControlPlaneUnavailable` naming the operation/volume |
 | `chv-agent-core::volume_lease_client::tests::report_write_unfenced_sends_the_kind_and_swallows_a_delivery_failure` | sends `write_unfenced` with this node's id/epoch; a failed delivery returns `false` without panicking |
@@ -946,15 +957,18 @@ Proved by:
   CP-internal; the E09 orchestrator must verify the source stopped before
   calling it. Adding an agent-facing activation RPC would be a split-brain
   regression, not a feature.
-- **Attach/detach and destroy gating**: no attach lease check. The destroy
-  `expected_generation` precondition (contract §4 rule 10) **is** implemented
-  end-to-end: the BFF accepts only a caller-supplied generation, compares it to
+- **Attach/detach lease gating**: no attach lease check; acquire/release is
+  wired, but no attach-time gate exists. Destroy gating and the
+  `expected_generation` precondition (contract §4 rule 10) **are** implemented
+  end-to-end: the BFF requires a caller-supplied generation and compares it to
   the current `volume_desired_state.desired_generation` in the tombstone
   transaction (typed 409 `NFS_DESTROY_GENERATION_MISMATCH`), journals it on the
-  operation (migration `0083_operations_expected_generation.sql`), refuses a
-  `DeleteVolume` operation without it at dispatch, and the agent requires
-  equality with the generation it last observed (fail closed when unobserved).
-  It is unit/integration-tested only; no multi-host lane exercised it.
+  operation (migration `0083_operations_expected_generation.sql`), dispatch
+  refuses a `DeleteVolume` operation with no stored `expected_generation`, and
+  the agent requires equality with the generation it last observed for the
+  volume (fail closed when unobserved). The agent's final destroy gate confirms
+  the CP release, no remaining local live open, and no cached hint. Destroy
+  gating is unit/integration-tested only; no multi-host lab run was made.
 - **Operator reconciliation**: `fenced` rows and `suspect` rows produced by a
   `write_unfenced` report have no `force-release`/override RPC; v1 deliberately
   refuses until an operator reconciles with recorded evidence.
