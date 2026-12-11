@@ -18,6 +18,11 @@
 //! * Expiry never frees a volume. `expires_unix_ms` is recorded so a later
 //!   enforcement slice can act on it; a different node is still refused while
 //!   the live row exists.
+//! * A `Deleting` tombstone in `volume_desired_state` refuses acquisition in
+//!   the same transaction as the grant. This is what makes the agent's
+//!   "no cached claim -> release is a safe no-op" destroy check sound: a
+//!   destroy that tombstoned after its dispatch read still cannot race a
+//!   second node into a fresh lease.
 //! * There is no v1 operator override. `fenced`/`suspect` rows refuse every
 //!   acquire/renew/release until a later reconciliation slice clears them;
 //!   refusing is the safe direction (no second writer).
@@ -205,6 +210,16 @@ pub enum VolumeLeaseError {
         "NFS_LEASE_SOURCE_RUNNING: volume {volume_id} activation requires source_confirmed_stopped=true"
     )]
     SourceNotStopped { volume_id: String },
+
+    /// The volume is tombstoned for deletion (`volume_desired_state.
+    /// desired_status = 'Deleting'`). A lease acquired after the tombstone
+    /// would let a second writer reach a volume the destroy path is about to
+    /// unlink; the check shares the acquisition transaction so the two cannot
+    /// interleave.
+    #[error(
+        "NFS_VOLUME_DELETING: volume {volume_id} is tombstoned for deletion and cannot be leased"
+    )]
+    VolumeDeleting { volume_id: String },
 
     /// Malformed request (empty operation id, handoff to self, …).
     #[error("NFS_LEASE_INVALID: {reason}")]
@@ -642,6 +657,25 @@ async fn ensure_parents(
     Ok(())
 }
 
+async fn ensure_not_deleting(
+    conn: &mut SqliteConnection,
+    volume_id: &ResourceId,
+) -> Result<(), VolumeLeaseError> {
+    let tombstoned: Option<String> = sqlx::query_scalar(
+        "SELECT desired_status FROM volume_desired_state \
+         WHERE volume_id = ? AND desired_status = 'Deleting'",
+    )
+    .bind(volume_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if tombstoned.is_some() {
+        return Err(VolumeLeaseError::VolumeDeleting {
+            volume_id: volume_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn expires_at(now_unix_ms: i64) -> i64 {
     now_unix_ms.saturating_add(VOLUME_LEASE_TTL_MS)
 }
@@ -683,6 +717,7 @@ impl VolumeLeaseRepository {
         // the database: readers cannot both observe "no live claim".
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         ensure_parents(&mut tx, volume_id, node_id).await?;
+        ensure_not_deleting(&mut tx, volume_id).await?;
 
         let live = load_live(&mut tx, volume_id.as_str()).await?;
         let lease = match live {
@@ -1228,6 +1263,18 @@ mod tests {
         .expect("seed volume");
     }
 
+    async fn seed_volume_status(pool: &StorePool, id: &str, status: &str) {
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status) \
+             VALUES (?, 1, ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("seed volume desired state");
+    }
+
     /// Temp-file SQLite pool with the production pragma profile. An in-memory
     /// database cannot express the cross-connection `BEGIN IMMEDIATE` lock the
     /// two-node race test pins.
@@ -1367,6 +1414,76 @@ mod tests {
         assert_eq!(renewed.renewed_unix_ms, 12_000);
         assert_eq!(renewed.expires_unix_ms, 12_000 + VOLUME_LEASE_TTL_MS);
         assert_eq!(history_count(&db.pool, "vol-1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn acquire_refuses_a_volume_tombstoned_for_deletion() {
+        // Review B2: the destroy accept gate writes the `Deleting` tombstone in
+        // a different transaction from dispatch's lease read. Acquisition must
+        // re-check the tombstone inside its own `BEGIN IMMEDIATE` transaction,
+        // otherwise a second node can lease (and write) a volume another node
+        // is about to unlink.
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-b").await;
+        seed_volume(&db.pool, "vol-del").await;
+        seed_volume_status(&db.pool, "vol-del", "Deleting").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+
+        let error = repo
+            .acquire(
+                &volume("vol-del"),
+                &node("node-b"),
+                "op-late",
+                LeasePurpose::Write,
+                5_000,
+            )
+            .await
+            .expect_err("a tombstoned volume must not grant write authority");
+        match error {
+            VolumeLeaseError::VolumeDeleting { volume_id } => assert_eq!(volume_id, "vol-del"),
+            other => panic!("expected NFS_VOLUME_DELETING, got {other:?}"),
+        }
+        assert_eq!(live_count(&db.pool, "vol-del").await, 0);
+        assert_eq!(history_count(&db.pool, "vol-del").await, 0);
+    }
+
+    #[tokio::test]
+    async fn deletion_tombstone_also_stops_the_current_holder_renewing() {
+        // Expiry is not authority: once the accept gate has tombstoned the
+        // volume (only possible after the live lease gate cleared), a lapsed
+        // holder must not be able to resurrect the grant by renewing.
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-a").await;
+        seed_volume(&db.pool, "vol-renew-del").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        repo.acquire(
+            &volume("vol-renew-del"),
+            &node("node-a"),
+            "op-1",
+            LeasePurpose::Write,
+            1_000,
+        )
+        .await
+        .expect("initial acquire");
+        seed_volume_status(&db.pool, "vol-renew-del", "Deleting").await;
+
+        let error = repo
+            .acquire(
+                &volume("vol-renew-del"),
+                &node("node-a"),
+                "op-2",
+                LeasePurpose::Write,
+                2_000,
+            )
+            .await
+            .expect_err("renewal after the tombstone must be refused");
+        assert!(matches!(error, VolumeLeaseError::VolumeDeleting { .. }));
+        let live = repo
+            .get(&volume("vol-renew-del"))
+            .await
+            .expect("get")
+            .expect("the old row is history, not cleared by the refusal");
+        assert_eq!(live.expires_unix_ms, 1_000 + VOLUME_LEASE_TTL_MS);
     }
 
     #[tokio::test]

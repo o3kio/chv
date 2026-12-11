@@ -243,6 +243,17 @@ impl From<VolumeLeaseError> for ControlPlaneServiceError {
                     class: LeaseRefusalClass::FailedPrecondition,
                 }
             }
+            VolumeLeaseError::VolumeDeleting { ref volume_id } => {
+                tracing::info!(
+                    volume_id = %volume_id,
+                    code = "NFS_VOLUME_DELETING",
+                    "volume lease refused: the volume is tombstoned for deletion"
+                );
+                ControlPlaneServiceError::LeaseRefused {
+                    message: error.to_string(),
+                    class: LeaseRefusalClass::Conflict,
+                }
+            }
             VolumeLeaseError::Invalid { .. } => {
                 ControlPlaneServiceError::InvalidArgument(error.to_string())
             }

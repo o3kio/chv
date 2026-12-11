@@ -2223,14 +2223,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // E07.3 + contract §4 rule 10: authority ends here. Release the CP
         // row (then the export witness) BEFORE the backing store is
         // destroyed — the witness lives beside it. A confirmed release, or no
-        // local claim at all, lets the destroy proceed. Any error means this
-        // node may still hold the export (a live open, an unreachable CP, a
-        // fenced/suspect row), so the destroy MUST NOT run: unlinking a file
-        // another writer can still reach is the data-loss direction. Fail
-        // closed with a retryable UNAVAILABLE naming the contract family and
-        // the volume. The cached session was already closed above and the
-        // manager keeps the unresolved authority as `release_pending`, so the
-        // renewal worker retries the release.
+        // local claim at all, lets the destroy proceed. "No local claim" is
+        // safe only because acquisition refuses a volume tombstoned
+        // `Deleting` in the same store transaction as the grant (review B2),
+        // so a late acquirer cannot slip in after this node's dispatch read.
+        // Any error means this node may still hold the export (a live open, an
+        // unreachable CP, a fenced/suspect row), so the destroy MUST NOT run:
+        // unlinking a file another writer can still reach is the data-loss
+        // direction. Fail closed with a retryable UNAVAILABLE naming the
+        // contract family and the volume. The cached session was already
+        // closed above and the manager keeps the unresolved authority as
+        // `release_pending`, so the renewal worker retries the release.
         self.release_volume_lease(&inner.volume_id, REASON_VOLUME_DELETE)
             .await
             .map_err(|error| {
