@@ -183,9 +183,13 @@ without creating new authority, so an older same-epoch close can never release
 a grant a newer local open still uses. Because the agent's reconcile loop runs
 on every `TenantReady` pass, it skips a `(vm, volume)` re-attach only while the
 process holds a confirmed live open for that volume **and** that `(vm, volume)`
-pair has a confirmed attachment; after a restart the accounting is empty, so
-the first pass re-attaches exactly once instead of adding a phantom open (and
-an unreleasable grant) per pass. A live open alone is not proof of attachment:
+pair has a confirmed attachment; after a restart every composition rebuilds the
+accounting from the durable hint before the renewal worker starts, for volumes
+whose attached VMs it can see (the legacy composition passes the VMs its runtime
+lists; a volume attached only to an absent VM is left to the reconcile path).
+The reconcile re-attach for an un-restored volume therefore runs exactly once
+instead of adding a phantom open (and an unreleasable grant) per pass. A live
+open alone is not proof of attachment:
 an open that succeeded, followed by an attach that failed and a close that
 could not be confirmed, is repaired on the next pass through the cached handle
 with no second open and no second grant. If the cached session is stale
@@ -205,7 +209,10 @@ must attempt the release again. A grant acquired for an open that fails before
 the VM owns the volume (a later disk or NIC step, a vsock failure, or the
 hypervisor create itself) is released only after that session is confirmed
 closed; a failed close keeps both the lease and the cached hint so a later
-cleanup or re-attach can retry.
+cleanup or re-attach can retry. A standalone create whose provisioning-session
+close failed is repaired by a retry of the same create: the retry closes the
+cached handle and releases the lease instead of opening a second session. An
+in-band `NOT_FOUND` close means the session is already gone and also releases.
 
 **Destroy gate (contract §4 rule 10).** A volume destroy is refused while
 `volume_lease` has a live (`released_unix_ms IS NULL`) unexpired `held` claim,
@@ -266,14 +273,22 @@ volume, stop it if pause is not confirmed within 10 s, and report
 Cloud Hypervisor API, not the user stop/delete path, and the enforcement path
 never releases or transfers the lease. Each enforcement batch also writes a
 durable per-VM fence into the agent cache: the volume, the epoch acted under,
-and the action (`paused`, `stopped`, or `unfenced`). Legacy reconcile consults
-that fence on both its desired-Running start branch and its Failed-state
-re-create branch, so a restart, a cache reload, or a desired-state replay
-cannot start a fenced VM; the refusal logs the stable `NFS_LEASE_FENCED_VM:`
-marker. The fence is lifted only by an explicit, successful operator
-`StartVm`/`RebootVm` or by a delete. Reconcile, renewal, recovery, and attach
-never clear it, and a failed explicit start keeps it. `O_DIRECT` is cache
-coherence, not write authority.
+and the action (`paused`, `stopped`, or `unfenced`). Every automatic path
+consults that fence — legacy reconcile's desired-Running start branch, its
+Failed-state re-create branch, and the CREATE pass for a desired VM absent from
+the runtime — so a restart, a cache reload, or a desired-state replay cannot
+start or create a fenced VM; the refusal logs the stable
+`NFS_LEASE_FENCED_VM:` marker. Booting a fenced VM requires an explicit
+`StartVm`/`RebootVm`, which first verifies for every attached `nfs` volume that
+the live CP `volume_lease` row is owned by this node at the cached epoch, is
+`held`, and is unexpired; a CP error fails closed. Legacy `agent_server` and the
+Core executor both gate the start: the Core executor reads the durable fence
+itself and admits only the operation-scoped authorization the verified handler
+persisted before submission, so an enforcement rewrite of the fence
+invalidates a stale authorization. The fence is lifted only by a successful
+explicit `StartVm`/`RebootVm` or by a delete (every delete path clears it).
+Reconcile, renewal, recovery, and attach never clear it, and a failed explicit
+start keeps it. `O_DIRECT` is cache coherence, not write authority.
 
 **Fail-closed `write_unfenced` report (CP half):** the holder calls
 `ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind

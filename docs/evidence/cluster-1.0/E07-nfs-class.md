@@ -805,15 +805,20 @@ lifecycle from undoing it. After each enforcement batch the worker records one
 `action` is `paused`, `stopped`, or `unfenced` — and saves the cache once for
 the batch. The entry is serde-defaulted, so an older cache loads with no
 fences, and it survives an agent restart. Legacy `reconcile_vms` reads it on
-**both** start paths: the normal desired-Running start and the Failed-state
-re-create (which would otherwise delete, re-create, and start the VM). A fenced
-VM is skipped with the stable `NFS_LEASE_FENCED_VM:` marker naming `vm`,
-`volume_id`, `epoch`, and `action`. Clearing rules: only a successful explicit
-`StartVm` or `RebootVm` clears the entry (and persists the clear), and
-`DeleteVm` removes it with the VM. A failed explicit start keeps it; reconcile,
-renewal, recovery, and attach never clear it. The Core-managed observe-only
-reconciler and executor do not consult the map because they do not start VMs
-from this cache state.
+**all three** automatic paths: the normal desired-Running start, the Failed-state
+re-create (which would otherwise delete, re-create, and start the VM), and the
+CREATE pass for a desired VM absent from the runtime. A fenced VM is skipped
+with the stable `NFS_LEASE_FENCED_VM:` marker naming `vm`, `volume_id`, `epoch`,
+and `action`. Clearing rules: only a successful explicit `StartVm` or
+`RebootVm` (after verifying the current epoch against the CP row) clears the
+entry (and persists the clear), and every delete path removes it with the VM
+through `NodeCache::remove_vm_state`. A failed explicit start keeps it;
+reconcile, renewal, recovery, and attach never clear it. The Core-managed and
+core-native executor consults the map through
+`chv_agent_core::CacheLeaseFenceOracle` and admits only the operation-scoped
+authorization the verified handler persisted (`NFS_LEASE_FENCED_VM` refusal
+before the hypervisor call); an enforcement rewrite of the fence invalidates a
+stale authorization.
 
 **Markers.** Every pause/stop enforcement action logs at `warn` with the stable
 `NFS_LEASE_SELF_PAUSED:` marker plus `volume_id`, `epoch`, `vm`, `reason`, and
@@ -844,12 +849,14 @@ field). A reconcile skip caused by a durable fence logs the stable
 
 **Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
 place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
-paths), passing the process `VmRuntime` as the pauser. Both the Core-managed
-and Core-native startup paths rebuild the attachment projection first and then
-call `restore_open_authority()` before the renewal worker is spawned, so a
-surviving VM's volume lease is enforceable immediately after a restart (the
-legacy path still relies on its volume reconcile for re-attach, which is why it
-does not take the startup restore). Core-native
+paths), passing the process `VmRuntime` as the pauser. All three startup paths
+rebuild the attachment projection first and then reconstruct live-open
+authority before the renewal worker is spawned, so a surviving VM's volume lease
+is enforceable immediately after a restart. Core-managed and core-native call
+the unfiltered `restore_open_authority()`; the legacy composition calls
+`restore_open_authority_for()` with the VMs its runtime actually lists, leaving
+a volume attached only to an absent VM to reconcile's create/open path so
+`live_opens` is not double-counted. Core-native
 (`start_core_native`) builds the manager after native-only activation and
 starts the worker once with `AdapterLeasePauser` over the same
 `CloudHypervisorAdapter` the Core runtime uses; the pauser treats anything
@@ -1241,7 +1248,7 @@ made for them**, and no KVM/NFS lane was run.
   — and persists the cache once per batch. Both legacy reconcile start paths
   (desired-Running start and Failed-state re-create) skip a fenced VM with the
   stable `NFS_LEASE_FENCED_VM:` marker. Only a successful explicit
-  `StartVm`/`RebootVm` clears and persists the clear; `DeleteVm` removes it; a
+  `StartVm`/`RebootVm` clears and persists the clear; a delete removes it; a
   failed explicit start keeps it; reconcile, renewal, recovery, and attach never
   clear it. `LeasePauseOutcome::AlreadyNotRunning` was split into
   `AlreadyPaused`/`AlreadyStopped` so the recorded action is accurate.
@@ -1301,6 +1308,73 @@ the changed-payload conflict.
 |---|---|
 | `cargo nextest run -p chv-webui-bff --test volume_delete_route` | 24 passed |
 | `cargo clippy -p chv-webui-bff --all-targets -- -D warnings` | clean |
+
+## Round-4 agent review fixes (2026-12-11)
+
+Unit/integration fix for the final agent-runtime acceptance review; no
+multi-host, KVM, real-NFS, or 3/5-node lane ran for it.
+
+- **F1 — an explicit start/reboot proves the current epoch.**
+  `VolumeLeaseManager::verify_start_authority` reads the live CP
+  `volume_lease` row for every attached `nfs` volume (class from the cached
+  hint, or the VM's disk spec when the hint is absent) and requires this node
+  as owner, the exact cached epoch, state `held`, and an unexpired row. A
+  missing hint, a foreign owner, a moved epoch, `handoff_prepared`, expiry, or
+  a missing row refuses with `NFS_LEASE_FENCED`; a CP error propagates (fail
+  closed). It never acquires, renews, or releases. `agent_server::{start_vm,
+  reboot_vm}` run it before any runtime/Core work in both authority modes.
+- **F2 — the Core executor consults the fence.**
+  `chv-agent-runtime-ch::core_runtime::LeaseFenceOracle` is implemented by
+  `chv-agent-core::CacheLeaseFenceOracle` and wired into the core-managed and
+  core-native compositions. The verified handler persists its operation id on
+  the existing durable fence before submitting, the executor admits only that
+  id, and a successful adapter start clears and persists the fence. An
+  enforcement rewrite (which always writes no authorization) invalidates a
+  stale authorization, and a failed submission withdraws it while keeping the
+  fence. Legacy `agent_server` clears the fence only after its runtime start
+  succeeds.
+- **F3 — every restart path reconstructs live-open authority.**
+  `restore_open_authority` now delegates to `restore_open_authority_for` with
+  all projected VMs; the legacy composition passes the VMs its runtime lists.
+  A volume attached only to an absent VM is left to reconcile's create/open
+  path so `live_opens` is not double-counted, and an existing `OpenGrant` is
+  never replaced.
+- **F4 — the automatic CREATE pass honours the fence.**
+  `reconcile::create_one_vm` checks the durable fence before any stord/nwd
+  contact, so a desired VM absent from the runtime is neither provisioned nor
+  booted while fenced.
+- **F5 — a retried create repairs a leftover provisioning session.**
+  After a failed provisioning close the handle and lease are kept
+  (`live_opens == 1`, no attachment). An identical retry closes the cached
+  handle once, releases the lease, evicts the handle, and reports success
+  without a second `open_volume`; an in-band `NOT_FOUND` close counts as
+  already gone. Any other close error keeps the handle and lease and fails as
+  before.
+- **F6 — every delete path clears the fence.** `NodeCache::remove_vm_state`
+  now removes the lease fence, so the explicit `DeleteVm` handler, legacy
+  reconcile's delete pass, and the Core projection all clear it. No automatic
+  start/recovery path calls it.
+
+| Test | Proves |
+|---|---|
+| `chv-agent-core::volume_lease_client::tests::verify_start_authority_accepts_the_current_held_epoch` | the current epoch held by this node is accepted |
+| `chv-agent-core::volume_lease_client::tests::verify_start_authority_refuses_*`, `verify_start_authority_checks_the_fenced_volume_without_attachment_state` | foreign owner, newer epoch, `handoff_prepared`, expiry, missing row, and missing hint refuse; a lost attachment projection still checks the fenced volume; a CP error fails closed; non-`nfs` volumes are untouched |
+| `chv-agent-core::agent_server::tests::fenced_start_refuses_*`, `fenced_reboot_refuses_without_current_authority` | `StartVm`/`RebootVm` refuse before the runtime and keep the fence in memory and on disk |
+| `chv-agent-core::agent_server::tests::successful_start_vm_clears_and_persists_the_lease_fence`, `failed_start_vm_keeps_the_lease_fence` | only a successful explicit start lifts the fence |
+| `chv-agent-core::agent_server::tests::retried_create_repairs_the_leftover_provisioning_session_without_a_second_open`, `..._treats_a_not_found_close_as_already_gone` | F5 repair with exactly one open and one release |
+| `chv-agent-core::cache::tests::lease_fence_authorization_is_operation_scoped_and_round_trips`, `cache_tracks_and_removes_vm_attachment_state` | operation-scoped authorization, enforcement rewrite invalidation, legacy deserialization, and delete clearing |
+| `chv-agent-core::lease_fence_oracle::tests::*` | the NodeCache oracle admits only the authorized operation and persists the clear once |
+| `chv-agent-runtime-ch::core_runtime_test::{lease_fenced_start_and_reboot_are_refused_before_the_adapter, authorized_start_is_admitted_and_clears_the_fence, enforcement_rewrite_invalidates_a_prior_start_authorization}` | the Core executor refuses before the adapter, admits the authorized id, and never clears on a stale rewrite |
+| `chv-agent-core::reconcile::tests::lease_fenced_vm_is_neither_started_nor_recreated` | the desired-Running, Failed-recreate, and pure CREATE branches all honour the fence |
+| `chv-agent-core::volume_lease_renewal::tests::restore_open_authority_for_restores_live_vms_and_leaves_absent_ones`, `restore_open_authority_for_never_replaces_an_existing_grant` | the legacy filter restores enforceable live VMs only and never replaces an open grant |
+
+| Command | Result |
+|---|---|
+| `cargo nextest run -p chv-agent-core -p chv-agent -p chv-agent-runtime-ch --no-fail-fast` | 765 passed, 1 skipped |
+| `cargo clippy -p chv-agent-core -p chv-agent -p chv-agent-runtime-ch --all-targets -- -D warnings` | clean |
+| `cargo check --workspace --all-targets` | clean |
+| `./scripts/check-no-println.sh` | passed |
+| `python3 -B scripts/check-docs-links.py` | OK (16 files) |
 
 ## Not run
 

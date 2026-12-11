@@ -204,9 +204,18 @@ degrades to `unknown`.
    guest boot without the current epoch; a standby create is the only
    pre-cutover access and is not a lease. The pause/stop MUST leave a durable
    per-VM fence (volume, epoch, action `paused`/`stopped`/`unfenced`) that
-   survives an agent restart and is consulted before any automatic start or
-   re-create; automatic reconcile MUST NOT start a fenced VM. Only a
-   successful explicit `StartVm`/`RebootVm` or a delete lifts the fence.
+   survives an agent restart and is consulted before any automatic start,
+   re-create, or create; automatic reconcile MUST NOT start or create a fenced
+   VM. An explicit `StartVm`/`RebootVm` is the only way to boot a fenced VM and
+   MUST first verify, against the live CP `volume_lease` row for every attached
+   `nfs` volume, that this node holds the **current** epoch (owner, exact cached
+   epoch, state `held`, unexpired), failing closed on a control-plane error.
+   Both authority modes enforce this, and the Core executor itself consults the
+   durable fence before the hypervisor call. The authorization is
+   operation-scoped (the verified start's operation id, persisted before
+   submission), so an enforcement rewrite of the fence invalidates it. A
+   successful explicit start/reboot — or a delete, on every delete path — lifts
+   the fence.
 9. Releasing a lease is idempotent. A missing record on release is success.
 10. Destroying a volume requires: no live session, a released or expired
     lease, and a matching `expected_generation`. This is enforced at three

@@ -25,8 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implements the D-CL1 pause → stop → `write_unfenced` ladder and a
   `ReportVolumeLeaseViolation` CP surface that durably closes an owned claim
   as `suspect`. Startup reconstructs live-open authority from persisted hints
-  and the rebuilt attachment projection (Core-managed and Core-native) so a
-  surviving VM is still enforced after an agent restart. Destroy requires a
+  and the rebuilt attachment projection in every composition (the legacy
+  composition passes the VMs its runtime lists), so a surviving VM is still
+  enforced after an agent restart. Lease-loss enforcement records a durable
+  per-VM fence; every automatic start, re-create, and create path honours it,
+  and an explicit `StartVm`/`RebootVm` boots a fenced VM only after re-reading
+  the CP row for every attached `nfs` volume (current epoch owned by this node,
+  `held`, unexpired, fail-closed) in both authority modes; the Core executor
+  itself consults the fence and admits only the operation-scoped authorization
+  persisted before submission. Delete clears the fence on every path. Destroy
+  requires a
   released/expired lease and a caller-supplied `expected_generation`: the BFF
   compares it to the current volume generation inside the tombstone
   transaction, journals it on the operation (migration
@@ -40,7 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction (`NFS_VOLUME_DELETING`), closing the acquire- and
   renew-after-dispatch races. A standalone create closes its provisioning
   session and releases its lease instead of leaving the volume leased to the
-  creation node. Implemented and unit/integration-tested only: no real NFS
+  creation node; an identical retry repairs a leftover session — including an
+  in-band `NOT_FOUND` close — rather than opening a second one. Implemented
+  and unit/integration-tested only: no real NFS
   export was mounted, no 3-node/5-node KVM lane ran, attach/detach still has
   no lease gate, a stopped VM still requires an explicit detach/delete before
   another node can take the volume, and no multi-host capability is claimed.
