@@ -797,9 +797,9 @@ jobs:
 
           **RHEL / CentOS / Fedora**
           \`\`\`bash
-          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-                           ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-                           ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-node-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
           \`\`\`
           EOF
             else
@@ -818,9 +818,9 @@ jobs:
 
           **RHEL / CentOS / Fedora**
           \`\`\`bash
-          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-                           ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-                           ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chv-node-${ASSET_VERSION}-1.x86_64.rpm
+          sudo dnf install -y ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
           \`\`\`
           EOF
             fi

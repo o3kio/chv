@@ -282,9 +282,9 @@ jobs:
           Download the \`.rpm\` files below and install:
 
           \`\`\`bash
-          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm \
-                           ./chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm \
-                           ./chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm
+          sudo dnf install -y ./chv-controlplane-${ASSET_VERSION_RPM}-1.x86_64.rpm
+          sudo dnf install -y ./chv-node-${ASSET_VERSION_RPM}-1.x86_64.rpm
+          sudo dnf install -y ./chvctl-${ASSET_VERSION_RPM}-1.x86_64.rpm
           \`\`\`
 
           ### Package Repository (future)
