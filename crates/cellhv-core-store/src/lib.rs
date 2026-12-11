@@ -3339,9 +3339,7 @@ fn persist_accepted_desired_state(
                     // operation against a generation that does not exist
                     // makes the journal lie about what was snapshotted.
                     let vm_id = operation.vm_id().ok_or_else(|| {
-                        StoreError::InvalidDomain(
-                            "VM snapshot requires a VM subject".to_owned(),
-                        )
+                        StoreError::InvalidDomain("VM snapshot requires a VM subject".to_owned())
                     })?;
                     let current = vm_version(conn, vm_id)?;
                     if current != expected {
@@ -6836,8 +6834,12 @@ mod tests {
             }},
             "expected_vm_version": null,
         });
-        let operation =
-            volume_operation("op-volume-version", OperationKind::CloneVolume, "vol-target", &request);
+        let operation = volume_operation(
+            "op-volume-version",
+            OperationKind::CloneVolume,
+            "vol-target",
+            &request,
+        );
         let error = store
             .accept_operation(&AcceptOperation {
                 operation: &operation,
@@ -6886,7 +6888,12 @@ mod tests {
         assert!(
             matches!(
                 error,
-                StoreError::StaleVersion { kind: "vm", expected: 2, actual: 1, .. }
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                }
             ),
             "unexpected error: {error:?}"
         );

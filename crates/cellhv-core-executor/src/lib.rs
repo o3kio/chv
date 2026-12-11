@@ -679,10 +679,7 @@ async fn run_scheduler(
                 }
             }
             let Some(index) = pending.iter().position(|work: &Work| {
-                !work
-                    .locks
-                    .iter()
-                    .any(|lock| active_subjects.contains(lock))
+                !work.locks.iter().any(|lock| active_subjects.contains(lock))
             }) else {
                 break;
             };

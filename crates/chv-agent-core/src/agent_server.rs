@@ -13539,8 +13539,7 @@ mod tests {
             .submit(cellhv_core_operations::SubmitMutation {
                 operation_id: operation_id.clone(),
                 idempotency_scope: "resolve-tests".to_owned(),
-                idempotency_key: cellhv_core_types::IdempotencyKey::new("volume-resolve")
-                    .unwrap(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("volume-resolve").unwrap(),
                 expected_vm_version: None,
                 metadata: cellhv_core_types::OperationRequestMetadata {
                     requested_by: "test-requester".to_owned(),
@@ -13586,7 +13585,12 @@ mod tests {
             .expect("a volume-subject operation must be resolvable by operation id");
         assert_eq!(resp.into_inner().result.unwrap().status, "ok");
         assert_eq!(
-            authority.operation(operation_id).await.unwrap().operation.status,
+            authority
+                .operation(operation_id)
+                .await
+                .unwrap()
+                .operation
+                .status,
             cellhv_core_types::OperationStatus::Failed
         );
 
