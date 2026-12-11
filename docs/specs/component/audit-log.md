@@ -655,7 +655,7 @@ operation-acceptance-anchored for VM snapshot/restore and migrate:
 | gRPC + BFF | `ResizeVolume` | `set_volume_resize`: the resize intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
 | gRPC + BFF | `CloneVolume` | `materialize_clone_target`: a fresh target's `volumes` row, source re-read, `volume_desired_state` intent, and the outbox row are one transaction. A pure no-op replay writes no state and enqueues nothing, so the direct path records that request; a replay that finds the target absent (crash between journal INSERT and materialization) writes it and enqueues inside the same transaction |
 | gRPC + BFF | `SnapshotVm`, `RestoreSnapshot` | `accept_if_pending_adopted`: the guarded `operations` acceptance and the outbox row are one transaction. The `operations` INSERT and `OperationStarted` event are earlier commits |
-| gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted`, same shape as `SnapshotVm` |
+| gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted` for the fresh path; the replay branch is a guarded `UPDATE` on `operations` (`Pending`→`Accepted`, or an `Accepted` re-accept that rewrites `updated_at`) and is recorded by the direct path, not the outbox |
 | BFF | node `mutate` (all five transitions) | the same node intent writes listed under PR 3c, now called in-process with the request's ticket |
 | BFF | volume snapshot create/restore/delete | the same `set_volume_snapshot` writes listed under PR 4, now called in-process with the request's ticket |
 | BFF | VM snapshot delete | `delete_snapshot` deletes the `vm_snapshots` row and enqueues the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal runs first |
@@ -883,14 +883,22 @@ The contract adoption relies on:
   - `CloneVolume` and the BFF `volume.clone` action couple the **target
     materialization** transaction. Because that transaction writes the
     target rows, the source re-read, and the intent together, a crash
-    before it leaves no target and no row; an idempotent replay
-    deliberately enqueues nothing and is recorded by the direct path.
-  - `SnapshotVm`, `RestoreSnapshot`, and `MigrateVm` (and the BFF
-    `vm.mutate` `migrate` action) couple the **operation acceptance**
-    only. Their journal INSERT and `OperationStarted` event are earlier
-    commits; a crash between them and acceptance leaves the original
-    journal-without-evidence window. An acceptance replay writes no
-    state and is recorded by the direct path.
+    before it leaves no target and no row; a *pure no-op* replay
+    deliberately enqueues nothing and is recorded by the direct path. A
+    replay that finds the target absent after a crash materializes it and
+    enqueues the evidence in the same transaction.
+  - `SnapshotVm` and `RestoreSnapshot` (and the BFF
+    `vm.snapshots/create` and `restore` actions) couple the **operation
+    acceptance** only. Their journal INSERT and `OperationStarted` event
+    are earlier commits; a crash between them and acceptance leaves the
+    original journal-without-evidence window. An already-accepted replay
+    performs no guarded UPDATE and is recorded by the direct path.
+  - `MigrateVm` (and the BFF `vm.mutate` `migrate` action) also couples
+    the **operation acceptance**, but its replay branch runs an inline
+    guarded `UPDATE` (`status IN ('Pending','Accepted')`) that rewrites
+    `updated_at` and can transition `Pending`→`Accepted`. It enqueues no
+    outbox row on that path, so the direct record is the only evidence;
+    unlike snapshot/restore, the replay is not a pure read.
   - The BFF `vms/snapshots/delete` handler couples the `vm_snapshots`
     row DELETE; artifact removal precedes the transaction, so a crash
     between them leaves the row (and its pointer) intact and retryable.
@@ -1069,8 +1077,9 @@ The PR 7 slice adds:
 - store tests pinning each new adopted method's two branches: the adopted
   branch commits the intent and the pre-minted outbox ids together, an
   in-transaction rejection enqueues nothing, the `None` branch commits
-  with no outbox row, and an idempotent clone/accept replay writes no
-  state and enqueues nothing
+  with no outbox row, and a *pure no-op* clone replay writes no state and
+  enqueues nothing (an `Accepted` accept replay also enqueues nothing, but
+  the migrate replay may rewrite `updated_at`)
   (`crates/chv-controlplane-store/src/tests.rs`);
 - routed BFF coverage in `crates/chv-webui-bff/tests/audit_log.rs` for
   volume attach/detach/resize, clone, the volume snapshot twins, VM

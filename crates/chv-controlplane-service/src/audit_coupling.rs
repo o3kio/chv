@@ -36,9 +36,10 @@ impl<'a> AdoptedAudit<'a> {
     }
 
     /// Record that this request's enqueue committed with its mutation.
-    /// Called right after the adopted store call returns `Ok`; every
-    /// adopted store method enqueues as its last fallible statement, so
-    /// `Ok` there means the evidence is durable.
+    /// Called after an adopted store call reports that its enqueue is
+    /// committed (the store enqueues as its last fallible statement).
+    /// A replay that enqueues nothing must not call this: its request is
+    /// recorded by the direct path instead.
     pub fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::SeqCst);
