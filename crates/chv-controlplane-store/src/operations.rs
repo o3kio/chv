@@ -56,11 +56,12 @@ WHERE operation_id = $1
   -- An idempotent replay of a business-level failure may be re-accepted
   -- once the operator fixes the cause. A removal tombstone failure is
   -- different: the node is gone, so `NODE_REMOVED` must stay terminal.
-  -- An already-accepted operation is a no-op: the status is unchanged, so
-  -- the UPDATE must not rewrite `updated_at` or claim a fresh audit row
-  -- on the adopted path (#706). The row stays `Accepted`.
+  -- An already-accepted operation is a no-op that still reports as accepted:
+  -- cleanup completion keys on this bool, and an Accepted retry must keep it
+  -- true (#706 review). The adopted path below decides separately whether the
+  -- no-op should enqueue a fresh audit row (it must not).
   AND (
-      status = 'Pending'
+      status IN ('Pending', 'Accepted')
       OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
   )
 "#;
@@ -421,8 +422,9 @@ impl OperationRepository {
     /// separate `Accepted` status write. An unconditional status update would
     /// flip `Failed/NODE_REMOVED` back to `Accepted`, making the operation
     /// claimable again. This guarded transition keeps terminal outcomes
-    /// terminal; `false` means the operation was already accepted or
-    /// terminal.
+    /// terminal; an already-accepted row matches and reports `true` (a
+    /// replay of a successful acceptance is still "accepted"), while a
+    /// terminal `NODE_REMOVED`/other terminal row reports `false`.
     pub async fn accept_if_pending(
         &self,
         operation_id: &OperationId,
@@ -443,7 +445,8 @@ impl OperationRepository {
     /// when the guarded UPDATE actually changed a row: an already-accepted
     /// replay performs no state write, so it must not claim a fresh audit
     /// row here (the caller's direct path records the request instead).
-    /// Returns `true` when the operation was accepted by this call.
+    /// The return value still reports `true` for that replay: cleanup
+    /// completion keys on "is accepted", not "did this call change it".
     pub async fn accept_if_pending_adopted(
         &self,
         operation_id: &OperationId,
@@ -454,6 +457,24 @@ impl OperationRepository {
             return self.accept_if_pending(operation_id, updated_unix_ms).await;
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        // Decide on the *pre-update* status inside the same write transaction.
+        // An already-Accepted retry must report success (cleanup completion
+        // keys on this bool) but must not claim a fresh audit row: no state
+        // changes on that path. A Pending/Failed re-accept does change state
+        // and enqueues.
+        let current_status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current_status) = current_status else {
+            return Ok(false);
+        };
+        if current_status == "Accepted" {
+            tx.commit().await?;
+            return Ok(true);
+        }
         let result = sqlx::query(ACCEPT_OPERATION_SQL)
             .bind(operation_id.as_str())
             .bind(updated_unix_ms)

@@ -137,7 +137,7 @@ The crash window (a mutation commits before its audit row is written)
 remains open for the denial writer and for every mutation site not
 coupled to the audit outbox. The outbox closes it **only for the paths
 listed in [Adoption and residual status](#adoption-and-residual-status-706)**
-— 24 BFF routes and 29 gRPC RPCs. Every other audited path keeps the
+— 24 BFF routes and 30 gRPC RPCs. Every other audited path keeps the
 post-hoc insert and its crash window under #706. Nothing here claims the
 audit surface as a whole is crash-safe, and no claim is made for HA or
 multi-host operation.
@@ -309,14 +309,14 @@ not at all.
 | gRPC `EnrollmentService` | `EnrollNode` | **final fail-closed write only**: `VtepRepository::register_fabric_identity` (`crates/chv-controlplane-store/src/vtep.rs`) when the node reports a fabric key, otherwise `append_version` (`nodes.rs`). Token consumption, node, and inventory rows commit earlier |
 | gRPC `EnrollmentService` | `RotateNodeCertificate`, `ReportBootstrapResult` | `rotate_certificate_serial` (or `update_certificate_serial` in insecure dev mode) / `upsert_bootstrap_result` in `crates/chv-controlplane-store/src/nodes.rs` |
 | gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
-| gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
+| gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance`, `RemoveNode` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
 | HTTP/BFF | `POST /v1/nodes/mutate` (`node.mutate`) for the same five transitions | `ControlPlaneMutationService::mutate_node`/`remove_node`/`drain_node`/`enter_maintenance` call those lifecycle methods in-process with the request's ticket; the intent write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
 | HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `AttachVolume`, `DetachVolume`, `ResizeVolume` | `set_volume_attachment` / `set_volume_resize` in `crates/chv-controlplane-store/src/desired_state.rs` |
 | HTTP/BFF | `POST /v1/volumes/mutate` (`attach`, `detach`, `resize`) | `ControlPlaneMutationService::mutate_volume` threads the ticket into those lifecycle methods; the attachment/resize intent write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a no-op replay writes no state and enqueues nothing |
-| HTTP/BFF | `POST /v1/volumes/clone` | `ControlPlaneMutationService::clone_volume` threads the ticket into `CloneVolume`; a fresh target and the enqueue share one transaction, a replay stays on the direct path |
+| gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a pure no-op replay writes no state and enqueues nothing; a replay that materializes a crashed attempt's target commits its row |
+| HTTP/BFF | `POST /v1/volumes/clone` | `ControlPlaneMutationService::clone_volume` threads the ticket into `CloneVolume`; a fresh target and the enqueue share one transaction; only a pure no-op replay stays on the direct path |
 | gRPC `LifecycleService` | `SnapshotVm`, `RestoreSnapshot` | `OperationRepository::accept_if_pending_adopted` in `crates/chv-controlplane-store/src/operations.rs`; the acceptance transition and the enqueue share one transaction |
 | HTTP/BFF | `POST /v1/vms/snapshots/create`, `/v1/vms/snapshots/restore` | `ControlPlaneMutationService::snapshot_vm`/`restore_snapshot` thread the ticket into those lifecycle RPCs; the operation acceptance and the enqueue share one transaction |
 | HTTP/BFF | `POST /v1/vms/snapshots/delete` | `delete_snapshot` couples the `vm_snapshots` row DELETE and the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal precedes it |
@@ -653,7 +653,7 @@ operation-acceptance-anchored for VM snapshot/restore and migrate:
 |---|---|---|
 | gRPC + BFF | `AttachVolume`, `DetachVolume` | `set_volume_attachment`: the `volume_desired_state` attachment intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
 | gRPC + BFF | `ResizeVolume` | `set_volume_resize`: the resize intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
-| gRPC + BFF | `CloneVolume` | `materialize_clone_target`: a fresh target's `volumes` row, source re-read, `volume_desired_state` intent, and the outbox row are one transaction. An idempotent replay writes no state and enqueues nothing, so the direct path records that request |
+| gRPC + BFF | `CloneVolume` | `materialize_clone_target`: a fresh target's `volumes` row, source re-read, `volume_desired_state` intent, and the outbox row are one transaction. A pure no-op replay writes no state and enqueues nothing, so the direct path records that request; a replay that finds the target absent (crash between journal INSERT and materialization) writes it and enqueues inside the same transaction |
 | gRPC + BFF | `SnapshotVm`, `RestoreSnapshot` | `accept_if_pending_adopted`: the guarded `operations` acceptance and the outbox row are one transaction. The `operations` INSERT and `OperationStarted` event are earlier commits |
 | gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted`, same shape as `SnapshotVm` |
 | BFF | node `mutate` (all five transitions) | the same node intent writes listed under PR 3c, now called in-process with the request's ticket |

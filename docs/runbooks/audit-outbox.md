@@ -23,7 +23,7 @@ normative classification with code anchors is
 status](../specs/component/audit-log.md#adoption-and-residual-status-706);
 this section is the operator-facing view and states the same set.
 
-**Outbox-backed today: 24 BFF routes and 29 gRPC RPCs.** On these paths a
+**Outbox-backed today: 24 BFF routes and 30 gRPC RPCs.** On these paths a
 pending row means the mutation **committed** and its evidence row is
 waiting for the dispatcher. The response was normally 2xx, but a
 committed mutation whose final response was later patched to a non-2xx
@@ -45,8 +45,8 @@ Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `ReportBootstrapResult`; `ApplyNodeDesiredState`, `ApplyVmDesiredState`,
 `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, and
 `AcknowledgeDesiredStateVersion`; `PauseNodeScheduling`,
-`ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
-`ExitMaintenance`; `SnapshotVolume`, `RestoreVolume`, and
+`ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`,
+`ExitMaintenance`, and `RemoveNode`; `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot`; `AttachVolume`, `DetachVolume`, `ResizeVolume`,
 and `CloneVolume`; `SnapshotVm`, `RestoreSnapshot`, and `MigrateVm`; and
 `StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`, and `DeleteVm`.
@@ -133,10 +133,14 @@ between them and the intent leaves no state change and no row.
 commit the row with `materialize_clone_target`: a fresh target's
 `volumes` row, source re-read, `volume_desired_state` intent, and the
 outbox row are one transaction. A pending row means the target
-**materialized** and its evidence is queued. An idempotent replay (the
-operation was already created and the target already matches) writes no
-state and enqueues nothing; that replay request appears as one direct
-row instead, which is correct because no state changed.
+**materialized** and its evidence is queued. A pure idempotent replay
+(the operation was already created and the target already matches)
+writes no state and enqueues nothing; that replay request appears as one
+direct row instead, which is correct because no state changed. A replay
+whose earlier attempt crashed between the operation journal INSERT and
+the target transaction finds the target absent, materializes it, and
+enqueues inside that same transaction — so even that recovery write is
+coupled.
 
 **VM snapshot/migrate specifics.** `SnapshotVm`, `RestoreSnapshot`,
 `MigrateVm`, and the BFF `POST /v1/vms/mutate` `migrate` action commit
@@ -575,7 +579,11 @@ are never pruned, regardless of age.
   PR 3c lifecycle tests add per-RPC dispatch reuse, intent-failure
   journal preservation with one direct failed row, crash replay, the
   patch path, and the oversized-payload rollback, plus a store-level
-  deferred-FK commit-failure test for the scheduling intent. The
+  deferred-FK commit-failure test for the scheduling intent. The PR 7
+  wiring tests assert per family (volume resize, clone, node pause,
+  migrate) that the BFF adapter actually threads the request's coupling
+  into the service, so dropping it cannot pass as a green test, and an
+  acceptance-enqueue failure is proven to roll the status back. The
   design's `SIGKILL` end-to-end test (long dispatch interval, kill,
   restart) is **not implemented yet** and is a follow-up; this runbook
   does not claim one.

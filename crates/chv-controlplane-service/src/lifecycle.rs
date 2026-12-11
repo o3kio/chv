@@ -1189,6 +1189,54 @@ impl LifecycleServiceImplementation {
             .map(|_| ())
     }
 
+    /// [`Self::persist_intent_and_accept_adopted`] for a store call that may
+    /// legitimately write nothing (an idempotent replay). The closure reports
+    /// whether it actually wrote; the ticket is marked committed only in that
+    /// case, so a replay that materialized state after an earlier crash stays
+    /// coupled while a pure no-op replay falls through to the adapter's
+    /// direct audit row.
+    async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, E>>,
+        E: Into<ControlPlaneServiceError>,
+    {
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        match persist().await {
+            Ok(written) => {
+                if written {
+                    if let Some(audit) = audit {
+                        audit.mark_committed();
+                    }
+                }
+                let accepted = self.accept_operation(operation_id).await?;
+                if !accepted
+                    && self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                {
+                    return Err(Self::node_removed_during_admission());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_operation(operation_id, &err).await?;
+                Err(err)
+            }
+        }
+    }
+
     /// [`Self::persist_intent_and_accept_adopted`] for cleanup-class
     /// operations (`StopVm`/`ForceStopVm`/`DeleteVm`). The requested intent
     /// must be persisted even when removal already terminalized the row:
@@ -2266,20 +2314,24 @@ impl LifecycleService for LifecycleServiceImplementation {
             })
             .await?;
         } else {
-            // Idempotent replay: the target already exists, so this call
-            // writes no state and enqueues nothing. Keep the unadopted path
-            // so the ticket stays uncommitted and the middleware records
-            // the replay request directly.
-            self.persist_intent_and_accept(&operation_id, || async {
+            // Idempotent replay: usually the target already exists, so this
+            // call writes no state and enqueues nothing. A replay can still
+            // materialize the target when an earlier attempt crashed between
+            // the operation journal INSERT and the target transaction; that
+            // write must be coupled like a fresh one, so pass the audit and
+            // mark the ticket committed only when the store reports it
+            // created the target. A pure no-op replay keeps the ticket
+            // uncommitted and the middleware records the request directly.
+            self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
                 self.desired_state_repo
                     .materialize_clone_target(
                         &source_volume_id,
                         &spec,
                         /* own_replay: */ true,
-                        None,
+                        audit.map(AdoptedAudit::insert),
                     )
                     .await
-                    .map(|_| ())
+                    .map(|materialization| materialization.created)
             })
             .await?;
         }

@@ -2636,6 +2636,214 @@ mod tests {
         assert_eq!(op_status, "Failed");
     }
 
+    /// #706 review: every new `_with_audit` adapter seam must actually pass
+    /// the coupling through to the lifecycle method. A regression that drops
+    /// `coupling.as_ref()` would still return success and leave the ticket
+    /// uncommitted, so assert the committed flag and the outbox row per
+    /// family (volume mutation, clone, node lifecycle, migrate).
+    fn audit_ticket(
+        action: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> chv_webui_bff::audit::AuditOutboxTicket {
+        use chv_controlplane_store::AuditLogInsert;
+        chv_webui_bff::audit::AuditOutboxTicket::from_payload(AuditLogInsert {
+            occurred_at_ms: 1,
+            actor_id: "user-1".into(),
+            actor_username: "user-1".into(),
+            actor_role: "operator".into(),
+            action: action.into(),
+            method: "POST".into(),
+            path: "/api/v1/mutate".into(),
+            resource_kind: Some(resource_kind.into()),
+            resource_id: Some(resource_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        })
+    }
+
+    async fn outbox_rows(pool: &StorePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn seed_volume(pool: &StorePool, node_id: &str, volume_id: &str) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES (?, ?, ?, 1024)",
+        )
+        .bind(volume_id)
+        .bind(node_id)
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status) \
+             VALUES (?, 1, 'Pending')",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_resize_commits_the_ticket_with_the_intent() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-vol", "vol-resize").await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-resize");
+
+        service
+            .mutate_volume_with_audit(
+                "vol-resize".into(),
+                "resize".into(),
+                false,
+                Some(4096),
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted resize must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the volume intent transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let resize: Option<i64> = sqlx::query_scalar(
+            "SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = 'vol-resize'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize, Some(4096), "the resize intent was written");
+    }
+
+    #[tokio::test]
+    async fn clone_volume_commits_the_ticket_with_the_target_transaction() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-clone", "vol-source").await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.clone", "volume", "vol-clone-target");
+
+        service
+            .clone_volume_with_audit(
+                "vol-source".into(),
+                "vol-clone-target".into(),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted clone must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the clone target transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-clone-target'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 1, "the target volume was materialized");
+    }
+
+    #[tokio::test]
+    async fn mutate_node_pause_commits_the_ticket_with_the_intent() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-pause', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_desired_state \
+             (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+             VALUES ('node-pause', 1, 'TenantReady', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let ticket = audit_ticket("node.mutate", "node", "node-pause");
+
+        service
+            .mutate_node_with_audit(
+                "node-pause".into(),
+                "pause_scheduling".into(),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted node pause must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the node intent transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+        let paused: Option<i64> = sqlx::query_scalar(
+            "SELECT scheduling_paused FROM node_desired_state WHERE node_id = 'node-pause'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(paused, Some(1), "the pause intent was written");
+    }
+
+    #[tokio::test]
+    async fn migrate_vm_commits_the_ticket_with_the_acceptance() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-mig', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-mig', 'vm-mig', 'node-mig')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let ticket = audit_ticket("vm.migrate", "vm", "vm-mig");
+
+        service
+            .migrate_vm_mode_aware(
+                "vm-mig".into(),
+                "node-mig-b".into(),
+                true,
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("the adopted stop-the-world migrate must succeed");
+
+        assert!(
+            ticket.was_committed(),
+            "the acceptance transaction must commit the evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1, "one outbox row per request");
+    }
+
     /// #384: the clone race loser surfaces as `Conflict` at the BFF
     /// tier. The control plane's Conflict class (gRPC `ALREADY_EXISTS`)
     /// must map to `BffError::Conflict` — HTTP 409 — not to the generic

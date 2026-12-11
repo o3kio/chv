@@ -3015,8 +3015,8 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
         .unwrap();
     assert_eq!(outbox_rows, 1, "the acceptance and its evidence committed");
 
-    assert!(!repo
-        .accept_if_pending_adopted(
+    assert!(
+        repo.accept_if_pending_adopted(
             &operation_id,
             4_000,
             Some(&test_audit_insert(
@@ -3027,12 +3027,92 @@ async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
             )),
         )
         .await
-        .expect("the replay is not an error"));
+        .expect("the replay is not an error"),
+        "an accepted replay still reports accepted so cleanup completion runs"
+    );
     let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(outbox_rows, 1, "a no-op acceptance replay enqueues nothing");
+}
+
+/// #706 review: an enqueue failure during operation acceptance rolls the
+/// status transition back and leaves the operation claimable; the evidence
+/// row must not survive either.
+#[tokio::test]
+async fn test_accept_if_pending_adopted_rolls_back_on_enqueue_failure() {
+    use chv_controlplane_types::domain::OperationId;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    let operation_id = OperationId::new("op-accept-rollback").unwrap();
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_by, desired_generation,
+            requested_at, created_at, updated_at)
+           VALUES ('op-accept-rollback', 'op-accept-rollback', 'vm', 'vm-accept-rollback',
+                   'SnapshotVm', 'Pending', 'tester', 1,
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("CREATE TABLE guard_parent (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE guard_child (id INTEGER PRIMARY KEY \
+         REFERENCES guard_parent (id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER guard_audit_outbox AFTER INSERT ON audit_outbox \
+         BEGIN INSERT INTO guard_child (id) VALUES (1); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = repo
+        .accept_if_pending_adopted(
+            &operation_id,
+            3_000,
+            Some(&test_audit_insert(
+                "ob-accept-rollback",
+                "SnapshotVm",
+                "vm",
+                "vm-accept-rollback",
+            )),
+        )
+        .await
+        .expect_err("the deferred FK must abort the commit");
+    let message = error.to_string();
+    assert!(
+        message.contains("FOREIGN KEY") || message.contains("commit"),
+        "expected a commit-time constraint failure, got: {message}"
+    );
+
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE operation_id = 'op-accept-rollback'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Pending", "the acceptance must roll back");
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 0, "the enqueue must not survive the rollback");
 }
 
 fn test_audit_insert(

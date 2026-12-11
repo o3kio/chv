@@ -35,7 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   twins, VM snapshot routes, and `migrate` action now pass their ticket to
   those same service methods instead of dropping it. VM snapshot delete
   couples the `vm_snapshots` row delete. Outbox-backed coverage is now 24
-  BFF routes and 29 gRPC RPCs. Still direct-write: `vm.export`, images/
+  BFF routes and 30 gRPC RPCs. An accepted retry still reports accepted (so
+  cleanup completion runs) without enqueueing a duplicate row, and a clone
+  replay that must materialize a crashed attempt's target couples that write.
+  Still direct-write: `vm.export`, images/
   templates, alerting, auth self-service, the remaining gRPC lifecycle
   RPCs, and the interceptor-denial queue (bounded loss window documented;
   see `docs/runbooks/audit-outbox.md`).
