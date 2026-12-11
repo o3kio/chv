@@ -24,6 +24,9 @@ jobs:
 
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1 (pinned 2026-09-30)
         with:
+          # Authenticated API lookup avoids the unauthenticated rate limit that
+          # failed this job on 2026-12-11 for both a PR and main.
+          github_token: ${{ github.token }}
           version: '1.45.0'
 
       - name: buf lint
