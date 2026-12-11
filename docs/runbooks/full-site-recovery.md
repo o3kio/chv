@@ -97,36 +97,64 @@ The `chv-node` package ships `/etc/chv/agent.toml`. Edit the top-level keys
 
 ```bash
 # /etc/chv/agent.toml
+# Use the node id recovered from the topology backup. It must match the CN/SAN
+# of the enrollment client certificate below: EnrollNode binds the asserted
+# inventory node id to the mTLS peer.
+NODE_ID="<recovered node id>"
 sudo sed -i \
   -e 's|^control_plane_addr = .*|control_plane_addr = "https://new-cp.example.com:8443"|' \
-  -e 's|^node_id = .*|node_id = ""   # assigned by the control plane during enrollment|' \
+  -e "s|^node_id = .*|node_id = \"${NODE_ID}\"|" \
   /etc/chv/agent.toml
 ```
 
 Enrollment itself is an mTLS RPC, so before the first start the node needs the
 control-plane CA **and** a client certificate/key: the agent presents that
 identity for the EnrollNode handshake (`EnrollmentClient::connect_with_tls`
-reads `tls_cert_path`/`tls_key_path` when both are set). Restore the enrollment
-identity from the certificate backup:
+reads `tls_cert_path`/`tls_key_path` when both are set). Restore the
+control-plane CA, then verify the recovered client pair authenticates as the
+recovered node id before installing it. The control plane derives the peer
+identity from the first DNS SAN, falling back to CN, so compare that value
+literally. Do not rely on `openssl x509 -checkhost` alone: some OpenSSL 3.0
+builds print "does NOT match certificate" but still exit 0.
 
 ```bash
+NODE_ID="<recovered node id>"
+CERT=/path/to/recovered/agent-client.crt
 sudo install -d -m 0755 /etc/chv/certs /run/chv/agent
 sudo install -m 0644 /path/to/recovered/ca.crt /etc/chv/certs/ca.crt
-sudo install -m 0644 /path/to/recovered/agent-client.crt /run/chv/agent/agent.crt
-sudo install -m 0640 /path/to/recovered/agent-client.key /run/chv/agent/agent.key
-sudo chown chv:chv /run/chv/agent/agent.crt /run/chv/agent/agent.key
+
+# Same effective identity as node_id_from_cert(): first DNS SAN, else CN.
+CERT_NODE_ID="$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null \
+  | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS:[[:space:]]*//p' | head -n1)"
+if [ -z "$CERT_NODE_ID" ]; then
+  CERT_NODE_ID="$(openssl x509 -in "$CERT" -noout -subject -nameopt RFC2253 2>/dev/null \
+    | sed 's/^subject=//' | tr ',' '\n' | sed -n 's/^CN=//p' | head -n1)"
+fi
+
+if [ "$CERT_NODE_ID" = "$NODE_ID" ]; then
+  sudo install -m 0644 "$CERT" /run/chv/agent/agent.crt
+  sudo install -m 0640 /path/to/recovered/agent-client.key /run/chv/agent/agent.key
+  sudo chown chv:chv /run/chv/agent/agent.crt /run/chv/agent/agent.key
+else
+  echo "WARNING: recovered enrollment cert authenticates as '${CERT_NODE_ID:-<none>}', not '${NODE_ID}'; reissuing below." >&2
+fi
 ```
 
-If the backup has no `agent-client.{crt,key}`, issue a new enrollment client
-certificate from the recovered CA (the same identity `install.sh` creates):
+If the backup has no `agent-client.{crt,key}`, or the restored pair is a
+legacy `CN=chv-agent`/mismatched identity (the check above warns instead of
+installing it), issue a new enrollment client certificate from the recovered
+CA (the same identity `install.sh` creates):
 
 ```bash
 cd /etc/chv/certs
+# NODE_ID is the recovered node id set above; the bootstrap credential's
+# CN/SAN must name the node id the inventory asserts.
+NODE_ID="<recovered node id>"
 sudo openssl genrsa -out agent-client.key 2048
-sudo openssl req -new -key agent-client.key -out agent-client.csr -subj "/O=CHV/CN=chv-agent"
+sudo openssl req -new -key agent-client.key -out agent-client.csr -subj "/O=CHV/CN=${NODE_ID}"
 sudo openssl x509 -req -in agent-client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
   -out agent-client.crt -days 825 -sha256 \
-  -extfile <(printf "keyUsage=digitalSignature\nextendedKeyUsage=clientAuth")
+  -extfile <(printf "keyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:${NODE_ID}")
 sudo rm -f agent-client.csr
 sudo install -m 0644 agent-client.crt /run/chv/agent/agent.crt
 sudo install -m 0640 agent-client.key /run/chv/agent/agent.key
@@ -161,12 +189,15 @@ sudo systemctl enable --now chv-agent
 sudo journalctl -u chv-agent -n 50 --no-pager   # "enrollment complete"
 ```
 
-On success the control plane issues the node certificate. The agent writes it,
-its key, and the CA into `runtime_dir` — `/var/lib/chv/agent/agent.crt`,
-`agent.key`, and `ca.crt` for the packaged configuration — and records those
-paths in `cache_path`. The recorded paths take precedence over
+On success the control plane issues the node certificate. The agent publishes
+it as a managed generation under
+`/var/lib/chv/agent/identity/<generation>/` (`client.crt`, `client.key`,
+`ca.crt`, plus the node-server pair), commits `identity/current`, and records
+those paths in `cache_path`. The recorded paths take precedence over
 `tls_cert_path`/`tls_key_path` on later starts, so the pre-enrollment client
-certificate is used only for the EnrollNode handshake.
+certificate is used only for the EnrollNode handshake. The old flat
+`runtime_dir/agent.crt` layout is a read-only legacy fallback; enrollment no
+longer writes it.
 
 ### 3d. Verify Agent Registration
 

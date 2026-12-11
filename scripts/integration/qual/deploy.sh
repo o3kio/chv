@@ -24,7 +24,10 @@
 # Options:
 #   --binary-dir DIR   staged binaries (default: /var/lib/chv/qual/bin —
 #                      produced by env-preflight.sh --stage-binaries)
-#   --test-dir DIR     deployment dir (default: mktemp /tmp/chv-qual-XXXXXX)
+#   --test-dir DIR     deployment dir (default: mktemp /tmp/chv-qual-XXXXXX;
+#                      an existing non-empty DIR is refused)
+#   --reuse-test-dir   allow --test-dir DIR to be non-empty (enrollment
+#                      evidence must still have been minted by this run)
 #   --exec CMD...      run CMD with the deployment map exported
 #                      (QUAL_MAP + individual variables) after verification;
 #                      teardown runs afterwards with CMD's exit status
@@ -54,6 +57,7 @@ BINARY_DIR="${CHV_QUAL_ROOT}/bin"
 # the whole chain consistently.
 LOG_LEVEL="${CHV_QUAL_LOG_LEVEL:-info}"
 TEST_DIR=""
+REUSE_TEST_DIR=false
 SKIP_CLEANUP=false
 EXEC_CMD=""
 HOLD=false
@@ -67,6 +71,7 @@ while [ $# -gt 0 ]; do
         --binary-dir=*) BINARY_DIR="${1#*=}"; shift ;;
         --test-dir) TEST_DIR="${2:?}"; shift 2 ;;
         --test-dir=*) TEST_DIR="${1#*=}"; shift ;;
+        --reuse-test-dir) REUSE_TEST_DIR=true; shift ;;
         --exec) shift; EXEC_CMD="$*"; break ;;
         --hold) HOLD=true; shift ;;
         --skip-cleanup) SKIP_CLEANUP=true; shift ;;
@@ -92,10 +97,24 @@ qual_info "candidate SHA: ${CANDIDATE_SHA}"
 # deployment map file).
 CP_PID="" STORD_PID="" NWD_PID="" AGENT_PID=""
 
+# Enrollment evidence is only valid if it was minted after this run started.
+# Capture the start time before the test-dir reuse check: a cached
+# identity/current generation from a previous run must never satisfy the
+# enrollment wait (run N would otherwise publish run N-1's certificate).
+run_now_ns="$(date +%s%N 2>/dev/null || true)"
+case "$run_now_ns" in
+    '' | *[!0-9]*) RUN_START_MS="$(( $(date +%s) * 1000 ))" ;;
+    *) RUN_START_MS="$(( run_now_ns / 1000000 ))" ;;
+esac
+
 if [ -z "$TEST_DIR" ]; then
     TEST_DIR="$(mktemp -d /tmp/chv-qual-XXXXXX)"
 else
     mkdir -p "$TEST_DIR"
+    if [ "$REUSE_TEST_DIR" != true ] &&
+        [ -n "$(find "$TEST_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+        qual_die "test directory ${TEST_DIR} is not empty; pass --reuse-test-dir to reuse a prior deployment (enrollment evidence must still be minted by this run)"
+    fi
 fi
 chmod 0700 "$TEST_DIR"
 MAP_FILE="${TEST_DIR}/deployment.map"
@@ -409,11 +428,12 @@ rm -f "$certs_dir/server.csr" "$certs_dir/server.ext"
 # Pre-placed client cert used ONLY for the EnrollNode handshake.
 openssl genrsa -out "$certs_dir/enroll-client.key" 2048 2>/dev/null
 openssl req -new -key "$certs_dir/enroll-client.key" -out "$certs_dir/enroll-client.csr" \
-    -subj "/O=CHV Qualification/CN=qual-enroll" 2>/dev/null
+    -subj "/O=CHV Qualification/CN=${NODE_ID}" 2>/dev/null
 cat > "$certs_dir/enroll-client.ext" <<EOF
 basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = clientAuth
+subjectAltName = DNS:${NODE_ID}
 EOF
 openssl x509 -req -in "$certs_dir/enroll-client.csr" \
     -CA "$certs_dir/ca.crt" -CAkey "$certs_dir/ca.key" \
@@ -681,12 +701,86 @@ qual_info "starting chv-agent (authority_mode=core-managed; enrolls at startup)"
 AGENT_PID=$!
 disown "$AGENT_PID"
 
-# Enrollment evidence: the control-plane-issued node cert (NOT the pre-placed
-# enrollment client cert) must appear in the runtime dir.
-wait_for "agent enrolled (CP-issued node cert present)" 60 \
-    test -s "${agent_dir}/agent.crt" -a -s "${agent_dir}/agent.key" \
-    || { qual_error "agent enrollment did not complete — log tail:"; tail -30 "${logs_dir}/agent.log" >&2; qual_die "aborting"; }
-ISSUED_CN="$(openssl x509 -in "${agent_dir}/agent.crt" -noout -subject 2>/dev/null)"
+# Enrollment evidence: the control-plane-issued node client identity (NOT the
+# pre-placed enrollment client cert) is published as a managed generation
+# under runtime_dir/identity/<generation>/ and its path is recorded in
+# agent-cache.json. Resolve it through the cache (falling back to the
+# identity/current commit pointer) so the wait never assumes the old flat
+# runtime_dir/agent.crt layout, which enrollment no longer writes.
+enrolled_client_cert_path() {
+    local cache="${agent_dir}/agent-cache.json"
+    local identity_dir="${agent_dir}/identity"
+    local cert="" generation="" generation_ms="" subject="" current_mtime=""
+    local enrollment_complete="" cached_node_id=""
+    local cache_fields=()
+    if [ -s "$cache" ]; then
+        mapfile -t cache_fields < <(python3 - "$cache" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(0)
+print("1" if data.get("enrollment_complete") is True else "0")
+node_id = data.get("node_id")
+print(node_id if isinstance(node_id, str) else "")
+certificate_path = data.get("certificate_path")
+print(certificate_path if isinstance(certificate_path, str) else "")
+PY
+)
+        enrollment_complete="${cache_fields[0]:-}"
+        cached_node_id="${cache_fields[1]:-}"
+        cert="${cache_fields[2]:-}"
+    fi
+    # A partial, failed, or foreign enrollment is not evidence. Binding the
+    # cached node id also catches a --reuse-test-dir tree from another node.
+    [ "$enrollment_complete" = "1" ] || return 1
+    [ "$cached_node_id" = "$NODE_ID" ] || return 1
+
+    # Bind evidence to THIS run. The generation directory name embeds the
+    # agent's mint time (g<unix-ms>-<id>), so a cache/identity left in a
+    # reused test dir fails this check instead of satisfying the wait.
+    [ -s "${identity_dir}/current" ] || return 1
+    generation="$(head -n1 "${identity_dir}/current" | tr -d '[:space:]')"
+    case "$generation" in
+        g[0-9]*-*) ;;
+        *) return 1 ;;
+    esac
+    generation_ms="${generation#g}"
+    generation_ms="${generation_ms%%-*}"
+    [ -n "$generation_ms" ] || return 1
+    [ "$generation_ms" -ge "$RUN_START_MS" ] || return 1
+    current_mtime="$(stat -c %Y "${identity_dir}/current" 2>/dev/null || echo 0)"
+    [ "$current_mtime" -ge "$((RUN_START_MS / 1000))" ] || return 1
+
+    # The certificate must be the current generation's client credential. A
+    # cache path naming a different file (legacy flat agent.crt, server.crt,
+    # or another generation) is not this run's enrollment evidence.
+    if [ "$cert" != "${identity_dir}/${generation}/client.crt" ]; then
+        cert="${identity_dir}/${generation}/client.crt"
+    fi
+    [ -s "$cert" ] || return 1
+
+    # The issued node-client identity must name this node; a stale cert from
+    # another layout or generation is not enrollment evidence. Compare the
+    # literal subject field, not the node id as a regex.
+    subject="$(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null)"
+    case "$subject" in
+        *"CN=${NODE_ID},"* | *"CN=${NODE_ID}") ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$cert"
+}
+wait_for "agent enrolled (CP-issued node client identity for ${NODE_ID})" 60 enrolled_client_cert_path \
+    || {
+        qual_error "agent enrollment did not complete — log tail:"
+        tail -30 "${logs_dir}/agent.log" >&2
+        qual_error "agent-cache.json: $(cat "${agent_dir}/agent-cache.json" 2>/dev/null || echo '<missing>')"
+        qual_die "aborting"
+    }
+ISSUED_CERT="$(enrolled_client_cert_path)" \
+    || qual_die "could not resolve the CP-issued client certificate for ${NODE_ID}"
+ISSUED_CN="$(openssl x509 -in "$ISSUED_CERT" -noout -subject 2>/dev/null)"
 assert_contains "issued node cert CN is the node id" "$ISSUED_CN" "CN = ${NODE_ID}" || true
 assert_file_exists "core API socket up" "${agent_dir}/core.sock" || true
 wait_for "agent gRPC socket up" 30 test -S "${agent_dir}/api.sock" \

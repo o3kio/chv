@@ -12201,6 +12201,62 @@ async fn enroll_node_binds_asserted_node_id_to_peer_before_consuming_token() {
 }
 
 #[tokio::test]
+async fn enroll_node_accepts_matching_peer_and_consumes_the_token() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(Arc::new(MockCertIssuer)),
+        VtepRepository::new(pool.clone()),
+    );
+    let server = crate::server::EnrollmentServer::new(Arc::new(service));
+
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(&pool)
+        .await
+        .expect("seed one-time bootstrap token");
+
+    // The bootstrap certificate carries CN/SAN = the inventory node id, so
+    // this is the shipped shape: peer identity == asserted node id.
+    let mut matching = tonic::Request::new(enrollment_request(
+        "node-peer-match",
+        proto::AgentTransport::Unix,
+        "",
+        0,
+    ));
+    matching
+        .extensions_mut()
+        .insert(crate::peer_identity::PeerNodeId(
+            NodeId::new("node-peer-match").unwrap(),
+        ));
+    let response =
+        proto::enrollment_service_server::EnrollmentService::enroll_node(&server, matching)
+            .await
+            .expect("a peer whose identity matches the asserted node id must enroll");
+    assert_eq!(response.get_ref().issued_node_id, "node-peer-match");
+    assert!(
+        node_repo
+            .get_node_transport(&NodeId::new("node-peer-match").unwrap())
+            .await
+            .is_ok(),
+        "the accepted enrollment writes the node row"
+    );
+    let used_at: Option<String> =
+        sqlx::query_scalar("SELECT used_at FROM bootstrap_tokens WHERE token_hash = ?")
+            .bind(DUAL_TOKEN_HASH)
+            .fetch_one(&pool)
+            .await
+            .expect("read token consumption");
+    assert!(
+        used_at.is_some(),
+        "the accepted enrollment consumes the one-time token"
+    );
+}
+
+#[tokio::test]
 async fn unspecified_advertisement_preserves_an_existing_tcp_endpoint() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();

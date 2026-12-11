@@ -196,9 +196,10 @@ a pre-issued client certificate: it receives one at enrollment and publishes it
 as a managed generation under its `runtime_dir`
 (`/var/lib/chv/agent/identity/<generation>/client.crt`, with `client.key`,
 `ca.crt`, and the node-server pair). The `tls_cert_path` value
-(`/run/chv/agent/agent.crt`) is the pre-placed enrollment path, not where issued
-material lands; the old flat `runtime_dir/agent.crt` layout is read only as a
-legacy fallback. The packages create none of these files.
+(`/run/chv/agent/agent.crt`) is the pre-placed enrollment path, carrying
+`CN`/`DNS` = the node id, not where issued material lands; the old flat
+`runtime_dir/agent.crt` layout is read only as a legacy fallback. The packages
+create none of these files.
 
 #### 2. Secrets
 

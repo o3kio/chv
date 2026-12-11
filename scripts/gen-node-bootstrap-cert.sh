@@ -46,10 +46,14 @@ PKI=${1:?pki dir}
 NODE_ID=${2:?node id}
 OUT=${3:?out dir}
 
-[[ $NODE_ID =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]] || {
-  echo "FATAL: '$NODE_ID' is not a valid node id" >&2
+# Same contract as the installers: one DNS SAN, alphanumeric at both ends.
+# Rejecting here keeps a hand-minted credential and an installer-minted one
+# interchangeable, and avoids writing a subject/DNS SAN openssl will mangle.
+if [[ ! $NODE_ID =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]] ||
+  [[ ${#NODE_ID} -gt 253 ]]; then
+  echo "FATAL: '$NODE_ID' is not a valid node id (1-253 chars, [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?)" >&2
   exit 1
-}
+fi
 [[ -r $PKI/node-ca.crt && -r $PKI/node-ca.key ]] || {
   echo "FATAL: $PKI does not hold node-ca.crt and node-ca.key" >&2
   exit 1
