@@ -102,6 +102,22 @@ impl VmRuntime {
         Ok(())
     }
 
+    /// Record that the VM is running because the hypervisor resumed it out of
+    /// band — the E09 destination's `receive-migration` completes by resuming
+    /// the guest, so no `start_vm` call observes the transition. Updates the
+    /// same bookkeeping `start_vm` does, without touching the adapter. A VM
+    /// with no runtime record is left alone.
+    pub async fn mark_running(&self, vm_id: &str) {
+        let mut map = self.vms.write().await;
+        let Some(rec) = map.get_mut(vm_id) else {
+            return;
+        };
+        rec.runtime_status = "Running".to_string();
+        rec.consecutive_failures = 0;
+        drop(map);
+        self.failure_counts.write().await.remove(vm_id);
+    }
+
     pub async fn stop_vm(
         &self,
         vm_id: &str,

@@ -1779,6 +1779,26 @@ fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
         .unwrap_or(true)
 }
 
+/// Resolve `[migration] advertise_address` once for inventory and the
+/// destination role (E09 §5.7).
+///
+/// `load_agent_config` already validated it, so an error here only means a
+/// programmatically constructed config skipped validation. Never substitute a
+/// management/interface address: log and report "not advertised", which
+/// refuses every shared-storage migration involving this node.
+fn parsed_migration_advertise_addr(config: &AgentConfig) -> Option<std::net::Ipv4Addr> {
+    match config.migration.parsed_advertise_address() {
+        Ok(addr) => addr,
+        Err(error) => {
+            warn!(
+                error = %error,
+                "invalid [migration] advertise_address; not advertising or binding a migration address"
+            );
+            None
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
@@ -1894,7 +1914,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let reporter = InventoryReporter::new(&cache.node_id, &hostname)
                         .with_stord_backend(stord_backend.clone())
                         .with_authority_mode(config.authority_mode.clone())
-                        .with_agent_grpc(config.agent.grpc.clone());
+                        .with_agent_grpc(config.agent.grpc.clone())
+                        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
                     // Best-effort fabric identity (ADR-021): nwd may not be
                     // up yet during enrollment; the empty identity is
                     // reported then and re-sent on the periodic inventory
@@ -2125,6 +2146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_stord_backend(stord_backend.clone())
     .with_volume_leases(volume_leases.clone())
+    .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
@@ -2423,7 +2445,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inventory_reporter = InventoryReporter::new(&node_id, hostname)
         .with_stord_backend(stord_backend.clone())
         .with_authority_mode(config.authority_mode.clone())
-        .with_agent_grpc(config.agent.grpc.clone());
+        .with_agent_grpc(config.agent.grpc.clone())
+        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
     let mut tick_count = 0u64;
     let mut consecutive_health_failures = 0u32;
     let mut consecutive_reconcile_failures: u32 = 0;
@@ -3429,6 +3452,8 @@ mod tests {
                 backend_class: "nfs".to_string(),
                 locator: "/mnt/chv-shared/vol-1.img".to_string(),
                 options: std::collections::HashMap::new(),
+                purpose: String::new(),
+                handed_off: false,
             },
         );
         saved.record_lease_fence(

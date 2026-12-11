@@ -365,6 +365,7 @@ mod tests {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

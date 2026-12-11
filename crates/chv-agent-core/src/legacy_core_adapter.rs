@@ -511,6 +511,7 @@ mod tests {
                 migratable: true,
             }),
             direct: Some(true),
+            lease_purpose: None,
         });
         // A later, non-`nfs` disk keeps the absent-identity/buffered shape.
         spec.disks.push(DiskSpec {
@@ -520,6 +521,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -703,6 +705,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -714,6 +717,7 @@ mod tests {
             backend_class: Some("lvm".into()),
             nfs: None,
             direct: None,
+            lease_purpose: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -803,6 +807,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -978,6 +983,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),

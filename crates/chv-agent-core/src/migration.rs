@@ -11,7 +11,7 @@ use crate::migration_registry::TransferWindow;
 use crate::vm_runtime::VmRuntime;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -54,22 +54,29 @@ pub fn determine_role(
     }
 }
 
-/// Allocate a port from the migration port range (49152-49200).
-/// Returns the bound TcpListener which holds the port reservation.
-/// The caller should extract the port with `.local_addr()` and pass the
-/// listener or drop it only when ready to bind the actual migration socket.
-pub fn allocate_migration_port() -> Result<(u16, TcpListener), &'static str> {
+/// Allocate a port from the migration port range (49152-49200), bound to the
+/// node's configured `[migration] advertise_address`.
+///
+/// E09 §5.7: the receiver binds **exactly** the advertised address, never a
+/// wildcard. Binding `0.0.0.0` would accept the plaintext memory stream on
+/// every interface (including management/public), defeating the migration
+/// network proof. Returns the bound `TcpListener`, which holds the port
+/// reservation; the caller extracts the port with `.local_addr()` and passes
+/// the listener (or drops it only when ready to bind the actual migration
+/// socket).
+pub fn allocate_migration_port(bind_addr: Ipv4Addr) -> Result<(u16, TcpListener), String> {
     for port in MIGRATION_PORT_RANGE_START..=MIGRATION_PORT_RANGE_END {
-        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = TcpListener::bind(SocketAddr::from((bind_addr, port))) {
             return Ok((port, listener));
         }
     }
-    Err("no available migration port in range 49152-49200")
+    Err("no available migration port in range 49152-49200".to_string())
 }
 
-/// Build a receiver URL for the destination agent.
-pub fn build_receiver_url(port: u16) -> String {
-    format!("tcp://0.0.0.0:{}", port)
+/// Build a receiver URL for the destination agent from the address the
+/// listener actually bound. Never `0.0.0.0` (E09 §5.7).
+pub fn build_receiver_url(bind_addr: Ipv4Addr, port: u16) -> String {
+    format!("tcp://{}:{}", bind_addr, port)
 }
 
 /// Build a destination URL for the source agent to connect to.
@@ -165,6 +172,12 @@ pub fn spawn_destination_migration(
 
         match result {
             Ok(()) => {
+                // E09 §5.1: Cloud Hypervisor's receiver resumes the guest as
+                // part of accepting the final state, so no `start_vm` observes
+                // the transition. Record it here or reconciliation sees the
+                // standby record as `Created` and starts an already-running
+                // VM. A missing record is left alone (`mark_running` no-ops).
+                vm_runtime.mark_running(&vm_id).await;
                 info!(
                     vm_id = %vm_id,
                     operation_id = %operation_id,
@@ -1061,21 +1074,26 @@ mod tests {
     }
 
     #[test]
-    fn allocate_port_succeeds() {
+    fn allocate_port_binds_the_advertised_address() {
         // This test may fail if all ports in range are busy, but should work in CI.
-        let result = allocate_migration_port();
+        let bind_addr = Ipv4Addr::new(127, 0, 0, 1);
+        let result = allocate_migration_port(bind_addr);
         assert!(result.is_ok());
         let (port, listener) = result.unwrap();
         assert!(port >= MIGRATION_PORT_RANGE_START);
         assert!(port <= MIGRATION_PORT_RANGE_END);
-        // The listener holds the port open — verify it matches
-        assert_eq!(listener.local_addr().unwrap().port(), port);
+        // The listener holds the port open — verify it matches and the bind
+        // is the exact advertised address, never a wildcard.
+        let local = listener.local_addr().unwrap();
+        assert_eq!(local.port(), port);
+        assert_eq!(local.ip(), bind_addr);
+        assert!(!local.ip().is_unspecified());
     }
 
     #[test]
-    fn build_receiver_url_format() {
-        let url = build_receiver_url(49155);
-        assert_eq!(url, "tcp://0.0.0.0:49155");
+    fn build_receiver_url_uses_the_bound_address() {
+        let url = build_receiver_url(Ipv4Addr::new(10, 44, 0, 11), 49155);
+        assert_eq!(url, "tcp://10.44.0.11:49155");
     }
 
     #[test]
@@ -1871,6 +1889,36 @@ mod tests {
         .expect_err("a pre-armed cancel must refuse to start receive");
         assert_eq!(err, "migration cancelled before receive-migration");
         assert!(!transfer.in_progress());
+    }
+
+    /// E09: the destination's successful `receive-migration` resumes the guest
+    /// inside Cloud Hypervisor, so the runtime record must be promoted to
+    /// `Running` without a `start_vm` call. Before the fix it stayed `Created`
+    /// and reconciliation started an already-running VM.
+    #[tokio::test]
+    async fn destination_success_marks_the_runtime_running() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        assert_eq!(rt.get("vm-1").await.unwrap().runtime_status, "Created");
+
+        let transfer = Arc::new(TransferWindow::default());
+        spawn_destination_migration(
+            rt.clone(),
+            "vm-1".to_string(),
+            "op-1".to_string(),
+            "tcp://127.0.0.1:1".to_string(),
+            transfer,
+        )
+        .await
+        .expect("task joins")
+        .expect("the mock receive succeeds");
+
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "the resumed destination must not stay Created"
+        );
+        assert_eq!(rt.consecutive_failures("vm-1").await, 0);
     }
 
     /// The success and definitive-failure arms must end (not seal) the window.

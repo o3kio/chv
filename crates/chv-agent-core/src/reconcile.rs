@@ -146,6 +146,47 @@ fn log_lease_fenced_skip(vm_id: &str, fence: &crate::cache::LeaseFence) {
     );
 }
 
+/// E09 (contract §4 rule 8, `live-migration-cluster-spec` §5.6): never
+/// auto-start a VM that is a migration standby or whose source already handed
+/// it off.
+///
+/// - A prepared `handoff_prepare` hint means this node is the destination and
+///   the guest must not boot before the control plane promotes `E+1`.
+/// - A `handed_off` hint means the source has already sent the memory stream;
+///   the CP is activating the destination and must never resume the source.
+///
+/// Returns `true` when the caller must skip the start. It only reads the
+/// cache: the caller still creates/re-attaches the standby VM and must not
+/// delete it or record a failure.
+async fn log_lease_hold_skip(cache: &Arc<tokio::sync::Mutex<NodeCache>>, vm_id: &str) -> bool {
+    let (prepared, handed_off) = {
+        let cache = cache.lock().await;
+        (
+            cache.vm_has_prepared_hint(vm_id),
+            cache.vm_has_handed_off_hint(vm_id),
+        )
+    };
+    if let Some(volume_id) = prepared {
+        warn!(
+            marker = "NFS_LEASE_PREPARED_STANDBY",
+            vm_id = %vm_id,
+            volume_id = %volume_id,
+            "refusing to auto-start a prepared migration standby before the control plane activates the destination at E+1"
+        );
+        return true;
+    }
+    if let Some(volume_id) = handed_off {
+        warn!(
+            marker = "NFS_LEASE_HANDED_OFF",
+            vm_id = %vm_id,
+            volume_id = %volume_id,
+            "refusing to auto-start a VM the source already handed off; the control plane is activating the destination"
+        );
+        return true;
+    }
+    false
+}
+
 /// Backoff predicate: should we skip this VM on this tick?
 ///
 /// Free function so it can be called from per-VM async closures running in
@@ -1283,7 +1324,14 @@ impl Reconciler {
             prepared.record_grant(&volume_id, lease_epoch, backend_class, &locator);
             let open_result = if open_options.is_empty() {
                 stord
-                    .open_volume(&volume_id, backend_class, &locator, lease, Some(&op_id))
+                    .open_volume(
+                        &volume_id,
+                        backend_class,
+                        &locator,
+                        lease,
+                        false,
+                        Some(&op_id),
+                    )
                     .await
             } else {
                 stord
@@ -1293,6 +1341,7 @@ impl Reconciler {
                         &locator,
                         open_options,
                         lease,
+                        false,
                         Some(&op_id),
                     )
                     .await
@@ -1548,36 +1597,12 @@ async fn prepare_vm_resources(
             locator = %locator,
             "opening volume via stord"
         );
-        // E07.3: acquire the CP grant before stord is contacted. A class-`nfs`
-        // open without a committed grant is refused here (fail closed).
-        let granted = match volume_leases {
-            Some(manager) => {
-                manager
-                    .grant_for_open_with_options(
-                        &disk.volume_id,
-                        backend_class,
-                        &locator,
-                        &open_options,
-                        &open_op_id,
-                        disk.read_only,
-                    )
-                    .await
-            }
-            None if backend_class == "nfs" => Err(ChvError::ControlPlaneUnavailable {
-                reason: format!(
-                    "class nfs open of volume {} requires a volume lease authority, and none is configured",
-                    disk.volume_id
-                ),
-            }),
-            None => Ok(None),
-        };
-        let lease = match granted {
-            Ok(lease) => lease,
+        // E09: a migration destination's disk is opened standby under a
+        // non-writable `handoff_prepare` ticket; every other disk keeps the
+        // E07.3 acquire-before-open write path.
+        let handoff_prepare = match disk.handoff_prepare() {
+            Ok(handoff_prepare) => handoff_prepare,
             Err(error) => {
-                // No grant exists for this disk, but earlier disks of the
-                // same VM are already open+attached. The shared unwind gives
-                // them back instead of leaking a session and a lease behind a
-                // refused create.
                 prepared
                     .unwind(UnwindContext {
                         stord: Some(stord),
@@ -1592,12 +1617,110 @@ async fn prepare_vm_resources(
                 return Err(error);
             }
         };
-        prepared.record_grant(
-            &disk.volume_id,
-            lease.as_ref().map(|grant| grant.lease_epoch),
-            backend_class,
-            &locator,
-        );
+        // E07.3: acquire the CP grant before stord is contacted. A class-`nfs`
+        // open without a committed grant is refused here (fail closed). A
+        // prepared disk acquires only the destination ticket and opens with
+        // no lease at all, so the still-live source is never fenced.
+        let lease = if handoff_prepare {
+            let manager = match volume_leases {
+                Some(manager) => manager,
+                None => {
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(stord),
+                            nwd: Some(nwd),
+                            cache,
+                            leases: volume_leases,
+                            vm_id,
+                            operation_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    return Err(ChvError::ControlPlaneUnavailable {
+                        reason: format!(
+                            "class nfs standby open of volume {} requires a volume lease \
+                             authority, and none is configured",
+                            disk.volume_id
+                        ),
+                    });
+                }
+            };
+            if let Err(error) = manager
+                .acquire_handoff_prepare_with_options(
+                    &disk.volume_id,
+                    backend_class,
+                    &locator,
+                    &open_options,
+                    &open_op_id,
+                )
+                .await
+            {
+                prepared
+                    .unwind(UnwindContext {
+                        stord: Some(stord),
+                        nwd: Some(nwd),
+                        cache,
+                        leases: volume_leases,
+                        vm_id,
+                        operation_id,
+                        reason: REASON_VM_DELETE,
+                    })
+                    .await;
+                return Err(error);
+            }
+            prepared.record_prepared(&disk.volume_id, backend_class, &locator);
+            None
+        } else {
+            let granted = match volume_leases {
+                Some(manager) => {
+                    manager
+                        .grant_for_open_with_options(
+                            &disk.volume_id,
+                            backend_class,
+                            &locator,
+                            &open_options,
+                            &open_op_id,
+                            disk.read_only,
+                        )
+                        .await
+                }
+                None if backend_class == "nfs" => Err(ChvError::ControlPlaneUnavailable {
+                    reason: format!(
+                        "class nfs open of volume {} requires a volume lease authority, and none is configured",
+                        disk.volume_id
+                    ),
+                }),
+                None => Ok(None),
+            };
+            let lease = match granted {
+                Ok(lease) => lease,
+                Err(error) => {
+                    // No grant exists for this disk, but earlier disks of the
+                    // same VM are already open+attached. The shared unwind
+                    // gives them back instead of leaking a session and a
+                    // lease behind a refused create.
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(stord),
+                            nwd: Some(nwd),
+                            cache,
+                            leases: volume_leases,
+                            vm_id,
+                            operation_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    return Err(error);
+                }
+            };
+            prepared.record_grant(
+                &disk.volume_id,
+                lease.as_ref().map(|grant| grant.lease_epoch),
+                backend_class,
+                &locator,
+            );
+            lease
+        };
         let opened = stord
             .open_volume_with_options(
                 &disk.volume_id,
@@ -1607,11 +1730,19 @@ async fn prepare_vm_resources(
                 &locator,
                 open_options,
                 lease,
+                handoff_prepare,
                 Some(&open_op_id),
             )
             .await;
         let (_volume_id, handle, export_path) = match opened {
-            Ok(opened) => opened,
+            Ok(opened) => {
+                if handoff_prepare {
+                    if let Some(manager) = volume_leases {
+                        manager.note_prepared_open(&disk.volume_id);
+                    }
+                }
+                opened
+            }
             Err(error) => {
                 // The grant committed but no session was returned. The
                 // shared unwind releases it (and any earlier disk's
@@ -2202,6 +2333,12 @@ async fn create_one_vm(
     }
     prepared.commit();
     if spec.desired_state == "Running" {
+        // E09 §5.6: a created standby destination or a handed-off source is
+        // never booted by the automatic create pass. The VM stays `Created`
+        // (it must exist before `receive_migration`); this is not a failure.
+        if log_lease_hold_skip(&cache, &vm_id).await {
+            return;
+        }
         let start_op_id = format!("{}-start", op_id);
         if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
             warn!(vm_id = %vm_id, error = %e, "failed to start vm");
@@ -2438,6 +2575,11 @@ async fn reconcile_one_vm(
         }
         prepared.commit();
         if spec.desired_state == "Running" {
+            // E09 §5.6: recovery must not boot a standby destination or a
+            // handed-off source. The re-created VM stays `Created`.
+            if log_lease_hold_skip(&cache, &vm_id).await {
+                return result;
+            }
             let start_op_id = format!("{}-start", recover_op_id);
             if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
                 warn!(vm_id = %vm_id, error = %e, "failed to start vm after recovery");
@@ -2452,6 +2594,12 @@ async fn reconcile_one_vm(
     if spec.desired_state == "Running" && record.runtime_status != "Running" {
         if let Some(fence) = &lease_fence {
             log_lease_fenced_skip(&vm_id, fence);
+            return result;
+        }
+        // E09 §5.6: a prepared standby or a handed-off source is never
+        // started by the automatic desired-Running path. Do not delete or
+        // re-create it; the CP owns the next transition.
+        if log_lease_hold_skip(&cache, &vm_id).await {
             return result;
         }
         let op_id = format!("reconcile-vm-start-{}", vm_id);
@@ -2554,6 +2702,13 @@ async fn reconcile_one_vm(
                     return result;
                 }
                 prepared.commit();
+                // E09 §5.6: the hint can appear while the VM was being
+                // re-created (the destination acquires its `handoff_prepare`
+                // ticket during this exact window). Never boot a re-created
+                // standby/handed-off VM.
+                if log_lease_hold_skip(&cache, &vm_id).await {
+                    return result;
+                }
                 let start_op_id = format!("{}-start", recreate_op_id);
                 if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
                     warn!(vm_id = %vm_id, error = %e, "failed to start re-created vm");
@@ -2975,31 +3130,45 @@ mod tests {
                 node_id: &str,
                 volume_id: &str,
                 operation_id: &str,
-                _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+                purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
             ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
             {
+                use control_plane_node_api::control_plane_node_api::{
+                    VolumeLeasePurpose, VolumeLeaseState,
+                };
+                let handoff = purpose == VolumeLeasePurpose::HandoffPrepare;
                 self.log
                     .cp_acquires
                     .lock()
                     .unwrap()
-                    .push((volume_id.to_string(), 1));
-                Ok(control_plane_node_api::control_plane_node_api::VolumeLease {
-                    volume_id: volume_id.to_string(),
-                    owner_node_id: node_id.to_string(),
-                    epoch: 1,
-                    state: control_plane_node_api::control_plane_node_api::VolumeLeaseState::Held
-                        as i32,
-                    operation_id: operation_id.to_string(),
-                    purpose:
-                        control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
-                            as i32,
-                    acquired_unix_ms: 1,
-                    renewed_unix_ms: 1,
-                    expires_unix_ms: 1_700_000_030_000,
-                    handoff_destination_node_id: None,
-                    handoff_epoch: None,
-                    violation_reason: None,
-                })
+                    .push((volume_id.to_string(), if handoff { 2 } else { 1 }));
+                Ok(
+                    control_plane_node_api::control_plane_node_api::VolumeLease {
+                        volume_id: volume_id.to_string(),
+                        // A prepared ticket leaves write ownership with the
+                        // still-live source and names this node only as the
+                        // handoff destination.
+                        owner_node_id: if handoff {
+                            "node-source".to_string()
+                        } else {
+                            node_id.to_string()
+                        },
+                        epoch: 1,
+                        state: if handoff {
+                            VolumeLeaseState::HandoffPrepared as i32
+                        } else {
+                            VolumeLeaseState::Held as i32
+                        },
+                        operation_id: operation_id.to_string(),
+                        purpose: purpose as i32,
+                        acquired_unix_ms: 1,
+                        renewed_unix_ms: 1,
+                        expires_unix_ms: 1_700_000_030_000,
+                        handoff_destination_node_id: handoff.then(|| node_id.to_string()),
+                        handoff_epoch: handoff.then_some(2),
+                        violation_reason: None,
+                    },
+                )
             }
 
             async fn renew(
@@ -6055,6 +6224,154 @@ mod tests {
                 "{action:?}: the create pass must not provision or boot a fenced VM"
             );
         }
+    }
+
+    /// Build the E09 standby fragment: every disk is `nfs` and carries
+    /// `lease_purpose = "handoff_prepare"`, exactly what the CP writes for a
+    /// migration destination.
+    fn standby_fragment_spec() -> Vec<u8> {
+        br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","lease_purpose":"handoff_prepare","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec()
+    }
+
+    /// E09 §5.6: a destination standby is created (it must exist before
+    /// `receive-migration`) but never booted. The prepared `handoff_prepare`
+    /// hint gates the automatic start in the CREATE pass *and* on the next
+    /// tick's existing-VM path; neither skip may record a failure.
+    #[tokio::test]
+    async fn prepared_handoff_standby_is_created_but_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = standby_fragment_spec();
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let (manager, _lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let runtime = VmRuntime::new(mock.clone());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+
+        rec.reconcile_vms().await.unwrap();
+
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the create pass must still create the standby destination"
+        );
+        let prepared_hint = cache.lock().await.vm_has_prepared_hint("vm-1");
+        assert!(
+            prepared_hint.is_some(),
+            "the standby open must leave a prepared handoff hint"
+        );
+        assert_eq!(
+            rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+            "Created",
+            "the automatic create pass must not boot a prepared standby"
+        );
+        assert_eq!(
+            rec.vm_runtime().consecutive_failures("vm-1").await,
+            0,
+            "skipping the start is not a failure"
+        );
+
+        // Next tick takes the existing-VM desired-Running path; it must skip
+        // for the same reason and leave the record/failure count untouched.
+        rec.reconcile_vms().await.unwrap();
+        assert_eq!(
+            rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+            "Created",
+            "the desired-Running path must not boot a prepared standby"
+        );
+        assert_eq!(rec.vm_runtime().consecutive_failures("vm-1").await, 0);
+    }
+
+    /// E09: once the source has handed the VM off, reconcile must never start
+    /// it again on the source. It is not a failure and the VM is not deleted.
+    #[tokio::test]
+    async fn handed_off_vm_is_not_started() {
+        use crate::cache::LeaseRecordHint;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let runtime = VmRuntime::new(mock);
+        let config = VmConfig {
+            vm_id: "vm-1".to_string(),
+            cpus: 1,
+            memory_bytes: 1024,
+            kernel_path: PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: dir.path().join("vms/vm-1/vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+        runtime.stop_vm("vm-1", false, None).await.unwrap();
+
+        let mut cache = test_cache();
+        cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache.volume_leases.insert(
+            "vol-1".to_string(),
+            LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch: 7,
+                operation_id: "op-send".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                options: Default::default(),
+                purpose: String::new(),
+                handed_off: true,
+            },
+        );
+
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            runtime,
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        rec.reconcile_vms().await.unwrap();
+
+        assert_eq!(
+            rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+            "Stopped",
+            "a handed-off source must not be started by reconcile"
+        );
+        assert_eq!(
+            rec.vm_runtime().consecutive_failures("vm-1").await,
+            0,
+            "skipping the start is not a failure"
+        );
     }
 
     /// Adapter wrapper that forwards every call to an inner mock but injects a

@@ -358,6 +358,33 @@ pub struct LeaseRecordHint {
     /// Empty for pre-fix rows and for paths whose spec carried no identity.
     #[serde(default)]
     pub options: std::collections::HashMap<String, String>,
+    /// E09 (contract §4 rules 3 and 5): which kind of authoritative row this
+    /// hint remembers. Empty (the historical shape) is a write grant;
+    /// [`LEASE_HINT_PURPOSE_HANDOFF_PREPARE`] is a migration destination's
+    /// non-writable `E+1` ticket. A prepared hint grants nothing: it is never
+    /// renewed, never enforced, and its release touches only the ticket.
+    #[serde(default)]
+    pub purpose: String,
+    /// E09: the source has successfully sent the memory stream and the CP is
+    /// about to activate the destination at `E+1`. This hint still records
+    /// epoch `E`, which the CP now refuses as stale; the marker tells the
+    /// renewal tick to skip it instead of running the pause → stop →
+    /// `write_unfenced` ladder over a handoff that is proceeding correctly.
+    /// It grants nothing and is removed without a CP or witness release.
+    #[serde(default)]
+    pub handed_off: bool,
+}
+
+/// The [`LeaseRecordHint::purpose`] value for a migration destination's
+/// prepared (non-writable) handoff ticket (E09).
+pub const LEASE_HINT_PURPOSE_HANDOFF_PREPARE: &str = "handoff_prepare";
+
+impl LeaseRecordHint {
+    /// Whether this hint is a destination's prepared handoff ticket rather
+    /// than a write grant.
+    pub fn is_prepared(&self) -> bool {
+        self.purpose == LEASE_HINT_PURPOSE_HANDOFF_PREPARE
+    }
 }
 
 /// What lease-loss enforcement left a VM in (E07 D-CL1 rule 3).
@@ -724,6 +751,45 @@ impl NodeCache {
 
     pub fn vm_attachment_state(&self, vm_id: &str) -> Option<&VmAttachmentState> {
         self.vm_attachments.get(vm_id)
+    }
+
+    /// E09 (contract §4 rule 8): the first attached `nfs` volume whose lease
+    /// hint is a destination's prepared `handoff_prepare` ticket. A prepared
+    /// hint grants no write authority, so a VM holding one is a standby
+    /// destination and must not be booted before the control plane promotes
+    /// the destination at the next epoch. Scoped through the VM's recorded
+    /// attachment, exactly like `agent_server::require_current_start_authority`.
+    pub fn vm_has_prepared_hint(&self, vm_id: &str) -> Option<String> {
+        self.vm_attachment_state(vm_id).and_then(|state| {
+            state
+                .volume_ids
+                .iter()
+                .find(|volume_id| {
+                    self.volume_leases
+                        .get(*volume_id)
+                        .is_some_and(|hint| hint.is_prepared() && hint.backend_class == "nfs")
+                })
+                .cloned()
+        })
+    }
+
+    /// E09: the first attached volume whose hint records that the source has
+    /// already handed the VM to the destination (`send_migration` succeeded).
+    /// Reconciliation must never restart such a VM on the source; the CP is
+    /// about to activate the destination. Scoped through the VM's recorded
+    /// attachment so a hint on an unrelated volume cannot suppress a start.
+    pub fn vm_has_handed_off_hint(&self, vm_id: &str) -> Option<String> {
+        self.vm_attachment_state(vm_id).and_then(|state| {
+            state
+                .volume_ids
+                .iter()
+                .find(|volume_id| {
+                    self.volume_leases
+                        .get(*volume_id)
+                        .is_some_and(|hint| hint.handed_off)
+                })
+                .cloned()
+        })
     }
 
     /// VM ids this cache records as attached to `volume_id` (E07.3
@@ -1134,11 +1200,73 @@ mod tests {
                 backend_class: "nfs".to_string(),
                 locator: "/mnt/chv-shared/vol-1.img".to_string(),
                 options: Default::default(),
+                purpose: String::new(),
+                handed_off: false,
             },
         );
         cache.save(&path).await.unwrap();
         let reloaded = NodeCache::load(&path).await.unwrap();
         assert_eq!(reloaded.volume_leases.get("vol-1").unwrap().epoch, 9);
+    }
+
+    /// E09: a prepared handoff hint (and the handed-off marker) round-trip
+    /// through `NodeCache` save/load, and an old row without the additive
+    /// keys loads as an ordinary write hint. This is the durable record the
+    /// destination promotes after cutover and the source skips after a
+    /// successful send.
+    #[tokio::test]
+    async fn prepared_lease_hint_round_trips_and_defaults_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.volume_leases.insert(
+            "vol-prepared".to_string(),
+            LeaseRecordHint {
+                node_id: "node-dest".to_string(),
+                epoch: 8,
+                operation_id: "op-prepare".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-prepared.img".to_string(),
+                options: Default::default(),
+                purpose: LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
+                handed_off: false,
+            },
+        );
+        cache.volume_leases.insert(
+            "vol-handed-off".to_string(),
+            LeaseRecordHint {
+                node_id: "node-source".to_string(),
+                epoch: 7,
+                operation_id: "op-send".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-handed-off.img".to_string(),
+                options: Default::default(),
+                purpose: String::new(),
+                handed_off: true,
+            },
+        );
+        cache.save(&path).await.unwrap();
+
+        let reloaded = NodeCache::load(&path).await.unwrap();
+        let prepared = reloaded.volume_leases.get("vol-prepared").unwrap();
+        assert!(prepared.is_prepared());
+        assert_eq!(prepared.epoch, 8);
+        assert!(!prepared.handed_off);
+        let handed_off = reloaded.volume_leases.get("vol-handed-off").unwrap();
+        assert!(!handed_off.is_prepared(), "empty purpose is a write hint");
+        assert!(handed_off.handed_off);
+
+        // A row written before the additive keys existed is a write hint
+        // with neither marker set (never silently prepared/handed off).
+        let mut legacy = serde_json::to_value(prepared).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        assert!(object.remove("purpose").is_some());
+        assert!(object.remove("handed_off").is_some());
+        let legacy: LeaseRecordHint = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.is_prepared());
+        assert!(!legacy.handed_off);
     }
 
     /// E07 D-CL1: the per-VM lease fence must survive a save/load cycle so a

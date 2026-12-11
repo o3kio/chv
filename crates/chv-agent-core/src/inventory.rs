@@ -68,6 +68,11 @@ pub struct InventoryReporter {
     /// the Unix transport. Set once at construction, so every tick reports
     /// the same advertisement.
     agent_grpc: Option<AgentGrpcConfig>,
+    /// The parsed `[migration] advertise_address` (E09 §5.7). `None` reports
+    /// an empty string, which makes every shared-storage migration involving
+    /// this node refuse with `MIGRATION_NETWORK_UNISOLATED`; the management
+    /// address is never substituted.
+    migration_advertise_addr: Option<std::net::Ipv4Addr>,
 }
 
 impl InventoryReporter {
@@ -78,7 +83,18 @@ impl InventoryReporter {
             stord_backend: StordBackendInfo::default(),
             authority_mode: AgentAuthorityMode::default(),
             agent_grpc: None,
+            migration_advertise_addr: None,
         }
+    }
+
+    /// Set the parsed `[migration] advertise_address` (E09 §5.7) reported to
+    /// the control plane. `None` reports "not reported" (empty string).
+    pub fn with_migration_advertise_addr(
+        mut self,
+        advertise_addr: Option<std::net::Ipv4Addr>,
+    ) -> Self {
+        self.migration_advertise_addr = advertise_addr;
+        self
     }
 
     /// Set the reported stord backend info (#379 DP4) — the class the
@@ -191,6 +207,10 @@ impl InventoryReporter {
             agent_advertise_addr,
             agent_grpc_port,
             nfs_mount,
+            migration_advertise_addr: self
+                .migration_advertise_addr
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
         }
     }
 
@@ -279,6 +299,21 @@ mod tests {
         );
         assert_eq!(inventory.agent_advertise_addr, "");
         assert_eq!(inventory.agent_grpc_port, 0);
+    }
+
+    #[test]
+    fn inventory_reports_the_migration_advertise_address_verbatim() {
+        // E09 §5.7: absent means an empty proof input (every shared
+        // migration is refused); a configured literal is reported unchanged.
+        let unset = InventoryReporter::new("node-abc", "host-1").build_inventory();
+        assert_eq!(unset.migration_advertise_addr, "");
+
+        let reporter = InventoryReporter::new("node-abc", "host-1")
+            .with_migration_advertise_addr(Some("10.44.0.11".parse().unwrap()));
+        assert_eq!(
+            reporter.build_inventory().migration_advertise_addr,
+            "10.44.0.11"
+        );
     }
 
     #[test]
