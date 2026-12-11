@@ -85,6 +85,29 @@ pub fn certificate_serial_from_pem(pem: &[u8], role: &str) -> Result<String, Str
         .ok_or_else(|| format!("{role} has an empty or unusable certificate serial"))
 }
 
+/// Subject common name of the first certificate in `pem`.
+///
+/// Used by identity recovery to bind a recovered client/server certificate to
+/// the node id the local cache/configuration records. The control plane mints
+/// both node identities with `CN = node_id`, so a generation whose certificate
+/// names a different node must be refused rather than adopted (an orphaned
+/// generation, a restored directory, or a swapped pointer).
+pub fn certificate_common_name_from_pem(pem: &[u8], role: &str) -> Result<String, String> {
+    use x509_parser::prelude::*;
+
+    let der = first_certificate_der_from_pem(pem, role)?;
+    let (_, certificate) = X509Certificate::from_der(&der)
+        .map_err(|e| format!("{role} is not a valid X.509 certificate: {e}"))?;
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .filter(|cn| !cn.is_empty())
+        .ok_or_else(|| format!("{role} has no usable subject common name"))?;
+    Ok(common_name.to_string())
+}
+
 fn serial_text(raw: &[u8]) -> Option<String> {
     // Strip exactly one DER sign-padding byte. Any other leading zero was
     // already removed by the issuer's DER encoder before the certificate was
@@ -293,4 +316,31 @@ mod tests {
             .expect_err("non-PEM must fail");
         assert!(err.contains("node CA"), "{err}");
     }
+
+    #[test]
+    fn certificate_common_name_is_the_node_identity() {
+        let key = rcgen::KeyPair::generate().expect("keypair");
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "node-1");
+        let pem = params.self_signed(&key).expect("self-signed cert").pem();
+        assert_eq!(
+            certificate_common_name_from_pem(pem.as_bytes(), "node client certificate").unwrap(),
+            "node-1"
+        );
+    }
+
+    #[test]
+    fn certificate_common_name_rejects_a_certificate_without_a_cn() {
+        let key = rcgen::KeyPair::generate().expect("keypair");
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let pem = params.self_signed(&key).expect("self-signed cert").pem();
+        let err = certificate_common_name_from_pem(pem.as_bytes(), "node server certificate")
+            .expect_err("a CN-less certificate must be refused");
+        assert!(err.contains("node server certificate"), "{err}");
+    }
+
 }

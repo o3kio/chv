@@ -618,10 +618,40 @@ fn server_validation(grpc: Option<&AgentGrpcConfig>) -> Option<ServerValidation<
     })
 }
 
+/// The node id a recovered identity must name.
+///
+/// The durable cache record is authoritative once it holds a real id; the
+/// configured id seeds a fresh node. If neither is known this returns an empty
+/// string, which makes every candidate fail the identity binding and is the
+/// intended fail-closed outcome: a certificate for an unknown node is not
+/// adopted.
+fn expected_identity_node_id(config: &AgentConfig, cache: &NodeCache) -> String {
+    let cached = cache.node_id.trim();
+    if !cached.is_empty() && cached != "unknown" {
+        return cached.to_string();
+    }
+    config.node_id.trim().to_string()
+}
+
+/// Finish an interrupted enrollment, then resolve the ordinary identity.
+///
+/// This is the production startup sequence. It is one function so the
+/// regression tests exercise exactly what `run` performs: the marker is the
+/// only trigger for pointerless adoption, and ordinary recovery afterwards
+/// considers only `current`/`previous` (plus the legacy cache/layout paths).
+async fn recover_startup_identity(config: &AgentConfig, cache: &mut NodeCache) {
+    if finalize_enrollment_from_marker(config, cache).await {
+        info!("finished an interrupted enrollment from the committed identity generation");
+    }
+    recover_identity_layout(config, cache).await;
+}
+
 /// Resolve and record the newest valid identity before enrollment, adoption,
 /// or listener assembly. A pointer-committed generation wins over stale cache
-/// paths, and a damaged current generation falls back to the previous/newest
-/// valid one. A legacy flat cache identity remains usable as the last resort.
+/// paths, and a damaged current generation falls back to the previous one. A
+/// legacy flat cache identity remains usable as the last resort. A generation
+/// the pointers do not name is never considered here; only
+/// [`finalize_enrollment_from_marker`] may adopt one.
 ///
 /// The resolved paths are always persisted when they differ from the cache,
 /// including a `generation: None` fallback, so an interrupted cache write
@@ -630,8 +660,10 @@ fn server_validation(grpc: Option<&AgentGrpcConfig>) -> Option<ServerValidation<
 /// finalize an enrollment, otherwise a cache-only delete would never re-enroll.
 async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
     let cached = cached_identity_paths(cache);
+    let expected_node_id = expected_identity_node_id(config, cache);
     let Some(resolved) = identity::resolve_identity(
         &config.runtime_dir,
+        &expected_node_id,
         cached.as_ref(),
         server_validation(config.agent.grpc.as_ref()),
         config.agent.grpc.is_some(),
@@ -1669,15 +1701,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Finish an interrupted enrollment first: the marker plus a committed
     // generation carrying matching enrollment metadata means the control
     // plane already consumed the one-time token. Finalizing here avoids a
-    // doomed second enrollment. Without a marker this is a no-op.
-    if finalize_enrollment_from_marker(&config, &mut cache).await {
-        info!("finished an interrupted enrollment from the committed identity generation");
-    }
-    // A pointer-committed generation wins over stale cache paths, and a
-    // damaged current generation falls back to the last-known-good one. This
-    // runs before enrollment so the enrollment client uses the recovered
-    // node-client pair. It never marks enrollment complete.
-    recover_identity_layout(&config, &mut cache).await;
+    // doomed second enrollment. Without a marker this is a no-op. Ordinary
+    // recovery then selects only `current`/`previous` (plus legacy paths), so
+    // a pointerless generation that finalization refused can never be adopted.
+    recover_startup_identity(&config, &mut cache).await;
 
     // Enrollment
     if !cache.enrollment_complete {
@@ -3787,6 +3814,7 @@ mod tests {
             assert!(restarted.enrollment_complete);
             let resolved = identity::resolve_identity(
                 &config.runtime_dir,
+                "node-1",
                 cached_identity_paths(&restarted).as_ref(),
                 Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
                 true,
@@ -3828,14 +3856,14 @@ mod tests {
         let ca = enrollment_test_ca("test-ca");
         let dir = tempfile::tempdir().unwrap();
         let config = rotation_config(&dir, &ca);
-        let mut cache = NodeCache::new("old-node");
+        let mut cache = NodeCache::new("node-1");
         let (issued, _, _) = enrollment_response_with_server_identity(&ca);
         assert!(persist_enrollment_material(&config, &mut cache, &issued).await);
 
         // Only the cache is deleted. No enrollment marker exists, so startup
         // must not adopt the pre-existing generation: the node re-enrolls.
         std::fs::remove_file(&config.cache_path).unwrap();
-        let mut restarted = NodeCache::new("old-node");
+        let mut restarted = NodeCache::new("node-1");
         assert!(!finalize_enrollment_from_marker(&config, &mut restarted).await);
         recover_identity_layout(&config, &mut restarted).await;
         assert!(
@@ -3953,6 +3981,7 @@ mod tests {
         assert!(
             identity::resolve_identity(
                 &config.runtime_dir,
+                "node-1",
                 None,
                 Some(test_server_validation(grpc_test_config_ref())),
                 false,
@@ -4046,6 +4075,7 @@ mod tests {
 
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             cached_identity_paths(&restarted).as_ref(),
             Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
             true,
@@ -4082,6 +4112,7 @@ mod tests {
         assert!(second.enrollment_complete);
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             cached_identity_paths(&second).as_ref(),
             Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
             true,
@@ -4137,11 +4168,8 @@ mod tests {
         assert!(error.to_string().contains("injected"), "{error}");
 
         let mut cache = NodeCache::new("unknown");
-        assert!(
-            !finalize_enrollment_from_marker(&config, &mut cache).await,
-            "a pointerless generation with a different node id must never be adopted"
-        );
-        assert!(!cache.enrollment_complete);
+        recover_startup_identity(&config, &mut cache).await;
+        assert_startup_adopted_no_identity(&config, &cache).await;
         assert!(
             !identity::identity_dir(&config.runtime_dir)
                 .join("current")
@@ -4178,11 +4206,8 @@ mod tests {
         assert!(error.to_string().contains("injected"), "{error}");
 
         let mut cache = NodeCache::new("unknown");
-        assert!(
-            !finalize_enrollment_from_marker(&config, &mut cache).await,
-            "a pointerless generation without enrollment.json must never be adopted"
-        );
-        assert!(!cache.enrollment_complete);
+        recover_startup_identity(&config, &mut cache).await;
+        assert_startup_adopted_no_identity(&config, &cache).await;
         assert!(
             !identity::identity_dir(&config.runtime_dir)
                 .join("current")
@@ -4192,6 +4217,70 @@ mod tests {
         assert!(identity::enrollment_intent(&config.runtime_dir)
             .await
             .is_some());
+    }
+
+    /// The complete startup sequence must leave the refused generation
+    /// supplying nothing: no enrollment client paths and no listener identity.
+    async fn assert_startup_adopted_no_identity(config: &AgentConfig, cache: &NodeCache) {
+        assert!(!cache.enrollment_complete);
+        assert!(
+            cache.certificate_path.is_none(),
+            "a refused generation must not supply the enrollment client certificate"
+        );
+        assert!(
+            cache.private_key_path.is_none(),
+            "a refused generation must not supply the enrollment client key"
+        );
+        assert!(
+            cache.ca_path.is_none(),
+            "a refused generation must not supply the enrollment CA"
+        );
+        assert!(
+            cache.server_certificate_path.is_none(),
+            "a refused generation must not supply the listener certificate"
+        );
+        assert!(
+            cache.server_private_key_path.is_none(),
+            "a refused generation must not supply the listener key"
+        );
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            &expected_identity_node_id(config, cache),
+            cached_identity_paths(cache).as_ref(),
+            server_validation(config.agent.grpc.as_ref()),
+            config.agent.grpc.is_some(),
+        )
+        .await;
+        assert!(
+            resolved.is_none(),
+            "a refused generation must not supply the listener identity"
+        );
+    }
+
+    /// A pointer-committed generation whose certificate names a different node
+    /// must never be adopted by ordinary recovery, even though every pointer
+    /// and key pair is internally consistent.
+    #[tokio::test]
+    async fn recovery_refuses_a_current_generation_for_a_different_node_id() {
+        let ca = enrollment_test_ca("test-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let (issued, _, _) = enrollment_response_with_server_identity(&ca);
+        identity::publish_generation(
+            &config.runtime_dir,
+            enrollment_test_material(&issued, None),
+            None,
+            StageHooks::default(),
+        )
+        .await
+        .expect("publish a valid generation for node-1");
+        assert!(identity::identity_dir(&config.runtime_dir)
+            .join("current")
+            .exists());
+
+        let mut cache = NodeCache::new("a-different-node");
+        recover_identity_layout(&config, &mut cache).await;
+        assert_startup_adopted_no_identity(&config, &cache).await;
     }
 
     fn grpc_test_config_ref() -> &'static AgentGrpcConfig {
@@ -4499,6 +4588,7 @@ mod tests {
             let cache_guard = cache.lock().await;
             let resolved = identity::resolve_identity(
                 &config.runtime_dir,
+                "node-1",
                 cached_identity_paths(&cache_guard).as_ref(),
                 Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
                 true,
@@ -4536,6 +4626,7 @@ mod tests {
 
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             cached_identity_paths(&seeded).as_ref(),
             Some(test_server_validation(grpc)),
             true,
@@ -4582,6 +4673,7 @@ mod tests {
         );
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             cached_identity_paths(&cache_guard).as_ref(),
             Some(test_server_validation(grpc)),
             true,
@@ -4648,6 +4740,7 @@ mod tests {
         .unwrap();
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             None,
             Some(test_server_validation(grpc)),
             true,
@@ -4659,7 +4752,8 @@ mod tests {
             Some(first_published.generation.as_str())
         );
 
-        // A corrupted pointer is ignored and the newest valid generation wins.
+        // A corrupted current pointer is not a licence to scan the directory:
+        // recovery falls back to the recorded `previous` generation only.
         std::fs::write(
             identity::identity_dir(&config.runtime_dir).join("current"),
             "../escape",
@@ -4667,12 +4761,13 @@ mod tests {
         .unwrap();
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             None,
             Some(test_server_validation(grpc)),
             true,
         )
         .await
-        .expect("a corrupted pointer must fall through to the newest valid generation");
+        .expect("a corrupted current pointer must fall back to the recorded previous generation");
         assert_eq!(
             resolved.generation.as_deref(),
             Some(first_published.generation.as_str())
@@ -4706,6 +4801,7 @@ mod tests {
 
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             None,
             Some(test_server_validation(grpc)),
             true,
@@ -4785,6 +4881,7 @@ mod tests {
         );
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             cached_identity_paths(&restarted).as_ref(),
             Some(test_server_validation(config.agent.grpc.as_ref().unwrap())),
             true,
@@ -4855,6 +4952,7 @@ mod tests {
         // selected as identity material.
         let resolved = identity::resolve_identity(
             &config.runtime_dir,
+            "node-1",
             None,
             Some(test_server_validation(grpc)),
             true,

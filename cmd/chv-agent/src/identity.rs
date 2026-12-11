@@ -745,10 +745,17 @@ async fn validate_server_paths(
 
 async fn candidate_is_valid(
     paths: &IdentityPaths,
+    expected_node_id: &str,
     server_validation: Option<ServerValidation<'_>>,
     require_server: bool,
 ) -> Result<(), IdentityError> {
     validate_client_paths(paths).await?;
+    validate_certificate_identity(
+        &paths.client_certificate,
+        expected_node_id,
+        "node client certificate",
+    )
+    .await?;
     if require_server {
         let validation = server_validation.ok_or_else(|| {
             IdentityError::invalid(
@@ -757,6 +764,52 @@ async fn candidate_is_valid(
             )
         })?;
         validate_server_paths(paths, validation).await?;
+        let server_certificate = paths.server_certificate.as_deref().ok_or_else(|| {
+            IdentityError::invalid(
+                &paths.client_certificate,
+                "generation has no node-server certificate/key pair",
+            )
+        })?;
+        validate_certificate_identity(
+            server_certificate,
+            expected_node_id,
+            "node server certificate",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Refuse identity material whose certificate names a different node.
+///
+/// Loading a certificate and its matching key proves the pair is intact, not
+/// that it belongs to this node. Both node identities are minted with
+/// `CN = node_id`, so a recovered certificate that does not name the
+/// configured/cached node id is never safe to serve.
+async fn validate_certificate_identity(
+    path: &Path,
+    expected_node_id: &str,
+    role: &str,
+) -> Result<(), IdentityError> {
+    if expected_node_id.trim().is_empty() {
+        return Err(IdentityError::invalid(
+            path,
+            format!("{role} cannot be bound: no configured or cached node id is known"),
+        ));
+    }
+    let pem = tokio::fs::read(path)
+        .await
+        .map_err(|e| IdentityError::io("read certificate for identity binding", path, e))?;
+    let common_name = chv_agent_core::tls::certificate_common_name_from_pem(&pem, role)
+        .map_err(|reason| IdentityError::invalid(path, reason))?;
+    if common_name != expected_node_id {
+        return Err(IdentityError::invalid(
+            path,
+            format!(
+                "{role} names node {common_name:?}, not the expected node id \
+                 {expected_node_id:?}; refusing to adopt it"
+            ),
+        ));
     }
     Ok(())
 }
@@ -959,12 +1012,21 @@ pub async fn publish_generation(
     Ok(PublishedGeneration { generation, paths })
 }
 
-/// Resolve the newest usable identity: `current`, then `previous`, then every
-/// generation newest-first, then the pre-generation cache paths. A candidate
-/// must prove both pairs before it is selected; a corrupted current generation
-/// therefore falls back instead of failing startup.
+/// Resolve the newest usable identity: `current`, then `previous`, then the
+/// pre-generation cache paths, then the flat enrollment layout. A candidate
+/// must prove both pairs **and** that its certificate names `expected_node_id`
+/// before it is selected; a corrupted current generation therefore falls back
+/// instead of failing startup, and an identity for another node is refused.
+///
+/// Ordinary recovery deliberately does **not** scan `identity/` for
+/// pointerless generations. A complete but unreferenced generation is only
+/// legitimate in the enrollment-finalization crash window, where
+/// [`resolve_enrollment_generation`] matches it to the durable marker; letting
+/// ordinary recovery adopt any valid generation would re-admit the exact
+/// generation that finalization refused.
 pub async fn resolve_identity(
     runtime_dir: &Path,
+    expected_node_id: &str,
     cached: Option<&IdentityPaths>,
     server_validation: Option<ServerValidation<'_>>,
     require_server: bool,
@@ -978,15 +1040,11 @@ pub async fn resolve_identity(
             }
         }
     }
-    for generation in list_generations(&identity_dir).await {
-        if !candidates.contains(&generation) {
-            candidates.push(generation);
-        }
-    }
 
     for generation in candidates {
         let paths = IdentityPaths::for_generation(&identity_dir, &generation);
-        match candidate_is_valid(&paths, server_validation, require_server).await {
+        match candidate_is_valid(&paths, expected_node_id, server_validation, require_server).await
+        {
             Ok(()) => {
                 return Some(ResolvedIdentity {
                     paths,
@@ -1004,7 +1062,7 @@ pub async fn resolve_identity(
     }
 
     if let Some(paths) = cached {
-        match candidate_is_valid(paths, server_validation, require_server).await {
+        match candidate_is_valid(paths, expected_node_id, server_validation, require_server).await {
             Ok(()) => {
                 return Some(ResolvedIdentity {
                     paths: paths.clone(),
@@ -1024,7 +1082,7 @@ pub async fn resolve_identity(
     // layout existed. They are never overwritten by a rotation, so they are
     // still the last-known-good pair when the only generation is damaged.
     let legacy = IdentityPaths::legacy(runtime_dir);
-    match candidate_is_valid(&legacy, server_validation, require_server).await {
+    match candidate_is_valid(&legacy, expected_node_id, server_validation, require_server).await {
         Ok(()) => Some(ResolvedIdentity {
             paths: legacy,
             generation: None,
@@ -1055,9 +1113,10 @@ pub struct EnrollmentGeneration {
 /// bootstrap token. A mismatched, metadata-less, unreadable, or invalid
 /// generation is skipped, never adopted.
 ///
-/// Normal rotation resolution ([`resolve_identity`]) is unaffected: a valid
-/// `current`/`previous` is still preferred and a pointerless generation never
-/// silently replaces it for rotation.
+/// Ordinary recovery ([`resolve_identity`]) never scans for pointerless
+/// generations: it considers only `current` and `previous` (plus the legacy
+/// cache/layout paths). A valid `current`/`previous` still wins over an
+/// orphaned generation, and an orphaned generation can never replace it.
 pub async fn resolve_enrollment_generation(
     runtime_dir: &Path,
     intent: &EnrollmentIntent,
@@ -1076,7 +1135,8 @@ pub async fn resolve_enrollment_generation(
             continue;
         }
         let paths = IdentityPaths::for_generation(&identity_dir, &generation);
-        match candidate_is_valid(&paths, server_validation, require_server).await {
+        match candidate_is_valid(&paths, &metadata.node_id, server_validation, require_server).await
+        {
             Ok(()) => {
                 return Some(EnrollmentGeneration {
                     generation,
