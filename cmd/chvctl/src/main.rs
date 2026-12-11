@@ -194,19 +194,13 @@ mod tests {
 
     #[test]
     fn restoring_sigpipe_replaces_an_ignored_disposition() {
-        // SAFETY: process-local signal disposition, restored before the test
-        // returns so other tests in this binary are unaffected.
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        }
+        // SAFETY: process-local signal disposition, restored from the
+        // captured original before the test returns.
+        let original = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 
         restore_default_sigpipe();
 
-        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let previous = unsafe { libc::signal(libc::SIGPIPE, original) };
         assert_eq!(previous, libc::SIG_DFL);
-
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        }
     }
 }
