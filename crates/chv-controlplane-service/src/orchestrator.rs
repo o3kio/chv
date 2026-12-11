@@ -15,7 +15,7 @@ use chv_controlplane_types::domain::{
 use chv_errors::ChvError;
 use chv_observability::{CHV_NODES_READY, CHV_OPERATION_DURATION_SECONDS, CHV_VMS_TOTAL};
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use chv_common::hypervisor::HypervisorOverrides;
 
@@ -1754,6 +1754,46 @@ impl Orchestrator {
                         }
                     })
                     .await?;
+                // R2-2 upgrade/backfill: a volume created or attached before
+                // the agent started recording volume generations has no local
+                // observation, so its destroy equality check would refuse
+                // deterministically after the BFF already committed the
+                // tombstone. Backfill the journaled caller generation through
+                // the side-effect-free ObserveVolumeGeneration RPC before the
+                // destroy. This is best-effort: an older agent without the RPC
+                // has no equality check to satisfy, and a transient failure
+                // means the agent's check fails closed and the operation
+                // retries (re-running this seed). The CP's accept-time
+                // comparison is the authoritative guard; this only makes the
+                // agent-side defense in depth applicable to pre-upgrade
+                // volumes.
+                match client
+                    .observe_volume_generation(
+                        node_id,
+                        &row.resource_id,
+                        expected_generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ChvError::Unimplemented { .. }) => {
+                        debug!(
+                            volume_id = %row.resource_id,
+                            operation_id = %row.operation_id,
+                            "agent does not implement ObserveVolumeGeneration; relying on its existing observation"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            volume_id = %row.resource_id,
+                            operation_id = %row.operation_id,
+                            error = %error,
+                            "volume generation backfill failed; the agent destroy check will fail closed if it has no observation"
+                        );
+                    }
+                }
                 client
                     .delete_volume(
                         node_id,
@@ -6254,6 +6294,107 @@ mod tests {
         }
     }
 
+    /// R2-2 upgrade path: dispatch must backfill the agent's observed volume
+    /// generation from the operation's caller value BEFORE the destroy, so a
+    /// volume that predates the agent's generation recording can still delete.
+    /// The reconcile mock records the seed and the lifecycle mock records the
+    /// delete; both must carry the same pre-delete generation.
+    #[tokio::test]
+    async fn delete_volume_dispatch_backfills_the_agent_generation_before_destroy() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-bf").await;
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+             VALUES ('vol-bf', 'node-bf', 'Vol vol-bf', 1073741824, 'lvm')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, expected_generation, requested_at, updated_at) \
+             VALUES ('op-bf', 'idem-op-bf', 'Volume', 'vol-bf', 'DeleteVolume', 'Accepted', 8, 7, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed delete op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        let reconcile = MockReconcileAgent::default();
+        {
+            let socket = pattern.replace("{node_id}", "node-bf");
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let lifecycle_service =
+                proto::lifecycle_service_server::LifecycleServiceServer::new(lifecycle.clone());
+            let reconcile_service =
+                proto::reconcile_service_server::ReconcileServiceServer::new(reconcile.clone());
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(lifecycle_service)
+                    .add_service(reconcile_service)
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let seeds = reconcile
+            .volume_generation_observations
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(seeds.len(), 1, "one backfill before the one destroy");
+        assert_eq!(seeds[0].node_id, "node-bf");
+        assert_eq!(seeds[0].volume_id, "vol-bf");
+        assert_eq!(seeds[0].generation, 7);
+        assert_eq!(
+            seeds[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("7"),
+            "the seed carries the caller's pre-bump generation"
+        );
+
+        let deletes = lifecycle.delete_calls.lock().unwrap().clone();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].volume_id, "vol-bf");
+        assert_eq!(
+            deletes[0].expected_generation, 7,
+            "the delete carries the same value the agent was seeded with"
+        );
+    }
+
     /// E07.2c: an `nfs` delete re-resolves the node's export facts at
     /// dispatch (never a guessed path) and carries the create-side block
     /// in `volume_spec_json`, including the volume row's recorded
@@ -7808,6 +7949,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockReconcileAgent {
         vm_applies: std::sync::Arc<std::sync::Mutex<Vec<proto::ApplyVmDesiredStateRequest>>>,
+        volume_generation_observations:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::ObserveVolumeGenerationRequest>>>,
     }
 
     fn mock_ok_ack(operation_id: &str) -> proto::AckResponse {
@@ -7864,6 +8007,23 @@ mod tests {
             _request: tonic::Request<proto::AcknowledgeDesiredStateVersionRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Ok(tonic::Response::new(mock_ok_ack("")))
+        }
+
+        async fn observe_volume_generation(
+            &self,
+            request: tonic::Request<proto::ObserveVolumeGenerationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let inner = request.into_inner();
+            let operation_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.volume_generation_observations
+                .lock()
+                .unwrap()
+                .push(inner);
+            Ok(tonic::Response::new(mock_ok_ack(&operation_id)))
         }
     }
 

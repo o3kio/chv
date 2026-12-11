@@ -384,6 +384,58 @@ impl NodeClient {
         result
     }
 
+    /// Backfill the agent's observed volume generation before a destroy.
+    ///
+    /// `ObserveVolumeGeneration` is side-effect-free: it records the
+    /// generation without opening, mounting, attaching, or destroying
+    /// anything. Delete dispatch calls it with the operation's journaled
+    /// caller generation so a volume created or attached before the agent
+    /// recorded volume generations can still satisfy the agent's equality
+    /// check. The control plane's accept-time comparison is the authoritative
+    /// guard; this call never decides whether the caller may delete.
+    pub async fn observe_volume_generation(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: u64,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::ObserveVolumeGenerationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            generation,
+        };
+        let method = "observe_volume_generation";
+        let span = tracing::info_span!("observe_volume_generation", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.reconcile
+                .observe_volume_generation(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     pub async fn apply_network_desired_state(
         &mut self,
         node_id: &str,

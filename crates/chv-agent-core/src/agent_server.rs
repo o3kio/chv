@@ -969,6 +969,64 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         }))
     }
 
+    async fn observe_volume_generation(
+        &self,
+        req: Request<proto::ObserveVolumeGenerationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        // Review R2-2: a volume created or attached before this agent
+        // recorded volume generations has no local observation, so the
+        // destroy equality check would deterministically refuse it after the
+        // control plane has already tombstoned and journaled the delete. This
+        // RPC is the side-effect-free backfill: it records the generation the
+        // caller observed and touches no storage. It is safe in core-managed
+        // mode (unlike apply_volume_desired_state) because it never opens or
+        // attaches anything.
+        //
+        // The control plane's accept-time equality against
+        // volume_desired_state.desired_generation is the authoritative guard;
+        // this only makes the agent's defense-in-depth check applicable to
+        // pre-upgrade volumes. A caller cannot use it to bypass the CP check,
+        // because the CP seeds the journaled caller value and still refuses a
+        // stale observation before journaling the operation.
+        let inner = req.into_inner();
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument("invalid volume_id"));
+        }
+        if inner.generation == 0 {
+            return Err(Status::invalid_argument(
+                "generation must be greater than zero",
+            ));
+        }
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let mut cache = self.cache.lock().await;
+        let current = cache
+            .get_generation("volume", &inner.volume_id)
+            .and_then(|value| value.parse::<u64>().ok());
+        // Idempotent and monotonic: re-seeding the same value is a no-op and an
+        // older value never replaces a newer observation. If the node already
+        // observed a newer generation, the destroy equality still fails closed
+        // rather than accepting a stale caller value.
+        if current.is_none_or(|current| current < inner.generation) {
+            cache.observe_generation("volume", &inner.volume_id, inner.generation.to_string());
+            self.persist_cache(&cache).await;
+        }
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: "ok".to_string(),
+                node_observed_generation: cache.observed_generation.clone(),
+                error_code: "".to_string(),
+                human_summary: format!(
+                    "volume {} generation {} observed",
+                    inner.volume_id, inner.generation
+                ),
+            }),
+        }))
+    }
+
     async fn apply_network_desired_state(
         &self,
         req: Request<proto::ApplyNetworkDesiredStateRequest>,
@@ -7762,6 +7820,106 @@ mod tests {
         assert!(
             opens.events.lock().unwrap().is_empty(),
             "a refused generation check must not close or destroy anything"
+        );
+    }
+
+    /// Review R2-2: a volume created or attached before the agent recorded
+    /// volume generations has no local observation. The delete equality check
+    /// must still fail closed for it, but the control plane's backfill RPC
+    /// establishes the journaled caller generation before the destroy, so the
+    /// upgraded node can delete it. The RPC is side-effect-free, idempotent,
+    /// and monotonic.
+    #[tokio::test]
+    async fn pre_upgrade_volume_is_backfilled_before_delete() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        // Pre-fix attach behaviour: a live handle exists, but nothing ever
+        // recorded `volume_generations` for the volume.
+        server
+            .cache
+            .lock()
+            .await
+            .volume_handles
+            .insert("vol-upgrade".to_string(), "handle-upgrade".to_string());
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("volume", "vol-upgrade")
+                .is_none(),
+            "the fixture must model a pre-upgrade volume with no observation"
+        );
+
+        let request = |generation: u64| {
+            let mut request = delete_volume_request("vol-upgrade", "");
+            // The CP dispatches the post-bump desired generation in the meta;
+            // the caller's pre-bump value rides `expected_generation`.
+            request.meta = Some(test_meta("8"));
+            request.expected_generation = generation;
+            request
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request(7)),
+        )
+        .await
+        .expect_err("an unobserved volume must still fail closed before backfill");
+        assert!(error.message().contains("no generation"), "{error}");
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "the failed check must not close or destroy anything"
+        );
+
+        let seed = |generation: u64| proto::ObserveVolumeGenerationRequest {
+            meta: Some(test_meta("7")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-upgrade".to_string(),
+            generation,
+        };
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(7)),
+        )
+        .await
+        .expect("the control plane backfill must succeed");
+        // Idempotent replay and a stale (older) seed are both no-ops.
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(7)),
+        )
+        .await
+        .expect("idempotent backfill");
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(5)),
+        )
+        .await
+        .expect("older backfill");
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("volume", "vol-upgrade")
+                .map(String::as_str),
+            Some("7"),
+            "backfill is monotonic and idempotent"
+        );
+
+        proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request(7)),
+        )
+        .await
+        .expect("the backfilled volume must delete");
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-upgrade".to_string(),
+                "local".to_string(),
+                "vol-upgrade.img".to_string(),
+            )],
+            "the delete must reach destroy after the backfill"
         );
     }
 

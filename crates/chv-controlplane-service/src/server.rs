@@ -2014,6 +2014,19 @@ impl proto::reconcile_service_server::ReconcileService for ReconcileServer {
         )
     }
 
+    /// Backfill-only RPC: the control plane is the caller (dispatch to an
+    /// agent), never the server, so its own ReconcileService surface stays
+    /// closed like the other legacy shims.
+    async fn observe_volume_generation(
+        &self,
+        _request: Request<proto::ObserveVolumeGenerationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        Err(Status::unimplemented(
+            "observe_volume_generation is a control-plane to agent backfill; \
+             the control plane does not serve it",
+        ))
+    }
+
     async fn acknowledge_desired_state_version(
         &self,
         request: Request<proto::AcknowledgeDesiredStateVersionRequest>,

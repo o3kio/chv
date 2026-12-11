@@ -190,6 +190,22 @@ message ApplyVolumeDesiredStateRequest {
   DesiredStateFragment fragment = 4;
 }
 
+// Side-effect-free backfill of the generation this node observed for a
+// volume. Destroy dispatch calls it with the caller's pre-delete
+// `expected_generation` so a volume created or attached before the agent
+// recorded volume generations can still satisfy the delete equality
+// precondition. The control plane's accept-time comparison against
+// `volume_desired_state.desired_generation` remains the authoritative
+// guard; this only records the journaled caller generation on the node.
+// It is idempotent and monotonic (an older value never replaces a newer
+// observation), and it does not mount, open, attach, or destroy anything.
+message ObserveVolumeGenerationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 generation = 4;
+}
+
 message ApplyNetworkDesiredStateRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -610,6 +626,10 @@ service ReconcileService {
   rpc ApplyVolumeDesiredState(ApplyVolumeDesiredStateRequest) returns (AckResponse);
   rpc ApplyNetworkDesiredState(ApplyNetworkDesiredStateRequest) returns (AckResponse);
   rpc AcknowledgeDesiredStateVersion(AcknowledgeDesiredStateVersionRequest) returns (AckResponse);
+  // Backfill-only recovery for pre-upgrade volumes (see
+  // ObserveVolumeGenerationRequest): the node records a generation without
+  // any storage side effect.
+  rpc ObserveVolumeGeneration(ObserveVolumeGenerationRequest) returns (AckResponse);
 }
 
 service LifecycleService {
