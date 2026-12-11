@@ -42,18 +42,6 @@ pub enum ChvError {
     #[error("unimplemented: {reason}")]
     Unimplemented { reason: String },
 
-    /// A deterministic refusal that carries a stable contract code
-    /// (`VOLUME_MIGRATION_UNSUPPORTED`, `VOLUME_MIGRATION_IN_PROGRESS`, …).
-    ///
-    /// The code is the machine-readable half of the refusal: callers branch on
-    /// it, never on the message, and must not retry it. Maps to
-    /// `FAILED_PRECONDITION` (HTTP 409, gRPC `FAILED_PRECONDITION`). Raw
-    /// `Result.error_code` fields that predate this variant keep their
-    /// transport code; stord's copy RPCs surface `code` itself so the agent
-    /// does not string-match `human_summary`.
-    #[error("precondition failed: {code} — {reason}")]
-    Precondition { code: String, reason: String },
-
     /// A cluster capability is present but disabled by configuration
     /// (`cluster.enabled`/`migration.live.enabled`/… is false). Distinct from
     /// `Unimplemented` so callers and operators can tell "not built" from
@@ -306,9 +294,6 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::unavailable(format!("{resource} unavailable"))
             }
             ChvError::Unimplemented { reason } => tonic::Status::unimplemented(reason.clone()),
-            ChvError::Precondition { code, reason } => {
-                tonic::Status::failed_precondition(format!("{code}: {reason}"))
-            }
             ChvError::FeatureDisabled { feature } => {
                 tonic::Status::unimplemented(format!("feature disabled: {feature}"))
             }
