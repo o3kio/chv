@@ -7109,6 +7109,38 @@ mod tests {
 
     #[tonic::async_trait]
     impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockStord {
+        // E08: the offline copy RPCs are not exercised by these mocks; the
+        // agent carrier has its own suite.
+        async fn copy_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CopyVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CopyVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_volume_copy_status(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::GetVolumeCopyStatusRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::GetVolumeCopyStatusResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CancelVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn commit_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CommitVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CommitVolumeCopyResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,
@@ -7457,6 +7489,38 @@ mod tests {
 
     #[tonic::async_trait]
     impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockCleanupStord {
+        // E08: the offline copy RPCs are not exercised by these mocks; the
+        // agent carrier has its own suite.
+        async fn copy_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CopyVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CopyVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_volume_copy_status(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::GetVolumeCopyStatusRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::GetVolumeCopyStatusResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CancelVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn commit_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CommitVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CommitVolumeCopyResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,

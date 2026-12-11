@@ -616,6 +616,35 @@ mod tests {
 
     #[tonic::async_trait]
     impl StorageService for RecordingStord {
+        // E08: offline copy is not exercised by this recorder.
+        async fn copy_volume(
+            &self,
+            _req: Request<stord_proto::CopyVolumeRequest>,
+        ) -> Result<Response<stord_proto::CopyVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_volume_copy_status(
+            &self,
+            _req: Request<stord_proto::GetVolumeCopyStatusRequest>,
+        ) -> Result<Response<stord_proto::GetVolumeCopyStatusResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_copy(
+            &self,
+            _req: Request<stord_proto::CancelVolumeCopyRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn commit_volume_copy(
+            &self,
+            _req: Request<stord_proto::CommitVolumeCopyRequest>,
+        ) -> Result<Response<stord_proto::CommitVolumeCopyResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn open_volume(
             &self,
             req: Request<stord_proto::OpenVolumeRequest>,
