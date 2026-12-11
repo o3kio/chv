@@ -40,6 +40,18 @@ A container leg or several processes on one kernel never counts as
 | E12 | `E12-ha-lite.md` | quorum loss, confirmed IPMI/Redfish fence, restart after fence, split-brain refusal, no fencing = no HA | bare-metal 3-node + BMC |
 | E13 | `E13-qualification.md` | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off | 3-node and 5-node bare metal |
 
+E12 HA-lite is **not** satisfied by a nested lab. It still requires a bare-metal
+3-node lane plus a confirmed BMC/PDU fence, as the row above states.
+
+## Lab infrastructure evidence (not epic completion)
+
+These files support the cluster labs but do not complete an epic or a
+qualification lane.
+
+| File | Content | Lane |
+|---|---|---|
+| [`E12-nested-lab.md`](E12-nested-lab.md) | three nested L2 nodes on dedicated management/storage/migration networks, host SSH, nested `svm` + `KVM_CREATE_VM`, an L3 CHV guest boot proof, and `0.4.0` package install / single-host enrollment status | lab-only |
+
 ## Cross-references
 
 - Canonical decisions: [`docs/plans/2026-12-08-cluster-canonical-decisions.md`](../../plans/2026-12-08-cluster-canonical-decisions.md)
