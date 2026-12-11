@@ -5986,10 +5986,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // authoritative reference. Journal identifiers are escape_debug'd,
         // not trusted: identifier admission historically accepts control
         // characters, and this record must stay single-line.
+        // Volume subjects have no VM identity; log their (informational)
+        // field as n/a rather than echoing an arbitrary operator value.
+        let requested_vm_id = if inner.vm_id.is_empty() {
+            "n/a"
+        } else {
+            inner.vm_id.as_str()
+        };
         tracing::info!(
             operation_id = %resolved.entry.operation.id.as_str().escape_debug(),
             subject = %resolved.entry.operation.subject.as_str().escape_debug(),
-            requested_vm_id = %inner.vm_id,
+            requested_vm_id,
             succeeded,
             note,
             requested_by,

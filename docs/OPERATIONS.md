@@ -995,8 +995,8 @@ grpcurl \
 
 Use `"disposition": "succeeded"` when the real-world state matches the
 operation's intent (e.g. the VM is actually running after a stuck start), and
-`"failed"` when it does not. Volume-subject operations (snapshot/clone) have
-no VM identity, so send `"vm_id": ""`; `operation_id` is authoritative and the
+`"failed"` when it does not. Volume snapshot/clone operations have no VM
+identity, so send `"vm_id": ""`; `operation_id` is authoritative and the
 agent resolves the subject from its journal. For a VM-subject operation the
 `vm_id` must be non-empty and match the journaled subject. The resolution
 terminal-persists the operation

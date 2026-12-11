@@ -158,10 +158,10 @@ struct Work {
 /// request envelope cannot be parsed.
 ///
 /// The fallback locks only the journal subject (a clone's target). That is
-/// safe today because `SnapshotVolume`/`CloneVolume`/`SnapshotVm` still return
-/// `Unsupported` from the runtime before any effect, and the runtime parses
-/// the same `CanonicalRequest` envelope before executing. **Before enabling a
-/// clone execution path, this fallback must be revisited**: an unparseable
+/// safe today because the runtime returns `Unsupported` for
+/// `SnapshotVolume`/`CloneVolume`/`SnapshotVm` before any effect, so no work
+/// reads the source under a lock set this fallback derived. **Before enabling
+/// a clone execution path, this fallback must be revisited**: an unparseable
 /// clone envelope must not let an effect run that reads the source without
 /// holding the source lock.
 fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubject> {
