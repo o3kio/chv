@@ -2381,7 +2381,7 @@ mod tests {
             );
             tokio::task::yield_now().await;
             spins += 1;
-            if spins % 64 == 0 {
+            if spins.is_multiple_of(64) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
