@@ -1900,7 +1900,14 @@ pub async fn mutate_vm(
         }
         state
             .mutations
-            .migrate_vm_with_mode(vm_id, target_node_id, pause_first, mode, claims.sub)
+            .migrate_vm_with_mode_and_audit(
+                vm_id,
+                target_node_id,
+                pause_first,
+                mode,
+                claims.sub,
+                ticket.as_ref(),
+            )
             .await?
     } else {
         state

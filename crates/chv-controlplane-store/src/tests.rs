@@ -2758,6 +2758,313 @@ async fn test_set_scheduling_paused_audit_commit_failure_rolls_back_the_intent()
     assert_eq!(outbox_rows, 0, "the enqueue must not survive the rollback");
 }
 
+/// #706 PR 7: the volume attach/detach intent and its audit-outbox row are
+/// one commit. An in-tx rejection (missing volume) rolls the enqueue back;
+/// the `None` branch keeps the original autocommit statement.
+#[tokio::test]
+async fn test_set_volume_attachment_audit_is_atomic_with_the_intent() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-attach-atomic", 1, Some("Active")).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-attach-atomic', 'vm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let input = VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-attach-atomic").unwrap(),
+        desired_generation: Generation::new(2),
+        desired_status: Some("Active".into()),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: Some(ResourceId::new("vm-attach-atomic").unwrap()),
+        requested_unix_ms: 2_000,
+    };
+    let insert = test_audit_insert(
+        "ob-attach-atomic",
+        "AttachVolume",
+        "volume",
+        "vol-attach-atomic",
+    );
+    repo.set_volume_attachment(&input, Some(&insert))
+        .await
+        .expect("the adopted attachment write commits");
+
+    assert_eq!(
+        vds_shape(&pool, "vol-attach-atomic").await,
+        (2, Some("Active".into()), Some("vm-attach-atomic".into())),
+        "the attachment intent committed"
+    );
+    let (outbox_id,): (String,) =
+        sqlx::query_as("SELECT outbox_id FROM audit_outbox WHERE outbox_id = 'ob-attach-atomic'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(outbox_id, "ob-attach-atomic");
+
+    // A missing volume is the in-tx rejection: neither the (never applied)
+    // patch nor its outbox row may commit.
+    let missing = VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-attach-missing").unwrap(),
+        ..input.clone()
+    };
+    let rejected = repo
+        .set_volume_attachment(
+            &missing,
+            Some(&test_audit_insert(
+                "ob-attach-missing",
+                "AttachVolume",
+                "volume",
+                "vol-attach-missing",
+            )),
+        )
+        .await;
+    assert!(matches!(rejected, Err(StoreError::NotFound { .. })));
+
+    // The `None` branch is unchanged: it writes the intent with no evidence.
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-attach-atomic").unwrap(),
+            desired_generation: Generation::new(3),
+            ..input
+        },
+        None,
+    )
+    .await
+    .expect("the unadopted patch still applies");
+    assert_eq!(vds_shape(&pool, "vol-attach-atomic").await.0, 3);
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox_rows, 1,
+        "rejections and the None branch enqueue nothing"
+    );
+}
+
+/// #706 PR 7: the volume resize intent and its audit-outbox row are one
+/// commit, same shape as the attachment patch.
+#[tokio::test]
+async fn test_set_volume_resize_audit_is_atomic_with_the_intent() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-resize-atomic", 1, Some("Active")).await;
+
+    let input = VolumeResizePatchInput {
+        volume_id: ResourceId::new("vol-resize-atomic").unwrap(),
+        desired_generation: Generation::new(2),
+        desired_status: Some("Active".into()),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        resize_to_bytes: Some(4096),
+        requested_unix_ms: 2_000,
+    };
+    repo.set_volume_resize(
+        &input,
+        Some(&test_audit_insert(
+            "ob-resize-atomic",
+            "ResizeVolume",
+            "volume",
+            "vol-resize-atomic",
+        )),
+    )
+    .await
+    .expect("the adopted resize write commits");
+
+    let (generation, resize): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, resize_to_bytes FROM volume_desired_state \
+         WHERE volume_id = 'vol-resize-atomic'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 2, "the resize intent committed");
+    assert_eq!(resize, Some(4096));
+
+    let missing = VolumeResizePatchInput {
+        volume_id: ResourceId::new("vol-resize-missing").unwrap(),
+        ..input.clone()
+    };
+    let rejected = repo
+        .set_volume_resize(
+            &missing,
+            Some(&test_audit_insert(
+                "ob-resize-missing",
+                "ResizeVolume",
+                "volume",
+                "vol-resize-missing",
+            )),
+        )
+        .await;
+    assert!(matches!(rejected, Err(StoreError::NotFound { .. })));
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1, "a rejected resize enqueues nothing");
+}
+
+/// #706 PR 7: a fresh clone target and its audit-outbox row are one commit.
+/// An idempotent replay writes no state and must enqueue nothing, so the
+/// direct path records that request instead.
+#[tokio::test]
+async fn test_materialize_clone_target_audit_commits_with_a_fresh_target_only() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_clone_source_volume(&pool, "vol-clone-audit-src", 2048).await;
+
+    let outcome = repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-clone-audit-src").unwrap(),
+            &clone_target_spec("vol-clone-audit-dst"),
+            false,
+            Some(&test_audit_insert(
+                "ob-clone-audit",
+                "CloneVolume",
+                "volume",
+                "vol-clone-audit-src",
+            )),
+        )
+        .await
+        .expect("the adopted clone commits");
+    assert!(outcome.created);
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1, "the fresh target's evidence committed");
+
+    let replay = repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-clone-audit-src").unwrap(),
+            &clone_target_spec("vol-clone-audit-dst"),
+            true,
+            Some(&test_audit_insert(
+                "ob-clone-replay",
+                "CloneVolume",
+                "volume",
+                "vol-clone-audit-src",
+            )),
+        )
+        .await
+        .expect("the replay is an idempotent success");
+    assert!(!replay.created);
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox_rows, 1,
+        "a no-op replay writes no state and enqueues nothing"
+    );
+}
+
+/// #706 PR 7: operation acceptance and its audit-outbox row are one commit.
+/// An already-accepted replay performs no guarded UPDATE, so it enqueues
+/// nothing and the direct path records that request.
+#[tokio::test]
+async fn test_accept_if_pending_adopted_commits_state_and_evidence_once() {
+    use chv_controlplane_types::domain::OperationId;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    let operation_id = OperationId::new("op-accept-atomic").unwrap();
+    sqlx::query(
+        r#"INSERT INTO operations
+           (operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_by, desired_generation,
+            requested_at, created_at, updated_at)
+           VALUES ('op-accept-atomic', 'op-accept-atomic', 'vm', 'vm-accept-atomic',
+                   'SnapshotVm', 'Pending', 'tester', 1,
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(repo
+        .accept_if_pending_adopted(
+            &operation_id,
+            3_000,
+            Some(&test_audit_insert(
+                "ob-accept-atomic",
+                "SnapshotVm",
+                "vm",
+                "vm-accept-atomic",
+            )),
+        )
+        .await
+        .expect("the adopted acceptance commits"));
+
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-accept-atomic'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Accepted");
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1, "the acceptance and its evidence committed");
+
+    assert!(!repo
+        .accept_if_pending_adopted(
+            &operation_id,
+            4_000,
+            Some(&test_audit_insert(
+                "ob-accept-replay",
+                "SnapshotVm",
+                "vm",
+                "vm-accept-atomic",
+            )),
+        )
+        .await
+        .expect("the replay is not an error"));
+    let (outbox_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows, 1, "a no-op acceptance replay enqueues nothing");
+}
+
+fn test_audit_insert(
+    outbox_id: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: &str,
+) -> AuditOutboxInsert {
+    AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: format!("audit-{outbox_id}"),
+        payload: AuditLogInsert {
+            occurred_at_ms: 2_000,
+            actor_id: "tester".into(),
+            actor_username: "tester".into(),
+            actor_role: "admin".into(),
+            action: action.into(),
+            method: "gRPC".into(),
+            path: format!("chv.controlplane.node.v1.LifecycleService/{action}"),
+            resource_kind: Some(resource_kind.into()),
+            resource_id: Some(resource_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: "{}".into(),
+        },
+        created_at_ms: 2_000,
+    }
+}
+
 /// #706 PR 3c: the drain-intent upsert and its audit-outbox row are one
 /// commit. The upsert has no in-tx rejection path (it inserts or patches
 /// unconditionally), so only the committed pair is asserted here; the
@@ -3281,6 +3588,7 @@ async fn test_materialize_clone_target_inserts_rows_in_one_tx() {
             &ResourceId::new("vol-ct-src").unwrap(),
             &clone_target_spec("vol-ct-dst"),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3329,6 +3637,7 @@ async fn test_materialize_clone_target_fails_closed_on_existing_target() {
             &ResourceId::new("vol-ct-src").unwrap(),
             &clone_target_spec("vol-ct-dst"),
             false,
+            None,
         )
         .await
     {
@@ -3360,6 +3669,7 @@ async fn test_materialize_clone_target_replay_is_idempotent() {
             &ResourceId::new("vol-ct-src").unwrap(),
             &clone_target_spec("vol-ct-dst"),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3382,6 +3692,7 @@ async fn test_materialize_clone_target_replay_is_idempotent() {
             &ResourceId::new("vol-ct-src").unwrap(),
             &clone_target_spec("vol-ct-dst"),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -3414,6 +3725,7 @@ async fn test_materialize_clone_target_replay_with_reshaped_target_fails_closed(
         &ResourceId::new("vol-ct-src").unwrap(),
         &clone_target_spec("vol-ct-dst"),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -3431,6 +3743,7 @@ async fn test_materialize_clone_target_replay_with_reshaped_target_fails_closed(
             &ResourceId::new("vol-ct-src").unwrap(),
             &clone_target_spec("vol-ct-dst"),
             true,
+            None,
         )
         .await
     {
@@ -3484,13 +3797,19 @@ async fn test_concurrent_materialize_clone_target_exactly_one_wins() {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
         let spec = clone_target_spec("vol-ct-dst");
-        tokio::spawn(async move { repo.materialize_clone_target(&source, &spec, false).await })
+        tokio::spawn(async move {
+            repo.materialize_clone_target(&source, &spec, false, None)
+                .await
+        })
     };
     let b = {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
         let spec = clone_target_spec("vol-ct-dst");
-        tokio::spawn(async move { repo.materialize_clone_target(&source, &spec, false).await })
+        tokio::spawn(async move {
+            repo.materialize_clone_target(&source, &spec, false, None)
+                .await
+        })
     };
 
     let results = vec![a.await.unwrap(), b.await.unwrap()];
@@ -3550,7 +3869,10 @@ async fn test_materialize_clone_target_reads_source_under_write_lock() {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
         let spec = clone_target_spec("vol-ct-dst");
-        tokio::spawn(async move { repo.materialize_clone_target(&source, &spec, false).await })
+        tokio::spawn(async move {
+            repo.materialize_clone_target(&source, &spec, false, None)
+                .await
+        })
     };
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
@@ -4115,15 +4437,18 @@ async fn volume_attachment_patch_refuses_to_journal_over_a_deleting_tombstone() 
 
     for attached_vm_id in [Some("vm-s1"), None] {
         let err = repo
-            .set_volume_attachment(&VolumeAttachmentPatchInput {
-                volume_id: ResourceId::new("vol-s1-attach").unwrap(),
-                desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
-                desired_status: None,
-                requested_by: Some("test".into()),
-                updated_by: None,
-                attached_vm_id: attached_vm_id.map(|id| ResourceId::new(id).unwrap()),
-                requested_unix_ms: CP_WALL_CLOCK_GENERATION,
-            })
+            .set_volume_attachment(
+                &VolumeAttachmentPatchInput {
+                    volume_id: ResourceId::new("vol-s1-attach").unwrap(),
+                    desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
+                    desired_status: None,
+                    requested_by: Some("test".into()),
+                    updated_by: None,
+                    attached_vm_id: attached_vm_id.map(|id| ResourceId::new(id).unwrap()),
+                    requested_unix_ms: CP_WALL_CLOCK_GENERATION,
+                },
+                None,
+            )
             .await
             .expect_err("an attach/detach patch over a tombstone must fail");
         assert!(
@@ -4146,15 +4471,18 @@ async fn volume_resize_patch_refuses_to_journal_over_a_deleting_tombstone() {
     seed_vds_volume(&pool, "vol-s1-resize", 2, Some("Deleting")).await;
 
     let err = repo
-        .set_volume_resize(&VolumeResizePatchInput {
-            volume_id: ResourceId::new("vol-s1-resize").unwrap(),
-            desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
-            desired_status: None,
-            requested_by: Some("test".into()),
-            updated_by: None,
-            resize_to_bytes: Some(2_048),
-            requested_unix_ms: CP_WALL_CLOCK_GENERATION,
-        })
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-s1-resize").unwrap(),
+                desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(2_048),
+                requested_unix_ms: CP_WALL_CLOCK_GENERATION,
+            },
+            None,
+        )
         .await
         .expect_err("a resize patch over a tombstone must fail");
     assert!(
@@ -4706,15 +5034,18 @@ async fn volume_attachment_patch_refuses_to_attach_to_a_succeeded_delete_tombsto
     .unwrap();
 
     let err = repo
-        .set_volume_attachment(&VolumeAttachmentPatchInput {
-            volume_id: ResourceId::new("vol-792-attach").unwrap(),
-            desired_generation: Generation::new(2),
-            desired_status: None,
-            requested_by: Some("test".into()),
-            updated_by: None,
-            attached_vm_id: Some(ResourceId::new("vm-792-tomb").unwrap()),
-            requested_unix_ms: 2_000,
-        })
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: ResourceId::new("vol-792-attach").unwrap(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                attached_vm_id: Some(ResourceId::new("vm-792-tomb").unwrap()),
+                requested_unix_ms: 2_000,
+            },
+            None,
+        )
         .await
         .expect_err("attaching to a succeeded-delete tombstone must be refused");
     assert!(
@@ -4762,15 +5093,18 @@ async fn volume_attachment_patch_still_detaches_from_a_succeeded_delete_tombston
         .await
         .unwrap();
 
-    repo.set_volume_attachment(&VolumeAttachmentPatchInput {
-        volume_id: ResourceId::new("vol-792-detach").unwrap(),
-        desired_generation: Generation::new(2),
-        desired_status: None,
-        requested_by: Some("test".into()),
-        updated_by: None,
-        attached_vm_id: None,
-        requested_unix_ms: 2_000,
-    })
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-792-detach").unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: None,
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: None,
+            requested_unix_ms: 2_000,
+        },
+        None,
+    )
     .await
     .expect("detaching from a tombstone must still succeed");
     assert_eq!(
@@ -4792,15 +5126,18 @@ async fn volume_patches_still_apply_to_a_live_volume() {
         .await
         .unwrap();
 
-    repo.set_volume_attachment(&VolumeAttachmentPatchInput {
-        volume_id: ResourceId::new("vol-s1-live").unwrap(),
-        desired_generation: Generation::new(2),
-        desired_status: None,
-        requested_by: Some("test".into()),
-        updated_by: None,
-        attached_vm_id: Some(ResourceId::new("vm-live").unwrap()),
-        requested_unix_ms: 2_000,
-    })
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-s1-live").unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: None,
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: Some(ResourceId::new("vm-live").unwrap()),
+            requested_unix_ms: 2_000,
+        },
+        None,
+    )
     .await
     .expect("a patch on a live (non-tombstoned) volume must still apply");
 
@@ -4822,15 +5159,18 @@ async fn volume_patch_stale_generation_is_still_the_stale_generation_error() {
     seed_vds_volume(&pool, "vol-s1-stale", 100, Some("Active")).await;
 
     let err = repo
-        .set_volume_attachment(&VolumeAttachmentPatchInput {
-            volume_id: ResourceId::new("vol-s1-stale").unwrap(),
-            desired_generation: Generation::new(50),
-            desired_status: None,
-            requested_by: Some("test".into()),
-            updated_by: None,
-            attached_vm_id: None,
-            requested_unix_ms: 50_000,
-        })
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: ResourceId::new("vol-s1-stale").unwrap(),
+                desired_generation: Generation::new(50),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                attached_vm_id: None,
+                requested_unix_ms: 50_000,
+            },
+            None,
+        )
         .await
         .expect_err("a stale-generation patch must still fail");
     assert!(

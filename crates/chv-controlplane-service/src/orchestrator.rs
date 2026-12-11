@@ -5752,18 +5752,21 @@ mod tests {
             .await
             .unwrap();
         let ack = clone_service
-            .clone_volume(proto::CloneVolumeRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: "op-clone-src".into(),
-                    requested_by: "test-user".into(),
-                    target_node_id: "node-att".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-att".into(),
-                source_volume_id: "vol-clone-src".into(),
-                target_volume_id: "vol-clone-dst".into(),
-            })
+            .clone_volume(
+                proto::CloneVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-clone-src".into(),
+                        requested_by: "test-user".into(),
+                        target_node_id: "node-att".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-att".into(),
+                    source_volume_id: "vol-clone-src".into(),
+                    target_volume_id: "vol-clone-dst".into(),
+                },
+                None,
+            )
             .await
             .expect("clone must be accepted");
         assert_eq!(

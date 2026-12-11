@@ -23,7 +23,7 @@ normative classification with code anchors is
 status](../specs/component/audit-log.md#adoption-and-residual-status-706);
 this section is the operator-facing view and states the same set.
 
-**Outbox-backed today: 15 BFF routes and 22 gRPC RPCs.** On these paths a
+**Outbox-backed today: 24 BFF routes and 29 gRPC RPCs.** On these paths a
 pending row means the mutation **committed** and its evidence row is
 waiting for the dispatcher. The response was normally 2xx, but a
 committed mutation whose final response was later patched to a non-2xx
@@ -34,9 +34,12 @@ Adopted BFF routes: `POST /v1/users/create`, `/v1/users/update`,
 `/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke`,
 `/v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`,
 `/v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize`,
-`/v1/vms/mutate` (only the `start`, `stop`, `poweroff`, `restart`, `pause`,
-`resume`, and `delete` actions), `/v1/volumes/create`, `/v1/volumes/delete`, and the final
-transaction of `POST /v1/vms/import`.
+`/v1/vms/mutate` (all actions, including `migrate`),
+`/v1/vms/snapshots/create`, `/v1/vms/snapshots/restore`,
+`/v1/vms/snapshots/delete`, `/v1/volumes/create`, `/v1/volumes/delete`,
+`/v1/volumes/mutate`, `/v1/volumes/clone`, `/v1/volumes/snapshot`,
+`/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot`,
+`/v1/nodes/mutate`, and the final transaction of `POST /v1/vms/import`.
 
 Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `ReportBootstrapResult`; `ApplyNodeDesiredState`, `ApplyVmDesiredState`,
@@ -44,8 +47,9 @@ Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `AcknowledgeDesiredStateVersion`; `PauseNodeScheduling`,
 `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, and
 `ExitMaintenance`; `SnapshotVolume`, `RestoreVolume`, and
-`DeleteVolumeSnapshot`; and `StartVm`, `StopVm`, `RebootVm`, `PauseVm`,
-`ResumeVm`, and `DeleteVm`.
+`DeleteVolumeSnapshot`; `AttachVolume`, `DetachVolume`, `ResizeVolume`,
+and `CloneVolume`; `SnapshotVm`, `RestoreSnapshot`, and `MigrateVm`; and
+`StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`, and `DeleteVm`.
 
 **Enrollment specifics.** For `RotateNodeCertificate` and
 `ReportBootstrapResult` the outbox row commits with the single mutation
@@ -114,31 +118,46 @@ rolls the enqueue back and writes exactly one direct failed row; no
 pending row appears. The BFF's `POST /v1/vms/mutate` gets the same
 guarantee for its `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`,
 and `delete` actions (the in-process adapter passes the request ticket into
-the same service methods); its `migrate` action is direct-write.
+the same service methods); its `migrate` action is adopted too (see below).
+
+**Volume intent specifics.** `AttachVolume`, `DetachVolume`,
+`ResizeVolume`, and the BFF `POST /v1/volumes/mutate` actions commit the
+row with the **volume intent write** (`set_volume_attachment` or
+`set_volume_resize`). A pending row means the attachment or resize
+intent **committed**. A `'Deleting'` tombstone refuses the patch inside
+the same transaction (one direct 409 row, no pending row). The operation
+row and `OperationStarted` are earlier, separate commits, so a crash
+between them and the intent leaves no state change and no row.
+
+**Clone specifics.** `CloneVolume` and the BFF `POST /v1/volumes/clone`
+commit the row with `materialize_clone_target`: a fresh target's
+`volumes` row, source re-read, `volume_desired_state` intent, and the
+outbox row are one transaction. A pending row means the target
+**materialized** and its evidence is queued. An idempotent replay (the
+operation was already created and the target already matches) writes no
+state and enqueues nothing; that replay request appears as one direct
+row instead, which is correct because no state changed.
+
+**VM snapshot/migrate specifics.** `SnapshotVm`, `RestoreSnapshot`,
+`MigrateVm`, and the BFF `POST /v1/vms/mutate` `migrate` action commit
+the row with the **operation acceptance**
+(`accept_if_pending_adopted`). A pending row means the operation
+transitioned to `Accepted` and its evidence is queued. The `operations`
+INSERT and `OperationStarted` event are **earlier**, separate commits: a
+crash between them and acceptance leaves the original journal-without-
+evidence window. An already-accepted replay performs no guarded update,
+so it enqueues nothing and is recorded on the direct path. The BFF
+`vms/snapshots/delete` handler couples the `vm_snapshots` row DELETE
+(artifact removal runs first, so a crash in between leaves the row and
+its cleanup pointer intact).
 
 **Still direct-write (crash window open).** These paths insert the
 `audit_log` row after the handler/RPC returns, with no retry. They never
-appear in `audit_outbox`. The only outbox-backed BFF routes are the
-fifteen listed above; every other audited BFF mutation is direct-write.
-Notable groups:
+appear in `audit_outbox`. The outbox-backed BFF routes are the 24 listed
+above; every other audited BFF mutation is direct-write. Notable groups:
 
-- BFF VM lifecycle: the `migrate` action of `POST /v1/vms/mutate`
-  (dispatched through `MutationService` without adopting the ticket) and
-  `/v1/vms/:vm_id/export`. See the VM
-  power specifics above for the adopted actions on the same route.
-- BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
-- BFF volume-snapshot twins: `POST /v1/volumes/snapshot`
-  (`volume.snapshot`), `/v1/volumes/restore-snapshot`
-  (`volume.restore_snapshot`), `/v1/volumes/delete-snapshot`
-  (`volume.delete_snapshot`) — the WebUI/chvctl path calls the same three
-  service methods in-process with a `None` ticket, so the intent is
-  crash-safe only on the gRPC wire surface.
-- BFF VM snapshots: `POST /v1/vms/snapshots/create`,
-  `/v1/vms/snapshots/delete`, `/v1/vms/snapshots/restore`.
-- BFF node actions: `POST /v1/nodes/mutate` (`node.mutate`) — the same
-  five node transitions in-process with a `None` ticket, so a
-  pause/drain/maintenance change made from the WebUI keeps the post-hoc
-  insert and its crash window.
+- BFF VM lifecycle: `/v1/vms/:vm_id/export` (the filesystem copy and
+  `vm_exports` writes are not one pure-database transaction).
 - BFF images/templates: `POST /v1/images/import`, `/v1/images/delete`,
   template create/delete/clone (`/v1/vm-templates*`), and cloud-init
   template create/delete (`/v1/cloud-init-templates*`; `.../render` is
@@ -155,14 +174,19 @@ Notable groups:
 - Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
   `/internal/*`, and the unknown-path fail-closed arm.
 - gRPC `LifecycleService` RPCs not listed as adopted: `CreateVm`,
-  `ResizeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
-  `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
-  `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
+  `ResizeVm`, `PowerButtonVm`, `AddDisk`, `RemoveDevice`, `AddNet`,
+  `ResizeDisk`, `CoredumpVm`, the network lifecycle RPCs,
+  `UpdateOverlay`, `SendGratuitousArp`,
   `ResolveInspectRequiredOperation`, and the `CreateVolume`,
   `DeleteVolume`, `ApplyNetworkPolicy` `Unimplemented` shims.
 - Interceptor-denial rows (`crates/chv-controlplane-service/src/denial_audit.rs`):
-  direct writer on a bounded queue. There is no mutation transaction to
-  couple to; queued denials are lost on a hard kill.
+  direct writer on a bounded (1024) queue. There is no mutation
+  transaction to couple to. Queued denials are lost on a hard kill, and
+  a full/closed channel drops new events; both are counted by
+  `chv_grpc_denial_audit_dropped_total{cause=...}`. A clean shutdown
+  flushes 64 and counts the rest as `cause="shutdown"`; an aborted
+  writer loses at most the queued remainder uncounted. Treat these
+  counters as evidence gaps, not proof of a quiet boundary.
 
 `EventType::Audit` rows in the `events` journal (alerting, certificate
 revocation, NetBox projection, notification delivery, monitoring agent)

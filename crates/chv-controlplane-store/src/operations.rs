@@ -1,3 +1,4 @@
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -55,8 +56,11 @@ WHERE operation_id = $1
   -- An idempotent replay of a business-level failure may be re-accepted
   -- once the operator fixes the cause. A removal tombstone failure is
   -- different: the node is gone, so `NODE_REMOVED` must stay terminal.
+  -- An already-accepted operation is a no-op: the status is unchanged, so
+  -- the UPDATE must not rewrite `updated_at` or claim a fresh audit row
+  -- on the adopted path (#706). The row stays `Accepted`.
   AND (
-      status IN ('Pending', 'Accepted')
+      status = 'Pending'
       OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
   )
 "#;
@@ -430,6 +434,38 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// [`Self::accept_if_pending`] coupled to an adopted audit row (#706).
+    ///
+    /// When `audit` is present the status transition and the outbox enqueue
+    /// share one `BEGIN IMMEDIATE` transaction. The enqueue happens only
+    /// when the guarded UPDATE actually changed a row: an already-accepted
+    /// replay performs no state write, so it must not claim a fresh audit
+    /// row here (the caller's direct path records the request instead).
+    /// Returns `true` when the operation was accepted by this call.
+    pub async fn accept_if_pending_adopted(
+        &self,
+        operation_id: &OperationId,
+        updated_unix_ms: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
+        let Some(audit) = audit else {
+            return self.accept_if_pending(operation_id, updated_unix_ms).await;
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let result = sqlx::query(ACCEPT_OPERATION_SQL)
+            .bind(operation_id.as_str())
+            .bind(updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            // No state change: drop the transaction without enqueueing.
+            return Ok(false);
+        }
+        enqueue_adopted_row(&mut tx, audit).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Terminal-complete an active operation. Terminal rows are never

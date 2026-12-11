@@ -27,13 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chains to the installed CA; node ids are validated before minting. The
   qualification harness refuses a non-empty `--test-dir` without
   `--reuse-test-dir` and rejects stale enrollment generations from a prior run.
+- **Audit-outbox adoption now covers the remaining BFF lifecycle paths and
+  the last volume/VM gRPC RPCs (#706).** Volume attach/detach/resize and
+  clone couple the evidence row to the volume intent or target
+  materialization transaction; VM snapshot/restore and migrate couple it to
+  the operation acceptance; the BFF node mutate route, volume-snapshot
+  twins, VM snapshot routes, and `migrate` action now pass their ticket to
+  those same service methods instead of dropping it. VM snapshot delete
+  couples the `vm_snapshots` row delete. Outbox-backed coverage is now 24
+  BFF routes and 29 gRPC RPCs. Still direct-write: `vm.export`, images/
+  templates, alerting, auth self-service, the remaining gRPC lifecycle
+  RPCs, and the interceptor-denial queue (bounded loss window documented;
+  see `docs/runbooks/audit-outbox.md`).
 - **Audit-outbox adoption now covers the rest of the VM power family
   (#706).** `PauseVm`, `ResumeVm`, and `DeleteVm` on gRPC and the `pause`,
   `resume`, and `delete` actions of `POST /v1/vms/mutate` enqueue the
   request's audit row inside the `vm_desired_state` intent transaction. The
-  operation row and `OperationStarted` remain earlier commits, and `migrate`
-  stays direct-write. Outbox-backed coverage is 15 BFF routes and 22 gRPC
-  RPCs.
+  operation row and `OperationStarted` remain earlier commits. This slice
+  brought outbox-backed coverage to 15 BFF routes and 22 gRPC RPCs.
 
 ### Added
 - **Access-mode VLAN networks (cluster-1.0 E03, ADR-032).** A network can now

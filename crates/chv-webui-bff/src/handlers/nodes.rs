@@ -2,6 +2,7 @@ use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 use std::path::Path;
 
+use crate::audit::AuditTicket;
 use crate::auth::{require_admin, require_operator_or_admin, BearerToken};
 use crate::router::AppState;
 use crate::BffError;
@@ -447,6 +448,7 @@ pub async fn get_node(
 pub async fn mutate_node(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     require_operator_or_admin(&claims)?;
@@ -490,25 +492,31 @@ pub async fn mutate_node(
             }
             state
                 .mutations
-                .remove_node(node_id, allow_workload_stop, reason, claims.sub)
+                .remove_node_with_audit(
+                    node_id,
+                    allow_workload_stop,
+                    reason,
+                    claims.sub,
+                    ticket.as_ref(),
+                )
                 .await?
         }
         "drain" => {
             state
                 .mutations
-                .drain_node(node_id, allow_workload_stop, claims.sub)
+                .drain_node_with_audit(node_id, allow_workload_stop, claims.sub, ticket.as_ref())
                 .await?
         }
         "enter_maintenance" => {
             state
                 .mutations
-                .enter_maintenance(node_id, reason, force, claims.sub)
+                .enter_maintenance_with_audit(node_id, reason, force, claims.sub, ticket.as_ref())
                 .await?
         }
         _ => {
             state
                 .mutations
-                .mutate_node(node_id, action, claims.sub)
+                .mutate_node_with_audit(node_id, action, claims.sub, ticket.as_ref())
                 .await?
         }
     };

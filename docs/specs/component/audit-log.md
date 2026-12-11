@@ -137,7 +137,7 @@ The crash window (a mutation commits before its audit row is written)
 remains open for the denial writer and for every mutation site not
 coupled to the audit outbox. The outbox closes it **only for the paths
 listed in [Adoption and residual status](#adoption-and-residual-status-706)**
-— 15 BFF routes and 22 gRPC RPCs. Every other audited path keeps the
+— 24 BFF routes and 29 gRPC RPCs. Every other audited path keeps the
 post-hoc insert and its crash window under #706. Nothing here claims the
 audit surface as a whole is crash-safe, and no claim is made for HA or
 multi-host operation.
@@ -310,9 +310,20 @@ not at all.
 | gRPC `EnrollmentService` | `RotateNodeCertificate`, `ReportBootstrapResult` | `rotate_certificate_serial` (or `update_certificate_serial` in insecure dev mode) / `upsert_bootstrap_result` in `crates/chv-controlplane-store/src/nodes.rs` |
 | gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
 | gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
+| HTTP/BFF | `POST /v1/nodes/mutate` (`node.mutate`) for the same five transitions | `ControlPlaneMutationService::mutate_node`/`remove_node`/`drain_node`/`enter_maintenance` call those lifecycle methods in-process with the request's ticket; the intent write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
-| HTTP/BFF | `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`, and `delete` actions | `ControlPlaneMutationService::mutate_vm` threads the request's `AuditOutboxTicket` into the lifecycle service's `start_vm`/`stop_vm`/`reboot_vm`/`pause_vm`/`resume_vm`/`delete_vm`; the power-state intent write and the enqueue share one transaction (`set_vm_power_state`). The `migrate` action on the same route stays direct-write |
+| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` write and the enqueue share one transaction |
+| gRPC `LifecycleService` | `AttachVolume`, `DetachVolume`, `ResizeVolume` | `set_volume_attachment` / `set_volume_resize` in `crates/chv-controlplane-store/src/desired_state.rs` |
+| HTTP/BFF | `POST /v1/volumes/mutate` (`attach`, `detach`, `resize`) | `ControlPlaneMutationService::mutate_volume` threads the ticket into those lifecycle methods; the attachment/resize intent write and the enqueue share one transaction |
+| gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a no-op replay writes no state and enqueues nothing |
+| HTTP/BFF | `POST /v1/volumes/clone` | `ControlPlaneMutationService::clone_volume` threads the ticket into `CloneVolume`; a fresh target and the enqueue share one transaction, a replay stays on the direct path |
+| gRPC `LifecycleService` | `SnapshotVm`, `RestoreSnapshot` | `OperationRepository::accept_if_pending_adopted` in `crates/chv-controlplane-store/src/operations.rs`; the acceptance transition and the enqueue share one transaction |
+| HTTP/BFF | `POST /v1/vms/snapshots/create`, `/v1/vms/snapshots/restore` | `ControlPlaneMutationService::snapshot_vm`/`restore_snapshot` thread the ticket into those lifecycle RPCs; the operation acceptance and the enqueue share one transaction |
+| HTTP/BFF | `POST /v1/vms/snapshots/delete` | `delete_snapshot` couples the `vm_snapshots` row DELETE and the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal precedes it |
+| HTTP/BFF | `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`, and `delete` actions | `ControlPlaneMutationService::mutate_vm` threads the request's `AuditOutboxTicket` into the lifecycle service's `start_vm`/`stop_vm`/`reboot_vm`/`pause_vm`/`resume_vm`/`delete_vm`; the power-state intent write and the enqueue share one transaction (`set_vm_power_state`) |
+| HTTP/BFF | `POST /v1/vms/mutate` for the `migrate` action | `ControlPlaneMutationService::migrate_vm_with_mode_and_audit` threads the ticket into `MigrateVm`; the operation acceptance and the enqueue share one transaction |
 | gRPC `LifecycleService` | `StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`, `DeleteVm` | `set_vm_power_state` in `crates/chv-controlplane-store/src/desired_state.rs` |
+| gRPC `LifecycleService` | `MigrateVm` | `accept_if_pending_adopted` in `crates/chv-controlplane-store/src/operations.rs` |
 
 The adapter-side check-or-insert for the gRPC paths lives in
 `finish_audited` (`crates/chv-controlplane-service/src/server.rs`); the
@@ -322,24 +333,12 @@ BFF side lives in `record_privileged_mutation`
 **Still direct-write (crash window open).** These paths write the
 `audit_log` row after the handler/RPC returns, through the middleware or
 adapter emitter, with no retry. They are not outbox-coupled today. The
-only outbox-backed BFF routes are the fifteen listed above; every other
-audited BFF mutation is direct-write. Notable groups:
+outbox-backed BFF routes are the 24 listed above; every other audited
+BFF mutation is direct-write. Notable groups:
 
-- BFF VM lifecycle: the `migrate` action of `POST /v1/vms/mutate`
-  (dispatched through `MutationService` without adopting the ticket; the
-  other actions `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`,
-  and `delete` are adopted) and `/v1/vms/:vm_id/export`.
-- BFF volume lifecycle: `POST /v1/volumes/mutate`, `/v1/volumes/clone`.
-- BFF volume-snapshot twins: `POST /v1/volumes/snapshot`,
-  `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` — they
-  call the same three service methods in-process with a `None` ticket
-  (`crates/chv-controlplane-service/src/bff_mutations.rs`), so those
-  intents are crash-safe only on the gRPC wire surface.
-- BFF VM snapshots: `POST /v1/vms/snapshots/create`,
-  `/v1/vms/snapshots/delete`, `/v1/vms/snapshots/restore`.
-- BFF node actions: `POST /v1/nodes/mutate` (`node.mutate`) — the same
-  five node transitions in-process with a `None` ticket, crash-safe only
-  on the gRPC wire surface.
+- BFF VM lifecycle: `/v1/vms/:vm_id/export` (the filesystem copy and
+  `vm_exports` writes are not one pure-database transaction; every
+  `POST /v1/vms/mutate` action, including `migrate`, is adopted).
 - BFF images/templates: `POST /v1/images/import`, `/v1/images/delete`,
   template create/delete/clone (`/v1/vm-templates*`), and cloud-init
   template create/delete (`/v1/cloud-init-templates*`; `.../render` is
@@ -356,9 +355,9 @@ audited BFF mutation is direct-write. Notable groups:
 - Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
   `/internal/*`, and the unknown-path fail-closed arm.
 - gRPC `LifecycleService` RPCs not listed as adopted: `CreateVm`,
-  `ResizeVm`, `PowerButtonVm`, `AttachVolume`, `DetachVolume`,
-  `ResizeVolume`, `CloneVolume`, the network lifecycle RPCs,
-  `MigrateVm`, `UpdateOverlay`, `SendGratuitousArp`,
+  `ResizeVm`, `PowerButtonVm`, the network lifecycle RPCs,
+  `AddDisk`, `RemoveDevice`, `AddNet`, `ResizeDisk`, `CoredumpVm`,
+  `UpdateOverlay`, `SendGratuitousArp`,
   `ResolveInspectRequiredOperation`, and the `CreateVolume`,
   `DeleteVolume`, `ApplyNetworkPolicy` `Unimplemented` shims.
 - Interceptor-denial rows (`crates/chv-controlplane-service/src/denial_audit.rs`):
@@ -463,11 +462,10 @@ transaction:
 **Adopted in PR 3c (gRPC lifecycle — node transitions).** Same adapter
 shape, but the coupling is **intent-anchored**: the privileged state
 change and its outbox row share one commit, and nothing else is folded
-in. This is the gRPC wire surface only: the BFF's
-`POST /v1/nodes/mutate` (`node.mutate`) calls the same five service
-methods in-process without a ticket and stays post-hoc (see Not adopted
-below). The operation row and its `OperationStarted` event are earlier,
-separate commits (residual below).
+in. A later #706 slice extends the same coupling to the BFF's
+`POST /v1/nodes/mutate` (`node.mutate`), which now passes the request's
+ticket to the same five service methods. The operation row and its
+`OperationStarted` event are earlier, separate commits (residual below).
 
 | RPC | Action | Coupled intent write |
 |---|---|---|
@@ -515,21 +513,22 @@ INSERT. Everything else in these five handlers is outside it, by design:
   error and patches the already-committed row to `failed`/500; the state
   change and its evidence stay (evidence is not retracted); the operation
   row itself is left `Pending`, the same stale state as the crash case.
-- Adoption is **per-RPC**. The other lifecycle RPCs (for example
-  `PowerButtonVm` and `MigrateVm`) remain post-hoc with their original
-  crash window. This PR makes **no claim that the lifecycle surface is
-  globally closed**; the remaining groups are follow-up slices under #706.
+- Adoption is **per-RPC**. At the time of PR 3c, the other lifecycle
+  RPCs (for example `PowerButtonVm` and `MigrateVm`) remained post-hoc
+  with their original crash window; a later slice adopts `MigrateVm`
+  and the volume attach/resize/clone/snapshot family. `PowerButtonVm`
+  and the disk/device/network device RPCs remain post-hoc.
 
 **Adopted in PR 4 (gRPC lifecycle — volume snapshots).** Same
 intent-anchored shape as PR 3c: the snapshot-family intent write and its
-outbox row share one commit, and nothing else is folded in. This is the
-gRPC wire surface only: the BFF's `POST /v1/volumes/snapshot`,
-`POST /v1/volumes/restore-snapshot`, and
+outbox row share one commit, and nothing else is folded in. A later #706
+slice extends the same coupling to the BFF's
+`POST /v1/volumes/snapshot`, `POST /v1/volumes/restore-snapshot`, and
 `POST /v1/volumes/delete-snapshot` (`volume.snapshot`,
-`volume.restore_snapshot`, `volume.delete_snapshot`) call the same three
-service methods in-process without a ticket and stay post-hoc (see Not
-adopted below). The operation row and its `OperationStarted` event are
-earlier, separate commits (residual below).
+`volume.restore_snapshot`, `volume.delete_snapshot`), which now pass the
+request's ticket to the same three service methods. The operation row
+and its `OperationStarted` event are earlier, separate commits (residual
+below).
 
 | RPC | Action | Coupled intent write |
 |---|---|---|
@@ -573,9 +572,11 @@ exactly one statement pair: the intent upsert (with its
   applied intent and its evidence stay (evidence is not retracted); the
   operation row itself is left `Pending`, the same stale state as the
   crash case — the same shape as PR 3c.
-- Adoption is **per-RPC**. The BFF twin routes and every other lifecycle
-  RPC (including `CloneVolume`) remain post-hoc. This PR makes **no
-  claim that the lifecycle surface is globally closed**.
+- Adoption is **per-RPC**. At the time of PR 4, the BFF twin routes and
+  every other lifecycle RPC (including `CloneVolume`) remained post-hoc;
+  a later slice adopts both. `PowerButtonVm` and the disk/device/network
+  device RPCs remain post-hoc, so the lifecycle surface is still not
+  globally closed.
 
 **Adopted in PR 5 (HTTP/BFF — VM and volume lifecycle).** These
 handlers already ran the whole mutation in one `BEGIN IMMEDIATE`
@@ -600,10 +601,11 @@ created without a durable audit intent.
 At the time of PR 5, `POST /v1/vms/mutate` (the
 start/stop/reboot/snapshot dispatcher) and `POST /v1/vms/:vm_id/export`
 remained post-hoc. PR 6 adopts the route's power actions (`start`,
-`stop`, `poweroff`, `restart`), and a later #706 slice adopts `pause`,
-`resume`, and `delete` on the same route; `export` still performs its
-filesystem copy and `vm_exports` writes in the handler, outside one
-pure-database transaction.
+`stop`, `poweroff`, `restart`), a later #706 slice adopts `pause`,
+`resume`, and `delete`, and the final lifecycle slice adopts `migrate`
+on the same route. `export` still performs its filesystem copy and
+`vm_exports` writes in the handler, outside one pure-database
+transaction.
 
 **Adopted in PR 6 and its follow-up (gRPC + BFF — VM power lifecycle).**
 The power family now commits its evidence with the power-state intent on
@@ -635,9 +637,69 @@ residual shape as PR 3c and PR 4).
 - A **non-crash failure of the later `Accepted` status update** returns an
   error and patches the already-committed row to `failed`/500; the applied
   intent and its evidence stay; the operation row is left `Pending`.
-- Adoption is **per-action and per-RPC**. The `migrate` action of the BFF
-  `mutate` route and the `MigrateVm` RPC remain post-hoc, so this PR makes
-  **no claim that the VM lifecycle surface is globally closed**.
+- Adoption is **per-action and per-RPC**. A later slice adopts the
+  `migrate` action of the BFF `mutate` route and the `MigrateVm` RPC;
+  `export`, `CreateVm`, `ResizeVm`, `PowerButtonVm`, and the disk/device/
+  network device RPCs remain post-hoc, so this PR makes **no claim that
+  the VM lifecycle surface is globally closed**.
+
+**Adopted in PR 7 (remaining BFF lifecycle and the last volume/VM
+gRPC RPCs).** This slice closes the BFF in-process gaps and the
+volume/VM gRPC paths that were still post-hoc. Coupling is
+intent-anchored for volume attach/detach/resize and clone, and
+operation-acceptance-anchored for VM snapshot/restore and migrate:
+
+| Surface | Action(s) | Coupled write |
+|---|---|---|
+| gRPC + BFF | `AttachVolume`, `DetachVolume` | `set_volume_attachment`: the `volume_desired_state` attachment intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
+| gRPC + BFF | `ResizeVolume` | `set_volume_resize`: the resize intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
+| gRPC + BFF | `CloneVolume` | `materialize_clone_target`: a fresh target's `volumes` row, source re-read, `volume_desired_state` intent, and the outbox row are one transaction. An idempotent replay writes no state and enqueues nothing, so the direct path records that request |
+| gRPC + BFF | `SnapshotVm`, `RestoreSnapshot` | `accept_if_pending_adopted`: the guarded `operations` acceptance and the outbox row are one transaction. The `operations` INSERT and `OperationStarted` event are earlier commits |
+| gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted`, same shape as `SnapshotVm` |
+| BFF | node `mutate` (all five transitions) | the same node intent writes listed under PR 3c, now called in-process with the request's ticket |
+| BFF | volume snapshot create/restore/delete | the same `set_volume_snapshot` writes listed under PR 4, now called in-process with the request's ticket |
+| BFF | VM snapshot delete | `delete_snapshot` deletes the `vm_snapshots` row and enqueues the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal runs first |
+
+The volume-patch methods run their `'Deleting'`-tombstone check on the
+same connection that holds the adopted transaction (the existing
+`refuse_volume_patch_if_deleting_on` helper), so the adopted branch
+never opens a second connection while holding the write lock. An
+intent failure or tombstone refusal rolls the enqueue back and writes
+exactly one direct failed row. A clone replay is the deliberate
+exception: it produces no outbox row and exactly one direct success
+row, which is correct because no state changed on that call.
+
+For VM snapshot/restore and migrate, an already-accepted operation
+replay performs no guarded UPDATE, so `accept_if_pending_adopted` does
+not enqueue and the direct path records the replay. A fresh operation
+acceptance commits the state transition and the evidence together.
+
+**Residual window (PR 7).** The coupled unit is exactly the intent or
+acceptance write plus the outbox INSERT. The `operations` INSERT and
+`OperationStarted` event for the snapshot/migrate paths, and the
+handler-side pre-insert of the `vm_snapshots` row for `create_snapshot`,
+are earlier commits. A crash between an earlier commit and the coupled
+one leaves the original partial-mutation shape: no state change and no
+audit row, or (for the snapshot `creating` row) a retryable row with no
+evidence. That is the pre-existing window, unchanged. After the coupled
+commit, the evidence is durable and replays exactly once. Denied and
+failed requests still write one direct row and no outbox row.
+
+**Denial writer loss window (#762).** Interceptor denials have no
+mutation transaction to couple to and intentionally stay on the direct
+writer. The bounded channel accepts at most 1024 queued events; a full
+or closed channel drops new events and increments
+`chv_grpc_denial_audit_dropped_total{cause="full"|"closed"}`. A clean
+shutdown flushes 64 queued events and counts the remainder as
+`cause="shutdown"`. A hard kill, or an aborted writer after the 5 s
+drain budget, loses the queued events **uncounted**, bounded at ≤1024
+plus at most one in-flight row. This residual is accepted: making
+denials durable would require a second outbox/spool on the
+pre-authentication listener path, while the request was already refused
+and no mutation occurred. Operators must treat
+`chv_grpc_denial_audit_dropped_total` and
+`chv_grpc_denial_audit_write_failures_total` as evidence gaps, not as
+proof of a quiet boundary.
 
 **Not adopted (still post-hoc).** Every request-path not listed as
 adopted in
@@ -645,13 +707,11 @@ adopted in
 today's direct insert and its narrow crash window; the direct-write list
 there is complete. The reasons are per-path: the rest of the gRPC
 `LifecycleService` surface performs agent-ack fan-out or filesystem work
-inside the handler, the BFF volume-snapshot twins and `node.mutate` call
-the same service methods in-process with no ticket (crash-safe only on
-the gRPC wire surface), and HTTP paths such as `vm.mutate`, `vm.export`,
-`volume.mutate`, `volume.clone`, image/template writes, alerting, and
-auth self-service either dispatch through the service with no ticket or
-mutate outside one pure-database transaction. Denied and failed requests
-also stay post-hoc: there is no state change to lose.
+inside the handler, `vm.export` performs a filesystem copy, and HTTP
+paths such as image/template writes, alerting, and auth self-service
+either dispatch through a service with no ticket or mutate outside one
+pure-database transaction. Denied and failed requests also stay
+post-hoc: there is no state change to lose.
 
 Adoption is per-RPC, not per-surface. The reconcile surface has no
 read-shaped or agent-fan-out RPC, so all five of its RPCs are adopted;
@@ -680,8 +740,9 @@ checks the outbox by primary key:
 
 **Check-or-insert (gRPC).** The adopted gRPC RPCs (the three enrollment
 RPCs, the five reconcile RPCs, the five node-lifecycle transitions, the
-three volume snapshot-family RPCs, and
-`StartVm`/`StopVm`/`RebootVm`/`PauseVm`/`ResumeVm`/`DeleteVm`)
+three volume snapshot-family RPCs, `AttachVolume`/`DetachVolume`/
+`ResizeVolume`/`CloneVolume`, `SnapshotVm`/`RestoreSnapshot`/`MigrateVm`,
+and `StartVm`/`StopVm`/`RebootVm`/`PauseVm`/`ResumeVm`/`DeleteVm`)
 use the same composition in
 `finish_audited`: the adapter mints an `outbox_id`/`audit_id` pair
 (UUIDv4, never from the wire), hands the `AuditOutboxInsert` to the
@@ -810,6 +871,25 @@ The contract adoption relies on:
     only. Their operation row and `OperationStarted` event are earlier
     commits with the same residual shape, and journal-anchoring was
     rejected for the same false-evidence reason.
+  - `AttachVolume`, `DetachVolume`, and `ResizeVolume` (and the BFF
+    `volume.mutate` actions through the same service methods) couple the
+    **volume intent** write only. Their operation row and
+    `OperationStarted` event are earlier commits with the same residual
+    shape.
+  - `CloneVolume` and the BFF `volume.clone` action couple the **target
+    materialization** transaction. Because that transaction writes the
+    target rows, the source re-read, and the intent together, a crash
+    before it leaves no target and no row; an idempotent replay
+    deliberately enqueues nothing and is recorded by the direct path.
+  - `SnapshotVm`, `RestoreSnapshot`, and `MigrateVm` (and the BFF
+    `vm.mutate` `migrate` action) couple the **operation acceptance**
+    only. Their journal INSERT and `OperationStarted` event are earlier
+    commits; a crash between them and acceptance leaves the original
+    journal-without-evidence window. An acceptance replay writes no
+    state and is recorded by the direct path.
+  - The BFF `vms/snapshots/delete` handler couples the `vm_snapshots`
+    row DELETE; artifact removal precedes the transaction, so a crash
+    between them leaves the row (and its pointer) intact and retryable.
   - `RotateNodeCertificate`, `ReportBootstrapResult`, and the reconcile
     RPCs have no earlier mutation commit on their adopted path.
 
@@ -947,8 +1027,13 @@ pass a no-op); a `Deleting` tombstone (one direct 409 row, no outbox
 row, tombstone byte-for-byte unchanged, `Failed` journal with
 `INTENT_PERSISTENCE_FAILED`); crash replay for all three RPCs; the
 `EnqueueThenFail` patch path on `SnapshotVolume`; an oversized payload
-that rolls the intent back (state unchanged, zero outbox rows); and
-`CloneVolume` parity (one direct row, no outbox row).
+that rolls the intent back (state unchanged, zero outbox rows).
+The PR 7 lifecycle RPCs (`AttachVolume`, `DetachVolume`,
+`ResizeVolume`, `CloneVolume`, `SnapshotVm`, `RestoreSnapshot`,
+`MigrateVm`) are adopted by the same wire macro; their enqueue atomicity
+is pinned at the store tier (section above) and their BFF wiring by the
+routed test, while a genuinely unadopted RPC (`CreateVm`) keeps the one
+direct row / no outbox row proof.
 The store suite pins the rotation transaction's atomicity directly
 (`test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swap`:
 a lost compare-and-swap commits neither the serial nor the outbox row)
@@ -975,6 +1060,29 @@ pair:
 branch commits the intent plus the pre-minted ids, the `None` branch
 still commits with no outbox row, and a `Deleting` tombstone is refused
 from inside the transaction with the row left unchanged).
+
+The PR 7 slice adds:
+- store tests pinning each new adopted method's two branches: the adopted
+  branch commits the intent and the pre-minted outbox ids together, an
+  in-transaction rejection enqueues nothing, the `None` branch commits
+  with no outbox row, and an idempotent clone/accept replay writes no
+  state and enqueues nothing
+  (`crates/chv-controlplane-store/src/tests.rs`);
+- routed BFF coverage in `crates/chv-webui-bff/tests/audit_log.rs` for
+  volume attach/detach/resize, clone, the volume snapshot twins, VM
+  snapshot create/restore/delete, all five node transitions, and the
+  `migrate` action, each asserting one pending outbox row, no direct row,
+  and one dispatched evidence row (the stand-in adapter commits the
+  ticket; the store coupling above is what proves the transaction);
+- `committed_state_and_outbox_replay_exactly_once_after_restart` in
+  `crates/chv-controlplane-service/src/audit_outbox_dispatcher.rs`,
+  which commits a state row and an outbox row in one transaction,
+  models the crash by never dispatching, then starts a fresh dispatcher
+  and asserts the startup pass replays exactly one row and a second
+  pass is a no-op. This is the deterministic commit/restart boundary
+  the design's SIGKILL test would model; no process signal is needed
+  because the contract is about the commit returning before any dispatch
+  runs, not about which instruction was executing.
 
 A stuck outbox (dispatcher wedged, database errors) delays evidence
 rather than losing it; see
