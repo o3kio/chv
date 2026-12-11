@@ -230,10 +230,15 @@ degrades to `unknown`.
     `NFS_DESTROY_GENERATION_MISMATCH` on a mismatch), and journals it on the
     `DeleteVolume` operation; dispatch refuses an operation without it; the
     agent requires equality with the generation it last observed for the
-    volume and fails closed when it has no observation. A volume tombstoned
-    for deletion also refuses lease acquisition (`NFS_VOLUME_DELETING`) in the
-    same transaction as the grant, so the agent's “no local claim” release
-    cannot race a new holder.
+    volume and fails closed when it has no observation. When the agent has no
+    observation (a volume created or attached before generations were
+    recorded), dispatch first backfills the journaled caller value over the
+    side-effect-free `ObserveVolumeGeneration` RPC; the accept-time comparison
+    remains the authoritative guard and the agent check is defense in depth. A
+    volume tombstoned for deletion refuses lease acquisition **and renewal**
+    (`NFS_VOLUME_DELETING`) in the same transaction as the grant/extension, so
+    neither the agent's “no local claim” release nor a late renew by an expired
+    holder can race the destroy.
 
 ## 5. Error codes and mapping
 
@@ -247,7 +252,7 @@ degrades to `unknown`.
 | `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder, or the claim is fenced | `StaleGeneration` | `FAILED_PRECONDITION` | No |
 | `NFS_LEASE_SUSPECT` | The live claim is suspect and needs operator reconciliation | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
 | `NFS_LEASE_INVALID` | Handoff destination equals the source, or the lease request is malformed (empty operation id, unknown purpose) | `InvalidArgument` | `INVALID_ARGUMENT` | No |
-| `NFS_VOLUME_DELETING` | A lease acquire targets a volume whose `volume_desired_state.desired_status` is `Deleting` (the tombstone is authoritative in the grant transaction) | `LeaseRefused` (`Conflict` class) | `ALREADY_EXISTS` | No; the destroy owns the volume |
+| `NFS_VOLUME_DELETING` | A lease acquire or renew targets a volume whose `volume_desired_state.desired_status` is `Deleting` (the tombstone is authoritative in the grant/extension transaction) | `LeaseRefused` (`Conflict` class) | `ALREADY_EXISTS` | No; the destroy owns the volume |
 | `NFS_DESTROY_GENERATION_MISMATCH` | The caller-supplied `expected_generation` does not equal the current volume generation (BFF 409) or the agent's last observed generation (`FAILED_PRECONDITION`) | `FailedPrecondition` (agent); BFF typed 409 | `FAILED_PRECONDITION` / 409 | No; refresh and retry with the new generation |
 | `NFS_LEASE_NOT_PREPARED` | CP-internal handoff activation was requested without a live prepared ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_NOT_DESTINATION` | CP-internal handoff activation was requested by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |

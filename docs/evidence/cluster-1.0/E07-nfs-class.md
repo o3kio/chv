@@ -34,7 +34,12 @@ the BFF requires the caller's generation and compares it to
 `volume_desired_state.desired_generation` inside the tombstone transaction,
 the operation journals it, dispatch refuses an operation without it, and the
 agent requires equality with the generation it last observed for the volume
-(an unobserved volume fails closed). The Core-managed open path now carries the
+(an unobserved volume fails closed). For a volume created or attached before
+the agent recorded volume generations, dispatch first backfills that
+observation over the authenticated, side-effect-free
+`ObserveVolumeGeneration` RPC with the operation's journaled caller value; the
+BFF's accept-time comparison remains the authoritative guard and the agent
+check stays defense in depth. The Core-managed open path now carries the
 validated `nfs` export identity and the O_DIRECT intent through the Core
 definition and shapes the same absolute locator/option map as the legacy
 sites; a read-only `nfs` disk is refused at the Core resource seam before any
@@ -999,9 +1004,13 @@ Proved by:
   operation (migration `0083_operations_expected_generation.sql`), dispatch
   refuses a `DeleteVolume` operation with no stored `expected_generation`, and
   the agent requires equality with the generation it last observed for the
-  volume (fail closed when unobserved). The agent's final destroy gate confirms
-  the CP release, no remaining local live open, and no cached hint. Destroy
-  gating is unit/integration-tested only; no multi-host lab run was made.
+  volume (fail closed when unobserved). A pre-upgrade volume with no agent
+  observation is backfilled by dispatch over the side-effect-free
+  `ObserveVolumeGeneration` RPC before the destroy; the BFF accept-time
+  comparison remains the authoritative guard. The agent's final destroy gate
+  confirms the CP release, no remaining local live open, and no cached hint.
+  Destroy gating is unit/integration-tested only; no multi-host lab run was
+  made.
 - **Operator reconciliation**: `fenced` rows and `suspect` rows produced by a
   `write_unfenced` report have no `force-release`/override RPC; v1 deliberately
   refuses until an operator reconciles with recorded evidence.
@@ -1124,10 +1133,10 @@ them.
 - **B2 — tombstone is authoritative to acquisition.** `VolumeLeaseRepository::
   acquire` refuses `volume_desired_state.desired_status = 'Deleting'` inside
   the same `BEGIN IMMEDIATE` transaction as the grant, returning
-  `NFS_VOLUME_DELETING` (service `LeaseRefused`/`Conflict`); renew of the
-  current holder is refused too. The agent's “no local claim” release no-op is
-  safe only because a volume tombstoned for deletion can no longer be
-  acquired by another node.
+  `NFS_VOLUME_DELETING` (service `LeaseRefused`/`Conflict`). The agent's “no
+  local claim” release no-op is safe only because a volume tombstoned for
+  deletion can no longer be acquired by another node. Round 1 did **not** fence
+  `renew`; that residual window is fixed under R2-1 below.
 - **B3 — `expected_generation` end-to-end.** The BFF requires it, compares it
   to the pre-tombstone generation in the tombstone transaction (typed 409
   `NFS_DESTROY_GENERATION_MISMATCH`), and journals it (`0083`); dispatch
@@ -1144,7 +1153,7 @@ them.
 | `chv-agent-core::volume_lease_renewal::tests::restored_hint_with_attachment_enforces_without_a_local_grant` | restored hint + attachment enforces without `grant_live` |
 | `chv-agent-core::volume_lease_renewal::tests::restore_open_authority_skips_foreign_or_unattached_hints` | restore is local/class-`nfs`/attached only |
 | `chv-controlplane-store::volume_lease::tests::acquire_refuses_a_volume_tombstoned_for_deletion` | acquire refuses `Deleting` in the grant transaction |
-| `chv-controlplane-store::volume_lease::tests::deletion_tombstone_also_stops_the_current_holder_renewing` | a lapsed holder cannot renew past the tombstone |
+| `chv-controlplane-store::volume_lease::tests::deletion_tombstone_also_refuses_the_current_holders_next_acquire` | a lapsed holder cannot re-acquire past the tombstone |
 | `chv-webui-bff::volume_delete_route::tests::delete_requires_the_observed_generation_and_refuses_a_stale_one` | missing generation is 400; stale is typed 409 and journals nothing |
 | `chv-agent-core::agent_server::tests::delete_volume_requires_the_expected_generation_to_match` | agent requires equality and fails closed when unobserved |
 | `chv-agent-core::agent_server::tests::standalone_nfs_create_attach_detach_returns_authority_to_the_cluster` | create and detach both release; attach re-acquires; no hint/handle survives |
@@ -1162,6 +1171,56 @@ them.
 | `cargo test -p chv-agent` | 28 passed |
 | `cargo test -p chvctl volume_delete_row` | 1 passed |
 | UI `npm run build` and `vitest run src/lib/webui/volume-delete.test.ts` | build clean; 7 passed |
+
+## Round-2 review fixes (2026-12-11)
+
+Unit/integration fixes for the round-2 review; no multi-host lane was run for
+them.
+
+- **R2-1 — `renew` honors the deletion tombstone.** `VolumeLeaseRepository::
+  renew` now re-checks `volume_desired_state.desired_status = 'Deleting'`
+  inside its own `BEGIN IMMEDIATE` transaction, before extending the TTL, and
+  returns the same `NFS_VOLUME_DELETING` (`LeaseRefused`/`Conflict`) as
+  `acquire`. The destroy gate deliberately treats an expired `held` row as
+  clear, so before this fix a holder with a live open could renew after the
+  dispatch read, un-expire the row, and keep writing while the destroying node
+  unlinked the backing file. The round-1 test that called `acquire` is renamed
+  so it cannot be read as covering renew; direct-renew and
+  dispatch-then-renew interleaving tests are added.
+- **R2-2 — pre-upgrade volumes can still be destroyed.** A volume created or
+  attached before the agent recorded `volume_generations` has no local
+  observation, so the destroy equality check deterministically refused it
+  after the BFF had already committed the tombstone. Delete dispatch now
+  backfills the journaled caller `expected_generation` over the new
+  `ObserveVolumeGeneration` RPC before the `DeleteVolume` carrier. The RPC is
+  authenticated by the agent's existing interceptor, side-effect-free (it
+  records a generation; it never opens, mounts, attaches, or destroys),
+  idempotent, and monotonic (an older value never replaces a newer
+  observation). The BFF's accept-time comparison against
+  `volume_desired_state.desired_generation` remains the authoritative guard;
+  the agent equality check stays defense in depth. No migration was needed;
+  `0083_operations_expected_generation.sql` remains the only new E07
+  migration.
+
+| Test | Proves |
+|---|---|
+| `chv-controlplane-store::volume_lease::tests::renew_refuses_a_volume_tombstoned_for_deletion` | a direct renew on a tombstoned volume is refused and does not extend the TTL |
+| `chv-controlplane-store::volume_lease::tests::late_renew_cannot_undo_a_destroy_dispatch_that_cleared_an_expired_lease` | after dispatch clears an expired row and the tombstone commits, the late renew is refused and the row stays expired |
+| `chv-agent-core::agent_server::tests::pre_upgrade_volume_is_backfilled_before_delete` | a volume with no observation fails closed before backfill, then deletes after a monotonic, idempotent seed |
+| `chv-controlplane-service::orchestrator::tests::delete_volume_dispatch_backfills_the_agent_generation_before_destroy` | dispatch seeds the agent with the caller's pre-bump generation before the destroy, and the delete carries the same value |
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo clippy -p chv-agent-core -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff -p chv-agent --all-targets -- -D warnings` | clean |
+| `cargo test -p chv-agent-core volume_lease` | 52 passed |
+| `cargo test -p chv-controlplane-store volume_lease` | 17 passed |
+| `cargo test -p chv-controlplane-service` | 742 passed, 6 ignored |
+| `cargo test -p chv-webui-bff` | 526 passed |
+| `cargo test -p chv-agent` | 28 passed |
+
+These were run on the round-2 fix commits (the push state); R2-1/R2-2 did not
+touch the UI.
 
 ## Round-2 agent fixes: durable fence and attachment repair (2026-12-11)
 
