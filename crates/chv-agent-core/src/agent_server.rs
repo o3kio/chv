@@ -2293,18 +2293,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         // E07.3 + contract §4 rule 10: authority ends here. Release the CP
         // row (then the export witness) BEFORE the backing store is
-        // destroyed — the witness lives beside it. A confirmed release, or no
-        // local claim at all, lets the destroy proceed. "No local claim" is
-        // safe only because acquisition refuses a volume tombstoned
-        // `Deleting` in the same store transaction as the grant (review B2),
-        // so a late acquirer cannot slip in after this node's dispatch read.
-        // Any error means this node may still hold the export (a live open, an
-        // unreachable CP, a fenced/suspect row), so the destroy MUST NOT run:
-        // unlinking a file another writer can still reach is the data-loss
-        // direction. Fail closed with a retryable UNAVAILABLE naming the
-        // contract family and the volume. The cached session was already
-        // closed above and the manager keeps the unresolved authority as
-        // `release_pending`, so the renewal worker retries the release.
+        // destroyed — the witness lives beside it. A destroy requires the
+        // full confirmation: the CP accepted this node's release, no local
+        // live open remains, and no cached lease hint survives. The first
+        // part is the `release()` result; the other two are local facts this
+        // handler must check, because `release()` is deliberately
+        // best-effort: it returns `Ok` after decrementing only one of
+        // several same-epoch opens, and it also returns `Ok` for a hint owned
+        // by another node, no hint, or a hint epoch that differs from an
+        // active open. A best-effort `Ok` is therefore not proof the export
+        // is free. "No local claim" is safe only because acquisition refuses
+        // a volume tombstoned `Deleting` in the same store transaction as the
+        // grant (review B2), so a late acquirer cannot slip in after this
+        // node's dispatch read. Any unconfirmed state means this node may
+        // still hold the export (a live open, an unreachable CP, a
+        // fenced/suspect row), so the destroy MUST NOT run: unlinking a file
+        // another writer can still reach is the data-loss direction. Fail
+        // closed with a retryable UNAVAILABLE naming the contract family and
+        // the volume. The cached session was already closed above and the
+        // manager keeps the unresolved authority as `release_pending`, so the
+        // renewal worker retries the release.
         self.release_volume_lease(&inner.volume_id, REASON_VOLUME_DELETE)
             .await
             .map_err(|error| {
@@ -2314,6 +2322,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     inner.volume_id, error
                 ))
             })?;
+        if let Some(manager) = &self.volume_leases {
+            if manager.has_live_open(&inner.volume_id) {
+                return Err(Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: a local live \
+                     open remains after the release, so the backing store was not destroyed",
+                    inner.volume_id
+                )));
+            }
+            if let Some(epoch) = manager.cached_epoch(&inner.volume_id).await {
+                return Err(Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: cached lease \
+                     authority for epoch {} is still present after the release, so the backing \
+                     store was not destroyed",
+                    inner.volume_id, epoch
+                )));
+            }
+        }
 
         stord
             .destroy_volume(
@@ -7915,6 +7940,138 @@ mod tests {
                 .contains_key("vol-del-lease-ok"),
             "a confirmed release must remove the cached hint"
         );
+    }
+
+    /// E07 destroy gate (contract §4 rule 10), review H1: `release()` is
+    /// best-effort and returns `Ok` after decrementing one of several
+    /// same-epoch live opens. The delete handler must not treat that as a
+    /// confirmed release: a local writer still holding the epoch keeps the
+    /// destroy refused.
+    #[tokio::test]
+    async fn delete_volume_refuses_destroy_while_a_same_epoch_local_live_open_remains() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-live-open", "1").await;
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        for operation in ["op-open-1", "op-open-2"] {
+            manager
+                .grant_for_open(
+                    "vol-del-live-open",
+                    "nfs",
+                    "/mnt/chv-shared/vol-del-live-open.img",
+                    operation,
+                    false,
+                )
+                .await
+                .expect("grant")
+                .expect("class nfs grant");
+        }
+        assert!(manager.has_live_open("vol-del-live-open"));
+        assert_eq!(manager.cached_epoch("vol-del-live-open").await, Some(1));
+        // The delete closes this cached stord session first; the second
+        // same-epoch open still holds the lease.
+        server.cache.lock().await.volume_handles.insert(
+            "vol-del-live-open".to_string(),
+            "handle-live-open".to_string(),
+        );
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-live-open",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("a remaining local live open must refuse the destroy");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("NFS_LEASE_RELEASE_UNCONFIRMED"),
+            "the refusal must carry the typed code: {err}"
+        );
+        assert!(
+            err.message().contains("live open"),
+            "the refusal must name the remaining live open: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "destroy_volume must never run while a local live open remains"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "the handler must not tell the CP the lease is released while another open remains"
+        );
+        assert!(
+            opens
+                .closes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(volume, handle)| volume == "vol-del-live-open"
+                    && handle == "handle-live-open"),
+            "the cached stord session is still closed before the release decision"
+        );
+        assert!(manager.has_live_open("vol-del-live-open"));
+        assert_eq!(manager.cached_epoch("vol-del-live-open").await, Some(1));
+    }
+
+    /// The positive half of review H1: when the delete handler closes the
+    /// last local live open, its release reaches the CP, the hint is removed,
+    /// and the destroy runs exactly once.
+    #[tokio::test]
+    async fn delete_volume_destroys_after_the_last_local_live_open_closes() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-live-last", "1").await;
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        manager
+            .grant_for_open(
+                "vol-del-live-last",
+                "nfs",
+                "/mnt/chv-shared/vol-del-live-last.img",
+                "op-open-1",
+                false,
+            )
+            .await
+            .expect("grant")
+            .expect("class nfs grant");
+        assert!(manager.has_live_open("vol-del-live-last"));
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-live-last",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "the last live close must let the destroy run: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-live-last".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )]
+        );
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-live-last".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-live-last.img".to_string()
+            )]
+        );
+        assert!(!manager.has_live_open("vol-del-live-last"));
+        assert_eq!(manager.cached_epoch("vol-del-live-last").await, None);
     }
 
     /// E07.2c: an `nfs` delete with NO export-identity block is refused
