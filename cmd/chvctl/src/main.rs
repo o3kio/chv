@@ -87,8 +87,32 @@ enum Commands {
     Version,
 }
 
+/// Restore the OS-default `SIGPIPE` disposition.
+///
+/// Rust ignores `SIGPIPE` for the whole process, which turns a reader that
+/// closes early (`chvctl … | head`) into a panic from `println!`. The
+/// conventional Unix behavior is for the writer to die silently, so reset
+/// the disposition before any output.
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    // SAFETY: `signal` only changes this process's disposition for SIGPIPE.
+    // No Rust memory-safety invariant depends on the previous handler, and
+    // the process never relies on SIGPIPE being ignored.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_default_sigpipe() {}
+
 #[tokio::main]
 async fn main() {
+    // Issue #909: Rust ignores SIGPIPE, so a closed reader (`chvctl … | head`)
+    // would surface as a `println!` panic. Unix CLIs terminate quietly
+    // instead; reset the disposition before parsing or writing anything.
+    restore_default_sigpipe();
+
     let cli = Cli::parse();
 
     let cfg = config::load();
@@ -161,5 +185,22 @@ async fn main() {
     if let Err(e) = result {
         eprintln!("Error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::restore_default_sigpipe;
+
+    #[test]
+    fn restoring_sigpipe_replaces_an_ignored_disposition() {
+        // SAFETY: process-local signal disposition, restored from the
+        // captured original before the test returns.
+        let original = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
+        restore_default_sigpipe();
+
+        let previous = unsafe { libc::signal(libc::SIGPIPE, original) };
+        assert_eq!(previous, libc::SIG_DFL);
     }
 }

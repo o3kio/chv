@@ -27,6 +27,9 @@ chv-common = { path = "../../crates/chv-common" }
 
 tabled = "0.22"
 toml = "1.1"
+# Restoring the default SIGPIPE disposition (issue #909): Rust ignores
+# SIGPIPE, so `chvctl … | head` would otherwise panic on a closed stdout.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

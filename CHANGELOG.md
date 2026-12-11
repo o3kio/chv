@@ -242,6 +242,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **`chvctl` exits quietly when its stdout reader closes (#909).** Rust
+  ignores `SIGPIPE`, so `chvctl task list | head` panicked from `println!`
+  with "failed printing to stdout: Broken pipe". The binary now restores the
+  OS-default `SIGPIPE` disposition before parsing or writing, so a closed
+  reader terminates it with the conventional 141 status and no panic text.
 - **Installer and qualification follow-ups from the #895 review.** Both
   installers now write `openssl -extfile` contents to real temporary files
   instead of process substitutions, which `sudo` can close when the installer

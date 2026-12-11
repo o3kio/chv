@@ -1731,6 +1731,7 @@ dependencies = [
  "clap",
  "dirs",
  "jsonwebtoken",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
