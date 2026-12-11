@@ -876,11 +876,20 @@ pub async fn update_network(
     ensure_l2_uniqueness(&mut tx, &network_id, &resolved_l2).await?;
 
     // E03: a network that no longer uses CHV DHCP must not leave a CHV DHCP
-    // scope enabled (two DHCP servers on one L2 is forbidden). The flag is
-    // derived from `dhcp_mode`, not the legacy `dhcp_enabled` bit: a mode
-    // switch is the authoritative intent, so switching to `chv` enables the
-    // child even when an older client omits `dhcp_enabled`.
-    let dhcp_enabled = Some(if resolved_l2.dhcp_mode == "chv" { 1 } else { 0 });
+    // scope enabled (two DHCP servers on one L2 is forbidden). `dhcp_mode`
+    // is authoritative when it was supplied (a mode switch enables/disables
+    // the child even when an older client omits `dhcp_enabled`) and for a
+    // genuinely access-mode row. It is NOT authoritative for a legacy
+    // host-local bridge row, which the migration default leaves at
+    // `dhcp_mode = 'chv'`: deriving unconditionally would re-enable DHCP on
+    // a name-only edit of a bridge network whose DHCP is disabled. Such a
+    // row honors an explicitly supplied `dhcp_enabled` (and otherwise keeps
+    // the stored bit via COALESCE).
+    let dhcp_enabled = if l2_overrides.dhcp_mode.is_some() || is_access_mode(&resolved_l2) {
+        Some(if resolved_l2.dhcp_mode == "chv" { 1 } else { 0 })
+    } else {
+        dhcp_enabled
+    };
     let dns_enabled = if resolved_l2.dhcp_mode == "chv" {
         dns_enabled
     } else {
@@ -1529,17 +1538,23 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// A network is access-mode when any definition-time field asserts that its
+/// L2 is carried by a host NIC (ADR-032 §1-§2). A legacy host-local bridge
+/// has every one of these at its migration default.
+fn is_access_mode(l2: &ResolvedNetworkL2) -> bool {
+    l2.vlan_id.is_some()
+        || l2.uplink_iface.is_some()
+        || l2.migratable
+        || l2.l2_segment_id.is_some()
+        || l2.role != "tenant"
+}
+
 /// Placement class for the network. A node advertises `vlan-access` only when
 /// it can realize access-mode VLAN networks, so a tagged/uplinked network must
 /// bind placement to that class rather than the legacy `bridge` class. A
 /// purely host-local network keeps the historical `bridge` class.
 fn network_class_for(l2: &ResolvedNetworkL2) -> &'static str {
-    let access_mode = l2.vlan_id.is_some()
-        || l2.uplink_iface.is_some()
-        || l2.migratable
-        || l2.l2_segment_id.is_some()
-        || l2.role != "tenant";
-    if access_mode {
+    if is_access_mode(l2) {
         "vlan-access"
     } else {
         "bridge"

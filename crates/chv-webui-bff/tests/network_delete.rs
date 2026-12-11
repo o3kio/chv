@@ -1210,3 +1210,122 @@ async fn network_read_model_reports_the_resolved_untagged_flag() {
         );
     }
 }
+
+/// E03 review follow-up: a legacy host-local bridge row carries the migration
+/// default `dhcp_mode = 'chv'`. An update that does not touch `dhcp_mode` must
+/// not derive `dhcp_enabled` from it, or a name-only edit re-enables DHCP on a
+/// network whose DHCP is disabled and unchecking the box becomes a no-op.
+/// Access-mode rows keep the E03 semantics (`dhcp_mode` wins).
+#[tokio::test]
+async fn network_update_honors_explicit_dhcp_enabled_on_legacy_bridge_rows() {
+    let mut state = build_state().await;
+    state.network_vlan_enabled = true;
+    let token = seed_jwt(&state).await;
+
+    // A bridge create with DHCP disabled: legacy identity defaults, explicit bit.
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"legacy-bridge","cidr":"10.49.0.0/24","dhcp_enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let network_id = body["network_id"].as_str().unwrap().to_string();
+
+    let (dhcp_enabled, dhcp_mode, network_class): (i64, String, String) = sqlx::query_as(
+        "SELECT nds.dhcp_enabled, n.dhcp_mode, n.network_class \
+         FROM network_desired_state nds JOIN networks n USING (network_id) \
+         WHERE n.network_id = ?",
+    )
+    .bind(&network_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("fetch created network");
+    assert_eq!(dhcp_enabled, 0);
+    assert_eq!(dhcp_mode, "chv", "migration default for a legacy bridge");
+    assert_eq!(network_class, "bridge");
+
+    async fn stored_dhcp(state: &AppState, network_id: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT dhcp_enabled FROM network_desired_state WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("fetch dhcp_enabled")
+    }
+
+    // Name-only update: must keep DHCP disabled despite dhcp_mode='chv'.
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}","name":"legacy-bridge-renamed"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored_dhcp(&state, &network_id).await,
+        0,
+        "a name-only edit must not re-enable DHCP on a legacy bridge"
+    );
+
+    // An explicit toggle must take effect.
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}","dhcp_enabled":true}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored_dhcp(&state, &network_id).await, 1);
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}","dhcp_enabled":false}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored_dhcp(&state, &network_id).await, 0);
+
+    // Inverse: a genuinely access-mode row with stored mode external keeps
+    // DHCP off even when an old client sends dhcp_enabled=true without a mode.
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"access-external","cidr":"10.50.0.0/24","uplink_iface":"eno2","untagged":true,"dhcp_mode":"external"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access_id = body["network_id"].as_str().unwrap().to_string();
+    assert_eq!(stored_dhcp(&state, &access_id).await, 0);
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{access_id}","name":"access-external-renamed"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored_dhcp(&state, &access_id).await, 0);
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{access_id}","dhcp_enabled":true}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored_dhcp(&state, &access_id).await,
+        0,
+        "access-mode dhcp_mode is authoritative over the legacy bit"
+    );
+}
