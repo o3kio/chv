@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { HTMLInputAttributes } from 'svelte/elements';
+	import { getFormFieldA11y } from '#lib/components/shared/formFieldContext.ts';
 
 	interface Props extends HTMLInputAttributes {
 		value?: string | number;
@@ -14,8 +15,14 @@
 		disabled,
 		id,
 		class: className = '',
+		'aria-describedby': ariaDescribedBy,
+		'aria-invalid': ariaInvalid,
 		...rest
 	}: Props = $props();
+
+	// A FormField ancestor supplies the helper/error id. Explicit props win,
+	// so a control outside a FormField keeps full manual control.
+	const fieldA11y = getFormFieldA11y();
 
 	let inputRef = $state<HTMLInputElement | null>(null);
 	let isFocused = $state(false);
@@ -48,6 +55,8 @@
 	{placeholder}
 	{disabled}
 	{id}
+	aria-describedby={ariaDescribedBy ?? fieldA11y?.describedBy}
+	aria-invalid={ariaInvalid ?? (fieldA11y?.invalid ? 'true' : undefined)}
 	class="{baseClasses} {stateClasses()} {className}"
 	onfocus={() => (isFocused = true)}
 	onblur={() => (isFocused = false)}

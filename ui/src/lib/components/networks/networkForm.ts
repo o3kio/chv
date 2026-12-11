@@ -174,12 +174,30 @@ export function validateSegment(migratable: boolean, value: string): string {
 	return '';
 }
 
+/**
+ * CHV dnsmasq is per-host (ADR-032 §5): a migratable network or one that
+ * declares a cluster-scoped L2 segment would get a second DHCP server on the
+ * same broadcast domain. The BFF refuses this with DHCP_MULTI_HOST_FORBIDDEN;
+ * reject it client-side so the operator sees it before the request.
+ */
+export function validateDhcpCompatibility(
+	dhcpMode: DhcpMode,
+	migratable: boolean,
+	l2Segment: string
+): string {
+	if (dhcpMode === 'chv' && (migratable || l2Segment.trim())) {
+		return 'CHV DHCP cannot be used with a migratable or L2-segment network';
+	}
+	return '';
+}
+
 export function isAccessFormValid(form: AccessForm): boolean {
 	if (form.accessMode === 'bridge') return true;
 	if (validateMtu(form.mtu)) return false;
 	if (validateUplink(form.uplink)) return false;
 	if (form.accessMode === 'tagged' && validateVlan(form.vlanId)) return false;
 	if (validateSegment(form.migratable, form.l2Segment)) return false;
+	if (validateDhcpCompatibility(form.dhcpMode, form.migratable, form.l2Segment)) return false;
 	return true;
 }
 
@@ -200,12 +218,22 @@ export function createL2Payload(form: AccessForm): Partial<CreateNetworkInput> {
 	return payload;
 }
 
-export function updateL2Payload(form: AccessForm): Partial<UpdateNetworkInput> {
+export function updateL2Payload(
+	form: AccessForm,
+	allowL2Segment = false
+): Partial<UpdateNetworkInput> {
 	if (form.accessMode === 'bridge') return {};
-	return {
+	const payload: Partial<UpdateNetworkInput> = {
 		mtu: parseInteger(form.mtu) ?? 1500,
 		dhcp_mode: form.dhcpMode,
 		migratable: form.migratable,
 		untagged: form.accessMode === 'untagged'
 	};
+	// The L2 segment is immutable once set, but the BFF accepts a first-time
+	// NULL -> value set. Send it only when the stored row has no segment and
+	// the operator actually entered one.
+	if (allowL2Segment && form.l2Segment.trim()) {
+		payload.l2_segment_id = form.l2Segment.trim();
+	}
+	return payload;
 }

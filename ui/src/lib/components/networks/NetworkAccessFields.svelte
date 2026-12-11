@@ -3,7 +3,7 @@
 	import Input from '#lib/components/primitives/TextInput.svelte';
 	import Select from '#lib/components/primitives/Select.svelte';
 	import type { DhcpMode, NetworkRole } from '#lib/bff/types.ts';
-	import type { AccessMode } from './networkForm.ts';
+	import { validateDhcpCompatibility, type AccessMode } from './networkForm.ts';
 
 	interface Props {
 		accessMode: AccessMode;
@@ -17,6 +17,8 @@
 		role: NetworkRole;
 		disabled?: boolean;
 		identityDisabled?: boolean;
+		/** Edit mode: the stored segment is NULL, so the BFF accepts a first set. */
+		l2SegmentEditable?: boolean;
 		vlanError?: string;
 		uplinkError?: string;
 		mtuError?: string;
@@ -39,6 +41,7 @@
 		role = $bindable('tenant'),
 		disabled = false,
 		identityDisabled = false,
+		l2SegmentEditable = false,
 		vlanError = '',
 		uplinkError = '',
 		mtuError = '',
@@ -71,6 +74,9 @@
 	const accessModeDisabled = $derived(disabled || identityDisabled);
 	const l2Visible = $derived(accessMode !== 'bridge');
 	const tagged = $derived(accessMode === 'tagged');
+	const dhcpCompatibilityError = $derived(
+		accessMode === 'bridge' ? '' : validateDhcpCompatibility(dhcpMode, migratable, l2Segment)
+	);
 
 	$effect(() => {
 		untagged = accessMode === 'untagged';
@@ -133,7 +139,12 @@
 		/>
 	</FormField>
 
-	<FormField label="DHCP Mode" labelFor="network-dhcp-mode">
+	<FormField
+		label="DHCP Mode"
+		error={dhcpCompatibilityError}
+		helper="CHV DHCP is single-host only; use external or none for a segment."
+		labelFor="network-dhcp-mode"
+	>
 		<Select
 			id="network-dhcp-mode"
 			bind:value={dhcpMode}
@@ -152,7 +163,7 @@
 			id="network-l2-segment"
 			bind:value={l2Segment}
 			placeholder="rack-a/leaf1"
-			disabled={disabled || identityDisabled}
+			disabled={disabled || (identityDisabled && !l2SegmentEditable)}
 			onblur={onSegmentBlur}
 		/>
 	</FormField>

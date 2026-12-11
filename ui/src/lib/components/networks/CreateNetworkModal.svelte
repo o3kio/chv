@@ -11,6 +11,7 @@
 		updateL2Payload,
 		validateBridgeName,
 		validateCidr,
+		validateDhcpCompatibility,
 		validateGateway,
 		validateMtu,
 		validateNetworkName,
@@ -67,6 +68,10 @@
 	let mtuError = $state('');
 	let segmentError = $state('');
 
+	// The L2 segment is immutable once stored, but a NULL stored segment may be
+	// set exactly once, so edit mode keeps that field editable only while unset.
+	const l2SegmentLocked = $derived(editMode && Boolean(network?.l2_segment_id));
+
 	function accessForm(): AccessForm {
 		return { accessMode, vlanId, uplink, mtu, dhcpMode, l2Segment, migratable, untagged, role };
 	}
@@ -111,7 +116,8 @@
 		uplinkError = validateUplink(uplink);
 		mtuError = validateMtu(mtu);
 		segmentError = validateSegment(migratable, l2Segment);
-		return !vlanError && !uplinkError && !mtuError && !segmentError;
+		const dhcpError = validateDhcpCompatibility(dhcpMode, migratable, l2Segment);
+		return !vlanError && !uplinkError && !mtuError && !segmentError && !dhcpError;
 	}
 
 	function validate(): boolean {
@@ -153,7 +159,7 @@
 					dhcp_enabled: accessMode === 'bridge' ? dhcpEnabled : dhcpMode === 'chv',
 					ipam_mode: ipamMode as 'internal' | 'external' | 'none',
 					is_default: isDefault,
-					...updateL2Payload(access)
+					...updateL2Payload(access, !l2SegmentLocked)
 				};
 				await mutateWithRefresh(() => updateNetwork(data, getStoredToken() ?? undefined), {
 					patterns: ['networks:'],
@@ -255,6 +261,7 @@
 			bind:role
 			disabled={submitting}
 			identityDisabled={editMode}
+			l2SegmentEditable={!l2SegmentLocked}
 			{vlanError}
 			{uplinkError}
 			{mtuError}

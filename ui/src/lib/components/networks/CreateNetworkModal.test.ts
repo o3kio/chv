@@ -47,6 +47,26 @@ const NETWORK: NetworkDetailModel = {
 	alerts: 0
 };
 
+const NETWORK_NO_SEGMENT: NetworkDetailModel = {
+	...NETWORK,
+	network_id: 'net-no-segment',
+	name: 'no-segment-net',
+	l2_segment_id: null
+};
+
+const NETWORK_NATIVE: NetworkDetailModel = {
+	...NETWORK,
+	network_id: 'net-native',
+	name: 'native-net',
+	vlan_id: null,
+	uplink_iface: 'eno1',
+	uplink: 'eno1',
+	l2_segment_id: null,
+	mtu: 1400,
+	dhcp_mode: 'none',
+	untagged: true
+};
+
 function byId<T extends HTMLElement = HTMLInputElement>(id: string): T {
 	const element = document.getElementById(id);
 	if (!element) throw new Error(`#${id} is not rendered`);
@@ -103,6 +123,25 @@ describe('CreateNetworkModal access-mode fields', () => {
 		expect(screen.getByLabelText(/Untagged/)).toBeTruthy();
 	});
 
+	it('sends no E03 fields for a bridge create', async () => {
+		render(CreateNetworkModal, { props: { open: true } });
+		await setValue('network-name', 'bridge-net');
+
+		await submit();
+
+		await waitFor(() => expect(createNetwork).toHaveBeenCalledTimes(1));
+		const payload = vi.mocked(createNetwork).mock.calls[0][0];
+		expect(payload).toEqual({
+			name: 'bridge-net',
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			bridge_name: 'chvbr0',
+			dhcp_enabled: true,
+			ipam_mode: 'internal',
+			is_default: false
+		});
+	});
+
 	it('rejects VLAN IDs outside 1..4094 before calling the BFF', async () => {
 		render(CreateNetworkModal, { props: { open: true } });
 		await fillTagged('0');
@@ -129,6 +168,61 @@ describe('CreateNetworkModal access-mode fields', () => {
 		expect(createNetwork).not.toHaveBeenCalled();
 	});
 
+	it('accepts the boundary values VLAN 1/4094 and MTU 1280', async () => {
+		for (const vlan of ['1', '4094']) {
+			cleanup();
+			vi.mocked(createNetwork).mockClear();
+			render(CreateNetworkModal, { props: { open: true } });
+			await fillTagged(vlan, '1280');
+
+			await submit();
+
+			await waitFor(() => expect(createNetwork).toHaveBeenCalledTimes(1));
+			const payload = vi.mocked(createNetwork).mock.calls[0][0];
+			expect(payload.vlan_id).toBe(Number(vlan));
+			expect(payload.mtu).toBe(1280);
+		}
+	});
+
+	it('requires an uplink for a tagged create', async () => {
+		render(CreateNetworkModal, { props: { open: true } });
+		await setValue('network-name', 'tagged-net');
+		await selectValue('network-access-mode', 'tagged');
+		await setValue('network-vlan-id', '100');
+
+		await submit();
+
+		expect(
+			screen.getByText('Uplink interface is required for an access-mode network')
+		).toBeTruthy();
+		expect(createNetwork).not.toHaveBeenCalled();
+	});
+
+	it('requires an L2 segment when migratable is checked', async () => {
+		render(CreateNetworkModal, { props: { open: true } });
+		await fillTagged('100');
+		await fireEvent.click(byId('network-migratable'));
+
+		await submit();
+
+		expect(screen.getByText('An L2 segment is required for a migratable network')).toBeTruthy();
+		expect(createNetwork).not.toHaveBeenCalled();
+	});
+
+	it('rejects CHV DHCP with migratable or an L2 segment', async () => {
+		render(CreateNetworkModal, { props: { open: true } });
+		await fillTagged('100');
+		await setValue('network-l2-segment', 'rack-a/leaf1');
+		await selectValue('network-dhcp-mode', 'chv');
+
+		expect(
+			screen.getByText('CHV DHCP cannot be used with a migratable or L2-segment network')
+		).toBeTruthy();
+
+		await submit();
+		expect(createNetwork).not.toHaveBeenCalled();
+	});
+
 	it('sends the exact BFF fields for a tagged create', async () => {
 		render(CreateNetworkModal, { props: { open: true } });
 		await fillTagged('100', '9000');
@@ -140,21 +234,26 @@ describe('CreateNetworkModal access-mode fields', () => {
 
 		await waitFor(() => expect(createNetwork).toHaveBeenCalledTimes(1));
 		const payload = vi.mocked(createNetwork).mock.calls[0][0];
-		expect(payload).toMatchObject({
+		expect(payload).toEqual({
 			name: 'tagged-net',
-			vlan_id: 100,
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			bridge_name: 'chvbr0',
+			dhcp_enabled: false,
+			ipam_mode: 'internal',
+			is_default: false,
 			uplink_iface: 'eno1',
 			dhcp_mode: 'external',
 			l2_segment_id: 'rack-a/leaf1',
 			mtu: 9000,
 			migratable: false,
 			untagged: false,
-			role: 'storage'
+			role: 'storage',
+			vlan_id: 100
 		});
-		expect(payload).not.toHaveProperty('uplink');
 	});
 
-	it('omits vlan_id and sends untagged=true for an untagged create', async () => {
+	it('sends the exact BFF fields for an untagged create', async () => {
 		render(CreateNetworkModal, { props: { open: true } });
 		await setValue('network-name', 'native-net');
 		await selectValue('network-access-mode', 'untagged');
@@ -166,8 +265,14 @@ describe('CreateNetworkModal access-mode fields', () => {
 
 		await waitFor(() => expect(createNetwork).toHaveBeenCalledTimes(1));
 		const payload = vi.mocked(createNetwork).mock.calls[0][0];
-		expect(payload).toMatchObject({
+		expect(payload).toEqual({
 			name: 'native-net',
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			bridge_name: 'chvbr0',
+			dhcp_enabled: false,
+			ipam_mode: 'internal',
+			is_default: false,
 			uplink_iface: 'eno1',
 			dhcp_mode: 'none',
 			mtu: 1400,
@@ -175,7 +280,6 @@ describe('CreateNetworkModal access-mode fields', () => {
 			untagged: true,
 			role: 'tenant'
 		});
-		expect(payload).not.toHaveProperty('vlan_id');
 	});
 
 	it('disables identity fields in edit mode and sends only mutable fields', async () => {
@@ -194,16 +298,99 @@ describe('CreateNetworkModal access-mode fields', () => {
 
 		await waitFor(() => expect(updateNetwork).toHaveBeenCalledTimes(1));
 		const payload = vi.mocked(updateNetwork).mock.calls[0][0];
-		expect(payload).toMatchObject({
+		expect(payload).toEqual({
 			network_id: 'net-tagged',
+			name: 'tagged-net',
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			dhcp_enabled: false,
+			ipam_mode: 'internal',
+			is_default: false,
 			mtu: 9000,
 			dhcp_mode: 'none',
 			migratable: false,
 			untagged: false
 		});
-		for (const field of ['vlan_id', 'uplink_iface', 'l2_segment_id', 'role']) {
-			expect(payload).not.toHaveProperty(field);
-		}
+	});
+
+	it('allows setting a previously-null L2 segment exactly once', async () => {
+		render(CreateNetworkModal, {
+			props: { open: true, editMode: true, network: NETWORK_NO_SEGMENT }
+		});
+		await waitFor(() => expect(byId('network-name').value).toBe('no-segment-net'));
+
+		expect(byId('network-l2-segment').value).toBe('');
+		expect(byId('network-l2-segment').hasAttribute('disabled')).toBe(false);
+
+		await setValue('network-l2-segment', 'rack-b/leaf2');
+		await submit();
+
+		await waitFor(() => expect(updateNetwork).toHaveBeenCalledTimes(1));
+		const payload = vi.mocked(updateNetwork).mock.calls[0][0];
+		expect(payload).toEqual({
+			network_id: 'net-no-segment',
+			name: 'no-segment-net',
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			dhcp_enabled: false,
+			ipam_mode: 'internal',
+			is_default: false,
+			mtu: 1500,
+			dhcp_mode: 'external',
+			l2_segment_id: 'rack-b/leaf2',
+			migratable: false,
+			untagged: false
+		});
+	});
+
+	it('sends only mutable fields for an untagged edit', async () => {
+		render(CreateNetworkModal, { props: { open: true, editMode: true, network: NETWORK_NATIVE } });
+		await waitFor(() => expect(byId('network-name').value).toBe('native-net'));
+
+		expect(byId('network-uplink').value).toBe('eno1');
+		expect(byId('network-l2-segment').value).toBe('');
+		expect(byId('network-l2-segment').hasAttribute('disabled')).toBe(false);
+
+		await setValue('network-name', 'native-net-renamed');
+		await submit();
+
+		await waitFor(() => expect(updateNetwork).toHaveBeenCalledTimes(1));
+		const payload = vi.mocked(updateNetwork).mock.calls[0][0];
+		expect(payload).toEqual({
+			network_id: 'net-native',
+			name: 'native-net-renamed',
+			cidr: '10.0.0.0/24',
+			gateway: '10.0.0.1',
+			dhcp_enabled: false,
+			ipam_mode: 'internal',
+			is_default: false,
+			mtu: 1400,
+			dhcp_mode: 'none',
+			migratable: false,
+			untagged: true
+		});
+	});
+
+	it('populates edit mode from null/absent L2 fields with defaults', async () => {
+		const sparse = {
+			...NETWORK,
+			network_id: 'net-sparse',
+			name: 'sparse-net',
+			vlan_id: 400,
+			uplink_iface: 'eno7',
+			l2_segment_id: undefined,
+			mtu: undefined,
+			dhcp_mode: null,
+			role: null
+		} as unknown as NetworkDetailModel;
+
+		render(CreateNetworkModal, { props: { open: true, editMode: true, network: sparse } });
+		await waitFor(() => expect(byId('network-name').value).toBe('sparse-net'));
+
+		expect(byId('network-l2-segment').value).toBe('');
+		expect(byId('network-mtu').value).toBe('1500');
+		expect(byId<HTMLSelectElement>('network-dhcp-mode').value).toBe('chv');
+		expect(byId<HTMLSelectElement>('network-role').value).toBe('tenant');
 	});
 
 	it('displays a BFF VLAN_INVALID error in the existing error UI', async () => {
@@ -217,5 +404,39 @@ describe('CreateNetworkModal access-mode fields', () => {
 
 		expect(await screen.findByText(/VLAN_INVALID/)).toBeTruthy();
 		expect(screen.getByRole('alert').textContent).toContain('VLAN_INVALID');
+	});
+
+	it('displays a FEATURE_DISABLED error in the existing error UI', async () => {
+		vi.mocked(createNetwork).mockRejectedValueOnce(
+			new BFFError(
+				'access-mode VLAN networking requires [network.vlan] enabled = true',
+				403,
+				'FEATURE_DISABLED'
+			)
+		);
+		render(CreateNetworkModal, { props: { open: true } });
+		await fillTagged('100');
+
+		await submit();
+
+		expect(await screen.findByText(/FEATURE_DISABLED/)).toBeTruthy();
+		expect(screen.getByRole('alert').textContent).toContain('FEATURE_DISABLED');
+	});
+
+	it('wires helper and error text to the control for assistive tech', async () => {
+		render(CreateNetworkModal, { props: { open: true } });
+		await fillTagged('100');
+
+		expect(byId('network-mtu').getAttribute('aria-describedby')).toBe('network-mtu-helper');
+		expect(byId('network-uplink').getAttribute('aria-describedby')).toBe('network-uplink-helper');
+		expect(byId('network-l2-segment').getAttribute('aria-describedby')).toBe(
+			'network-l2-segment-helper'
+		);
+
+		await setValue('network-mtu', '1279');
+		await submit();
+
+		expect(byId('network-mtu').getAttribute('aria-describedby')).toBe('network-mtu-error');
+		expect(byId('network-mtu').getAttribute('aria-invalid')).toBe('true');
 	});
 });

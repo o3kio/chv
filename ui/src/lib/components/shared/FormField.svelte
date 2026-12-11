@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import VisuallyHidden from './VisuallyHidden.svelte';
+	import { setFormFieldA11y } from './formFieldContext.ts';
 
 	interface Props {
 		label: string;
@@ -23,6 +24,18 @@
 	let fieldId = $derived(labelFor || `field-${Math.random().toString(36).slice(2, 9)}`);
 	let helperId = $derived(helper ? `${fieldId}-helper` : undefined);
 	let errorId = $derived(error ? `${fieldId}-error` : undefined);
+
+	// The control is a child snippet, so the ids are shared through context
+	// instead of being duplicated at every call site. The getters stay
+	// reactive: a control re-reads them when `error` appears or clears.
+	setFormFieldA11y({
+		get describedBy() {
+			return error ? errorId : helperId;
+		},
+		get invalid() {
+			return Boolean(error);
+		}
+	});
 </script>
 
 <div class="form-field">
@@ -38,11 +51,8 @@
 		{/if}
 	</label>
 
-	<!-- Input/Select with aria-describedby for helper/error -->
-	{#snippet fieldSnippet()}
-		{@render children()}
-	{/snippet}
-	
+	<!-- Input/Select; FormField publishes helper/error ids via context so the
+	     control can carry aria-describedby/aria-invalid. -->
 	{@render children()}
 
 	<!-- Helper Text -->

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { HTMLSelectAttributes } from 'svelte/elements';
+	import { getFormFieldA11y } from '#lib/components/shared/formFieldContext.ts';
 
 	interface SelectOption {
 		value: string;
@@ -23,8 +24,12 @@
 		disabled,
 		id,
 		class: className = '',
+		'aria-describedby': ariaDescribedBy,
+		'aria-invalid': ariaInvalid,
 		...rest
 	}: Props = $props();
+
+	const fieldA11y = getFormFieldA11y();
 
 	let selectRef = $state<HTMLSelectElement | null>(null);
 	let isFocused = $state(false);
@@ -56,6 +61,8 @@
 		bind:value
 		{disabled}
 		{id}
+		aria-describedby={ariaDescribedBy ?? fieldA11y?.describedBy}
+		aria-invalid={ariaInvalid ?? (fieldA11y?.invalid ? 'true' : undefined)}
 		class="{baseClasses} {stateClasses()} {className}"
 		onfocus={() => (isFocused = true)}
 		onblur={() => (isFocused = false)}
