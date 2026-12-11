@@ -189,10 +189,16 @@ fields and must not be asked to realize it.
   access-mode request on a node whose agent has not advertised the capability,
   instead of committing intent the agent cannot apply.
 - A CP-first upgrade must not strand legacy bridge networks. An N-1 agent
-  persists an empty `network_capabilities` list; placement reads that as
-  "legacy: bridge only", so a `bridge`-class network (every pre-E03 row) still
-  schedules against it. `vlan-access` and a named uplink remain fail-closed
-  until the agent advertises them; a non-empty list is binding for every class.
+  persists an empty `network_capabilities` list and realizes only the
+  historical bridge datapath. Placement reads an empty list as "legacy: bridge
+  only" and additionally requires the network row to be genuinely
+  legacy-compatible: class `bridge` (or unclassed), `dhcp_mode` `chv`/NULL,
+  MTU 1500/NULL, role `tenant`/NULL, not migratable, no `l2_segment_id`, no
+  VLAN, and no uplink. A bridge row carrying post-E03 intent (for example
+  `dhcp_mode = external` or MTU 9000) is refused on an empty-capability node,
+  because the old agent ignores those fields and would run CHV DHCP or the
+  wrong MTU/role. `vlan-access` and a named uplink remain fail-closed until
+  the agent advertises them; a non-empty list is binding for every class.
 - During a mixed-version window, do not enable `network.vlan` fleet-wide until
   every agent is upgraded. Create/update access-mode networks only on
   target-version nodes.

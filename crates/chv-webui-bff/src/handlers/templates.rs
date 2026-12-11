@@ -418,6 +418,7 @@ pub async fn clone_vm_template(
         storage_class: None,
         network_class: network_binding.class,
         network_uplink: network_binding.uplink_iface,
+        network_legacy_compatible: network_binding.legacy_compatible,
     };
     let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
         Ok(placement) => placement,

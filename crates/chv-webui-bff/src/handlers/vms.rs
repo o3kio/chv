@@ -467,6 +467,62 @@ pub(crate) fn parse_placement_fields(
 pub(crate) struct RequestedNetworkBinding {
     pub class: Option<String>,
     pub uplink_iface: Option<String>,
+    /// True only when the network is genuinely pre-E03-compatible (bridge or
+    /// unclassed, CHV/NULL DHCP, 1500/NULL MTU, tenant/NULL role, not
+    /// migratable, no segment, no VLAN, no uplink). An empty-capability agent
+    /// may only be asked to realize this shape; it ignores every post-E03
+    /// field and would otherwise run the wrong DHCP/MTU/role.
+    pub legacy_compatible: bool,
+}
+
+/// The network columns that determine whether a pre-E03 agent can realize the
+/// row unchanged.
+#[derive(sqlx::FromRow)]
+struct NetworkBindingRow {
+    network_class: Option<String>,
+    uplink_iface: Option<String>,
+    dhcp_mode: Option<String>,
+    mtu: Option<i64>,
+    role: Option<String>,
+    migratable: Option<i64>,
+    l2_segment_id: Option<String>,
+    vlan_id: Option<i64>,
+}
+
+impl NetworkBindingRow {
+    fn legacy_compatible(&self) -> bool {
+        let class_ok = self.network_class.as_deref().is_none_or(|class| {
+            class.trim().is_empty() || class.trim().eq_ignore_ascii_case("bridge")
+        });
+        let dhcp_ok = self.dhcp_mode.as_deref().is_none_or(|mode| {
+            let mode = mode.trim();
+            mode.is_empty() || mode.eq_ignore_ascii_case("chv")
+        });
+        let mtu_ok = self.mtu.is_none_or(|mtu| mtu == 1500);
+        let role_ok = self.role.as_deref().is_none_or(|role| {
+            let role = role.trim();
+            role.is_empty() || role.eq_ignore_ascii_case("tenant")
+        });
+        let migratable_ok = self.migratable.unwrap_or(0) == 0;
+        let segment_ok = self
+            .l2_segment_id
+            .as_deref()
+            .is_none_or(|segment| segment.trim().is_empty());
+        let untagged = self.vlan_id.is_none();
+        let no_uplink = self
+            .uplink_iface
+            .as_deref()
+            .is_none_or(|uplink| uplink.trim().is_empty());
+
+        class_ok
+            && dhcp_ok
+            && mtu_ok
+            && role_ok
+            && migratable_ok
+            && segment_ok
+            && untagged
+            && no_uplink
+    }
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -479,10 +535,11 @@ pub(crate) async fn request_network_binding(
     conn: &mut sqlx::SqliteConnection,
     network_ref: &str,
 ) -> Result<RequestedNetworkBinding, BffError> {
-    type BindingRow = (Option<String>, Option<String>);
-    let by_id: Option<BindingRow> = sqlx::query_as(
+    let by_id: Option<NetworkBindingRow> = sqlx::query_as(
         r#"
-        SELECT n.network_class, n.uplink_iface FROM networks n
+        SELECT n.network_class, n.uplink_iface, n.dhcp_mode, n.mtu, n.role,
+               n.migratable, n.l2_segment_id, n.vlan_id
+        FROM networks n
         LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
         WHERE n.network_id = ?
           AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
@@ -492,16 +549,20 @@ pub(crate) async fn request_network_binding(
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| BffError::Internal(format!("failed to resolve network binding: {e}")))?;
-    if let Some((class, uplink)) = by_id {
+    if let Some(row) = by_id {
+        let legacy_compatible = row.legacy_compatible();
         return Ok(RequestedNetworkBinding {
-            class,
-            uplink_iface: non_empty(uplink),
+            class: row.network_class,
+            uplink_iface: non_empty(row.uplink_iface),
+            legacy_compatible,
         });
     }
 
-    let rows: Vec<BindingRow> = sqlx::query_as(
+    let rows: Vec<NetworkBindingRow> = sqlx::query_as(
         r#"
-        SELECT n.network_class, n.uplink_iface FROM networks n
+        SELECT n.network_class, n.uplink_iface, n.dhcp_mode, n.mtu, n.role,
+               n.migratable, n.l2_segment_id, n.vlan_id
+        FROM networks n
         LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
         WHERE n.display_name = ?
           AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
@@ -514,9 +575,10 @@ pub(crate) async fn request_network_binding(
 
     let unique: std::collections::BTreeSet<&str> = rows
         .iter()
-        .filter_map(|(class, _)| class.as_deref())
+        .filter_map(|row| row.network_class.as_deref())
         .collect();
-    if !rows.is_empty() && (rows.iter().any(|(class, _)| class.is_none()) || unique.len() != 1) {
+    if !rows.is_empty() && (rows.iter().any(|row| row.network_class.is_none()) || unique.len() != 1)
+    {
         // A name that maps to different classes (or one classed and one
         // unclassed row) cannot be bound safely. Require the id instead of
         // silently dropping the network constraint from placement.
@@ -527,7 +589,7 @@ pub(crate) async fn request_network_binding(
     }
     let uplinks: std::collections::BTreeSet<String> = rows
         .iter()
-        .filter_map(|(_, uplink)| non_empty(uplink.clone()))
+        .filter_map(|row| non_empty(row.uplink_iface.clone()))
         .collect();
     if uplinks.len() > 1 {
         return Err(BffError::BadRequest(format!(
@@ -536,10 +598,24 @@ pub(crate) async fn request_network_binding(
             network_ref
         )));
     }
+    let legacy: std::collections::BTreeSet<bool> = rows
+        .iter()
+        .map(NetworkBindingRow::legacy_compatible)
+        .collect();
+    if legacy.len() > 1 {
+        // Two same-named, same-class rows that differ in DHCP/MTU/role/etc.
+        // are not interchangeable on a pre-E03 agent.
+        return Err(BffError::BadRequest(format!(
+            "network '{}' is ambiguous: matches have different pre-E03 compatibility; \
+             reference it by id",
+            network_ref
+        )));
+    }
     let class = unique.into_iter().next().map(str::to_string);
     Ok(RequestedNetworkBinding {
         class,
         uplink_iface: uplinks.into_iter().next(),
+        legacy_compatible: legacy.into_iter().next().unwrap_or(true),
     })
 }
 
@@ -855,6 +931,7 @@ pub async fn create_vm(
         storage_class: storage_class.clone(),
         network_class: network_binding.class,
         network_uplink: network_binding.uplink_iface,
+        network_legacy_compatible: network_binding.legacy_compatible,
     };
     let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
         Ok(placement) => placement,
@@ -2863,6 +2940,76 @@ mod quota_race_tests {
         assert_eq!(
             quota_exceeded, 0,
             "with the fix, zero-delta retries should not be rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod network_binding_tests {
+    //! The `request_network_binding` predicate that decides whether a
+    //! pre-E03 agent can realize a network row unchanged. A bridge-class row
+    //! with post-E03 intent must not be treated as legacy-compatible.
+    use super::NetworkBindingRow;
+
+    fn default_row() -> NetworkBindingRow {
+        NetworkBindingRow {
+            network_class: Some("bridge".into()),
+            uplink_iface: None,
+            dhcp_mode: Some("chv".into()),
+            mtu: Some(1500),
+            role: Some("tenant".into()),
+            migratable: Some(0),
+            l2_segment_id: None,
+            vlan_id: None,
+        }
+    }
+
+    #[test]
+    fn default_bridge_is_legacy_compatible() {
+        assert!(default_row().legacy_compatible());
+    }
+
+    #[test]
+    fn post_e03_intent_is_not_legacy_compatible() {
+        type Mutation = fn(&mut NetworkBindingRow);
+        let cases: [(&str, Mutation); 9] = [
+            ("external DHCP", |row| {
+                row.dhcp_mode = Some("external".into())
+            }),
+            ("none DHCP", |row| row.dhcp_mode = Some("none".into())),
+            ("non-default MTU", |row| row.mtu = Some(9000)),
+            ("non-tenant role", |row| row.role = Some("storage".into())),
+            ("migratable", |row| row.migratable = Some(1)),
+            ("declared segment", |row| {
+                row.l2_segment_id = Some("rack-a/leaf1".into())
+            }),
+            ("VLAN tag", |row| row.vlan_id = Some(100)),
+            ("uplink", |row| row.uplink_iface = Some("eno1".into())),
+            ("access class", |row| {
+                row.network_class = Some("vlan-access".into())
+            }),
+        ];
+        for (label, mutate) in cases {
+            let mut row = default_row();
+            mutate(&mut row);
+            assert!(
+                !row.legacy_compatible(),
+                "{label} must not be offered to a pre-E03 agent"
+            );
+        }
+    }
+
+    #[test]
+    fn null_legacy_fields_are_compatible() {
+        let mut row = default_row();
+        row.network_class = None;
+        row.dhcp_mode = None;
+        row.mtu = None;
+        row.role = None;
+        row.migratable = None;
+        assert!(
+            row.legacy_compatible(),
+            "NULL/default legacy columns must stay placeable"
         );
     }
 }

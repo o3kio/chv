@@ -41,10 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inventory advertises `vlan-access` and per-uplink MTUs only when the gate is
   on, so placement fails closed against a node that cannot realize the
   network, while an empty (pre-E03) capability list is read as legacy
-  "bridge only" so a CP-first upgrade keeps default bridge networks
-  placeable. Adopting an existing derived-name bridge fails closed unless it is
+  "bridge only": it admits a network only when the row is genuinely
+  legacy-compatible (bridge/unclassed, `chv`/NULL DHCP, 1500/NULL MTU,
+  tenant/NULL role, not migratable, no segment, no VLAN, no uplink). A bridge
+  row carrying post-E03 intent is refused on that agent, since it would ignore
+  the fields and run the wrong DHCP/MTU/role. Adopting an existing derived-name
+  bridge fails closed unless it is
   really a Linux bridge with no other network's CHV alias, and a DHCP/DNS
-  scope is refused for a topology whose `dhcp_mode` is not `chv`. DHCP/DNS
+  scope is refused for a topology whose `dhcp_mode` is not `chv` or for an
+  unknown network; the agent surfaces a non-OK nwd scope result as an error
+  instead of silently accepting it. DHCP/DNS
   scopes derive from
   `dhcp_mode`; `external`/`none` clear a stored CHV scope. **Upgrade note:**
   `0089` defaults every pre-E03 row to the host-local behavior

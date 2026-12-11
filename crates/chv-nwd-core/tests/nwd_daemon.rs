@@ -570,6 +570,33 @@ async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
         .unwrap()
         .into_inner();
     assert_eq!(allowed.status, "OK", "{allowed:?}");
+    let allowed_dns = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-chv")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed_dns.status, "OK", "{allowed_dns:?}");
+
+    // An absent topology is refused rather than silently accepted: there is
+    // no applied network that could own a scope.
+    let unknown = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-unknown")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(unknown.status, "OK");
+    assert!(unknown.human_summary.contains("not found"), "{unknown:?}");
+
+    let unknown_dns = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-unknown")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(unknown_dns.status, "OK");
+    assert!(
+        unknown_dns.human_summary.contains("not found"),
+        "{unknown_dns:?}"
+    );
 }
 
 async fn make_channel(socket: PathBuf) -> tonic::transport::Channel {

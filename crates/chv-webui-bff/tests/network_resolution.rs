@@ -716,3 +716,145 @@ async fn vm_create_refuses_implicit_cidr_overlap_not_just_exact_match() {
         "overlapping-subnet implicit create must be refused, body: {body}"
     );
 }
+
+/// Seed a bridge-class network row with explicit post-E03 fields. `mtu 1500`,
+/// `role tenant`, `migratable 0`, and no segment/uplink are the legacy shape.
+#[allow(clippy::too_many_arguments)]
+async fn seed_bridge_network(
+    state: &AppState,
+    network_id: &str,
+    dhcp_mode: &str,
+    mtu: i64,
+    role: &str,
+    migratable: i64,
+    l2_segment_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO networks \
+         (network_id, display_name, network_class, dhcp_mode, mtu, role, migratable, l2_segment_id) \
+         VALUES (?, ?, 'bridge', ?, ?, ?, ?, ?)",
+    )
+    .bind(network_id)
+    .bind(network_id)
+    .bind(dhcp_mode)
+    .bind(mtu)
+    .bind(role)
+    .bind(migratable)
+    .bind(l2_segment_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed bridge network");
+    sqlx::query(
+        "INSERT INTO network_desired_state \
+         (network_id, desired_generation, desired_status, cidr, gateway, dhcp_enabled, ipam_mode, is_default, requested_at, updated_at) \
+         VALUES (?, 1, 'Pending', '10.77.0.0/24', '10.77.0.1', 1, 'internal', 0, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(network_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed bridge network desired state");
+}
+
+#[tokio::test]
+async fn vm_create_default_bridge_places_on_empty_capability_agent() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    // A pre-E03 agent persists no capabilities.
+    sqlx::query("UPDATE node_inventory SET network_capabilities = NULL WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("clear capabilities");
+    seed_bridge_network(&state, "legacy-net", "chv", 1500, "tenant", 0, None).await;
+
+    let (status, vm_id) = create_vm_on_network(&state, &token, "legacy-net").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a truly default bridge network must remain placeable through a CP-first upgrade"
+    );
+    assert!(vm_id.is_some());
+}
+
+#[tokio::test]
+async fn vm_create_refuses_post_e03_bridge_intent_on_empty_capability_agent() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    sqlx::query("UPDATE node_inventory SET network_capabilities = NULL WHERE node_id = 'n-1'")
+        .execute(&state.pool)
+        .await
+        .expect("clear capabilities");
+
+    // Every shape below is class=bridge but not legacy-compatible: the old
+    // agent ignores the field and would run CHV DHCP / the wrong MTU/role.
+    seed_bridge_network(&state, "ext-dhcp-net", "external", 1500, "tenant", 0, None).await;
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/create",
+        &token,
+        r#"{"name":"vm-x","image_ref":"/tmp/x.img","network_id":"ext-dhcp-net"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "external DHCP on a pre-E03 agent must be refused, body: {body}"
+    );
+    assert!(
+        body.to_string().contains("post-E03 intent"),
+        "refusal must name the reason, body: {body}"
+    );
+
+    seed_bridge_network(&state, "mtu-net", "chv", 9000, "tenant", 0, None).await;
+    let (status, body) = create_vm_on_network(&state, &token, "mtu-net").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a non-default MTU on a pre-E03 agent must be refused, body: {body:?}"
+    );
+
+    seed_bridge_network(&state, "role-net", "chv", 1500, "storage", 0, None).await;
+    let (status, body) = create_vm_on_network(&state, &token, "role-net").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a non-tenant role on a pre-E03 agent must be refused, body: {body:?}"
+    );
+
+    seed_bridge_network(
+        &state,
+        "migratable-net",
+        "external",
+        1500,
+        "tenant",
+        1,
+        Some("rack-a/leaf1"),
+    )
+    .await;
+    let (status, body) = create_vm_on_network(&state, &token, "migratable-net").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a migratable network on a pre-E03 agent must be refused, body: {body:?}"
+    );
+}
+
+#[tokio::test]
+async fn vm_create_accepts_post_e03_bridge_intent_on_post_e03_agent() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    seed_bridge_network(&state, "ext-dhcp-net", "external", 9000, "storage", 0, None).await;
+
+    // The seeded node advertises bridge + vlan-access, so a bridge-class
+    // network with post-E03 intent is placeable.
+    let (status, vm_id) = create_vm_on_network(&state, &token, "ext-dhcp-net").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a post-E03 bridge-capable agent may realize post-E03 intent"
+    );
+    assert!(vm_id.is_some());
+}

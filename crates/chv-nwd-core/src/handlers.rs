@@ -914,13 +914,15 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
 
     /// Defence in depth for direct/legacy callers that bypass the agent: a
     /// network whose resolved `dhcp_mode` is not `chv` has no CHV dnsmasq, so
-    /// a DHCP or DNS scope for it is a contradiction. The agent already gates
-    /// this; refusing here keeps an unvalidated caller from starting one.
+    /// a DHCP or DNS scope for it is a contradiction. An unknown network is
+    /// also refused (typed not-found): a scope cannot exist without a
+    /// topology, and silently accepting one would hide a lost/replayed apply.
     fn refuse_scope_for_non_chv_dhcp(&self, network_id: &str) -> Result<(), ChvError> {
         let Some(state) = self.topologies.get(network_id) else {
-            // No topology means there is nothing to contradict; the executor
-            // still validates its own inputs.
-            return Ok(());
+            return Err(ChvError::NotFound {
+                resource: "network".to_string(),
+                id: network_id.to_string(),
+            });
         };
         let mode = if state.l2.dhcp_mode.is_empty() {
             "chv"

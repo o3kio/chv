@@ -65,18 +65,27 @@ Verified here:
    access-mode fragment that omits `dhcp_mode` resolves to `external` once and
    that resolved value is what the store writes (no NULL→`chv` mismatch).
 6. **Placement.** A pre-E03 agent that persists an empty capability list is
-   treated as legacy "bridge only": a `bridge`-class network still places
-   (preserving the documented CP-first rolling upgrade), while `vlan-access`
-   and a named uplink stay fail-closed. A non-empty list is binding for every
-   class. The inventory advertises `vlan-access` only when the gate is enabled
-   and at least one uplink is declared, plus `vlan-uplink:<name>` and
-   `vlan-uplink:<name>:mtu=<n>`. A requested uplink must be advertised exactly.
+   treated as legacy "bridge only", but only for a network whose row is
+   genuinely legacy-compatible: class `bridge`/unclassed, `dhcp_mode` `chv`/
+   NULL, MTU 1500/NULL, role `tenant`/NULL, not migratable, no
+   `l2_segment_id`, no VLAN, and no uplink. A bridge row carrying post-E03
+   intent is refused on that agent (it would run CHV DHCP or the wrong
+   MTU/role), while `vlan-access` and a named uplink stay fail-closed. A
+   non-empty list is binding for every class. The inventory advertises
+   `vlan-access` only when the gate is enabled and at least one uplink is
+   declared, plus `vlan-uplink:<name>` and `vlan-uplink:<name>:mtu=<n>`. A
+   requested uplink must be advertised exactly.
 7. **API validation.** The BFF rejects unknown top-level network fields, an
    explicit `trunk`/trunk-list request, a contradictory
    `untagged = false` + uplink + no tag, and reads back the resolved `untagged`
    flag. DHCP/DNS scope writes derive from `dhcp_mode`; `external`/`none`
    clear a stored CHV scope.
-8. **Migration.** A pre-E03 network keeps the safe host-local defaults
+8. **Scope authority.** nwd refuses a DHCP/DNS scope whose topology is not
+   `dhcp_mode = chv` and now also refuses an unknown network with a typed
+   not-found (a scope cannot exist without an applied topology). The agent
+   client inspects the nwd `Result.status`; a `DHCP_SCOPE_NOT_CHV` or other
+   non-OK reply becomes a `NetworkUnavailable` error instead of silent success.
+9. **Migration.** A pre-E03 network keeps the safe host-local defaults
    (`migratable = 0`, `dhcp_mode = chv`) and is refused for live migration with
    an actionable reason naming `uplink_iface`, `l2_segment_id`, and the upgrade
    behavior. Declared uplink MTUs are treated as operator intent; nwd checks
@@ -135,7 +144,11 @@ Deterministic review-fix rows (run per package):
 | nwd L2 validation/ownership | `chv-nwd-core --lib l2_validation_tests` | 16 passed |
 | nwd replay/ownership teardown | `chv-nwd-core --test nwd_daemon gate_off_replay`, `journaled_access_topology_delete` | 2 passed |
 | Store identity/index/trigger | `chv-controlplane-store --lib a_deleting_network`, `l2_identity_columns_are_immutable`, `additive_network_fragments` | 4 passed |
-| Placement fail-closed/uplink | `chv-controlplane-store --lib placement` | 21 passed |
+| Placement fail-closed/uplink | `chv-controlplane-store --lib placement` | 22 passed |
+| BFF legacy-compatible predicate | `chv-webui-bff --lib network_binding_tests` | 3 passed |
+| BFF placement integration (empty vs post-E03 agent) | `chv-webui-bff --test network_resolution vm_create_` | 3 passed |
+| Agent surfaces nwd scope refusal | `chv-agent-core --lib nwd_dhcp_and_dns_scope_refusals_are_surfaced` | 1 passed |
+| nwd scope refusal / unknown network | `chv-nwd-core --test nwd_daemon dhcp_and_dns_scope_refuse` | 1 passed |
 | Fragment gate/shape/identity | `chv-controlplane-service --lib network_fragment_tests` | 3 passed |
 | Pre-E03 migration refusal | `chv-controlplane-service --lib a_pre_e03_default_network_refusal_is_actionable` | 1 passed |
 | BFF routes/read model/scope | `chv-webui-bff --test network_delete` | 17 passed |
@@ -146,7 +159,7 @@ The workspace run is the release gate:
 |---|---|
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
-| `cargo test --workspace --no-fail-fast` | 162 suites, 4351 passed, 0 failed, 33 ignored |
+| `cargo test --workspace --no-fail-fast` | 162 suites, 4359 passed, 0 failed, 33 ignored |
 | `cargo test --workspace --doc` | 39 doc-test suites, exit 0 |
 
 ## 3. What each negative row proves
@@ -168,9 +181,13 @@ The workspace run is the release gate:
 | `non_chv_dhcp_never_records_a_chv_scope` | external/none clears CHV DHCP **and** DNS scope |
 | `network_read_model_reports_the_resolved_untagged_flag` | read model derives `untagged` from state |
 | `bridge_adoption_requires_a_real_bridge_and_no_foreign_alias` | a non-bridge or another network's bridge is refused before stamping |
-| `dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv` | external/none cannot start a CHV scope via a direct caller |
+| `dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv` | external/none and an unknown network cannot start a CHV scope via a direct caller |
+| `nwd_dhcp_and_dns_scope_refusals_are_surfaced` | a non-OK nwd `Result.status` is an agent error, not silent success |
 | `test_apply_access_fragment_without_dhcp_mode_resolves_external` | omitted fragment DHCP stores `external`, never a post-commit 500 |
-| `empty_capabilities_mean_legacy_bridge_only` | CP-first upgrade keeps `bridge` placeable while `vlan-access` stays refused |
+| `empty_capabilities_mean_legacy_bridge_only` | CP-first upgrade keeps a truly default `bridge` placeable while `vlan-access` stays refused |
+| `post_e03_node_accepts_a_bridge_with_non_default_intent` | a non-empty capability list keeps normal class matching, so post-E03 bridge intent is allowed |
+| `vm_create_refuses_post_e03_bridge_intent_on_empty_capability_agent` | external DHCP, MTU 9000, non-tenant role, or migratable is refused on a pre-E03 agent |
+| `vm_create_accepts_post_e03_bridge_intent_on_post_e03_agent` | the same bridge intent places once the agent advertises `bridge`/`vlan-access` |
 
 ## 4. Not run
 

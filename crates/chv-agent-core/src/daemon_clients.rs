@@ -1392,14 +1392,25 @@ impl NwdClient {
             "ensure_dhcp_scope",
             operation_id = operation_id.unwrap_or("")
         );
-        self.inner
+        let resp = self
+            .inner
             .ensure_dhcp_scope(with_operation_id(req, operation_id))
             .instrument(span)
             .await
             .map_err(|e| ChvError::NetworkUnavailable {
                 resource: "nwd".to_string(),
                 reason: e.to_string(),
-            })?;
+            })?
+            .into_inner();
+        if !resp.status.eq_ignore_ascii_case("ok") {
+            return Err(ChvError::NetworkUnavailable {
+                resource: "nwd".to_string(),
+                reason: format!(
+                    "ensure_dhcp_scope failed: {} ({})",
+                    resp.human_summary, resp.error_code
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1428,14 +1439,25 @@ impl NwdClient {
             "ensure_dns_scope",
             operation_id = operation_id.unwrap_or("")
         );
-        self.inner
+        let resp = self
+            .inner
             .ensure_dns_scope(with_operation_id(req, operation_id))
             .instrument(span)
             .await
             .map_err(|e| ChvError::NetworkUnavailable {
                 resource: "nwd".to_string(),
                 reason: e.to_string(),
-            })?;
+            })?
+            .into_inner();
+        if !resp.status.eq_ignore_ascii_case("ok") {
+            return Err(ChvError::NetworkUnavailable {
+                resource: "nwd".to_string(),
+                reason: format!(
+                    "ensure_dns_scope failed: {} ({})",
+                    resp.human_summary, resp.error_code
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1976,6 +1998,10 @@ mod tests {
         /// the guest MAC and network id are threaded (not left empty).
         detach_calls:
             std::sync::Arc<std::sync::Mutex<Vec<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>>>,
+        /// When true, DHCP/DNS scope calls answer a refused `proto::Result`
+        /// instead of gRPC-unimplemented. Pins that the agent client inspects
+        /// `status` instead of treating any RPC response as success.
+        refuse_scope: bool,
     }
     #[tonic::async_trait]
     impl NetworkService for MockNwd {
@@ -2040,12 +2066,26 @@ mod tests {
             &self,
             _req: Request<chv_nwd_api::chv_nwd_api::EnsureDhcpScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            if self.refuse_scope {
+                return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                    status: "FAILED_PRECONDITION".to_string(),
+                    error_code: "DHCP_SCOPE_NOT_CHV".to_string(),
+                    human_summary: "network uses external dhcp".to_string(),
+                }));
+            }
             Err(Status::unimplemented(""))
         }
         async fn ensure_dns_scope(
             &self,
             _req: Request<chv_nwd_api::chv_nwd_api::EnsureDnsScopeRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
+            if self.refuse_scope {
+                return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
+                    status: "FAILED_PRECONDITION".to_string(),
+                    error_code: "DHCP_SCOPE_NOT_CHV".to_string(),
+                    human_summary: "network uses external dhcp".to_string(),
+                }));
+            }
             Err(Status::unimplemented(""))
         }
         async fn expose_service(
@@ -2571,6 +2611,54 @@ mod tests {
             calls[0].vm_mac, "02:00:00:00:00:09",
             "the guest MAC must be threaded so nwd can release the DHCP reservation"
         );
+    }
+
+    #[tokio::test]
+    async fn nwd_dhcp_and_dns_scope_refusals_are_surfaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nwd.sock");
+
+        let nwd = MockNwd {
+            refuse_scope: true,
+            ..Default::default()
+        };
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                        nwd,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = NwdClient::connect(&socket).await.unwrap();
+        let err = client
+            .ensure_dhcp_scope(
+                "net-1",
+                "10.0.0.0/24",
+                "10.0.0.10",
+                "10.0.0.20",
+                vec![],
+                Some("op-1"),
+            )
+            .await
+            .expect_err("a non-OK nwd DHCP scope result must be an error, not silent success");
+        assert!(
+            err.to_string().contains("ensure_dhcp_scope failed"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("DHCP_SCOPE_NOT_CHV"), "{err}");
+
+        let err = client
+            .ensure_dns_scope("net-1", vec![], Default::default(), Some("op-2"))
+            .await
+            .expect_err("a non-OK nwd DNS scope result must be an error, not silent success");
+        assert!(err.to_string().contains("ensure_dns_scope failed"), "{err}");
+        assert!(err.to_string().contains("DHCP_SCOPE_NOT_CHV"), "{err}");
     }
 
     #[tokio::test]

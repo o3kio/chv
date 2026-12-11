@@ -83,6 +83,13 @@ pub struct PlacementRequest {
     /// advertise `vlan-uplink:<name>` so a VLAN network is never placed on a
     /// host that does not have that physical/bond uplink.
     pub network_uplink: Option<String>,
+    /// True only when the network row is genuinely pre-E03-compatible:
+    /// class `bridge` (or unclassed), `dhcp_mode` chv/NULL, MTU 1500/NULL,
+    /// role tenant/NULL, not migratable, no `l2_segment_id`, no VLAN, and no
+    /// uplink. A pre-E03 agent ignores every post-E03 field, so an empty
+    /// capability list may only accept this shape; otherwise it could realize
+    /// CHV DHCP (or the wrong MTU/role) after placement allowed it.
+    pub network_legacy_compatible: bool,
 }
 
 /// One candidate as evaluated for the decision record.
@@ -481,23 +488,32 @@ fn is_valid_group_id(group_id: &str) -> bool {
 }
 
 /// The network-capability binding. No requested class is unconstrained
-/// (`Some(true)`). A pre-E03 agent persists an empty capability list; it can
-/// realize the historical bridge network (which is what every legacy row is),
-/// so an empty list means "legacy: bridge only" rather than "anything goes".
-/// `vlan-access`/`vlan-uplink:*` stay fail-closed because only a post-E03
-/// agent can realize them. A non-empty list is binding for every class.
-/// Comparison is trim + ASCII-lowercase so a probe's casing cannot create a
-/// spurious refusal.
-fn node_offers_network_class(advertised: &[String], requested: Option<&str>) -> Option<bool> {
-    let Some(requested) = requested.map(str::trim).filter(|class| !class.is_empty()) else {
-        return Some(true);
-    };
+/// (`Some(true)`) on a post-E03 node. A pre-E03 agent persists an empty
+/// capability list; it can realize only the historical bridge datapath, so an
+/// empty list admits `bridge` **and** a genuinely legacy-compatible network
+/// shape (see [`PlacementRequest::network_legacy_compatible`]). A bridge row
+/// that carries post-E03 intent (`dhcp_mode=external`, MTU 9000, a non-tenant
+/// role, a segment, migratable, a VLAN, or an uplink) is still refused: the old
+/// agent ignores those fields and would run the wrong datapath/DHCP.
+/// `vlan-access`/`vlan-uplink:*` stay fail-closed. A non-empty list is binding
+/// for every class. Comparison is trim + ASCII-lowercase so a probe's casing
+/// cannot create a spurious refusal.
+fn node_offers_network_class(
+    advertised: &[String],
+    requested: Option<&str>,
+    legacy_compatible: bool,
+) -> Option<bool> {
+    let requested = requested.map(str::trim).filter(|class| !class.is_empty());
     if advertised.is_empty() {
         // CP-first rolling upgrade, pre-E03 agent: NULL/empty capabilities
-        // means the legacy bridge-only datapath. Refusing `bridge` here would
-        // break VM create on the default network until every agent upgrades.
-        return Some(requested.eq_ignore_ascii_case("bridge"));
+        // means the legacy bridge-only datapath. Refusing a default bridge
+        // network here would break VM create until every agent upgrades.
+        let is_bridge = requested.is_none_or(|class| class.eq_ignore_ascii_case("bridge"));
+        return Some(is_bridge && legacy_compatible);
     }
+    let Some(requested) = requested else {
+        return Some(true);
+    };
     Some(
         advertised
             .iter()
@@ -624,9 +640,11 @@ fn evaluate_candidate(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
-    let network_class_missing =
-        node_offers_network_class(&advertised_network, request.network_class.as_deref())
-            == Some(false);
+    let network_class_missing = node_offers_network_class(
+        &advertised_network,
+        request.network_class.as_deref(),
+        request.network_legacy_compatible,
+    ) == Some(false);
     let network_uplink_missing =
         node_offers_network_uplink(&advertised_network, request.network_uplink.as_deref())
             == Some(false);
@@ -693,14 +711,34 @@ fn evaluate_candidate(
                 ),
             });
         } else if network_class_missing {
-            refusal = Some(PlacementRefusal::PlacementUnsatisfiable {
-                reason: format!(
+            let reason = if advertised_network.is_empty() {
+                match request
+                    .network_class
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|class| !class.is_empty() && !class.eq_ignore_ascii_case("bridge"))
+                {
+                    Some(class) => format!(
+                        "node {} is a legacy bridge-only agent and cannot offer network class \
+                         {class}; upgrade the agent",
+                        row.node_id
+                    ),
+                    None => format!(
+                        "node {} is a legacy bridge-only agent and the network carries post-E03 \
+                         intent (dhcp_mode, mtu, role, l2_segment_id, migratable, vlan, or an \
+                         uplink); upgrade the agent",
+                        row.node_id
+                    ),
+                }
+            } else {
+                format!(
                     "node {} does not offer network class {} (advertised: {})",
                     row.node_id,
                     request.network_class.as_deref().unwrap_or(""),
                     advertised_network.join(", ")
-                ),
-            });
+                )
+            };
+            refusal = Some(PlacementRefusal::PlacementUnsatisfiable { reason });
         } else if network_uplink_missing {
             refusal = Some(PlacementRefusal::PlacementUnsatisfiable {
                 reason: format!(
@@ -933,6 +971,7 @@ mod tests {
             storage_class: None,
             network_class: None,
             network_uplink: None,
+            network_legacy_compatible: true,
         }
     }
 
@@ -1314,6 +1353,13 @@ mod tests {
             .await
             .expect("legacy bridge network must place on an empty-capability agent");
 
+        // A bridge row carrying post-E03 intent is not legacy-compatible: the
+        // old agent would ignore it and run the wrong MTU/DHCP/role.
+        placement.network_legacy_compatible = false;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("post-E03 intent"), "{error}");
+        placement.network_legacy_compatible = true;
+
         // Access-mode classes stay fail-closed on that same legacy agent.
         placement.network_class = Some("vlan-access".into());
         let error = repo.decide(&placement).await.unwrap_err();
@@ -1326,6 +1372,24 @@ mod tests {
 
         set_network_capabilities(&pool, "n-a", &["vlan-access"]).await;
         repo.decide(&placement).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_e03_node_accepts_a_bridge_with_non_default_intent() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_network_capabilities(&pool, "n-a", &["bridge", "vlan-access"]).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+        placement.network_class = Some("bridge".into());
+        // An external/none-DHCP, non-default-MTU, or otherwise post-E03 bridge
+        // network is placeable once the agent advertises the bridge datapath;
+        // only the legacy empty-capability agent is restricted.
+        placement.network_legacy_compatible = false;
+        repo.decide(&placement)
+            .await
+            .expect("a post-E03 bridge-capable agent can realize non-default intent");
     }
 
     #[tokio::test]
