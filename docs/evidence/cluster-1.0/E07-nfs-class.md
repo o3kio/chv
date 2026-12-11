@@ -1213,14 +1213,17 @@ them.
 |---|---|
 | `cargo fmt --all --check` | clean |
 | `cargo clippy -p chv-agent-core -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff -p chv-agent --all-targets -- -D warnings` | clean |
-| `cargo test -p chv-agent-core volume_lease` | 52 passed |
+| `cargo test -p chv-agent-core volume_lease` | 55 passed |
 | `cargo test -p chv-controlplane-store volume_lease` | 17 passed |
 | `cargo test -p chv-controlplane-service` | 742 passed, 6 ignored |
 | `cargo test -p chv-webui-bff` | 526 passed |
 | `cargo test -p chv-agent` | 28 passed |
+| `cd ui && npm run build` | clean |
+| `cd ui && npx vitest run` | 453 passed |
 
-These were run on the round-2 fix commits (the push state); R2-1/R2-2 did not
-touch the UI.
+These were run on the final branch state, which also contains the concurrent
+lease-fence and UI commits pushed alongside this wave; R2-1/R2-2 did not touch
+the UI themselves.
 
 ## Round-2 agent fixes: durable fence and attachment repair (2026-12-11)
 
