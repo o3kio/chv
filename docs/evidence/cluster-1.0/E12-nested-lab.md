@@ -213,6 +213,14 @@ Issued identity generation is present under
 (`client.crt`, `client.key`, `server.crt`, `server.key`, `ca.crt`,
 `enrollment.json`).
 
+The package postinstall put the `chv` service user in the `kvm` group on all
+three nodes. Captured on `.11`, `.12`, and `.13`:
+
+```text
+chv-in-kvm-group
+chv-can-read-kvm
+```
+
 **Multi-host enrollment is not claimed.** `scripts/install.sh` deliberately
 refuses `--role node|control-plane` until E01/E02 productize role-aware install
 and remote enrollment, and the packaged agent/control-plane configs are
