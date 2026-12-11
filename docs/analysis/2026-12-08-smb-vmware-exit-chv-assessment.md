@@ -18,6 +18,20 @@
 > `--uplink`, `--dhcp`, `--mtu`, `--l2-segment`, `--migratable`, `--role`, and
 > `--untagged`. Statements below that VLAN tagging does not exist describe the
 > assessed tree (`f0a505bd`) and are retained as the historical snapshot.
+> Issue #517 is closed by E03 plus the #899 UI field; this is lab/contract
+> evidence, not cross-host fabric qualification.
+
+> **Post-assessment update (2026-12-11, nested lab).** A nested lab was stood
+> up on a single AMD EPYC host (itself an L1 KVM guest): three L2 node VMs on
+> dedicated management/storage/migration bridges, nested KVM usable inside
+> each, and an L3 guest booting under CHV. One tenant VM created and started
+> through the CHV lifecycle path reached a login prompt; nwd's default-drop
+> policy still gates tenant data-plane reachability. CHV `0.4.0` packages were
+> exercised, including single-host enrollment after the #900 identity fix.
+> This is **lab-only**: not bare-metal KVM qualification, not a 3-/5-node
+> cluster, and it does not close E08/E09/E12 HA-lite. The production verdict
+> and scores above are unchanged. Evidence:
+> [E12 nested lab](../evidence/cluster-1.0/E12-nested-lab.md).
 
 ---
 
