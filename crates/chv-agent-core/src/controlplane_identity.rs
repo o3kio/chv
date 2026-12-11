@@ -111,7 +111,6 @@ pub(crate) fn verify_client_der(
         .iter_common_name()
         .next()
         .and_then(|cn| cn.as_str().ok())
-        .map(str::trim)
         .filter(|cn| !cn.is_empty())
         .ok_or(IdentityRejection::MissingCommonName)?;
 
@@ -153,6 +152,17 @@ mod tests {
     #[test]
     fn rejects_a_mismatched_identity() {
         let der = leaf_der(Some("chv-node"));
+        assert_eq!(
+            verify_client_der(&der, "chv-controlplane-client"),
+            Err(IdentityRejection::IdentityMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_a_padded_common_name() {
+        // The contract is byte-exact CN equality. Trimming would accept a
+        // padded CN that control-plane startup and dispatch never issue.
+        let der = leaf_der(Some(" chv-controlplane-client "));
         assert_eq!(
             verify_client_der(&der, "chv-controlplane-client"),
             Err(IdentityRejection::IdentityMismatch)
