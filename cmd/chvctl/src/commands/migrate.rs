@@ -6,15 +6,20 @@ use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
 pub enum MigrateCommands {
-    /// Start a stop-the-world migration for a VM
+    /// Start a migration for a VM
     Start {
         /// VM identifier to migrate
         vm_id: String,
         /// Target node to migrate to
         target_node: String,
-        /// Required: pause the VM for the full transfer (stop-the-world).
-        /// Live migration is disabled until #394 is proven; omitting this
-        /// flag fails closed without sending a request.
+        /// Migration mode: `local_precopy` (default, legacy carrier) or
+        /// `shared_storage_memory` (E09 shared-storage, memory only).
+        #[arg(long, value_name = "MODE")]
+        mode: Option<String>,
+        /// Required for `local_precopy`: pause the VM for the full transfer
+        /// (stop-the-world). Live migration is disabled until #394 is
+        /// proven; omitting this flag fails closed without sending a
+        /// request. Must be absent/false for `shared_storage_memory`.
         #[arg(long)]
         pause_first: bool,
     },
@@ -41,20 +46,41 @@ pub async fn execute(
         MigrateCommands::Start {
             vm_id,
             target_node,
+            mode,
             pause_first,
         } => {
-            crate::commands::require_pause_first(pause_first)?;
+            // E09: shared-storage mode is memory-only and refuses
+            // pause-first, so the legacy #656 gate applies only to the
+            // legacy/absent mode. The server still re-checks both.
+            let shared_storage = mode.as_deref() == Some("shared_storage_memory");
+            if shared_storage {
+                if pause_first {
+                    return Err(CliError::Usage(
+                        "--pause-first is not supported with \
+                         --mode shared_storage_memory: shared-storage migration transfers \
+                         memory only"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                crate::commands::require_pause_first(pause_first)?;
+            }
             // #372 DP4: there is no POST /v1/migrations route — the real
             // entry point is the vm-mutate migrate action, the exact path
             // `chvctl vm migrate` drives. The wire field is
             // `target_node_id`; the old body's `target_node` key was read
             // by nothing (the route it targeted did not exist).
-            let body = json!({
+            let mut body = json!({
                 "vm_id": vm_id,
                 "action": "migrate",
                 "target_node_id": target_node,
                 "pause_first": pause_first,
             });
+            // Omit the key entirely for the legacy carrier so the legacy
+            // request body stays byte-identical to the pre-E09 shape.
+            if let Some(mode) = mode {
+                body["mode"] = json!(mode);
+            }
             let resp = client.post("/v1/vms/mutate", &body).await?;
             println!("Migration initiated for VM {vm_id} to node {target_node}.");
             output::print_value(&resp, format);

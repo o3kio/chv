@@ -1722,18 +1722,51 @@ pub async fn mutate_vm(
                 BffError::BadRequest("missing target_node_id for migrate action".into())
             })?
             .to_string();
+        // E09 (ADR-033 §3): `mode` is the wire spelling; absent/empty is the
+        // legacy carrier so pre-E09 callers stay byte-identical. Unknown
+        // spellings are refused before dispatch rather than downgraded to
+        // the legacy path.
+        let mode = match payload.get("mode") {
+            // `null` is the wire's "absent" (a JSON-typed client serializes
+            // an unset Option as null); it must not be a bad request.
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        BffError::BadRequest("mode for migrate action must be a string".into())
+                    })?,
+            ),
+        };
+        let shared_storage = mode.as_deref() == Some("shared_storage_memory");
+        if mode.is_some() && !shared_storage && mode.as_deref() != Some("local_precopy") {
+            return Err(BffError::BadRequest(format!(
+                "unknown migration mode '{}': expected local_precopy or shared_storage_memory",
+                mode.as_deref().unwrap_or_default()
+            )));
+        }
         // Issue #656: live/concurrent-write migration is not supported
-        // until #394 is proven. The user-facing API fails closed: only an
-        // explicit boolean `true` proceeds. A missing field is NOT
-        // defaulted to false (which used to mean live); it is rejected
+        // until #394 is proven. The legacy path keeps the exact fail-closed
+        // gate: only an explicit boolean `true` proceeds. A missing field is
+        // NOT defaulted to false (which used to mean live); it is rejected
         // with the same clear 400. A *present* non-bool value is rejected
-        // rather than coerced. Do not silently coerce either case to
-        // true — that would claim a stop-the-world pause the caller did
-        // not request.
+        // rather than coerced. Do not silently coerce either case to true —
+        // that would claim a stop-the-world pause the caller did not
+        // request.
+        //
+        // Shared-storage mode moves memory only, so it has no disk copy to
+        // protect: an absent `pause_first` means false, and the mode-aware
+        // adapter refuses `pause_first=true` with
+        // `MIGRATION_PAUSE_FIRST_UNSUPPORTED` (409) so the code and the
+        // status stay together.
         let pause_first = match payload.get("pause_first") {
             Some(v) => v.as_bool().ok_or_else(|| {
                 BffError::BadRequest("pause_first for migrate action must be a boolean".into())
             })?,
+            None if shared_storage => false,
             None => {
                 return Err(BffError::BadRequest(
                     "live/concurrent-write migration is not supported until #394 is proven; \
@@ -1742,7 +1775,7 @@ pub async fn mutate_vm(
                 ));
             }
         };
-        if !pause_first {
+        if !shared_storage && !pause_first {
             return Err(BffError::BadRequest(
                 "live/concurrent-write migration is not supported until #394 is proven; \
                  set pause_first=true (stop-the-world)"
@@ -1751,7 +1784,7 @@ pub async fn mutate_vm(
         }
         state
             .mutations
-            .migrate_vm(vm_id, target_node_id, pause_first, claims.sub)
+            .migrate_vm_with_mode(vm_id, target_node_id, pause_first, mode, claims.sub)
             .await?
     } else {
         state

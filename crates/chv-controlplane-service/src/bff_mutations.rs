@@ -191,10 +191,11 @@ impl ControlPlaneMutationService {
 
 impl ControlPlaneMutationService {
     /// E09 Phase 1 (ADR-033 §3): the mode-aware BFF migrate gate. `mode` is
-    /// the request's proto mode; `None` is the legacy absent mode. The HTTP
-    /// route still calls the trait's [`MutationService::migrate_vm`] (which
-    /// always passes `None`), so legacy callers are byte-identical; this
-    /// entry point is the plumbing the shared-mode route will adopt.
+    /// the request's proto mode; `None` is the legacy absent mode. The
+    /// trait's [`MutationService::migrate_vm`] keeps passing `None`, so
+    /// legacy callers are byte-identical; the HTTP route's mode-aware entry
+    /// point (`MutationService::migrate_vm_with_mode`) parses the wire
+    /// spelling and calls this method.
     ///
     /// Gate semantics:
     /// - absent/`local_precopy`: the #656 gate is unchanged —
@@ -202,7 +203,7 @@ impl ControlPlaneMutationService {
     /// - `shared_storage_memory`: `pause_first` is accepted only when
     ///   false; `pause_first=true` is refused with
     ///   `MIGRATION_PAUSE_FIRST_UNSUPPORTED`.
-    pub async fn migrate_vm_with_mode(
+    pub async fn migrate_vm_mode_aware(
         &self,
         vm_id: String,
         target_node_id: String,
@@ -465,7 +466,33 @@ impl MutationService for ControlPlaneMutationService {
     ) -> Result<MutateVmResponse, BffError> {
         // Legacy/absent mode: no `mode` is carried, so the #656 gate and the
         // journaled correlation_id stay byte-identical to the pre-E09 path.
-        self.migrate_vm_with_mode(vm_id, target_node_id, pause_first, None, requested_by)
+        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, None, requested_by)
+            .await
+    }
+
+    /// E09: the HTTP route's mode-aware entry point. `mode` is the wire
+    /// spelling (`local_precopy` / `shared_storage_memory`); an absent or
+    /// empty value is the legacy `None` carrier. Unknown spellings are
+    /// refused here rather than silently downgraded to the legacy path.
+    async fn migrate_vm_with_mode(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        requested_by: String,
+    ) -> Result<MutateVmResponse, BffError> {
+        let mode = match mode.as_deref().map(str::trim) {
+            None | Some("") | Some("local_precopy") => None,
+            Some("shared_storage_memory") => Some(proto::MigrationMode::SharedStorageMemory),
+            Some(other) => {
+                return Err(BffError::BadRequest(format!(
+                    "unknown migration mode '{other}': expected local_precopy or \
+                     shared_storage_memory"
+                )))
+            }
+        };
+        self.migrate_vm_mode_aware(vm_id, target_node_id, pause_first, mode, requested_by)
             .await
     }
 
@@ -1574,7 +1601,7 @@ mod tests {
         );
 
         service
-            .migrate_vm_with_mode(
+            .migrate_vm_mode_aware(
                 "vm-e09".to_string(),
                 "node-e09-b".to_string(),
                 false,
@@ -1611,7 +1638,7 @@ mod tests {
         );
 
         let err = service
-            .migrate_vm_with_mode(
+            .migrate_vm_mode_aware(
                 "vm-does-not-exist".to_string(),
                 "n-2".to_string(),
                 true,

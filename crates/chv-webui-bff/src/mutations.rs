@@ -34,6 +34,32 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError>;
 
+    /// Mode-aware migration entry point (E09, ADR-033 §3).
+    ///
+    /// `mode` is the wire spelling (`"local_precopy"` /
+    /// `"shared_storage_memory"`); an absent/empty value is the legacy
+    /// carrier. Adapters that cannot express shared-storage mode must fail
+    /// closed: the default implementation admits only the legacy path so a
+    /// test or alternate adapter can never silently drop the mode.
+    async fn migrate_vm_with_mode(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        requested_by: String,
+    ) -> Result<MutateVmResponse, BffError> {
+        match mode.as_deref().map(str::trim) {
+            None | Some("") | Some("local_precopy") => {
+                self.migrate_vm(vm_id, target_node_id, pause_first, requested_by)
+                    .await
+            }
+            Some(other) => Err(BffError::BadRequest(format!(
+                "migration mode '{other}' is not supported by this mutation adapter"
+            ))),
+        }
+    }
+
     async fn snapshot_vm(
         &self,
         vm_id: String,
