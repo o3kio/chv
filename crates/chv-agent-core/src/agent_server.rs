@@ -2040,8 +2040,41 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }
         };
 
+        // The provisioning session ends here: a standalone volume must not
+        // stay open (or leased) on its creation node after a successful
+        // create. The later attach path opens it again, and an unattached
+        // volume must be acquirable by another node.
+        if let Err(e) = stord
+            .close_volume(&vol.volume_id, &handle, Some(&meta.operation_id))
+            .await
+        {
+            // Keep the handle and the lease: the session may still be open,
+            // so a later delete must be able to close it, and releasing
+            // authority now could hand a second writer the same export. The
+            // create fails, so the caller does not treat the volume as ready.
+            let mut cache = self.cache.lock().await;
+            cache.volume_handles.insert(vol.volume_id.clone(), handle);
+            self.persist_cache(&cache).await;
+            return Err(Status::internal(format!(
+                "volume created but the provisioning session could not be closed; \
+                 the handle and lease are retained and the create must be retried or deleted: {e}"
+            )));
+        }
+        self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed but its \
+                     lease release was not confirmed: {}",
+                    vol.volume_id, error
+                ))
+            })?;
+
         let mut cache = self.cache.lock().await;
-        cache.volume_handles.insert(vol.volume_id.clone(), handle);
+        // A create never leaves a cached handle: the handle it just closed is
+        // not a live session, and storing it would make a later close/destroy
+        // target a dead handle.
+        cache.volume_handles.remove(&vol.volume_id);
         self.persist_cache(&cache).await;
         let observed_generation = cache.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -6999,11 +7032,21 @@ mod tests {
             "the NULL-class create open carries the requested capacity — the option the attach path's open never sends"
         );
 
-        // The open's handle is cached (the A10 create_vm branch's
-        // discipline) so the volume is observable in the node cache.
+        // A standalone create closes its provisioning session and never
+        // caches the handle it just closed (B4): storing it would make a
+        // later close/destroy target a dead session.
         let cache = server.cache.lock().await;
-        assert!(cache.volume_handles.contains_key("vol-cr-lvm"));
-        assert!(cache.volume_handles.contains_key("vol-cr-bare"));
+        assert!(!cache.volume_handles.contains_key("vol-cr-lvm"));
+        assert!(!cache.volume_handles.contains_key("vol-cr-bare"));
+        drop(cache);
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [
+                ("vol-cr-lvm".to_string(), "handle-1".to_string()),
+                ("vol-cr-bare".to_string(), "handle-1".to_string()),
+            ],
+            "every successful create closes the session it opened"
+        );
     }
 
     #[tokio::test]
@@ -7257,16 +7300,120 @@ mod tests {
             "stord must receive the exact committed grant"
         );
         assert_eq!(
-            server
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-cr-grant".to_string(),
+                7,
+                REASON_VOLUME_DELETE.to_string()
+            )],
+            "a standalone create must release its provisioning lease after closing"
+        );
+        assert!(
+            !server
                 .cache
                 .lock()
                 .await
                 .volume_leases
-                .get("vol-cr-grant")
-                .map(|hint| hint.epoch),
-            Some(7),
-            "the committed epoch must be cached for release after restart"
+                .contains_key("vol-cr-grant"),
+            "a create must not leave a live lease hint behind"
         );
+    }
+
+    #[tokio::test]
+    async fn standalone_nfs_create_attach_detach_returns_authority_to_the_cluster() {
+        // B4 (contract §4 rule 10): a standalone create must not keep the
+        // provisioning session open, and it must not retain the lease. A later
+        // attach re-opens and re-acquires; a detach closes and releases again,
+        // leaving no local claim that would keep another node out.
+        let authority = MockLeaseAuthority::granting(7);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#;
+        let volume_id = "vol-nfs-cycle";
+
+        proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(volume_id, spec)),
+        )
+        .await
+        .expect("create");
+
+        assert!(
+            opens
+                .closes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(closed, _)| closed == volume_id),
+            "the create must close its provisioning session"
+        );
+        {
+            let cache = server.cache.lock().await;
+            assert!(
+                !cache.volume_handles.contains_key(volume_id),
+                "the create must not cache the handle it just closed"
+            );
+            assert!(
+                !cache.volume_leases.contains_key(volume_id),
+                "the create must not leave a lease hint behind"
+            );
+        }
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert!(
+            !manager.has_live_open(volume_id),
+            "the create must not leave a live open accounted"
+        );
+
+        proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(proto::AttachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: volume_id.to_string(),
+                    vm_id: "vm-1".to_string(),
+                    volume_spec_json: spec.to_vec(),
+                }),
+            }),
+        )
+        .await
+        .expect("attach");
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "attach must acquire again because the create released"
+        );
+        assert!(manager.has_live_open(volume_id));
+
+        proto::lifecycle_service_server::LifecycleService::detach_volume(
+            &server,
+            Request::new(proto::DetachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                volume_id: volume_id.to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .expect("detach");
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                (volume_id.to_string(), 7, REASON_VOLUME_DELETE.to_string()),
+                (volume_id.to_string(), 7, REASON_VM_STOP.to_string()),
+            ],
+            "both the create and the detach must release the CP grant"
+        );
+        assert!(!manager.has_live_open(volume_id));
+        {
+            let cache = server.cache.lock().await;
+            assert!(!cache.volume_handles.contains_key(volume_id));
+            assert!(
+                !cache.volume_leases.contains_key(volume_id),
+                "a detached volume must leave no lease hint for a later re-acquire"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7933,18 +8080,20 @@ mod tests {
             )],
             "the delete must destroy the carrier locator the opens used — the reclaim is clean"
         );
-        // The full interleaving: create-open, attach-open, detach,
-        // close, destroy.
+        // The full interleaving: create-open, create-close (B4 — a
+        // standalone create does not keep its provisioning session),
+        // attach-open, detach, close, destroy.
         assert_eq!(
             opens.events.lock().unwrap().as_slice(),
             [
                 "open:vol-e2e".to_string(),
+                "close:vol-e2e".to_string(),
                 "open:vol-e2e".to_string(),
                 "detach:vol-e2e".to_string(),
                 "close:vol-e2e".to_string(),
                 "destroy:vol-e2e".to_string(),
             ],
-            "the attached-then-detached lifecycle must interleave open→open→detach→close→destroy"
+            "the attached-then-detached lifecycle must interleave open→close→open→detach→close→destroy"
         );
     }
 
@@ -8084,21 +8233,22 @@ mod tests {
             )],
             "the delete must destroy the clone's carrier locator — the clone's real data"
         );
-        // The full interleaving: the clone materialization happens
-        // between the source's create open and the clone's attach
-        // open, and the source is never closed or destroyed by the
-        // clone's lifecycle.
+        // The full interleaving: the source's create open is closed
+        // before the clone materialization (B4), the clone target's
+        // attach open follows, and the source is never destroyed by
+        // the clone's lifecycle.
         assert_eq!(
             opens.events.lock().unwrap().as_slice(),
             [
                 "open:vol-cl-src".to_string(),
+                "close:vol-cl-src".to_string(),
                 "prepare_clone:vol-cl-tgt".to_string(),
                 "open:vol-cl-tgt".to_string(),
                 "detach:vol-cl-tgt".to_string(),
                 "close:vol-cl-tgt".to_string(),
                 "destroy:vol-cl-tgt".to_string(),
             ],
-            "the clone lifecycle must interleave open→prepare_clone→open→detach→close→destroy"
+            "the clone lifecycle must interleave open→close→prepare_clone→open→detach→close→destroy"
         );
     }
 
