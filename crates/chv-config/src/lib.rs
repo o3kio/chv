@@ -1,6 +1,6 @@
 use rand::RngExt;
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -148,10 +148,40 @@ pub struct NetworkFeatures {
 
 /// `[migration]` feature gates for node-local consumers. The control plane
 /// embeds the same `live` gate in `ControlPlaneMigrationConfig`.
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct MigrationFeatures {
     #[serde(default)]
     pub live: FeatureGate,
+    /// The address the migration receiver binds and reports in inventory
+    /// (E09, `live-migration-cluster-spec` §5.7). It is deliberately never
+    /// derived from the management or public interface: shared-storage
+    /// migration is refused unless both nodes advertise an address inside
+    /// the control plane's `[migration] network_cidr`.
+    ///
+    /// Must be an IPv4 literal. `None`/empty means "not reported", and every
+    /// shared-storage migration involving this node is refused with
+    /// `MIGRATION_NETWORK_UNISOLATED`.
+    #[serde(default)]
+    pub advertise_address: Option<String>,
+}
+
+impl MigrationFeatures {
+    /// Parse `[migration] advertise_address` into the IPv4 literal the agent
+    /// binds and reports. `None`, absent, and empty are all "not reported";
+    /// anything that is not an IPv4 literal (a hostname or IPv6 address) is a
+    /// startup error rather than a silently guessed interface address.
+    pub fn parsed_advertise_address(&self) -> Result<Option<std::net::Ipv4Addr>, ConfigError> {
+        match self.advertise_address.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(raw) => raw.parse::<std::net::Ipv4Addr>().map(Some).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "migration.advertise_address {raw:?} must be an IPv4 literal \
+                     (hostnames and IPv6 addresses are not accepted); unset it to refuse \
+                     every shared-storage migration involving this node"
+                ))
+            }),
+        }
+    }
 }
 
 /// The declared deployment shape (ADR-029 §7).
@@ -1596,10 +1626,22 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     cfg.validate_secrets()?;
     cfg.validate_deployment()?;
     cfg.storage.validate()?;
+    cfg.validate_migration()?;
     Ok(cfg)
 }
 
 impl AgentConfig {
+    /// Validate the agent's `[migration]` section. Run by
+    /// [`load_agent_config`]; kept public so startup code can re-check a
+    /// programmatically constructed config.
+    ///
+    /// An unset `advertise_address` is valid (it refuses every shared-storage
+    /// migration at the control plane and at this agent's destination role),
+    /// but a configured value must parse as an IPv4 literal.
+    pub fn validate_migration(&self) -> Result<(), ConfigError> {
+        self.migration.parsed_advertise_address().map(|_| ())
+    }
+
     /// Console JWT signing key. Explicit `[secrets] console_jwt` wins;
     /// otherwise it is derived from the legacy `jwt_secret` with domain
     /// separation, matching the control plane's derived value on a
@@ -2688,10 +2730,39 @@ pub struct ControlPlaneMigrationConfig {
     /// `[migration.live] enabled = true` opts into live migration (E09).
     #[serde(default)]
     pub live: FeatureGate,
+    /// The exclusive migration segment (or the operator tunnel's address
+    /// range), e.g. `10.44.0.0/30` (E09, `live-migration-cluster-spec` §5.7).
+    ///
+    /// Isolation is unconditional: **unset means every shared-storage
+    /// migration is refused** with `MIGRATION_NETWORK_UNISOLATED`. There is no
+    /// default and no disable switch. The control plane refuses a shared
+    /// migration when the source or destination node's reported
+    /// `[migration] advertise_address` is absent, outside this range, equal to
+    /// the other node's address, or equal to that node's management endpoint.
+    #[serde(default)]
+    pub network_cidr: Option<String>,
 }
 
 fn default_migration_token_ttl_seconds() -> u64 {
     300
+}
+
+impl ControlPlaneMigrationConfig {
+    /// Parse `[migration] network_cidr`. Unset is valid (and refuses every
+    /// shared migration at preflight); an unparseable value fails startup.
+    pub fn parsed_network_cidr(&self) -> Result<Option<Ipv4Cidr>, ConfigError> {
+        match self.network_cidr.as_deref() {
+            None => Ok(None),
+            Some(raw) => raw.trim().parse::<Ipv4Cidr>().map(Some).map_err(|e| {
+                ConfigError::Invalid(format!("[migration] network_cidr {raw:?}: {e}"))
+            }),
+        }
+    }
+
+    /// Validate the migration section. Called by [`load_controlplane_config`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.parsed_network_cidr().map(|_| ())
+    }
 }
 
 impl Default for ControlPlaneMigrationConfig {
@@ -2702,7 +2773,77 @@ impl Default for ControlPlaneMigrationConfig {
             token_ttl_seconds: default_migration_token_ttl_seconds(),
             allow_insecure_unauthenticated: false,
             live: FeatureGate::default(),
+            network_cidr: None,
         }
+    }
+}
+
+/// A parsed IPv4 CIDR used by the E09 migration-network proof.
+///
+/// The proof only needs "is this address inside the operator's exclusive
+/// migration segment?", so a dependency-free mask comparison is enough. Host
+/// bits in the configured network are ignored (masked off) so `10.0.0.5/24`
+/// and `10.0.0.0/24` are the same segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Cidr {
+    network: Ipv4Addr,
+    prefix: u8,
+}
+
+impl Ipv4Cidr {
+    pub fn new(network: Ipv4Addr, prefix: u8) -> Result<Self, String> {
+        if prefix > 32 {
+            return Err(format!("prefix length {prefix} is greater than 32"));
+        }
+        Ok(Self {
+            network: Ipv4Addr::from(u32::from(network) & Self::mask(prefix)),
+            prefix,
+        })
+    }
+
+    fn mask(prefix: u8) -> u32 {
+        if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(prefix))
+        }
+    }
+
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        (u32::from(address) & Self::mask(self.prefix)) == u32::from(self.network)
+    }
+
+    pub fn network(&self) -> Ipv4Addr {
+        self.network
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+}
+
+impl std::str::FromStr for Ipv4Cidr {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (address, prefix) = raw
+            .split_once('/')
+            .ok_or_else(|| "expected <ipv4-address>/<prefix>".to_string())?;
+        let address = address
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|e| format!("invalid IPv4 address {address:?}: {e}"))?;
+        let prefix = prefix
+            .trim()
+            .parse::<u8>()
+            .map_err(|e| format!("invalid prefix length {prefix:?}: {e}"))?;
+        Self::new(address, prefix)
+    }
+}
+
+impl std::fmt::Display for Ipv4Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
     }
 }
 
@@ -2947,6 +3088,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     cfg.validate_secrets()?;
     cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
     cfg.storage.validate()?;
+    cfg.migration.validate()?;
     cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
 }
@@ -3055,6 +3197,36 @@ impl ControlPlaneConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_network_cidr_parses_masks_and_validates() {
+        let cidr: Ipv4Cidr = "10.44.0.9/30".parse().expect("parse");
+        assert_eq!(cidr.to_string(), "10.44.0.8/30");
+        assert!(cidr.contains("10.44.0.8".parse().unwrap()));
+        assert!(cidr.contains("10.44.0.11".parse().unwrap()));
+        assert!(!cidr.contains("10.44.0.12".parse().unwrap()));
+
+        let mut cfg = ControlPlaneMigrationConfig::default();
+        assert_eq!(cfg.parsed_network_cidr().expect("unset"), None);
+        cfg.network_cidr = Some("10.44.0.0/24".to_string());
+        assert_eq!(
+            cfg.parsed_network_cidr()
+                .expect("valid")
+                .expect("present")
+                .prefix(),
+            24
+        );
+        cfg.network_cidr = Some("10.44.0.0".to_string());
+        assert!(
+            cfg.parsed_network_cidr().is_err(),
+            "a bare address is not a segment"
+        );
+        cfg.network_cidr = Some("10.44.0.0/33".to_string());
+        assert!(
+            cfg.validate().is_err(),
+            "an impossible prefix fails startup"
+        );
+    }
 
     #[test]
     fn audit_outbox_defaults_are_inert_and_validation_rejects_zero() {
@@ -4294,6 +4466,61 @@ jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
         assert!(!stord.storage.nfs.enabled);
         let nwd = NwdConfig::default();
         assert!(!nwd.network.vlan.enabled);
+    }
+
+    /// E09 §5.7: `[migration] advertise_address` is an IPv4 literal or
+    /// nothing at all. An absent key is valid and means "not reported".
+    #[test]
+    fn migration_advertise_address_is_absent_or_an_ipv4_literal() {
+        let default = MigrationFeatures::default();
+        assert_eq!(default.parsed_advertise_address().unwrap(), None);
+        assert!(AgentConfig::default().validate_migration().is_ok());
+
+        let mut features = MigrationFeatures {
+            live: FeatureGate::default(),
+            advertise_address: Some("192.168.122.11".to_string()),
+        };
+        assert_eq!(
+            features.parsed_advertise_address().unwrap(),
+            Some(std::net::Ipv4Addr::new(192, 168, 122, 11))
+        );
+
+        // Empty and whitespace-only are the same as unset.
+        features.advertise_address = Some("  ".to_string());
+        assert_eq!(features.parsed_advertise_address().unwrap(), None);
+
+        // A hostname or an IPv6 literal is refused, never guessed.
+        for bad in ["node-a", "node-a.example", "fd00::1", "2001:db8::1"] {
+            features.advertise_address = Some(bad.to_string());
+            let err = features
+                .parsed_advertise_address()
+                .expect_err("must refuse a non-IPv4 literal");
+            assert!(
+                err.to_string().contains("migration.advertise_address"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_agent_config_validates_migration_advertise_address() {
+        let err = load_agent_config_from_str(&minimal_agent_toml(
+            "[migration]\nadvertise_address = \"node-a\"\n",
+        ))
+        .expect_err("a hostname must not load");
+        assert!(
+            err.to_string().contains("migration.advertise_address"),
+            "{err}"
+        );
+
+        let cfg = load_agent_config_from_str(&minimal_agent_toml(
+            "[migration]\nadvertise_address = \"10.44.0.2\"\n",
+        ))
+        .expect("a literal loads");
+        assert_eq!(
+            cfg.migration.parsed_advertise_address().unwrap(),
+            Some(std::net::Ipv4Addr::new(10, 44, 0, 2))
+        );
     }
 
     #[test]

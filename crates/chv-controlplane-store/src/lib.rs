@@ -16,6 +16,7 @@ mod desired_state;
 mod events;
 mod hypervisor_settings;
 mod images;
+mod migration_endpoints;
 mod migrations;
 mod monitoring_agents;
 mod network_exposures;
@@ -83,6 +84,10 @@ pub use desired_state::{
 pub use events::{EventAppendInput, EventRepository};
 pub use hypervisor_settings::{HypervisorSettingsRepository, HypervisorSettingsRow};
 pub use images::{ImageRepository, ImageRow};
+pub use migration_endpoints::{
+    MigrationEndpointInput, MigrationEndpointRecord, MigrationEndpointRepository,
+    MIGRATION_ENDPOINT_FUTURE_SKEW_MS, MIGRATION_ENDPOINT_STALE_AFTER_MS,
+};
 pub use migrations::{
     is_terminal_phase, InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord,
     MigrationRepository, PendingAgentCancel,

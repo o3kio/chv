@@ -1,0 +1,1975 @@
+//! E09 shared-storage live-migration state machine.
+//!
+//! Shared-storage migration moves **memory only** (ADR-033 / D-CL2): the
+//! guest disks live on an `nfs` export both hosts mount, so there is no disk
+//! pre-copy, no dirty tracking, and no pause-first handshake. The phases are
+//! `Pending → PreflightPassed → Prepared → Transferring → Cutover →
+//! Activating → Completed`, with `Failed`, `RolledBack`, and `NeedsAttention`
+//! terminal.
+//!
+//! The ordering below is normative (`live-migration-cluster-spec` §5.1 and
+//! `chv-live-migration-v1` §4 rules 3/6/7/8):
+//!
+//! 1. preflight (shared export, raw, migratable, O_DIRECT, shared memory,
+//!    isolated migration network, destination schedulable, no in-flight
+//!    migration);
+//! 2. commit a CP `handoff_prepared(E+1)` ticket per volume (the source keeps
+//!    write authority at `E`; the ticket is never write authority);
+//! 3. create the destination standby definition (`lease_purpose =
+//!    handoff_prepare`, never booted) and wait until the VMM exists;
+//! 4. dispatch the destination `receive-migration` and use its advertised
+//!    receiver URL;
+//! 5. durably mark `send_invoked_at`, then dispatch the source `send-migration`;
+//! 6. wait for the source agent's successful-send report (`Cutover`);
+//! 7. activate every ticket at `E+1` only after the source is confirmed
+//!    stopped, wait for the destination to promote the grant to `held`;
+//! 8. commit placement atomically with the terminal `Completed`.
+//!
+//! After step 5 the source may own no VM state; every failure resolves to
+//! `NeedsAttention` — never a rollback, never a source resume, never an
+//! automatic retry.
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use chv_controlplane_store::{
+    HypervisorSettingsRepository, MigrationEndpointRepository, MigrationRepository,
+    MIGRATION_ENDPOINT_STALE_AFTER_MS,
+};
+use chv_controlplane_types::domain::{NodeId, ResourceId};
+use chv_errors::ChvError;
+use tracing::{error, info, warn};
+
+use crate::migration::{
+    complete_migration_atomically, get_vm_generation, get_vm_sizes, is_cancel_requested,
+    notify_overlay_after_migration, transition_phase, validate_preconditions, MigrationPhase,
+    MigrationState, PhaseTimeouts,
+};
+use crate::orchestrator::Orchestrator;
+
+/// How long the destination standby definition may take to appear after the
+/// desired-state fragment is stored (the legacy reconciler is asynchronous).
+const DEST_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pause between destination VMM existence probes.
+const DEST_CREATE_POLL: Duration = Duration::from_secs(2);
+/// Contract §5.2: the destination must activate `E+1` within 60 s of cutover.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause between lease-promotion probes.
+const ACTIVATION_POLL: Duration = Duration::from_secs(2);
+/// Pause between migration-row phase probes while the memory stream runs.
+const SEND_REPORT_POLL: Duration = Duration::from_secs(2);
+
+/// The raw `volume_desired_state`/`volumes` projection preflight validates.
+type PlannedVolumeRow = (String, Option<String>, String, Option<bool>, Option<bool>);
+
+/// A volume the shared path will hand off.
+#[derive(Debug, Clone)]
+struct PlannedVolume {
+    volume_id: ResourceId,
+}
+
+/// Everything preflight proved and the transfer needs.
+#[derive(Debug)]
+struct SharedPlan {
+    volumes: Vec<PlannedVolume>,
+    /// The destination's advertised migration address (inside the CP's
+    /// `[migration] network_cidr`).
+    dest_address: Ipv4Addr,
+    generation: String,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn refusal(code: &str, reason: impl std::fmt::Display) -> ChvError {
+    ChvError::InvalidArgument {
+        field: "migration".to_string(),
+        reason: format!("{code}: {reason}"),
+    }
+}
+
+/// Execute the shared-storage live-migration state machine.
+///
+/// The caller has already journaled the `MigrateVm` row (`phase = Pending`,
+/// `mode = shared_storage_memory`) and captured `expected_placement_generation`.
+pub(crate) async fn execute_shared_storage_migration(
+    orchestrator: &Orchestrator,
+    state: &mut MigrationState,
+) -> Result<(), ChvError> {
+    info!(
+        migration_id = %state.migration_id,
+        vm_id = %state.vm_id,
+        source = %state.source_node_id,
+        dest = %state.dest_node_id,
+        "starting shared-storage live migration"
+    );
+    metrics::counter!("chv_migration_started_total", "mode" => "shared_storage_memory")
+        .increment(1);
+
+    let pool = orchestrator.store_pool();
+    let node_pool = orchestrator.node_clients();
+    let transport = orchestrator.agent_transport_config();
+
+    if let Err(e) = validate_preconditions(pool, state).await {
+        // The row is journaled and this task owns it; a preflight refusal is
+        // deterministic, so leave a terminal RolledBack row rather than one
+        // the reaper must later reclassify.
+        let _ = transition_phase(pool, state, MigrationPhase::RolledBack).await;
+        return Err(e);
+    }
+    let plan = match shared_preflight(orchestrator, state).await {
+        Ok(plan) => plan,
+        Err(e) => {
+            let _ = transition_phase(pool, state, MigrationPhase::RolledBack).await;
+            return Err(e);
+        }
+    };
+
+    let (_, memory_size_gb) = get_vm_sizes(pool, &state.vm_id).await?;
+    let timeouts = PhaseTimeouts::calculate(0, memory_size_gb, state.config.timeout_multiplier);
+    // Memory-only: the disk and final-sync budgets do not apply. Leave a
+    // bounded activation window on top of the transfer budget.
+    let total_timeout = if state.config.total_timeout_seconds > 0 {
+        Duration::from_secs(u64::from(state.config.total_timeout_seconds))
+    } else {
+        Duration::from_secs(
+            timeouts
+                .memory_migration_secs
+                .saturating_add(ACTIVATION_TIMEOUT.as_secs())
+                .saturating_add(60),
+        )
+    };
+
+    let migration_result = tokio::time::timeout(total_timeout, async {
+        run_shared_state_machine(orchestrator, state, &plan, node_pool, transport, &timeouts).await
+    })
+    .await;
+
+    match migration_result {
+        Ok(Ok(())) => {
+            metrics::counter!("chv_migration_completed_total", "mode" => "shared_storage_memory")
+                .increment(1);
+            info!(
+                migration_id = %state.migration_id,
+                "shared-storage migration completed"
+            );
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            metrics::counter!("chv_migration_failed_total", "mode" => "shared_storage_memory")
+                .increment(1);
+            Err(e)
+        }
+        Err(_) => {
+            metrics::counter!("chv_migration_failed_total", "mode" => "shared_storage_memory")
+                .increment(1);
+            // The durable `send_invoked_at` marker decides the terminal
+            // phase. Before it, the source is still authoritative; after it,
+            // the outcome is ambiguous and must be inspected.
+            resolve_failed_after_timeout(pool, state).await?;
+            Err(ChvError::Internal {
+                reason: format!(
+                    "migration {} exceeded total timeout of {}s",
+                    state.migration_id,
+                    total_timeout.as_secs()
+                ),
+            })
+        }
+    }
+}
+
+async fn run_shared_state_machine(
+    orchestrator: &Orchestrator,
+    state: &mut MigrationState,
+    plan: &SharedPlan,
+    node_pool: &crate::node_client_pool::NodeClientPool,
+    transport: &chv_config::AgentTransportConfig,
+    timeouts: &PhaseTimeouts,
+) -> Result<(), ChvError> {
+    let pool = orchestrator.store_pool();
+
+    // Phase: PreflightPassed — no side effect yet.
+    transition_phase(pool, state, MigrationPhase::PreflightPassed).await?;
+
+    if is_cancel_requested(pool, &state.migration_id).await? {
+        transition_phase(pool, state, MigrationPhase::RolledBack).await?;
+        return Err(ChvError::Internal {
+            reason: format!("migration {} cancelled before prepare", state.migration_id),
+        });
+    }
+
+    // Phase: Prepared — commit the non-writable destination tickets. The
+    // source keeps write authority at E; a second destination is refused.
+    let prepared = match prepare_handoff_tickets(orchestrator, state, &plan.volumes).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let _ = transition_phase(pool, state, MigrationPhase::RolledBack).await;
+            return Err(e);
+        }
+    };
+    info!(
+        migration_id = %state.migration_id,
+        dest_address = %plan.dest_address,
+        volumes = prepared.len(),
+        "handoff tickets committed; source keeps write authority until cutover"
+    );
+    transition_phase(pool, state, MigrationPhase::Prepared).await?;
+
+    let dest_node = NodeId::new(&state.dest_node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid destination node id: {e}"),
+    })?;
+    let dest_endpoint = match resolve_endpoint(pool, transport, &state.dest_node_id).await {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            rollback_before_send(orchestrator, state, &prepared, None, &e.to_string()).await;
+            return Err(ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("MIGRATION_DEST_UNREACHABLE: {e}"),
+            });
+        }
+    };
+    let mut dest_client = match node_pool
+        .get_or_connect(&state.dest_node_id, &dest_endpoint)
+        .await
+    {
+        Ok(client) => client,
+        Err(e) => {
+            rollback_before_send(orchestrator, state, &prepared, None, &e.to_string()).await;
+            return Err(ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("MIGRATION_DEST_UNREACHABLE: {e}"),
+            });
+        }
+    };
+
+    // Check 15: no stale VM definition with this id already exists on the
+    // destination. A standby create over a live VM would hand the receiver a
+    // second writer.
+    if dest_client
+        .ping_vmm(
+            &state.dest_node_id,
+            &state.vm_id,
+            &format!("{}-dest-conflict", state.operation_id),
+        )
+        .await
+        .is_ok()
+    {
+        // Never delete the conflicting definition: this migration did not
+        // create it, and it may be a live VM.
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            None,
+            "MIGRATION_DEST_CONFLICT: destination already has a VM definition with this id",
+        )
+        .await;
+        return Err(refusal(
+            "MIGRATION_DEST_CONFLICT",
+            format!(
+                "destination node {} already runs or holds VM {}",
+                state.dest_node_id, state.vm_id
+            ),
+        ));
+    }
+
+    // Destination standby definition. Failure here is rollback-safe: no
+    // source send has been dispatched.
+    let spec_json = match orchestrator
+        .build_destination_standby_spec(&state.vm_id, &state.dest_node_id)
+        .await
+    {
+        Ok(spec) => spec,
+        Err(e) => {
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &format!("destination standby spec refused: {e}"),
+            )
+            .await;
+            return Err(e);
+        }
+    };
+    let create_op_id = format!("{}-dest-standby", state.operation_id);
+    if let Err(e) = dest_client
+        .apply_vm_desired_state(
+            &state.dest_node_id,
+            &state.vm_id,
+            &plan.generation,
+            spec_json.into_bytes(),
+            &create_op_id,
+            Some("control-plane"),
+        )
+        .await
+    {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("destination standby create dispatch failed: {e}"),
+        )
+        .await;
+        return Err(ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: format!("MIGRATION_DEST_UNREACHABLE: standby create failed: {e}"),
+        });
+    }
+    if let Err(e) = wait_for_destination_vm(&mut dest_client, state).await {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("destination standby never appeared: {e}"),
+        )
+        .await;
+        return Err(e);
+    }
+
+    // Destination receiver first: its ack carries the URL the source dials.
+    let mut dest_dispatch_config = state.config.to_proto();
+    dest_dispatch_config.pause_first = false;
+    dest_dispatch_config.volume_authorizations = Vec::new();
+    dest_dispatch_config.allow_insecure_unauthenticated = false;
+    dest_dispatch_config.receiver_url = String::new();
+
+    let dest_ack = match dest_client
+        .migrate_vm(
+            &state.dest_node_id,
+            &state.vm_id,
+            &plan.generation,
+            &state.source_node_id,
+            &state.dest_node_id,
+            dest_dispatch_config,
+            &state.operation_id,
+            Some("control-plane"),
+        )
+        .await
+    {
+        Ok(ack) => ack,
+        Err(e) => {
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &format!("destination receive-migration dispatch failed: {e}"),
+            )
+            .await;
+            return Err(ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("MIGRATION_DEST_UNREACHABLE: {e}"),
+            });
+        }
+    };
+    let receiver_url = dest_ack
+        .result
+        .as_ref()
+        .map(|meta| meta.receiver_url.clone())
+        .unwrap_or_default();
+    if receiver_url.is_empty() {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            "destination ack carried no receiver_url",
+        )
+        .await;
+        return Err(ChvError::Internal {
+            reason: "MIGRATION_DEST_UNREACHABLE: destination receiver ack carried no receiver_url"
+                .to_string(),
+        });
+    }
+    info!(
+        migration_id = %state.migration_id,
+        receiver_url = %receiver_url,
+        "destination receiver listening"
+    );
+
+    transition_phase(pool, state, MigrationPhase::Transferring).await?;
+
+    // Last rollback-safe cancel point: the source has not been dispatched.
+    if is_cancel_requested(pool, &state.migration_id).await? {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            "cancelled before source dispatch",
+        )
+        .await;
+        return Err(ChvError::Internal {
+            reason: format!(
+                "migration {} cancelled before the source send dispatch",
+                state.migration_id
+            ),
+        });
+    }
+
+    let source_endpoint = match resolve_endpoint(pool, transport, &state.source_node_id).await {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &e.to_string(),
+            )
+            .await;
+            return Err(ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("MIGRATION_SOURCE_UNREACHABLE: {e}"),
+            });
+        }
+    };
+    let mut source_client = match node_pool
+        .get_or_connect(&state.source_node_id, &source_endpoint)
+        .await
+    {
+        Ok(client) => client,
+        Err(e) => {
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &e.to_string(),
+            )
+            .await;
+            return Err(ChvError::BackendUnavailable {
+                backend: "agent".to_string(),
+                reason: format!("MIGRATION_SOURCE_UNREACHABLE: {e}"),
+            });
+        }
+    };
+
+    // Point of no return: the durable marker MUST exist before the RPC can
+    // reach the agent. If the write fails, nothing has been sent and rollback
+    // remains sound.
+    let repo = MigrationRepository::new(pool.clone());
+    let marked = match repo.mark_send_invoked(&state.migration_id).await {
+        Ok(marked) => marked,
+        Err(e) => {
+            // Nothing was dispatched yet, so rollback is still sound. Do not
+            // leak the prepared tickets to expiry on a store hiccup.
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &format!("failed to record the send-invoked marker: {e}"),
+            )
+            .await;
+            return Err(ChvError::Internal {
+                reason: format!("failed to record the send-invoked marker: {e}"),
+            });
+        }
+    };
+    if !marked {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            "migration row ended before the source dispatch",
+        )
+        .await;
+        return Err(ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: format!(
+                "{} is no longer owned by this task; source dispatch refused",
+                state.migration_id
+            ),
+        });
+    }
+
+    let mut source_dispatch_config = state.config.to_proto();
+    source_dispatch_config.pause_first = false;
+    source_dispatch_config.volume_authorizations = Vec::new();
+    source_dispatch_config.allow_insecure_unauthenticated = false;
+    source_dispatch_config.receiver_url = receiver_url;
+
+    if let Err(e) = source_client
+        .migrate_vm(
+            &state.source_node_id,
+            &state.vm_id,
+            &plan.generation,
+            &state.source_node_id,
+            &state.dest_node_id,
+            source_dispatch_config,
+            &state.operation_id,
+            Some("control-plane"),
+        )
+        .await
+    {
+        // The marker is set, so the CP cannot prove the send path was never
+        // entered. Fail closed to NeedsAttention: never resume the source.
+        mark_needs_attention(
+            pool,
+            state,
+            &format!("source MigrateVm dispatch failed: {e}"),
+        )
+        .await?;
+        return Err(ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: format!(
+                "MIGRATION_CUTOVER_UNKNOWN: source MigrateVm dispatch failed after the \
+                 send-invoked marker was written: {e}"
+            ),
+        });
+    }
+
+    // Wait for the source agent's successful-send report. `update_migration_
+    // progress` maps a shared-mode `Completed` report to `Cutover`; it never
+    // terminalizes the row (activation has not happened yet).
+    match wait_for_cutover(pool, state, timeouts.memory_migration_secs).await? {
+        CutoverOutcome::Cutover => {}
+        CutoverOutcome::AlreadyComplete => {
+            // A concurrent writer already completed the row (and therefore
+            // already activated and promoted the grants). Nothing left to do;
+            // re-activating would be a replay.
+            return Ok(());
+        }
+        CutoverOutcome::Terminal(phase) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "migration {} ended in {phase} while waiting for the cutover report",
+                    state.migration_id
+                ),
+            });
+        }
+    }
+    repo.record_cutover(&state.migration_id)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to record cutover_at: {e}"),
+        })?;
+
+    // Close the race between the cutover report and activation: a late
+    // post-send failure report terminalises the row as `NeedsAttention`, and
+    // activation without positive stop evidence would be a split-brain grant.
+    // The guarded transition is the last word on whether activation may run.
+    if !transition_from(
+        pool,
+        state,
+        MigrationPhase::Cutover,
+        MigrationPhase::Activating,
+    )
+    .await?
+    {
+        let phase: Option<String> =
+            sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
+                .bind(&state.migration_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to re-read the migration phase: {e}"),
+                })?;
+        return Err(ChvError::Conflict {
+            resource: "migration".to_string(),
+            id: format!(
+                "MIGRATION_CUTOVER_UNKNOWN: migration {} left Cutover for {:?} before \
+                 activation; no volume was activated",
+                state.migration_id, phase
+            ),
+        });
+    }
+
+    // Activate every ticket at E+1. The source reported a successful send,
+    // which is the positive stop evidence `activate` requires.
+    for volume in &prepared {
+        let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        match lease_repo
+            .activate(
+                &volume.volume_id,
+                &dest_node,
+                volume.handoff_epoch,
+                true,
+                now_ms(),
+            )
+            .await
+        {
+            Ok(_) => {
+                info!(
+                    migration_id = %state.migration_id,
+                    volume_id = %volume.volume_id,
+                    epoch = volume.handoff_epoch,
+                    "handoff ticket activated at the destination"
+                );
+            }
+            Err(e) => {
+                let reason = format!(
+                    "MIGRATION_ACTIVATION_FAILED: volume {} at epoch {}: {e}",
+                    volume.volume_id, volume.handoff_epoch
+                );
+                mark_needs_attention(pool, state, &reason).await?;
+                return Err(ChvError::Internal { reason });
+            }
+        }
+    }
+
+    // The destination promotes the row to `held` on its next write acquire or
+    // renewal. The CP must not mark Completed before that promotion.
+    if let Err(e) = wait_for_destination_promotion(pool, &dest_node, &prepared).await {
+        mark_needs_attention(pool, state, &e.to_string()).await?;
+        return Err(e);
+    }
+
+    complete_migration_atomically(pool, state).await?;
+    notify_overlay_after_migration(pool, node_pool, transport, state).await;
+
+    Ok(())
+}
+
+/// A committed destination ticket plus the epoch it grants after cutover.
+#[derive(Debug, Clone)]
+struct PreparedTicket {
+    volume_id: ResourceId,
+    handoff_epoch: u64,
+}
+
+async fn prepare_handoff_tickets(
+    orchestrator: &Orchestrator,
+    state: &MigrationState,
+    volumes: &[PlannedVolume],
+) -> Result<Vec<PreparedTicket>, ChvError> {
+    let pool = orchestrator.store_pool();
+    let dest_node = NodeId::new(&state.dest_node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid destination node id: {e}"),
+    })?;
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    let mut prepared: Vec<PreparedTicket> = Vec::with_capacity(volumes.len());
+    for volume in volumes {
+        match repo
+            .acquire(
+                &volume.volume_id,
+                &dest_node,
+                &state.operation_id,
+                chv_controlplane_store::LeasePurpose::HandoffPrepare,
+                now_ms(),
+            )
+            .await
+        {
+            Ok(lease) => {
+                let handoff_epoch = lease.handoff_epoch.ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "MIGRATION_LEASE_CONFLICT: volume {} prepared without a handoff epoch",
+                        volume.volume_id
+                    ),
+                })?;
+                prepared.push(PreparedTicket {
+                    volume_id: volume.volume_id.clone(),
+                    handoff_epoch,
+                });
+            }
+            Err(chv_controlplane_store::VolumeLeaseError::Database(e)) => {
+                release_partial_tickets(&repo, &dest_node, &prepared, state).await;
+                return Err(ChvError::BackendUnavailable {
+                    backend: "controlplane-store".to_string(),
+                    reason: format!("volume lease commit for {} failed: {e}", volume.volume_id),
+                });
+            }
+            Err(e) => {
+                release_partial_tickets(&repo, &dest_node, &prepared, state).await;
+                return Err(ChvError::Conflict {
+                    resource: "volume".to_string(),
+                    id: format!(
+                        "MIGRATION_LEASE_CONFLICT: volume {} cannot commit E+1: {e}",
+                        volume.volume_id
+                    ),
+                });
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+/// Release tickets committed before a later volume's commit failed. Rollback
+/// must never leave a live `handoff_prepared` row behind: it would block a
+/// retry (and a third node's ticket) until expiry.
+async fn release_partial_tickets(
+    repo: &chv_controlplane_store::VolumeLeaseRepository,
+    dest_node: &NodeId,
+    prepared: &[PreparedTicket],
+    state: &MigrationState,
+) {
+    for ticket in prepared {
+        if let Err(e) = repo
+            .release(
+                &ticket.volume_id,
+                dest_node,
+                ticket.handoff_epoch,
+                now_ms(),
+                "migration ticket commit aborted",
+            )
+            .await
+        {
+            warn!(
+                migration_id = %state.migration_id,
+                volume_id = %ticket.volume_id,
+                error = %e,
+                "failed to release a partially committed handoff ticket"
+            );
+        }
+    }
+}
+
+async fn shared_preflight(
+    orchestrator: &Orchestrator,
+    state: &MigrationState,
+) -> Result<SharedPlan, ChvError> {
+    let pool = orchestrator.store_pool();
+
+    let vm_row: Option<(Option<bool>, Option<bool>, Option<String>)> = sqlx::query_as(
+        r#"SELECT v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
+           FROM vms v
+           JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+           WHERE v.vm_id = ?"#,
+    )
+    .bind(&state.vm_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read VM hypervisor settings: {e}"),
+    })?;
+    let (vm_memory_shared, vm_memory_hugepages, desired_power_state) =
+        vm_row.ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: state.vm_id.clone(),
+        })?;
+
+    let global = HypervisorSettingsRepository::new(pool.clone())
+        .get_settings()
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "controlplane-store".to_string(),
+            reason: format!("failed to read hypervisor settings: {e}"),
+        })?;
+    let memory_shared = vm_memory_shared.unwrap_or(global.memory_shared);
+    let memory_hugepages = vm_memory_hugepages.unwrap_or(global.memory_hugepages);
+    if !memory_shared && !memory_hugepages {
+        return Err(refusal(
+            "MIGRATION_MEMORY_NOT_SHARED",
+            format!(
+                "vm {} must be created with memory_shared=true (or hugepages) \
+                 for live migration",
+                state.vm_id
+            ),
+        ));
+    }
+
+    if !desired_power_state
+        .as_deref()
+        .is_some_and(|power| power.eq_ignore_ascii_case("Running"))
+    {
+        return Err(refusal(
+            "MIGRATION_VM_UNHEALTHY",
+            format!(
+                "vm {} desired power state is {:?}, not Running",
+                state.vm_id, desired_power_state
+            ),
+        ));
+    }
+
+    // Preflight check 12: the source agent's own report must say Running. A
+    // desired state of Running is not evidence the guest is up, and a stale
+    // report from a third node is not evidence about this source.
+    let observed: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT runtime_status, observed_at, node_id FROM vm_observed_state WHERE vm_id = ?",
+    )
+    .bind(&state.vm_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read VM observed state: {e}"),
+    })?;
+    match observed {
+        None => {
+            return Err(refusal(
+                "MIGRATION_VM_UNHEALTHY",
+                format!("vm {} has never reported an observed state", state.vm_id),
+            ));
+        }
+        Some((runtime_status, _observed_at, _))
+            if !runtime_status.eq_ignore_ascii_case("Running") =>
+        {
+            return Err(refusal(
+                "MIGRATION_VM_UNHEALTHY",
+                format!(
+                    "vm {} observed runtime state is {runtime_status:?}, not Running",
+                    state.vm_id
+                ),
+            ));
+        }
+        Some((_runtime_status, _observed_at, Some(observed_node)))
+            if observed_node != state.source_node_id =>
+        {
+            return Err(refusal(
+                "MIGRATION_VM_UNHEALTHY",
+                format!(
+                    "vm {} last observed on node {observed_node}, not the source {}",
+                    state.vm_id, state.source_node_id
+                ),
+            ));
+        }
+        Some(_) => {}
+    }
+
+    // Preflight check 2: the destination's inventory view must be fresh
+    // enough to trust its capability/capacity facts.
+    let dest_seen: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT last_seen_at FROM node_observed_state WHERE node_id = ?")
+            .bind(&state.dest_node_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to query destination heartbeat: {e}"),
+            })?;
+    let dest_last_seen = match dest_seen {
+        Some((Some(last_seen),)) => Some(last_seen),
+        _ => None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let dest_heartbeat_age = dest_last_seen
+        .as_deref()
+        .and_then(|value| chv_common::datetime::parse_rfc3339(value).ok())
+        .map(|seen| (now - seen).whole_seconds())
+        .ok_or_else(|| {
+            refusal(
+                "MIGRATION_DEST_UNREACHABLE",
+                format!(
+                    "destination node {} has no usable heartbeat record",
+                    state.dest_node_id
+                ),
+            )
+        })?;
+    if dest_heartbeat_age > crate::migration::SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS {
+        return Err(refusal(
+            "MIGRATION_DEST_UNREACHABLE",
+            format!(
+                "destination node {} last heartbeat was {}s ago (max {}s)",
+                state.dest_node_id,
+                dest_heartbeat_age,
+                crate::migration::SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS
+            ),
+        ));
+    }
+
+    let dest_inventory_at: Option<(String,)> =
+        sqlx::query_as("SELECT last_reported_at FROM node_inventory WHERE node_id = ?")
+            .bind(&state.dest_node_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read destination inventory timestamp: {e}"),
+            })?;
+    let dest_inventory_age = dest_inventory_at
+        .as_ref()
+        .and_then(|(value,)| chv_common::datetime::parse_rfc3339(value).ok())
+        .map(|reported| (now - reported).whole_seconds())
+        .ok_or_else(|| {
+            refusal(
+                "MIGRATION_DEST_UNREACHABLE",
+                format!(
+                    "destination node {} has not reported inventory",
+                    state.dest_node_id
+                ),
+            )
+        })?;
+    if dest_inventory_age > chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS {
+        return Err(refusal(
+            "MIGRATION_DEST_UNREACHABLE",
+            format!(
+                "destination node {} inventory is {}s old (max {}s)",
+                state.dest_node_id,
+                dest_inventory_age,
+                chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS
+            ),
+        ));
+    }
+
+    // Every disk must be migratable raw on the shared `nfs` class.
+    let volume_rows: Vec<PlannedVolumeRow> = sqlx::query_as(
+        r#"SELECT vds.volume_id, v.storage_class, v.image_type, v.migratable, vds.read_only
+               FROM volume_desired_state vds
+               JOIN volumes v ON v.volume_id = vds.volume_id
+               WHERE vds.attached_vm_id = ?
+               ORDER BY vds.volume_id"#,
+    )
+    .bind(&state.vm_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read attached volumes: {e}"),
+    })?;
+
+    let mut volumes = Vec::with_capacity(volume_rows.len());
+    for (volume_id, storage_class, image_type, migratable, read_only) in volume_rows {
+        if storage_class.as_deref() != Some("nfs") {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+                format!(
+                    "volume {volume_id} is class {:?}; shared-storage migration needs every \
+                     disk on the nfs class",
+                    storage_class
+                ),
+            ));
+        }
+        if !migratable.unwrap_or(false) {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+                format!("volume {volume_id} is not migratable"),
+            ));
+        }
+        if image_type != "raw" {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_QCOW2",
+                format!("volume {volume_id} is {image_type}; a migratable volume must be raw"),
+            ));
+        }
+        if read_only.unwrap_or(false) {
+            return Err(refusal(
+                "NFS_READ_ONLY_UNSUPPORTED",
+                format!("volume {volume_id} is read_only; v1 has no shared read-only nfs mode"),
+            ));
+        }
+        let volume_id = ResourceId::new(volume_id).map_err(|e| ChvError::Internal {
+            reason: format!("invalid volume id: {e}"),
+        })?;
+        volumes.push(PlannedVolume { volume_id });
+    }
+
+    // Networks: access-mode/bridged only. Overlay and NAT are refused.
+    let nic_rows: Vec<(String, Option<String>, bool, i64)> = sqlx::query_as(
+        r#"SELECT vn.network_id, n.network_class,
+                  COALESCE(nds.nat_enabled, 0) != 0,
+                  COALESCE(n.vni, 0)
+           FROM vm_nic_desired_state vn
+           JOIN networks n ON n.network_id = vn.network_id
+           LEFT JOIN network_desired_state nds ON nds.network_id = vn.network_id
+           WHERE vn.vm_id = ?"#,
+    )
+    .bind(&state.vm_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read VM NICs: {e}"),
+    })?;
+    for (network_id, _class, nat_enabled, vni) in nic_rows {
+        if nat_enabled {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NAT",
+                format!("network {network_id} is NAT-backed; NAT cannot migrate"),
+            ));
+        }
+        if vni > 0 {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!("network {network_id} is overlay/VXLAN; overlay cannot migrate"),
+            ));
+        }
+    }
+
+    // Migration network proof (D-CL7): both nodes must advertise a fresh
+    // address inside the operator-declared exclusive segment. No toggle.
+    let Some(cidr) = orchestrator.migration_network_cidr() else {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            "control plane has no [migration] network_cidr; shared-storage migration is refused",
+        ));
+    };
+    let now = now_ms();
+    let source_address = migration_address(pool, &state.source_node_id, cidr, now).await?;
+    let dest_address = migration_address(pool, &state.dest_node_id, cidr, now).await?;
+    if source_address == dest_address {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "source and destination both advertise {source_address}; each node needs its \
+                 own migration address"
+            ),
+        ));
+    }
+
+    let generation = get_vm_generation(pool, &state.vm_id).await?;
+    Ok(SharedPlan {
+        volumes,
+        dest_address,
+        generation,
+    })
+}
+
+/// Resolve and validate one node's advertised migration address.
+async fn migration_address(
+    pool: &chv_controlplane_store::StorePool,
+    node_id: &str,
+    cidr: chv_config::Ipv4Cidr,
+    now_ms: i64,
+) -> Result<Ipv4Addr, ChvError> {
+    let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid node id '{node_id}': {e}"),
+    })?;
+    let record = MigrationEndpointRepository::new(pool.clone())
+        .get(&node)
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "controlplane-store".to_string(),
+            reason: format!("failed to read migration endpoint for {node_id}: {e}"),
+        })?
+        .ok_or_else(|| {
+            refusal(
+                "MIGRATION_NETWORK_UNISOLATED",
+                format!("node {node_id} has not reported [migration] advertise_address"),
+            )
+        })?;
+    if !record.is_fresh(now_ms, MIGRATION_ENDPOINT_STALE_AFTER_MS) {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "node {node_id} migration endpoint is stale (validated {} ms)",
+                record.validated_unix_ms
+            ),
+        ));
+    }
+    let address = record.address().ok_or_else(|| {
+        refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("node {node_id} reported an unparseable migration address"),
+        )
+    })?;
+    if !cidr.contains(address) {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "node {node_id} migration address {address} is outside the declared \
+                 [migration] network_cidr {cidr}"
+            ),
+        ));
+    }
+    // The advertised address must not double as a management endpoint: the
+    // memory stream would then share the control path's segment.
+    let management: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT agent_advertise_addr, agent_grpc_address FROM nodes WHERE node_id = ?",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read management endpoint for {node_id}: {e}"),
+    })?;
+    if let Some((advertise, grpc)) = management {
+        let same = |value: &str| value.parse::<Ipv4Addr>().ok() == Some(address);
+        if advertise.as_deref().is_some_and(same) || grpc.as_deref().is_some_and(same) {
+            return Err(refusal(
+                "MIGRATION_NETWORK_UNISOLATED",
+                format!(
+                    "node {node_id} migration address {address} equals its management \
+                     endpoint; the migration segment must be dedicated"
+                ),
+            ));
+        }
+    }
+    Ok(address)
+}
+
+/// Wait until the destination agent reports that the VMM exists. The legacy
+/// `ApplyVmDesiredState` ack only stores the fragment; the reconciler creates
+/// asynchronously. `PingVmm` is authoritative on the agent and does not depend
+/// on the shared (single-row) observed-state table, which the still-running
+/// source agent keeps overwriting.
+async fn wait_for_destination_vm(
+    dest_client: &mut crate::node_client::NodeClient,
+    state: &MigrationState,
+) -> Result<(), ChvError> {
+    let deadline = tokio::time::Instant::now() + DEST_CREATE_TIMEOUT;
+    loop {
+        if let Ok(response) = dest_client
+            .ping_vmm(
+                &state.dest_node_id,
+                &state.vm_id,
+                &format!("{}-dest-wait", state.operation_id),
+            )
+            .await
+        {
+            if response.alive {
+                info!(
+                    migration_id = %state.migration_id,
+                    vm_id = %state.vm_id,
+                    "destination standby VMM is present"
+                );
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "MIGRATION_DEST_UNREACHABLE: destination VM {} was not created within {}s",
+                    state.vm_id,
+                    DEST_CREATE_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        tokio::time::sleep(DEST_CREATE_POLL).await;
+    }
+}
+
+enum CutoverOutcome {
+    Cutover,
+    /// The row was already terminal `Completed` when observed. The activation
+    /// and promotion obligations were satisfied by whoever completed it.
+    AlreadyComplete,
+    Terminal(&'static str),
+}
+
+/// Poll the migration row until the source agent reports that the memory
+/// stream completed. `update_migration_progress` maps the shared-mode
+/// `Completed` report to `Cutover` and never terminalizes the row.
+async fn wait_for_cutover(
+    pool: &chv_controlplane_store::StorePool,
+    state: &mut MigrationState,
+    memory_migration_secs: u64,
+) -> Result<CutoverOutcome, ChvError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(memory_migration_secs.max(60));
+    loop {
+        let phase: Option<String> =
+            sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
+                .bind(&state.migration_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to poll the migration phase: {e}"),
+                })?;
+        match phase.as_deref() {
+            Some("Cutover") => return Ok(CutoverOutcome::Cutover),
+            Some("Completed") => {
+                // A concurrent writer marked it complete (for example a
+                // duplicate orchestrator task); the activation obligation is
+                // already met.
+                return Ok(CutoverOutcome::AlreadyComplete);
+            }
+            Some("Failed") => return Ok(CutoverOutcome::Terminal("Failed")),
+            Some("RolledBack") => return Ok(CutoverOutcome::Terminal("RolledBack")),
+            Some("NeedsAttention") => return Ok(CutoverOutcome::Terminal("NeedsAttention")),
+            Some(_) => {}
+            None => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "migration {} disappeared while waiting for cutover",
+                        state.migration_id
+                    ),
+                })
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let reason = format!(
+                "MIGRATION_CUTOVER_UNKNOWN: no successful-send report within {}s",
+                memory_migration_secs.max(60)
+            );
+            mark_needs_attention(pool, state, &reason).await?;
+            return Err(ChvError::Conflict {
+                resource: "migration".to_string(),
+                id: reason,
+            });
+        }
+        tokio::time::sleep(SEND_REPORT_POLL).await;
+    }
+}
+
+/// Wait for the destination to promote every activated ticket to `held`.
+async fn wait_for_destination_promotion(
+    pool: &chv_controlplane_store::StorePool,
+    dest_node: &NodeId,
+    prepared: &[PreparedTicket],
+) -> Result<(), ChvError> {
+    let deadline = tokio::time::Instant::now() + ACTIVATION_TIMEOUT;
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    loop {
+        let mut pending = Vec::new();
+        for ticket in prepared {
+            match repo.get(&ticket.volume_id).await {
+                Ok(Some(lease))
+                    if lease.owner_node_id == *dest_node
+                        && lease.epoch == ticket.handoff_epoch
+                        && lease.state == chv_controlplane_store::LeaseState::Held => {}
+                Ok(other) => pending.push(format!(
+                    "{}: {:?}",
+                    ticket.volume_id,
+                    other.map(|l| l.state)
+                )),
+                Err(e) => pending.push(format!("{}: get failed: {e}", ticket.volume_id)),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "MIGRATION_ACTIVATION_FAILED: destination did not promote E+1 within {}s \
+                     (pending: {})",
+                    ACTIVATION_TIMEOUT.as_secs(),
+                    pending.join(", ")
+                ),
+            });
+        }
+        tokio::time::sleep(ACTIVATION_POLL).await;
+    }
+}
+
+/// Best-effort release of handoff tickets abandoned by a control-plane crash
+/// or a pre-send reap.
+///
+/// The source keeps renewing its own live row, so an abandoned
+/// `handoff_prepared` ticket never expires on its own and would refuse every
+/// later migration (`MIGRATION_LEASE_CONFLICT`) until the source VM stops.
+/// Only a ticket that names this migration's destination is released; a
+/// different destination's live ticket is never touched.
+pub(crate) async fn release_stale_handoff_tickets(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+    dest_node_id: &str,
+) {
+    let Ok(dest_node) = NodeId::new(dest_node_id) else {
+        return;
+    };
+    let volume_ids: Vec<(String,)> = match sqlx::query_as(
+        "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = ? ORDER BY volume_id",
+    )
+    .bind(vm_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "failed to list volumes for abandoned handoff-ticket cleanup"
+            );
+            return;
+        }
+    };
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    for (volume_id,) in volume_ids {
+        let Ok(volume_id) = ResourceId::new(volume_id) else {
+            continue;
+        };
+        let lease = match repo.get(&volume_id).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(
+                    volume_id = %volume_id,
+                    error = %e,
+                    "failed to read a volume lease during abandoned ticket cleanup"
+                );
+                continue;
+            }
+        };
+        if lease.state != chv_controlplane_store::LeaseState::HandoffPrepared
+            || lease.handoff_destination_node_id.as_ref() != Some(&dest_node)
+        {
+            continue;
+        }
+        let Some(epoch) = lease.handoff_epoch else {
+            continue;
+        };
+        if let Err(e) = repo
+            .release(
+                &volume_id,
+                &dest_node,
+                epoch,
+                now_ms(),
+                "abandoned migration ticket cleanup",
+            )
+            .await
+        {
+            warn!(
+                volume_id = %volume_id,
+                epoch,
+                error = %e,
+                "failed to release an abandoned handoff ticket"
+            );
+        } else {
+            info!(
+                volume_id = %volume_id,
+                epoch,
+                dest = %dest_node_id,
+                "released an abandoned handoff ticket"
+            );
+        }
+    }
+}
+
+/// Move the row only when it is still in `from`, and never out of a terminal
+/// phase. Returns `false` when another writer won the row.
+async fn transition_from(
+    pool: &chv_controlplane_store::StorePool,
+    state: &mut MigrationState,
+    from: MigrationPhase,
+    to: MigrationPhase,
+) -> Result<bool, ChvError> {
+    let affected = sqlx::query(
+        r#"UPDATE migrations
+              SET phase = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE migration_id = ?
+              AND phase = ?
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+    )
+    .bind(to.as_str())
+    .bind(&state.migration_id)
+    .bind(from.as_str())
+    .execute(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to transition the migration phase: {e}"),
+    })?
+    .rows_affected();
+    if affected == 1 {
+        state.phase = to;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Resolve a failure that happened before the send marker: release the
+/// tickets, best-effort delete the destination standby definition, and mark
+/// the row `RolledBack` (the source still owns VM state).
+async fn rollback_before_send(
+    orchestrator: &Orchestrator,
+    state: &mut MigrationState,
+    prepared: &[PreparedTicket],
+    dest_client: Option<&mut crate::node_client::NodeClient>,
+    reason: &str,
+) {
+    let pool = orchestrator.store_pool();
+    warn!(
+        migration_id = %state.migration_id,
+        reason, "shared migration rollback before the source send"
+    );
+    let dest_node = NodeId::new(&state.dest_node_id).ok();
+    let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+    for ticket in prepared {
+        if let Some(node) = dest_node.as_ref() {
+            if let Err(e) = repo
+                .release(
+                    &ticket.volume_id,
+                    node,
+                    ticket.handoff_epoch,
+                    now_ms(),
+                    "migration rollback before send",
+                )
+                .await
+            {
+                warn!(
+                    migration_id = %state.migration_id,
+                    volume_id = %ticket.volume_id,
+                    error = %e,
+                    "failed to release a prepared handoff ticket during rollback"
+                );
+            }
+        }
+    }
+
+    if let Some(client) = dest_client {
+        if let Ok(generation) = get_vm_generation(pool, &state.vm_id).await {
+            if let Err(e) = client
+                .delete_vm(
+                    &state.dest_node_id,
+                    &state.vm_id,
+                    &generation,
+                    false,
+                    &format!("{}-dest-rollback", state.operation_id),
+                    Some("control-plane"),
+                )
+                .await
+            {
+                warn!(
+                    migration_id = %state.migration_id,
+                    error = %e,
+                    "failed to delete the destination standby during rollback"
+                );
+            }
+        }
+    }
+
+    if let Err(e) = transition_phase(pool, state, MigrationPhase::RolledBack).await {
+        warn!(
+            migration_id = %state.migration_id,
+            error = %e,
+            "failed to mark the rolled-back migration row"
+        );
+    }
+}
+
+/// Resolve a timeout without a live task. The durable send marker decides:
+/// set → `NeedsAttention` (never resume the source), unset → `RolledBack`.
+async fn resolve_failed_after_timeout(
+    pool: &chv_controlplane_store::StorePool,
+    state: &mut MigrationState,
+) -> Result<(), ChvError> {
+    let post_send: Option<Option<String>> =
+        sqlx::query_scalar("SELECT send_invoked_at FROM migrations WHERE migration_id = ?")
+            .bind(&state.migration_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read the send marker after timeout: {e}"),
+            })?;
+    let phase = if matches!(post_send, Some(Some(_))) {
+        MigrationPhase::NeedsAttention
+    } else {
+        MigrationPhase::RolledBack
+    };
+    transition_phase(pool, state, phase).await
+}
+
+/// Mark a post-send failure `NeedsAttention`. Never queues an agent cancel:
+/// the destination receiver may be live.
+async fn mark_needs_attention(
+    pool: &chv_controlplane_store::StorePool,
+    state: &mut MigrationState,
+    reason: &str,
+) -> Result<(), ChvError> {
+    error!(
+        migration_id = %state.migration_id,
+        vm_id = %state.vm_id,
+        reason,
+        "shared migration needs operator attention; source resume is forbidden"
+    );
+    sqlx::query(
+        "UPDATE migrations SET error_message = COALESCE(error_message, ?) \
+         WHERE migration_id = ? AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')",
+    )
+    .bind(reason)
+    .bind(&state.migration_id)
+    .execute(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to record the needs-attention reason: {e}"),
+    })?;
+    transition_phase(pool, state, MigrationPhase::NeedsAttention).await
+}
+
+async fn resolve_endpoint(
+    pool: &chv_controlplane_store::StorePool,
+    transport: &chv_config::AgentTransportConfig,
+    node_id: &str,
+) -> Result<crate::node_endpoint::ResolvedNodeEndpoint, ChvError> {
+    let node_repo = chv_controlplane_store::NodeRepository::new(pool.clone());
+    crate::node_endpoint::resolve_node_endpoint(&node_repo, transport, node_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chv_controlplane_store::test_util::create_test_pool;
+    use chv_controlplane_store::{LeasePurpose, StorePool, VolumeLeaseRepository};
+
+    fn test_orchestrator(pool: &StorePool, cidr: Option<chv_config::Ipv4Cidr>) -> Orchestrator {
+        Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            crate::node_client_pool::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        )
+        .with_migration_network_cidr(cidr)
+    }
+
+    fn migration_state(vm_id: &str) -> MigrationState {
+        MigrationState {
+            migration_id: "mig-shared-test".to_string(),
+            operation_id: "op-shared-test".to_string(),
+            vm_id: vm_id.to_string(),
+            source_node_id: "node-a".to_string(),
+            dest_node_id: "node-b".to_string(),
+            phase: MigrationPhase::Pending,
+            config: crate::migration::MigrationConfig {
+                mode: crate::migration::MigrationMode::SharedStorageMemory,
+                ..Default::default()
+            },
+            bytes_transferred: 0,
+            total_bytes: 0,
+            convergence_round: 0,
+            dirty_blocks_remaining: 0,
+            expected_placement_generation: 0,
+        }
+    }
+
+    async fn seed_node(pool: &StorePool, node_id: &str, advertise: &str, management: &str) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name, agent_advertise_addr, \
+             agent_grpc_address) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(node_id)
+        .bind(format!("host-{node_id}"))
+        .bind(format!("Node {node_id}"))
+        .bind(management)
+        .bind(management)
+        .execute(pool)
+        .await
+        .expect("insert node");
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("insert node observed state");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("insert node inventory");
+        chv_controlplane_store::MigrationEndpointRepository::new(pool.clone())
+            .upsert(&chv_controlplane_store::MigrationEndpointInput {
+                node_id: NodeId::new(node_id).expect("valid node id"),
+                advertise_address: advertise.parse().expect("valid IPv4 literal"),
+                validated_unix_ms: chv_common::now_unix_ms(),
+            })
+            .await
+            .expect("seed migration endpoint");
+    }
+
+    async fn seed_vm(
+        pool: &StorePool,
+        vm_id: &str,
+        source_node: &str,
+        memory_shared: bool,
+        observed_status: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name, hv_memory_shared, placement_generation) \
+             VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(vm_id)
+        .bind(source_node)
+        .bind(vm_id)
+        .bind(memory_shared)
+        .execute(pool)
+        .await
+        .expect("insert vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, target_node_id, cpu_count, memory_bytes, \
+              desired_power_state) VALUES (?, 1, ?, 1, 1073741824, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(source_node)
+        .execute(pool)
+        .await
+        .expect("insert vm desired state");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, node_id) VALUES (?, 1, ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(observed_status)
+        .bind(source_node)
+        .execute(pool)
+        .await
+        .expect("insert vm observed state");
+    }
+
+    async fn seed_volume(
+        pool: &StorePool,
+        volume_id: &str,
+        vm_id: &str,
+        storage_class: &str,
+        image_type: &str,
+        migratable: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES (?, ?, 1073741824, ?, ?, ?)",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .bind(storage_class)
+        .bind(image_type)
+        .bind(migratable)
+        .execute(pool)
+        .await
+        .expect("insert volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) VALUES (?, 1, ?)",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("attach volume");
+    }
+
+    fn cidr() -> chv_config::Ipv4Cidr {
+        "10.44.0.0/24".parse().expect("valid cidr")
+    }
+
+    async fn seed_valid_migration(pool: &StorePool) -> MigrationState {
+        seed_node(pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        seed_node(pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+        seed_vm(pool, "vm-a", "node-a", true, "Running").await;
+        seed_volume(pool, "vol-a", "vm-a", "nfs", "raw", true).await;
+        sqlx::query("INSERT INTO networks (network_id, display_name) VALUES ('net-a', 'net-a')")
+            .execute(pool)
+            .await
+            .expect("insert network");
+        migration_state("vm-a")
+    }
+
+    #[test]
+    fn refusal_prefixes_the_contract_code() {
+        let error = refusal("MIGRATION_LEASE_CONFLICT", "volume v is held");
+        match error {
+            ChvError::InvalidArgument { reason, .. } => {
+                assert!(reason.starts_with("MIGRATION_LEASE_CONFLICT: "), "{reason}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cutover_plan_keeps_volumes_and_destination_address() {
+        let plan = SharedPlan {
+            volumes: vec![PlannedVolume {
+                volume_id: ResourceId::new("vol-1").unwrap(),
+            }],
+            dest_address: "10.44.0.12".parse().unwrap(),
+            generation: "7".to_string(),
+        };
+        assert_eq!(plan.volumes.len(), 1);
+        assert_eq!(plan.dest_address, "10.44.0.12".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(plan.generation, "7");
+    }
+    #[tokio::test]
+    async fn shared_preflight_accepts_a_valid_nfs_migration() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        let plan = shared_preflight(&orchestrator, &state)
+            .await
+            .expect("valid shared migration passes preflight");
+        assert_eq!(plan.volumes.len(), 1);
+        assert_eq!(plan.dest_address, "10.44.0.12".parse::<Ipv4Addr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_requires_a_declared_migration_network() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, None);
+
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("no network_cidr must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_NETWORK_UNISOLATED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_non_shared_memory() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        seed_node(&pool, "node-b", "10.44.0.12", "192.0.2.12").await;
+        seed_vm(&pool, "vm-a", "node-a", false, "Running").await;
+        seed_volume(&pool, "vol-a", "vm-a", "nfs", "raw", true).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        let state = migration_state("vm-a");
+
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("memory_shared=false must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_MEMORY_NOT_SHARED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_local_storage_and_qcow2() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query("UPDATE volumes SET storage_class = 'local' WHERE volume_id = 'vol-a'")
+            .execute(&pool)
+            .await
+            .expect("degrade class");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("local disk must refuse");
+        assert!(
+            error
+                .to_string()
+                .contains("MIGRATION_UNSUPPORTED_LOCAL_STORAGE"),
+            "{error}"
+        );
+
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs', image_type = 'qcow2' WHERE volume_id = 'vol-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("degrade image type");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("qcow2 must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_UNSUPPORTED_QCOW2"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_an_unobserved_or_not_running_vm() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query("UPDATE vm_observed_state SET runtime_status = 'Paused' WHERE vm_id = 'vm-a'")
+            .execute(&pool)
+            .await
+            .expect("degrade observed state");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a paused VM must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_VM_UNHEALTHY"),
+            "{error}"
+        );
+
+        sqlx::query("DELETE FROM vm_observed_state WHERE vm_id = 'vm-a'")
+            .execute(&pool)
+            .await
+            .expect("remove observed state");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a never-observed VM must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_VM_UNHEALTHY"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_a_stale_or_missing_destination_endpoint() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query(
+            "UPDATE node_migration_endpoints SET validated_unix_ms = ? WHERE node_id = 'node-b'",
+        )
+        .bind(chv_common::now_unix_ms() - (MIGRATION_ENDPOINT_STALE_AFTER_MS + 60_000))
+        .execute(&pool)
+        .await
+        .expect("age the endpoint");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a stale endpoint must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_NETWORK_UNISOLATED"),
+            "{error}"
+        );
+
+        sqlx::query("DELETE FROM node_migration_endpoints WHERE node_id = 'node-b'")
+            .execute(&pool)
+            .await
+            .expect("remove endpoint");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a missing endpoint must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_NETWORK_UNISOLATED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_an_address_outside_the_cidr() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some("10.44.1.0/24".parse().unwrap()));
+
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("an address outside the declared segment must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_NETWORK_UNISOLATED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_a_management_address_as_the_migration_address() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a", "10.44.0.11", "192.0.2.11").await;
+        // Destination advertises its own management address.
+        seed_node(&pool, "node-b", "10.44.0.12", "10.44.0.12").await;
+        seed_vm(&pool, "vm-a", "node-a", true, "Running").await;
+        seed_volume(&pool, "vol-a", "vm-a", "nfs", "raw", true).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        let state = migration_state("vm-a");
+
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a shared management address must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_NETWORK_UNISOLATED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_nat_and_overlay_nics() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES ('nic-a', 'vm-a', 'net-a', '02:00:00:00:00:01', '10.0.0.5')",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach nic");
+        sqlx::query(
+            "INSERT INTO network_desired_state (network_id, desired_generation, nat_enabled) \
+             VALUES ('net-a', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("enable nat");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("NAT must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_UNSUPPORTED_NAT"),
+            "{error}"
+        );
+
+        sqlx::query("UPDATE network_desired_state SET nat_enabled = 0 WHERE network_id = 'net-a'")
+            .execute(&pool)
+            .await
+            .expect("disable nat");
+        sqlx::query("UPDATE networks SET vni = 42 WHERE network_id = 'net-a'")
+            .execute(&pool)
+            .await
+            .expect("make overlay");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("overlay must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_UNSUPPORTED_NETWORK"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_tickets_are_committed_once_and_released_on_abandonment() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        let plan = shared_preflight(&orchestrator, &state)
+            .await
+            .expect("preflight");
+        let lease_repo = VolumeLeaseRepository::new(pool.clone());
+        let source = NodeId::new("node-a").unwrap();
+        let _dest = NodeId::new("node-b").unwrap();
+        let volume = ResourceId::new("vol-a").unwrap();
+
+        let source_lease = lease_repo
+            .acquire(
+                &volume,
+                &source,
+                &state.operation_id,
+                LeasePurpose::Write,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("source write lease");
+        assert_eq!(source_lease.owner_node_id, source);
+
+        let prepared = prepare_handoff_tickets(&orchestrator, &state, &plan.volumes)
+            .await
+            .expect("ticket commit");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(
+            prepared[0].handoff_epoch,
+            source_lease.epoch + 1,
+            "the ticket grants exactly E+1"
+        );
+        let live = lease_repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(
+            live.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        assert_eq!(
+            live.owner_node_id, source,
+            "the source keeps authority at E"
+        );
+
+        // A second destination cannot win the same ticket.
+        let other = NodeId::new("node-c").unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-c', 'c', 'c')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert third node");
+        let refused = lease_repo
+            .acquire(
+                &volume,
+                &other,
+                "op-other",
+                LeasePurpose::HandoffPrepare,
+                chv_common::now_unix_ms(),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(chv_controlplane_store::VolumeLeaseError::Held { .. })
+            ),
+            "a third node must not get a prepared ticket: {refused:?}"
+        );
+
+        // Crash/reap cleanup releases exactly the abandoned ticket.
+        release_stale_handoff_tickets(&pool, &state.vm_id, "node-b").await;
+        let live = lease_repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(
+            live.state,
+            chv_controlplane_store::LeaseState::Held,
+            "the source remains the writer"
+        );
+        assert!(
+            live.handoff_destination_node_id.is_none(),
+            "the abandoned ticket is no longer live"
+        );
+        assert_eq!(live.owner_node_id, source);
+        assert_eq!(live.epoch, source_lease.epoch);
+    }
+}

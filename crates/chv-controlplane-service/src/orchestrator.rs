@@ -323,6 +323,10 @@ pub struct Orchestrator {
     migration_signing_secret: Option<Vec<u8>>,
     migration_token_ttl: Duration,
     allow_insecure_migration_authorization: bool,
+    /// E09 (§5.7): the operator's exclusive migration segment. `None` means
+    /// every shared-storage migration is refused with
+    /// `MIGRATION_NETWORK_UNISOLATED` (fail closed, no default).
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
 }
 
 impl Orchestrator {
@@ -351,7 +355,34 @@ impl Orchestrator {
             migration_signing_secret: None,
             migration_token_ttl: chv_common::migration_auth::DEFAULT_MIGRATION_TOKEN_TTL,
             allow_insecure_migration_authorization: false,
+            migration_network_cidr: None,
         }
+    }
+
+    /// Declare the E09 migration-network segment. Unset refuses every
+    /// shared-storage migration at preflight (fail closed).
+    pub fn with_migration_network_cidr(
+        mut self,
+        network_cidr: Option<chv_config::Ipv4Cidr>,
+    ) -> Self {
+        self.migration_network_cidr = network_cidr;
+        self
+    }
+
+    pub(crate) fn store_pool(&self) -> &StorePool {
+        &self.pool
+    }
+
+    pub(crate) fn node_clients(&self) -> &NodeClientPool {
+        &self.node_client_pool
+    }
+
+    pub(crate) fn agent_transport_config(&self) -> &AgentTransportConfig {
+        &self.agent_transport
+    }
+
+    pub(crate) fn migration_network_cidr(&self) -> Option<chv_config::Ipv4Cidr> {
+        self.migration_network_cidr
     }
 
     /// Configure control-plane migration authorization minting (issue #663).
@@ -2001,17 +2032,26 @@ impl Orchestrator {
                 // Create migration record in DB
                 crate::migration::create_migration_record(&self.pool, &state).await?;
 
-                // Execute the migration state machine
-                let result = crate::migration::execute_migration(
-                    &self.pool,
-                    &self.node_client_pool,
-                    &self.agent_transport,
-                    &mut state,
-                    self.migration_signing_secret.as_deref(),
-                    self.migration_token_ttl,
-                    self.allow_insecure_migration_authorization,
-                )
-                .await;
+                // Execute the migration state machine. `mode` is durable at
+                // journal time and selects the data path: the legacy
+                // disk-precopy machine or E09's shared-storage memory-only
+                // handoff.
+                let result =
+                    if state.config.mode == crate::migration::MigrationMode::SharedStorageMemory {
+                        crate::migration_shared::execute_shared_storage_migration(self, &mut state)
+                            .await
+                    } else {
+                        crate::migration::execute_migration(
+                            &self.pool,
+                            &self.node_client_pool,
+                            &self.agent_transport,
+                            &mut state,
+                            self.migration_signing_secret.as_deref(),
+                            self.migration_token_ttl,
+                            self.allow_insecure_migration_authorization,
+                        )
+                        .await
+                    };
 
                 // Mark the operation based on migration result
                 let (final_status, error_message) = match &result {
@@ -2729,6 +2769,33 @@ impl Orchestrator {
 
     /// Build the agent-compatible VmSpec JSON from control-plane DB records.
     pub(crate) async fn build_agent_vm_spec(&self, vm_id: &str) -> Result<String, ChvError> {
+        self.build_agent_vm_spec_inner(vm_id, None, false).await
+    }
+
+    /// E09: build the destination's **standby** spec.
+    ///
+    /// Identical to the ordinary create spec except that the `nfs` export
+    /// identity comes from `destination_node_id` (placement has not moved
+    /// yet) and every disk carries `lease_purpose = "handoff_prepare"`, so
+    /// the agent opens a non-writable `E+1` ticket instead of taking the
+    /// source's write lease. `desired_state` stays the VM's configured value;
+    /// the agent's prepared-hint gate keeps the standby unbooted until the
+    /// control plane activates the handoff.
+    pub(crate) async fn build_destination_standby_spec(
+        &self,
+        vm_id: &str,
+        destination_node_id: &str,
+    ) -> Result<String, ChvError> {
+        self.build_agent_vm_spec_inner(vm_id, Some(destination_node_id), true)
+            .await
+    }
+
+    async fn build_agent_vm_spec_inner(
+        &self,
+        vm_id: &str,
+        nfs_node_override: Option<&str>,
+        standby: bool,
+    ) -> Result<String, ChvError> {
         let vm_row = sqlx::query_as::<_, VmDesiredStateRow>(
             r#"
             SELECT
@@ -2892,14 +2959,12 @@ impl Orchestrator {
             .iter()
             .any(|v| v.storage_class.as_deref() == Some("nfs"));
         let nfs_record = if needs_nfs {
-            let node_id =
-                vm_row
-                    .target_node_id
-                    .as_deref()
-                    .ok_or_else(|| ChvError::InvalidArgument {
-                        field: "nfs".to_string(),
-                        reason: format!("vm {vm_id} has an nfs disk but no target node"),
-                    })?;
+            let node_id = nfs_node_override
+                .or(vm_row.target_node_id.as_deref())
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason: format!("vm {vm_id} has an nfs disk but no target node"),
+                })?;
             let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
                 reason: format!("invalid target node id '{node_id}': {e}"),
             })?;
@@ -2933,6 +2998,20 @@ impl Orchestrator {
         } else {
             None
         };
+
+        if standby
+            && volume_rows
+                .iter()
+                .any(|v| v.storage_class.as_deref() != Some("nfs"))
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "standby".to_string(),
+                reason: format!(
+                    "MIGRATION_UNSUPPORTED_LOCAL_STORAGE: vm {vm_id} has a non-nfs disk; a \
+                     standby handoff create is only valid for shared-storage migration"
+                ),
+            });
+        }
 
         let disks: Vec<AgentDiskSpec> = volume_rows
             .into_iter()
@@ -2972,6 +3051,10 @@ impl Orchestrator {
                     } else {
                         None
                     },
+                    // E09: only the migration-destination standby create
+                    // presents prepared tickets. Every other create keeps
+                    // the pre-E09 wire shape (absent = write lease).
+                    lease_purpose: (standby && is_nfs).then(|| "handoff_prepare".to_string()),
                 }
             })
             .collect();
@@ -3387,6 +3470,11 @@ struct AgentDiskSpec {
     /// the pre-E07.2d wire bytes. The CP never sends `Some(false)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     direct: Option<bool>,
+    /// E09 (contract §4 rule 3): `"handoff_prepare"` for a migration
+    /// destination's standby disks. Omitted everywhere else so the
+    /// pre-E09 wire bytes are unchanged (absence means "write").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_purpose: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -4929,6 +5017,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&spec).unwrap(),
@@ -4945,6 +5034,7 @@ mod tests {
             backend_class: Some("lvm".to_string()),
             nfs: None,
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&lvm).unwrap(),
@@ -4967,6 +5057,7 @@ mod tests {
                 migratable: true,
             }),
             direct: Some(true),
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs).unwrap(),
@@ -4988,6 +5079,7 @@ mod tests {
                 migratable: false,
             }),
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs_static).unwrap(),

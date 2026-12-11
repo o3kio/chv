@@ -67,6 +67,16 @@ message NodeInventory {
   // the control plane deletes any previously persisted row so stale facts
   // never outlive the report that withdrew them.
   NfsMountFacts nfs_mount = 17;
+  // The agent's `[migration] advertise_address` (E09, ADR-033,
+  // `live-migration-cluster-spec` §5.7): the IPv4 literal the migration
+  // receiver binds and the only address the control plane may put in a
+  // destination receiver URL. This is the proof input for unconditional
+  // migration-network isolation (D-CL7); it is never derived from the
+  // management/public interface. Empty means "not reported", and every
+  // shared-storage migration involving the node is refused with
+  // `MIGRATION_NETWORK_UNISOLATED` — the control plane must never default
+  // to a management address.
+  string migration_advertise_addr = 18;
 }
 
 // Agent gRPC transport advertised in inventory (ADR-029 §1/§4).

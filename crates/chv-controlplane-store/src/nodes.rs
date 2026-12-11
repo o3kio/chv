@@ -1780,6 +1780,14 @@ impl NodeRepository {
             .execute(&mut *tx)
             .await?;
 
+        // Same for the migration-network endpoint: a removed node must never
+        // keep an eligible-looking advertise address that a shared migration
+        // preflight could trust.
+        sqlx::query("DELETE FROM node_migration_endpoints WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+
         let removed_at: String = sqlx::query_scalar(
             "SELECT removed_at FROM nodes WHERE node_id = ? AND removed_at IS NOT NULL",
         )

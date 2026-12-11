@@ -1712,6 +1712,47 @@ impl NodeClient {
         result
     }
 
+    /// E09: probe whether the agent knows the VM's VMM. Used to prove the
+    /// destination standby definition exists before dispatching
+    /// `receive-migration` — the legacy create is asynchronous, so the
+    /// `ApplyVmDesiredState` ack only means "fragment stored".
+    ///
+    /// The RPC carries no `RequestMeta`; the transport metadata still carries
+    /// the operation id and node auth token. A failure means "not created yet"
+    /// (or the VMM is wedged); the caller polls with a bounded deadline.
+    pub async fn ping_vmm(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+    ) -> Result<proto::PingVmmResponse, ChvError> {
+        let req = proto::PingVmmRequest {
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let method = "ping_vmm";
+        let span = tracing::info_span!("ping_vmm", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .ping_vmm(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     pub async fn resume_vm(
         &mut self,
         node_id: &str,

@@ -2,8 +2,9 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
-    NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
-    NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
+    MigrationEndpointInput, MigrationEndpointRepository, NfsMountInput, NfsMountRepository,
+    NfsMountStatus, NodeInventoryInput, NodeRepository, NodeVersionInput, VtepRepository,
+    NFS_MOUNT_FUTURE_SKEW_MS,
 };
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::{NodeEndpoint, NodeTransport};
@@ -36,6 +37,7 @@ pub struct InventoryServiceImplementation {
     node_repo: NodeRepository,
     vtep_repo: VtepRepository,
     nfs_mount_repo: NfsMountRepository,
+    migration_endpoint_repo: MigrationEndpointRepository,
     deployment_topology: DeploymentTopology,
 }
 
@@ -45,10 +47,12 @@ impl InventoryServiceImplementation {
         vtep_repo: VtepRepository,
         nfs_mount_repo: NfsMountRepository,
     ) -> Self {
+        let migration_endpoint_repo = MigrationEndpointRepository::new(node_repo.pool().clone());
         Self {
             node_repo,
             vtep_repo,
             nfs_mount_repo,
+            migration_endpoint_repo,
             deployment_topology: DeploymentTopology::SingleHost,
         }
     }
@@ -370,6 +374,35 @@ impl InventoryService for InventoryServiceImplementation {
             // Withdrawal is a delete: stale facts must never outlive the
             // report that stopped carrying them.
             None => self.nfs_mount_repo.delete(&node_id).await?,
+        }
+
+        // E09 §5.7: the migration-network proof input. Written only after the
+        // inventory row is accepted, exactly like the NFS facts. Empty means
+        // "not reported" and withdraws any previous address — a node without a
+        // dedicated migration address must be refused for every shared
+        // migration, never silently fall back to a management address.
+        if inventory.migration_advertise_addr.is_empty() {
+            self.migration_endpoint_repo.delete(&node_id).await?;
+        } else {
+            let address = inventory
+                .migration_advertise_addr
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "invalid migration_advertise_addr {:?}: must be an IPv4 literal",
+                        inventory.migration_advertise_addr
+                    ))
+                })?;
+            self.migration_endpoint_repo
+                .upsert(&MigrationEndpointInput {
+                    node_id: node_id.clone(),
+                    advertise_address: address,
+                    // No agent-supplied timestamp on the wire: the control
+                    // plane's receipt time is the freshness anchor, so a
+                    // delayed report cannot look fresh forever.
+                    validated_unix_ms: now,
+                })
+                .await?;
         }
 
         // Re-sync the node's fabric identity (ADR-021 §5) on every periodic

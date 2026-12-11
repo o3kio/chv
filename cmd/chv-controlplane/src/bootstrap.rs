@@ -1002,6 +1002,12 @@ pub async fn build_service(
         );
     }
 
+    // E09 §5.7: parsed once at startup; unset stays valid and refuses every
+    // shared-storage migration at preflight (fail closed).
+    let migrations_network_cidr = config.migration.parsed_network_cidr().map_err(|e| {
+        ControlPlaneServiceError::InvalidArgument(format!("invalid [migration] network_cidr: {e}"))
+    })?;
+
     let orchestrator = Orchestrator::new(
         pool.clone(),
         operation_repo.clone(),
@@ -1016,7 +1022,8 @@ pub async fn build_service(
         migration_signing_secret,
         std::time::Duration::from_secs(config.migration.token_ttl_seconds),
         config.migration.allow_insecure_unauthenticated,
-    );
+    )
+    .with_migration_network_cidr(migrations_network_cidr);
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));
 
     let backup_staging_dir = config.runtime_dir.join("backups");

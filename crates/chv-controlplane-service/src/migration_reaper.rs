@@ -157,6 +157,8 @@ impl MigrationReaper {
                 m.operation_id,
                 m.vm_id,
                 m.source_node_id,
+                m.destination_node_id,
+                m.mode,
                 m.phase,
                 m.started_at,
                 m.updated_at AS last_progress_at,
@@ -164,6 +166,7 @@ impl MigrationReaper {
                 m.interrupted_at,
                 m.reaper_resume_state,
                 m.reaper_resume_attempts,
+                m.send_invoked_at,
                 CAST(
                     (julianday('now') - julianday(m.started_at)) * 86400
                     AS INTEGER
@@ -173,7 +176,7 @@ impl MigrationReaper {
                     AS INTEGER
                 ) AS stalled_secs
             FROM migrations m
-            WHERE m.phase NOT IN ('Completed', 'Failed', 'RolledBack')
+            WHERE m.phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
               AND m.updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')
             "#,
         )
@@ -226,8 +229,25 @@ impl MigrationReaper {
             }
             reaped += 1;
 
+            // E09 §9.1: a shared migration reaped before the send marker
+            // leaves the destination's non-writable tickets behind. Release
+            // them now — the source keeps renewing its own row, so an
+            // abandoned ticket would never expire and would wedge every
+            // later migration of the same volumes.
+            if row.mode == "shared_storage_memory" && row.send_invoked_at.is_none() {
+                crate::migration_shared::release_stale_handoff_tickets(
+                    &self.pool,
+                    &row.vm_id,
+                    &row.destination_node_id,
+                )
+                .await;
+            }
+
             // Also fail the parent operation so it doesn't stay in Running forever
-            if let Err(e) = self.fail_operation(&row.operation_id).await {
+            if let Err(e) = self
+                .fail_operation(&row.operation_id, row.send_invoked_at.is_some())
+                .await
+            {
                 warn!(
                     operation_id = %row.operation_id,
                     error = %e,
@@ -553,6 +573,8 @@ impl MigrationReaper {
                 m.operation_id,
                 m.vm_id,
                 m.source_node_id,
+                m.destination_node_id,
+                m.mode,
                 m.phase,
                 m.started_at,
                 m.updated_at AS last_progress_at,
@@ -560,6 +582,7 @@ impl MigrationReaper {
                 m.interrupted_at,
                 m.reaper_resume_state,
                 m.reaper_resume_attempts,
+                m.send_invoked_at,
                 CAST(
                     (julianday('now') - julianday(m.started_at)) * 86400
                     AS INTEGER
@@ -571,6 +594,10 @@ impl MigrationReaper {
                     ) AS stalled_secs
             FROM migrations m
             WHERE m.reaper_resume_state IN ('pending', 'resuming')
+              -- E09 §9.2: after the source `send_migration` dispatch was
+              -- released the source may own no VM state. Never auto-resume,
+              -- even if a row was queued before the marker was written.
+              AND m.send_invoked_at IS NULL
             -- Rotate fairly through the backlog: a deferred row's
             -- `updated_at` is frozen at its reap time, so ordering only by
             -- age would starve every newly reaped migration behind the 64
@@ -718,6 +745,20 @@ impl MigrationReaper {
                     );
                     None
                 }
+                Ok(outcome @ ResumeOutcome::SkippedPostSend) => {
+                    metrics::counter!(
+                        "migration_reaper_resume_skipped_total",
+                        "reason" => outcome.reason()
+                    )
+                    .increment(1);
+                    warn!(
+                        migration_id = %row.migration_id,
+                        vm_id = %row.vm_id,
+                        source_node_id = %row.source_node_id,
+                        "migration reaper: refusing to auto-resume source VM because the source send dispatch was already released (post-cutover ambiguity); operator review required"
+                    );
+                    Some("blocked")
+                }
                 Ok(outcome @ ResumeOutcome::SkippedInterruptedAmbiguous { .. }) => {
                     metrics::counter!(
                         "migration_reaper_resume_skipped_total",
@@ -828,12 +869,33 @@ impl MigrationReaper {
             row.stalled_secs, row.started_age_secs, self.stall_timeout_secs, row.phase
         );
 
+        // E09 §6/§9.2: once the source `send_migration` dispatch was released
+        // the source may own no VM state, so the reaper resolves the ambiguity
+        // to `NeedsAttention` instead of `Failed`. `NeedsAttention` is
+        // terminal, never auto-resumed and never rolled back; the operator
+        // follows the runbook. It is also never auto-cancelled at the agents:
+        // aborting a live receiver is exactly the destructive action §9.2
+        // forbids.
+        let post_send = row.send_invoked_at.is_some();
+        let terminal_phase = if post_send {
+            "NeedsAttention"
+        } else {
+            "Failed"
+        };
+
         // A row that restart recovery observed in `MemoryMigration` or
         // `Paused` must not enter the automatic resume queue, even if it moved
         // to one of those phases after the restart marker was written. Fail
-        // closed and let an operator decide.
-        let resume_state = if row.interrupted_at.is_some()
-            && matches!(row.phase.as_str(), "MemoryMigration" | "Paused")
+        // closed and let an operator decide. The same applies to every shared
+        // mode phase and to anything past the send dispatch: those rows cannot
+        // prove the source still owns VM state.
+        let resume_state = if post_send
+            || matches!(
+                row.phase.as_str(),
+                "Prepared" | "Transferring" | "Cutover" | "Activating"
+            )
+            || (row.interrupted_at.is_some()
+                && matches!(row.phase.as_str(), "MemoryMigration" | "Paused"))
         {
             "blocked"
         } else {
@@ -842,20 +904,22 @@ impl MigrationReaper {
 
         let result = sqlx::query(
             r#"UPDATE migrations
-               SET phase = 'Failed',
+               SET phase = ?,
                    error_message = ?,
                    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    reaper_resume_state = ?,
                    reaper_stalled_secs = ?,
-                   agent_cancel_pending = 1
+                   agent_cancel_pending = CASE WHEN ? = 'Failed' THEN 1 ELSE 0 END
                WHERE migration_id = ?
-                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
                  AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')"#,
         )
+        .bind(terminal_phase)
         .bind(&error_msg)
         .bind(resume_state)
         .bind(row.stalled_secs)
+        .bind(terminal_phase)
         .bind(&row.migration_id)
         .bind(format!("-{}", self.stall_timeout_secs))
         .execute(&self.pool)
@@ -871,18 +935,36 @@ impl MigrationReaper {
     }
 
     /// Mark the parent operation as Failed so it is no longer considered in-progress.
-    async fn fail_operation(&self, operation_id: &str) -> Result<(), ChvError> {
+    async fn fail_operation(
+        &self,
+        operation_id: &str,
+        needs_attention: bool,
+    ) -> Result<(), ChvError> {
+        let (error_code, error_message) = if needs_attention {
+            (
+                "MIGRATION_NEEDS_ATTENTION",
+                "operation reaper: migration stalled after the source send dispatch was released; \
+                 the source must not be resumed (operator review required)",
+            )
+        } else {
+            (
+                "MIGRATION_STALLED",
+                "operation reaper: migration stalled (no progress within timeout)",
+            )
+        };
         sqlx::query(
             r#"UPDATE operations
                SET status = 'Failed',
-                   error_code = 'MIGRATION_STALLED',
-                   error_message = 'operation reaper: migration stalled (no progress within timeout)',
+                   error_code = ?,
+                   error_message = ?,
                    updated_by = 'migration_reaper',
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                WHERE operation_id = ?
                  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')"#,
         )
+        .bind(error_code)
+        .bind(error_message)
         .bind(operation_id)
         .execute(&self.pool)
         .await
@@ -923,7 +1005,7 @@ impl MigrationReaper {
         // lives on the destination in that case.
         let state: Option<ResumeGateRow> = sqlx::query_as(
             "SELECT phase, agent_cancel_pending, agent_cancel_last_error, \
-                        reaper_resume_state, \
+                        reaper_resume_state, send_invoked_at, \
                         CAST((julianday('now') - julianday(agent_cancel_confirmed_at)) * 86400 \
                              AS INTEGER) \
                  FROM migrations WHERE migration_id = ?",
@@ -942,11 +1024,18 @@ impl MigrationReaper {
             agent_cancel_pending,
             agent_cancel_last_error,
             resume_state,
+            send_invoked_at,
             cancel_settle_secs,
         ) = match state {
             Some(state) => state,
             None => return Ok(ResumeOutcome::SkippedMissing),
         };
+        // E09 §9.2: the durable pre-dispatch marker may have landed after this
+        // row was selected. Once the source send dispatch was released, the
+        // source may own no VM state: never resume, never roll back.
+        if send_invoked_at.is_some() {
+            return Ok(ResumeOutcome::SkippedPostSend);
+        }
         // A late agent-reported `Completed` (or another safety rule) may have
         // blocked this row after the resume snapshot was taken. Never resume
         // underneath that decision. `pending` and `resuming` are the states
@@ -1181,6 +1270,9 @@ enum ResumeOutcome {
     SkippedSourceNodeNotReporting {
         heartbeat_age_secs: Option<i64>,
     },
+    /// E09 §9.2: the source `send_migration` dispatch was released, so the
+    /// source may own no VM state. Never auto-resume.
+    SkippedPostSend,
     /// A restart observed this migration in `MemoryMigration` or `Paused`.
     /// Recovery cannot prove the agent-side task stopped, so automatic resume
     /// is blocked permanently for operator review.
@@ -1195,9 +1287,16 @@ enum ResumeOutcome {
 }
 
 /// Gate inputs re-read at resume time: `(phase, agent_cancel_pending,
-/// agent_cancel_last_error, reaper_resume_state, seconds since the cancel was
-/// confirmed)`.
-type ResumeGateRow = (String, i64, Option<String>, Option<String>, Option<i64>);
+/// agent_cancel_last_error, reaper_resume_state, send_invoked_at, seconds since
+/// the cancel was confirmed)`.
+type ResumeGateRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 impl ResumeOutcome {
     fn reason(&self) -> &'static str {
@@ -1209,6 +1308,7 @@ impl ResumeOutcome {
             Self::SkippedAgentCancelRefused { .. } => "agent_cancel_refused",
             Self::SkippedSenderActive { .. } => "sender_active",
             Self::SkippedSourceNodeNotReporting { .. } => "source_node_not_reporting",
+            Self::SkippedPostSend => "post_send",
             Self::SkippedInterruptedAmbiguous { .. } => "interrupted_ambiguous",
             Self::SkippedResumeBlocked => "resume_blocked",
             Self::SkippedMissing => "missing",
@@ -1222,6 +1322,10 @@ struct StuckMigrationRow {
     operation_id: String,
     vm_id: String,
     source_node_id: String,
+    destination_node_id: String,
+    /// E09: the durable data path. Only shared rows own prepared handoff
+    /// tickets that a pre-send reap must release.
+    mode: String,
     phase: String,
     started_at: String,
     last_progress_at: String,
@@ -1233,6 +1337,9 @@ struct StuckMigrationRow {
     reaper_resume_attempts: i64,
     started_age_secs: i64,
     stalled_secs: i64,
+    /// E09 §9.1/§9.2: non-NULL once the source `MigrateVm` dispatch was
+    /// released. Such a row can never be auto-resumed or rolled back.
+    send_invoked_at: Option<String>,
 }
 
 #[cfg(test)]
@@ -1329,6 +1436,8 @@ mod tests {
             operation_id: format!("op-{id}"),
             vm_id: format!("vm-{id}"),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -1336,6 +1445,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         }
@@ -2006,6 +2116,8 @@ mod tests {
             operation_id: "op-sender-active".to_string(),
             vm_id: "vm-sender-active".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2013,6 +2125,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 5,
         };
@@ -2217,6 +2330,8 @@ mod tests {
             operation_id: "op-cancel-pending".to_string(),
             vm_id: "vm-cancel-pending".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2224,6 +2339,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };
@@ -2260,6 +2376,8 @@ mod tests {
             operation_id: "op-cancel-refused".to_string(),
             vm_id: "vm-cancel-refused".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2267,6 +2385,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };
@@ -2306,6 +2425,8 @@ mod tests {
             operation_id: "op-late-complete".to_string(),
             vm_id: "vm-late-complete".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2313,6 +2434,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };

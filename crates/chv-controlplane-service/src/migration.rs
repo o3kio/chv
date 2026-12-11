@@ -31,6 +31,14 @@ pub enum MigrationPhase {
     Completed,
     Failed,
     RolledBack,
+    // E09 / D-CL2 shared-storage phase set. `PreCopyDisk`/`ConvergingDisk` are
+    // never entered in shared mode.
+    PreflightPassed,
+    Prepared,
+    Transferring,
+    Cutover,
+    Activating,
+    NeedsAttention,
 }
 
 impl MigrationPhase {
@@ -44,6 +52,12 @@ impl MigrationPhase {
             Self::Completed => "Completed",
             Self::Failed => "Failed",
             Self::RolledBack => "RolledBack",
+            Self::PreflightPassed => "PreflightPassed",
+            Self::Prepared => "Prepared",
+            Self::Transferring => "Transferring",
+            Self::Cutover => "Cutover",
+            Self::Activating => "Activating",
+            Self::NeedsAttention => "NeedsAttention",
         }
     }
 
@@ -57,6 +71,12 @@ impl MigrationPhase {
             "Completed" => Some(Self::Completed),
             "Failed" => Some(Self::Failed),
             "RolledBack" => Some(Self::RolledBack),
+            "PreflightPassed" => Some(Self::PreflightPassed),
+            "Prepared" => Some(Self::Prepared),
+            "Transferring" => Some(Self::Transferring),
+            "Cutover" => Some(Self::Cutover),
+            "Activating" => Some(Self::Activating),
+            "NeedsAttention" => Some(Self::NeedsAttention),
             _ => None,
         }
     }
@@ -72,7 +92,21 @@ impl MigrationPhase {
             Self::Completed => proto::MigrationPhase::Completed as i32,
             Self::Failed => proto::MigrationPhase::Failed as i32,
             Self::RolledBack => proto::MigrationPhase::RolledBack as i32,
+            Self::PreflightPassed => proto::MigrationPhase::PreflightPassed as i32,
+            Self::Prepared => proto::MigrationPhase::Prepared as i32,
+            Self::Transferring => proto::MigrationPhase::Transferring as i32,
+            Self::Cutover => proto::MigrationPhase::Cutover as i32,
+            Self::Activating => proto::MigrationPhase::Activating as i32,
+            Self::NeedsAttention => proto::MigrationPhase::NeedsAttention as i32,
         }
+    }
+
+    /// Whether this phase ends control-plane ownership.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::RolledBack | Self::NeedsAttention
+        )
     }
 }
 
@@ -409,7 +443,7 @@ impl MigrationRegistry {
         mut row: MigrationRecord,
     ) -> Result<ReconcileRowOutcome, ChvError> {
         for _ in 0..RESTART_RECOVERY_MAX_ATTEMPTS {
-            let recovered_phase = recovery_phase(&row.phase);
+            let recovered_phase = recovery_phase(&row.phase, row.send_invoked_at.is_some());
             let error_message = migration_interrupted_reason(&row.phase, recovered_phase);
             let update = InterruptedMigrationUpdate {
                 migration_id: row.migration_id.clone(),
@@ -422,6 +456,21 @@ impl MigrationRegistry {
 
             match self.repository.reconcile_interrupted(&update).await {
                 Ok(InterruptedMigrationOutcome::Reconciled) => {
+                    // E09 §9.1: a shared migration interrupted before the
+                    // send marker may have left the destination's
+                    // non-writable tickets behind. Recovery is the only
+                    // owner left, so release them rather than wedging every
+                    // later migration of these volumes.
+                    if row.mode == "shared_storage_memory"
+                        && recovered_phase == MigrationPhase::RolledBack
+                    {
+                        crate::migration_shared::release_stale_handoff_tickets(
+                            self.repository.pool(),
+                            &row.vm_id,
+                            &row.destination_node_id,
+                        )
+                        .await;
+                    }
                     return Ok(ReconcileRowOutcome::Reconciled(RecoveredMigration {
                         migration_id: row.migration_id,
                         operation_id: row.operation_id,
@@ -498,9 +547,21 @@ enum ReconcileRowOutcome {
 
 /// Deterministic terminal mapping for a non-terminal phase observed at
 /// startup. No mapping authorizes an automatic source-VM resume.
-fn recovery_phase(phase: &str) -> MigrationPhase {
+///
+/// `post_send` is `send_invoked_at.is_some()`: the durable marker written
+/// immediately before the source `MigrateVm` dispatch. Once it is set the
+/// source may own no VM state, so E09 §9.2 requires `NeedsAttention` rather
+/// than a `Failed` (which the reaper could treat as resume-eligible) or a
+/// rollback. `Cutover`/`Activating` imply the marker.
+fn recovery_phase(phase: &str, post_send: bool) -> MigrationPhase {
+    if post_send || matches!(phase, "Cutover" | "Activating") {
+        return MigrationPhase::NeedsAttention;
+    }
     match phase {
-        "Pending" | "PreCopyDisk" | "ConvergingDisk" => MigrationPhase::RolledBack,
+        // E09: `Prepared`/`Transferring` without the send marker are still
+        // rollback-safe — the source has not entered the send path.
+        "Pending" | "PreCopyDisk" | "ConvergingDisk" | "PreflightPassed" | "Prepared"
+        | "Transferring" => MigrationPhase::RolledBack,
         // Memory transfer, final sync, and unknown/future phases are all
         // ambiguous: VM state may already live on the destination. Fail closed
         // and require an operator to inspect placement.
@@ -517,6 +578,14 @@ fn migration_interrupted_reason(observed_phase: &str, recovered_phase: Migration
              authoritative. No automatic resume is queued: inspect both nodes, then resume \
              the source explicitly if needed (it is normally paused under pause-first). \
              The migration is not retried automatically."
+        ),
+        MigrationPhase::NeedsAttention => format!(
+            "control-plane restarted while migration was in phase {observed_phase}, after the \
+             source `send_migration` dispatch was released; the source may own no VM state and \
+             the destination may already be the only writer. Recovery marked it NeedsAttention: \
+             it is never rolled back, never auto-resumed, and never retried automatically. \
+             Follow the migration runbook (inspect both nodes and the destination console) \
+             before any operator action."
         ),
         _ => format!(
             "control-plane restarted while migration was in phase {observed_phase}; \
@@ -605,7 +674,10 @@ pub(crate) const STALE_ROW_SECS: i64 = 90;
 /// 3. No other migration is currently in progress for the same VM.
 ///
 /// These checks prevent wasted multi-hour migrations that would inevitably fail.
-async fn validate_preconditions(pool: &StorePool, state: &MigrationState) -> Result<(), ChvError> {
+pub(crate) async fn validate_preconditions(
+    pool: &StorePool,
+    state: &MigrationState,
+) -> Result<(), ChvError> {
     // Check 1: Source node heartbeat freshness.
     // The node_observed_state.last_seen_at is updated on every state report from the agent.
     let source_last_seen: Option<(Option<String>,)> =
@@ -706,7 +778,7 @@ async fn validate_preconditions(pool: &StorePool, state: &MigrationState) -> Res
     // Query the migrations table directly — active migrations are in non-terminal phases.
     let active_migration: Option<(String, String)> = sqlx::query_as(
         r#"SELECT migration_id, phase FROM migrations
-           WHERE vm_id = ? AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+           WHERE vm_id = ? AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
            AND migration_id != ?
            LIMIT 1"#,
     )
@@ -1271,7 +1343,7 @@ pub async fn execute_migration(
 }
 
 /// Transition the migration to a new phase, updating the database.
-async fn transition_phase(
+pub(crate) async fn transition_phase(
     pool: &StorePool,
     state: &mut MigrationState,
     new_phase: MigrationPhase,
@@ -1774,15 +1846,12 @@ async fn wait_for_memory_migration(
 }
 
 /// Update the migration phase in the database.
-async fn update_migration_phase(
+pub(crate) async fn update_migration_phase(
     pool: &StorePool,
     migration_id: &str,
     phase: MigrationPhase,
 ) -> Result<(), ChvError> {
-    let completed_at = if matches!(
-        phase,
-        MigrationPhase::Completed | MigrationPhase::Failed | MigrationPhase::RolledBack
-    ) {
+    let completed_at = if phase.is_terminal() {
         Some("strftime('%Y-%m-%dT%H:%M:%SZ', 'now')")
     } else {
         None
@@ -1810,7 +1879,7 @@ async fn update_migration_phase(
                        ELSE agent_cancel_pending
                    END
                WHERE migration_id = ?
-                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack')"#,
+                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         )
         .bind(phase.as_str())
         .bind(phase.as_str())
@@ -1827,7 +1896,7 @@ async fn update_migration_phase(
             r#"UPDATE migrations
                SET phase = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                WHERE migration_id = ?
-                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack')"#,
+                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         )
         .bind(phase.as_str())
         .bind(migration_id)
@@ -1858,7 +1927,10 @@ async fn update_migration_phase(
 /// Cancel is signalled by the `cancel_requested_at` column being non-NULL. This
 /// function is invoked at safe points by the long-running migration loop so that
 /// an operator-initiated cancel can be observed without forcing a hard abort.
-async fn is_cancel_requested(pool: &StorePool, migration_id: &str) -> Result<bool, ChvError> {
+pub(crate) async fn is_cancel_requested(
+    pool: &StorePool,
+    migration_id: &str,
+) -> Result<bool, ChvError> {
     let result: Option<Option<String>> =
         sqlx::query_scalar("SELECT cancel_requested_at FROM migrations WHERE migration_id = ?")
             .bind(migration_id)
@@ -1932,8 +2004,14 @@ pub async fn request_migration_cancel(
     // `Failed`/`RolledBack` row, however, may still have a detached source
     // agent task: queue the agent-side cancel so an operator-initiated
     // cancel of an already-terminal migration can still abort it (#656).
-    if matches!(phase.as_str(), "Completed" | "Failed" | "RolledBack") {
-        if phase != "Completed" {
+    if matches!(
+        phase.as_str(),
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+    ) {
+        // `Failed`/`RolledBack` may still have a detached agent task to abort.
+        // `NeedsAttention` is post-send ambiguity: the runbook forbids aborting
+        // a possibly-live receiver, so it never queues an agent cancel.
+        if matches!(phase.as_str(), "Failed" | "RolledBack") {
             chv_controlplane_store::MigrationRepository::new(pool.clone())
                 .mark_agent_cancel_pending(migration_id)
                 .await
@@ -1957,7 +2035,7 @@ pub async fn request_migration_cancel(
               SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             WHERE migration_id = ?
               AND cancel_requested_at IS NULL
-              AND phase NOT IN ('Completed', 'Failed', 'RolledBack')"#,
+              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
     )
     .bind(migration_id)
     .execute(pool)
@@ -1993,7 +2071,7 @@ pub async fn request_migration_cancel(
                     })?;
                 CancelMigrationOutcome::AlreadyTerminal
             }
-            Some("Completed") => CancelMigrationOutcome::AlreadyTerminal,
+            Some("Completed") | Some("NeedsAttention") => CancelMigrationOutcome::AlreadyTerminal,
             Some(_) => CancelMigrationOutcome::AlreadyRequested,
             None => CancelMigrationOutcome::NotFound,
         });
@@ -2013,9 +2091,12 @@ pub async fn create_migration_record(
     pool: &StorePool,
     state: &MigrationState,
 ) -> Result<(), ChvError> {
+    // `mode` is durable at journal time and must never change afterwards
+    // (contract §4 rule 1): recovery, the reaper, and progress handling all
+    // branch on it.
     sqlx::query(
-        r#"INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase)
-           VALUES (?, ?, ?, ?, ?, ?)"#,
+        r#"INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase, mode)
+           VALUES (?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(&state.migration_id)
     .bind(&state.operation_id)
@@ -2023,6 +2104,7 @@ pub async fn create_migration_record(
     .bind(&state.source_node_id)
     .bind(&state.dest_node_id)
     .bind(state.phase.as_str())
+    .bind(state.config.mode.as_str())
     .execute(pool)
     .await
     .map_err(|e| ChvError::Internal {
@@ -2087,22 +2169,86 @@ pub async fn update_migration_progress(
 ) -> Result<(), ChvError> {
     let phase_str = proto_phase_to_str(phase);
 
+    // E09: shared-storage reports are translated onto that mode's durable
+    // phase set. The agent's `Completed` is *not* a terminal report there —
+    // it means the memory stream finished (`Cutover`); only the control plane
+    // may write `Completed`, and only after destination activation. A
+    // post-send `Failed`/`RolledBack` is `NeedsAttention`: the source may
+    // already be stopped, so the row must never become resume-eligible.
+    let shared_row: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        r#"SELECT mode, phase, send_invoked_at
+           FROM migrations
+           WHERE vm_id = ? AND operation_id = ?
+           ORDER BY started_at DESC
+           LIMIT 1"#,
+    )
+    .bind(vm_id)
+    .bind(operation_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to classify migration progress report: {e}"),
+    })?;
+
+    let mut effective_phase = phase_str;
+    let mut shared_terminal = SharedTerminal::None;
+    if let Some((Some(mode), stored_phase, send_invoked_at)) = shared_row.as_ref() {
+        if mode == "shared_storage_memory"
+            && !chv_controlplane_store::is_terminal_phase(stored_phase)
+        {
+            match shared_progress_decision(phase_str, stored_phase, send_invoked_at.is_some()) {
+                SharedProgressDecision::Apply { phase, terminal } => {
+                    effective_phase = phase;
+                    shared_terminal = terminal;
+                }
+                SharedProgressDecision::Drop => {
+                    metrics::counter!(
+                        chv_observability::CHV_MIGRATION_PROGRESS_DROPPED_TOTAL,
+                        "stored_phase" => stored_phase.clone(),
+                        "reported_phase" => phase_str,
+                    )
+                    .increment(1);
+                    warn!(
+                        vm_id = %vm_id,
+                        operation_id = %operation_id,
+                        reported_phase = %phase_str,
+                        stored_phase = %stored_phase,
+                        "dropped a shared-storage progress report that would regress the phase"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // The agent can report a terminal phase itself. If it reports
     // `Failed`/`RolledBack`, control-plane ownership has ended even though the
     // reporting agent may still be winding its task down; queue the same
     // durable cancel as the CP-owned paths so the other endpoint (and a
     // retry/restart of this one) is not left running. `Completed` clears any
     // stale marker because both detached tasks have finished.
-    let completed_at_clause = match phase_str {
-        "Completed" => {
-            ", completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
-                        agent_cancel_pending = 0"
+    let completed_at_clause = match shared_terminal {
+        SharedTerminal::NeedsAttention => {
+            // Post-send ambiguity: the destination receiver may be live. Never
+            // queue an agent cancel (it could abort the only surviving side),
+            // and never clear the marker a pre-send path may have set.
+            ", completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"
         }
-        "Failed" | "RolledBack" => {
+        SharedTerminal::AgentCancel => {
             ", completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
              agent_cancel_pending = 1"
         }
-        _ => "",
+        SharedTerminal::None => match effective_phase {
+            "Completed" => {
+                ", completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
+                 agent_cancel_pending = 0"
+            }
+            "Failed" | "RolledBack" => {
+                ", completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
+                 agent_cancel_pending = 1"
+            }
+            _ => "",
+        },
     };
 
     let sql = format!(
@@ -2116,12 +2262,12 @@ pub async fn update_migration_progress(
                {}
            WHERE vm_id = ? AND operation_id = ?
              AND (source_node_id = ? OR destination_node_id = ?)
-             AND phase NOT IN ('Completed', 'Failed', 'RolledBack')"#,
+             AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
         completed_at_clause
     );
 
     let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(phase_str)
+        .bind(effective_phase)
         .bind(bytes_transferred as i64)
         .bind(total_bytes as i64)
         .bind(convergence_round as i32)
@@ -2174,7 +2320,7 @@ pub async fn update_migration_progress(
 
     if matches!(
         current_phase.as_str(),
-        "Completed" | "Failed" | "RolledBack"
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
     ) {
         // Terminal: the report arrived too late (reaper or restart recovery
         // won). Dropping it is correct; returning an error would make the agent
@@ -2204,14 +2350,19 @@ pub async fn update_migration_progress(
         // the VM may now live on the destination even though the row says the
         // migration failed. The reaper must not auto-resume the source under
         // that ambiguity; leave it blocked for operator review.
-        if phase_str == "Completed" && matches!(current_phase.as_str(), "Failed" | "RolledBack") {
+        if phase_str == "Completed"
+            && matches!(
+                current_phase.as_str(),
+                "Failed" | "RolledBack" | "NeedsAttention"
+            )
+        {
             // If this write fails, return the error: the agent's at-least-once
             // queue retries the idempotent report, and acked-but-not-blocked
             // would let the reaper auto-resume the source under a destination
             // that may already own the VM.
             sqlx::query(
                 "UPDATE migrations SET reaper_resume_state = 'blocked' \
-                 WHERE migration_id = ? AND phase IN ('Failed', 'RolledBack')",
+                 WHERE migration_id = ? AND phase IN ('Failed', 'RolledBack', 'NeedsAttention')",
             )
             .bind(&migration_id)
             .execute(pool)
@@ -2243,7 +2394,7 @@ pub async fn update_migration_progress(
 }
 
 /// Fetch the current generation for a VM from the desired state store.
-async fn get_vm_generation(pool: &StorePool, vm_id: &str) -> Result<String, ChvError> {
+pub(crate) async fn get_vm_generation(pool: &StorePool, vm_id: &str) -> Result<String, ChvError> {
     let gen: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT desired_generation FROM vm_desired_state WHERE vm_id = ?")
             .bind(vm_id)
@@ -2260,7 +2411,7 @@ async fn get_vm_generation(pool: &StorePool, vm_id: &str) -> Result<String, ChvE
 }
 
 /// Get VM disk and memory sizes in GB for timeout calculation.
-async fn get_vm_sizes(pool: &StorePool, vm_id: &str) -> Result<(u64, u64), ChvError> {
+pub(crate) async fn get_vm_sizes(pool: &StorePool, vm_id: &str) -> Result<(u64, u64), ChvError> {
     let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
         r#"SELECT
             (SELECT COALESCE(SUM(v.capacity_bytes), 0)
@@ -2465,7 +2616,7 @@ async fn resume_destination_after_migration(
 /// Atomically mark migration as Completed AND update VM placement.
 /// Both operations run in a single SQLite transaction to prevent split-brain
 /// if a crash occurs between them.
-async fn complete_migration_atomically(
+pub(crate) async fn complete_migration_atomically(
     pool: &StorePool,
     state: &mut MigrationState,
 ) -> Result<(), ChvError> {
@@ -2486,7 +2637,7 @@ async fn complete_migration_atomically(
                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
            WHERE migration_id = ?
-             AND phase NOT IN ('Failed', 'RolledBack')
+             AND phase NOT IN ('Failed', 'RolledBack', 'NeedsAttention')
              AND agent_cancel_pending = 0"#,
     )
     .bind(&state.migration_id)
@@ -2556,6 +2707,112 @@ async fn complete_migration_atomically(
     Ok(())
 }
 
+/// E09: the durable phase outcome of one shared-mode progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedTerminal {
+    /// Leave the terminal columns untouched.
+    None,
+    /// Post-send failure: terminal, but never queue an agent cancel.
+    NeedsAttention,
+    /// Pre-send failure: queue the idempotent cancel for both agents.
+    AgentCancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedProgressDecision {
+    Apply {
+        phase: &'static str,
+        terminal: SharedTerminal,
+    },
+    Drop,
+}
+
+/// Ordering of the shared-storage phases (`Pending` lowest). Terminal phases
+/// are absent: they are handled by the caller's terminal guard.
+fn shared_phase_rank(phase: &str) -> Option<u8> {
+    Some(match phase {
+        "Pending" => 0,
+        "PreflightPassed" => 1,
+        "Prepared" => 2,
+        "Transferring" => 3,
+        "Cutover" => 4,
+        "Activating" => 5,
+        "Completed" => 6,
+        _ => return None,
+    })
+}
+
+/// Translate one agent report onto the shared phase machine.
+///
+/// `post_send` is the durable `send_invoked_at` marker: after it, a failure is
+/// ambiguous (the source may already be stopped) and resolves to
+/// `NeedsAttention`, never to a resume-eligible terminal phase.
+fn shared_progress_decision(
+    reported: &str,
+    stored: &str,
+    post_send: bool,
+) -> SharedProgressDecision {
+    let stored_rank = shared_phase_rank(stored);
+    match reported {
+        "Failed" | "RolledBack" => {
+            if post_send {
+                SharedProgressDecision::Apply {
+                    phase: "NeedsAttention",
+                    terminal: SharedTerminal::NeedsAttention,
+                }
+            } else {
+                SharedProgressDecision::Apply {
+                    phase: if reported == "Failed" {
+                        "Failed"
+                    } else {
+                        "RolledBack"
+                    },
+                    terminal: SharedTerminal::AgentCancel,
+                }
+            }
+        }
+        // The source/destination task finished the memory stream. That is the
+        // cutover point, not control-plane completion.
+        "Completed" => {
+            if stored_rank.is_some_and(|rank| rank < 4) {
+                SharedProgressDecision::Apply {
+                    phase: "Cutover",
+                    terminal: SharedTerminal::None,
+                }
+            } else {
+                SharedProgressDecision::Drop
+            }
+        }
+        // The legacy progress vocabulary carries the memory transfer as
+        // `MemoryMigration`; `Paused` is the stop-and-copy window.
+        "MemoryMigration" | "Paused" => {
+            if stored_rank.is_some_and(|rank| rank <= 3) {
+                SharedProgressDecision::Apply {
+                    phase: "Transferring",
+                    terminal: SharedTerminal::None,
+                }
+            } else {
+                SharedProgressDecision::Drop
+            }
+        }
+        other => match (shared_phase_rank(other), stored_rank) {
+            (Some(reported_rank), Some(stored_rank)) if reported_rank >= stored_rank => {
+                SharedProgressDecision::Apply {
+                    phase: match other {
+                        "Pending" => "Pending",
+                        "PreflightPassed" => "PreflightPassed",
+                        "Prepared" => "Prepared",
+                        "Transferring" => "Transferring",
+                        _ => unreachable!("ranked shared phase"),
+                    },
+                    terminal: SharedTerminal::None,
+                }
+            }
+            _ => SharedProgressDecision::Drop,
+        },
+    }
+}
+
 /// Convert proto MigrationPhase enum int to string.
 fn proto_phase_to_str(phase: i32) -> &'static str {
     match phase {
@@ -2617,7 +2874,7 @@ async fn get_vm_overlay_nics(pool: &StorePool, vm_id: &str) -> Result<Vec<VmNicI
 /// fabric plan re-dispatch on placement change is owned by the
 /// orchestrator's UpdateOverlay arm. Failures are logged as warnings but
 /// do not fail the migration.
-async fn notify_overlay_after_migration(
+pub(crate) async fn notify_overlay_after_migration(
     pool: &StorePool,
     node_client_pool: &NodeClientPool,
     agent_transport: &AgentTransportConfig,
@@ -4397,5 +4654,261 @@ mod tests {
             Some("blocked"),
             "a late Completed report must block automatic source resume"
         );
+    }
+    // E09: shared-storage progress translation. The agent's `Completed` is
+    // the cutover report, not control-plane completion, and a post-send
+    // failure must never become resume-eligible.
+    #[test]
+    fn shared_progress_maps_reports_onto_the_shared_phase_machine() {
+        use SharedProgressDecision::{Apply, Drop};
+
+        assert_eq!(
+            shared_progress_decision("MemoryMigration", "Transferring", true),
+            Apply {
+                phase: "Transferring",
+                terminal: SharedTerminal::None
+            }
+        );
+        assert_eq!(
+            shared_progress_decision("MemoryMigration", "Prepared", true),
+            Apply {
+                phase: "Transferring",
+                terminal: SharedTerminal::None
+            }
+        );
+        assert_eq!(
+            shared_progress_decision("Completed", "Transferring", true),
+            Apply {
+                phase: "Cutover",
+                terminal: SharedTerminal::None
+            }
+        );
+        assert_eq!(
+            shared_progress_decision("Completed", "Cutover", true),
+            Drop,
+            "a late Completed must not regress or terminalise the row"
+        );
+        assert_eq!(
+            shared_progress_decision("Completed", "Activating", true),
+            Drop,
+            "completion is control-plane-owned after activation starts"
+        );
+        assert_eq!(
+            shared_progress_decision("MemoryMigration", "Cutover", true),
+            Drop,
+            "a transfer report must not regress a cut-over row"
+        );
+        assert_eq!(
+            shared_progress_decision("Failed", "Transferring", true),
+            Apply {
+                phase: "NeedsAttention",
+                terminal: SharedTerminal::NeedsAttention
+            }
+        );
+        assert_eq!(
+            shared_progress_decision("RolledBack", "Cutover", true),
+            Apply {
+                phase: "NeedsAttention",
+                terminal: SharedTerminal::NeedsAttention
+            },
+            "post-send failures are ambiguous regardless of the stored phase"
+        );
+        assert_eq!(
+            shared_progress_decision("Failed", "Transferring", false),
+            Apply {
+                phase: "Failed",
+                terminal: SharedTerminal::AgentCancel
+            }
+        );
+        assert_eq!(
+            shared_progress_decision("RolledBack", "Prepared", false),
+            Apply {
+                phase: "RolledBack",
+                terminal: SharedTerminal::AgentCancel
+            }
+        );
+    }
+
+    async fn seed_shared_migration(
+        pool: &StorePool,
+        suffix: &str,
+        phase: &str,
+        post_send: bool,
+    ) -> (String, String, String) {
+        let migration_id = format!("mig-{suffix}");
+        let operation_id = format!("op-{suffix}");
+        let vm_id = format!("vm-{suffix}");
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+            .bind(&vm_id)
+            .bind(&vm_id)
+            .execute(pool)
+            .await
+            .expect("insert vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES (?, ?, 'vm', ?, 'Migrate', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .bind(&operation_id)
+        .bind(format!("idem-{suffix}"))
+        .bind(&vm_id)
+        .execute(pool)
+        .await
+        .expect("insert operation");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, mode, send_invoked_at)
+               VALUES (?, ?, ?, 'node-a', 'node-b', ?, 'shared_storage_memory', ?)"#,
+        )
+        .bind(&migration_id)
+        .bind(&operation_id)
+        .bind(&vm_id)
+        .bind(phase)
+        .bind(post_send.then_some("2026-12-11T00:00:00Z"))
+        .execute(pool)
+        .await
+        .expect("insert migration");
+        (migration_id, operation_id, vm_id)
+    }
+
+    #[tokio::test]
+    async fn shared_completed_report_becomes_cutover_not_completed() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-completed", "Transferring", true).await;
+
+        update_migration_progress(
+            &test_db.pool,
+            "node-a",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Completed as i32,
+            4096,
+            8192,
+            0,
+            0,
+        )
+        .await
+        .expect("shared Completed is acknowledged");
+
+        let (phase, completed_at, cancel): (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT phase, completed_at, agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read migration");
+        assert_eq!(phase, "Cutover");
+        assert!(
+            completed_at.is_none(),
+            "the control plane completes only after activation"
+        );
+        assert_eq!(cancel, 0, "a cutover report must not queue an agent cancel");
+    }
+
+    #[tokio::test]
+    async fn shared_post_send_failure_becomes_needs_attention_without_cancel() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-post-fail", "Transferring", true).await;
+
+        update_migration_progress(
+            &test_db.pool,
+            "node-a",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Failed as i32,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .expect("post-send failure is acknowledged");
+
+        let (phase, completed_at, cancel): (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT phase, completed_at, agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read migration");
+        assert_eq!(phase, "NeedsAttention");
+        assert!(
+            completed_at.is_some(),
+            "the terminal instant must be recorded"
+        );
+        assert_eq!(
+            cancel, 0,
+            "the possibly-live receiver must never be agent-cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_pre_send_failure_stays_resume_eligible() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-pre-fail", "Prepared", false).await;
+
+        update_migration_progress(
+            &test_db.pool,
+            "node-a",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::RolledBack as i32,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .expect("pre-send rollback is acknowledged");
+
+        let (phase, cancel): (String, i64) = sqlx::query_as(
+            "SELECT phase, agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read migration");
+        assert_eq!(phase, "RolledBack");
+        assert_eq!(
+            cancel, 1,
+            "a pre-send failure still cancels both detached agent tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_late_completed_does_not_regress_an_activating_row() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-activating", "Activating", true).await;
+
+        update_migration_progress(
+            &test_db.pool,
+            "node-b",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Completed as i32,
+            1,
+            2,
+            0,
+            0,
+        )
+        .await
+        .expect("a late report is acknowledged and dropped");
+
+        let (phase, bytes): (String, i64) = sqlx::query_as(
+            "SELECT phase, bytes_transferred FROM migrations WHERE migration_id = ?",
+        )
+        .bind(&migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .expect("read migration");
+        assert_eq!(phase, "Activating");
+        assert_eq!(bytes, 0, "a dropped report must not mutate the row");
     }
 }

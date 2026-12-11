@@ -50,6 +50,13 @@ pub struct MigrationRecord {
     pub preflight_report_json: Option<String>,
     /// When the durable migration intent was recorded, before cutover.
     pub intent_recorded_at: Option<String>,
+    /// E09 §9.1/§9.2: when the source `MigrateVm` dispatch was released and
+    /// the agent may have invoked Cloud Hypervisor `send_migration`. Set
+    /// immediately before that dispatch; `NULL` means the control plane could
+    /// still prove the send path was never entered. Every automatic rollback
+    /// and source resume must refuse a non-NULL value (the source may own no
+    /// VM state any more).
+    pub send_invoked_at: Option<String>,
 }
 
 /// A terminal migration row whose detached agent task may still be alive.
@@ -120,9 +127,9 @@ impl MigrationRepository {
                    agent_cancel_attempts, agent_cancel_last_error,
                    mode, cutover_at, blackout_guest_ms,
                    blackout_clock_verified, preflight_report_json,
-                   intent_recorded_at
+                   intent_recorded_at, send_invoked_at
             FROM migrations
-            WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack')
+            WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             ORDER BY started_at ASC, migration_id ASC
             "#,
         )
@@ -142,7 +149,7 @@ impl MigrationRepository {
                    agent_cancel_attempts, agent_cancel_last_error,
                    mode, cutover_at, blackout_guest_ms,
                    blackout_clock_verified, preflight_report_json,
-                   intent_recorded_at
+                   intent_recorded_at, send_invoked_at
             FROM migrations
             WHERE migration_id = ?
             "#,
@@ -183,10 +190,13 @@ impl MigrationRepository {
         &self,
         update: &InterruptedMigrationUpdate,
     ) -> Result<InterruptedMigrationOutcome, StoreError> {
-        if !matches!(update.terminal_phase.as_str(), "Failed" | "RolledBack") {
+        if !matches!(
+            update.terminal_phase.as_str(),
+            "Failed" | "RolledBack" | "NeedsAttention"
+        ) {
             return Err(StoreError::InvalidConfiguration {
                 reason: format!(
-                    "migration interrupt terminal phase must be Failed or RolledBack, got {:?}",
+                    "migration interrupt terminal phase must be Failed, RolledBack or NeedsAttention, got {:?}",
                     update.terminal_phase
                 ),
             });
@@ -211,16 +221,24 @@ impl MigrationRepository {
                    reaper_resume_state = NULL,
                    reaper_resume_attempts = 0,
                    reaper_stalled_secs = NULL,
-                   agent_cancel_pending = 1
+                   -- E09 §9.2: `NeedsAttention` is post-send ambiguity; the
+                   -- runbook forbids aborting a possibly-live receiver, so it
+                   -- never queues an agent cancel. Only the rollback-safe
+                   -- terminals do.
+                   agent_cancel_pending = CASE
+                       WHEN ? IN ('Failed', 'RolledBack') THEN 1
+                       ELSE 0
+                   END
              WHERE migration_id = ?
                AND phase = ?
                AND updated_at = ?
-               AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             "#,
         )
         .bind(&update.terminal_phase)
         .bind(&update.error_message)
         .bind(&update.observed_phase)
+        .bind(&update.terminal_phase)
         .bind(&update.migration_id)
         .bind(&update.observed_phase)
         .bind(&update.observed_updated_at)
@@ -289,13 +307,71 @@ impl MigrationRepository {
              WHERE migration_id = ?
                AND phase = ?
                AND updated_at = ?
-               AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             "#,
         )
         .bind(observed_phase)
         .bind(migration_id)
         .bind(observed_phase)
         .bind(observed_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// E09 §9.1/§9.2: durably record that the source `MigrateVm` dispatch is
+    /// about to be released. Written immediately before the RPC, so recovery
+    /// and the reaper can prove that "the send path was never entered" only
+    /// while this returns `false`.
+    ///
+    /// Idempotent: the first writer wins and a replay leaves the original
+    /// instant intact (the marker's meaning is "at or before this moment").
+    /// A terminal row is never marked — control-plane ownership already
+    /// ended, and a late marker would only confuse the audit trail. Returns
+    /// `true` when the row now carries a marker.
+    pub async fn mark_send_invoked(&self, migration_id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE migrations
+               SET send_invoked_at = COALESCE(
+                       send_invoked_at,
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                   )
+             WHERE migration_id = ?
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+            "#,
+        )
+        .bind(migration_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let present: Option<Option<String>> =
+            sqlx::query_scalar("SELECT send_invoked_at FROM migrations WHERE migration_id = ?")
+                .bind(migration_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(matches!(present, Some(Some(_))))
+    }
+
+    /// E09: record the control-plane-observed cutover instant (the source
+    /// agent's successful `send_migration` report). Kept separate from the
+    /// terminal transition so the activation window is measurable. A terminal
+    /// row is left untouched.
+    pub async fn record_cutover(&self, migration_id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE migrations
+               SET cutover_at = COALESCE(
+                       cutover_at,
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                   )
+             WHERE migration_id = ?
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+            "#,
+        )
+        .bind(migration_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -454,7 +530,10 @@ impl MigrationRepository {
 }
 
 pub fn is_terminal_phase(phase: &str) -> bool {
-    matches!(phase, "Completed" | "Failed" | "RolledBack")
+    matches!(
+        phase,
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+    )
 }
 
 #[cfg(test)]

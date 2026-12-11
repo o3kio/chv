@@ -1934,6 +1934,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -2117,6 +2118,7 @@ async fn test_enrollment_registers_fabric_identity() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -2186,6 +2188,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
                 nfs_mount: None,
+                migration_advertise_addr: String::new(),
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -2257,6 +2260,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -2356,6 +2360,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -2427,6 +2432,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -2481,6 +2487,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
                 nfs_mount: None,
+                migration_advertise_addr: String::new(),
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -4185,6 +4192,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -9110,6 +9118,7 @@ async fn report_node_inventory_persists_authority_mode() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
     };
 
@@ -9263,6 +9272,7 @@ fn nfs_inventory_report(
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount,
+            migration_advertise_addr: String::new(),
         }),
     }
 }
@@ -11561,6 +11571,7 @@ fn endpoint_inventory_report(
             agent_advertise_addr: advertise_addr.into(),
             agent_grpc_port: port,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
     }
 }
@@ -11740,6 +11751,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             agent_advertise_addr: "192.168.10.20".into(),
             agent_grpc_port: 9443,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),
