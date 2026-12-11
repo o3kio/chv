@@ -252,7 +252,17 @@ Provenance:
 ### Publishing
 ```
 GitHub Release (if should_release == 'true'):
-   └── Created by softprops/action-gh-release@v3
+   └── Created by softprops/action-gh-release@v3 with explicit make_latest:
+       true for stable, false for RC (the prerelease flag alone does not
+       select the latest channel)
+   └── Post-publication assertion:
+       scripts/release/verify-latest-channel.sh
+       ├── release via /releases/tags/{tag} must exist (HTTP 200)
+       ├── prerelease=true for RC, prerelease=false for stable
+       ├── bounded retries for GitHub API eventual consistency
+       ├── stable must be served by releases/latest
+       └── no RC may be served by releases/latest; for an RC the
+           non-latest state must persist for a settle window (default 3 polls)
 
 Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
                     protected rc-repo/production-repo environment):
@@ -262,6 +272,13 @@ Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
        └── Upload: S3 sync OR rsync
 ```
 - Repo publish is dry-run by default (no credentials = prints what it would do)
+
+The publish jobs are separate from the GitHub Release, which is created with
+explicit `make_latest` and then checked by
+`scripts/release/verify-latest-channel.sh`. A `workflow_dispatch` that names
+an old `version` checks out that tag's tooling, so tags predating the verifier
+cannot run it; repair the existing release in place rather than re-dispatching
+an old tag.
 
 ---
 

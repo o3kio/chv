@@ -146,6 +146,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Regression tests cover list/get, in-flight/failed visibility, replay,
   cluster storage accounting, VM attachment projections, and cross-tenant
   tombstone visibility.
+- **Release latest-channel selection is now explicit and verified.**
+  `.github/workflows/release.yml` passes `make_latest` to
+  `softprops/action-gh-release` (`true` for stable, `false` for an RC) and
+  runs `scripts/release/verify-latest-channel.sh` after publication. The
+  script verifies the published tag via `/releases/tags/{tag}` (HTTP 200,
+  `prerelease=true` for an RC and `false` for stable) before trusting
+  `releases/latest`, then polls that endpoint with bounded retries. Stable
+  must be served as latest; an RC must not be, and the non-latest state must
+  persist for a settle window so a single stale response cannot pass. A
+  latest 404 is accepted only after the tag endpoint returned 200, so a
+  missing or unauthorized repository cannot fail open. It also rejects
+  `--settle > --attempts`, caps the retry/settle knobs, and requires a real
+  delay between RC settle polls so they cannot read the same stale replica
+  back-to-back.
+  This hardens the metadata path behind the `v0.4.0-rc.16` incident: the RC
+  was published with `prerelease=false` and became `releases/latest`; on
+  2026-12-11 the prerelease flag was corrected and `v0.3.0` was explicitly
+  restored with `gh release edit v0.3.0 --latest`, without rewriting rc.16
+  artifacts. The offline contract test
+  `tests/scripts/release-latest-channel.sh` is wired into CI.
 - **Succeeded `DeleteVm` no longer leaves permanent VM drift (#855).** The
   delete completion transaction now stamps the retained tombstone's
   `vm_observed_state` row (`runtime_status = 'Deleted'`, observed generation
