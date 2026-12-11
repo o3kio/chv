@@ -358,6 +358,29 @@ async fn chown_chv_stord(vm_dir: &Path) {
     }
 }
 
+/// E03 access-mode L2 identity carried from the control plane to nwd
+/// (ADR-032). Every field is optional so an absent value keeps the
+/// historical bridge-only tenant topology and older producers remain
+/// byte-compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkL2Spec {
+    /// 802.1Q tag. `None` means untagged/native VLAN access.
+    pub vlan_id: Option<u32>,
+    /// Physical/bond uplink the tag rides on. `None` means no access-mode
+    /// realization (pure CHV-internal bridge).
+    pub uplink_iface: Option<String>,
+    /// Operator-declared L2 segment identity for migratable networks.
+    pub l2_segment_id: Option<String>,
+    /// Network MTU. `None` keeps nwd's historical default.
+    pub mtu: Option<u32>,
+    /// `external` / `chv` / `none` (ADR-032 §4).
+    pub dhcp_mode: Option<String>,
+    /// A migratable network must not host CHV-owned state (DHCP/NAT/gateway).
+    pub migratable: bool,
+    /// `management` / `migration` / `storage` / `tenant`.
+    pub role: Option<String>,
+}
+
 /// Neutral host-resource controller consumed by the Core runtime to perform
 /// the stord/nwd side effects of a VM create/delete.
 ///
@@ -445,12 +468,17 @@ pub trait HostResourceController: Send + Sync + 'static {
     ) -> Result<usize, ChvError>;
 
     /// Ensure a network's bridge topology exists.
+    ///
+    /// `l2` carries the E03 access-mode identity (ADR-032). `None` is the
+    /// historical untagged, CHV-DHCP, MTU-default tenant topology, so an
+    /// older caller's bytes and behavior are unchanged.
     async fn ensure_network_topology(
         &self,
         network_id: &str,
         bridge_name: &str,
         subnet_cidr: &str,
         gateway_ip: &str,
+        l2: Option<&NetworkL2Spec>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 

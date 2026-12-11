@@ -27,6 +27,16 @@ message TopologySpec {
   repeated VtepEndpoint vtep_endpoints = 9;
   OverlayType overlay_type = 10;
   FabricPlan fabric = 11;                   // stretched-L2 fabric plan (ADR-021)
+  // E03 (ADR-032) access-mode VLAN identity. All additive; absent/zero means
+  // the historical untagged bridge-only topology. `vlan_id` is optional so
+  // "no tag" is distinguishable from a zero tag.
+  optional uint32 vlan_id = 12;
+  string uplink_iface = 13;
+  string l2_segment_id = 14;
+  uint32 mtu = 15;                          // 0 = unspecified (nwd uses 1500)
+  string dhcp_mode = 16;                    // external | chv | none ("" = chv)
+  bool migratable = 17;
+  string role = 18;                         // management | migration | storage | tenant
 }
 
 message NicSpec {

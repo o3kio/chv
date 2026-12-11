@@ -273,6 +273,7 @@ fn convert_vm(
             // attach-time policy application (#355) applies only to specs
             // dispatched after the field existed.
             firewall_policy_json: None,
+            l2: None,
         });
     }
     validate_attachment_projection(id, &storage, &networks, observed)?;

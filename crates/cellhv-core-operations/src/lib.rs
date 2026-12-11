@@ -1409,6 +1409,7 @@ mod tests {
                 mac_address: None,
                 addressing: None,
                 firewall_policy_json: None,
+                l2: None,
             },
         };
         let err = service
