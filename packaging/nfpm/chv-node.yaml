@@ -18,11 +18,29 @@ license: Apache-2.0
 # requirement would break installs on systems without EPEL enabled. The
 # fabric is disabled by default in chv-nwd; install wireguard-tools before
 # enabling it.
+#
+# Runtime tools the packaged services invoke, not just recommended extras:
+#   - dnsmasq: chv-nwd's `dhcp_mode = "chv"` path spawns it to serve DHCP; the
+#     packaged nwd config documents that profile.
+#   - genisoimage: chv-agent builds the cloud-init seed ISO for every VM that
+#     has NICs or user-data.
+#   - qemu-utils (deb) / qemu-img (rpm): chv-stord converts seeded qcow2
+#     volumes to raw and resizes qcow2 volumes.
+# Cloud Hypervisor itself and `/var/lib/chv/hypervisor-fw` remain host
+# prerequisites installed by `scripts/install.sh` (like the pinned VMM, the
+# firmware is a versioned external artifact, not a distro package).
 overrides:
   deb:
     depends:
       - wireguard-tools
+      - dnsmasq
+      - genisoimage
+      - qemu-utils
   rpm:
+    depends:
+      - dnsmasq
+      - genisoimage
+      - qemu-img
     recommends:
       - wireguard-tools
 contents:

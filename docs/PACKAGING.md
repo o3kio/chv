@@ -83,6 +83,16 @@ and a VM without it is fully usable).
 The postinstall script also creates `/var/lib/chv`, `/var/log/chv`, and
 `/run/chv` with the ownership described below.
 
+`chv-node` declares the in-repo runtime tools as dependencies: `dnsmasq`
+(the `dhcp_mode = "chv"` server), `genisoimage` (cloud-init seed ISO), and
+`qemu-utils`/`qemu-img` (qcow2 seed conversion and resize). It does **not**
+package the VMM or the boot firmware: both are versioned external release
+artifacts installed by `scripts/install.sh` (currently Cloud Hypervisor and
+`rust-hypervisor-firmware` v0.5.0 at `/var/lib/chv/hypervisor-fw`). A
+package-only host must install them before starting VMs; the postinstall
+prints a warning when either is absent. See
+[DEPLOYMENT.md](DEPLOYMENT.md#key-files--directories).
+
 ### `chv-monitor-agent`
 
 ```
