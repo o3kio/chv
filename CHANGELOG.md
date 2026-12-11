@@ -242,6 +242,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **A restarted agent reports inventory on its first tick.** The periodic
+  inventory and service-version report only fired every 30 s, counted from
+  process start. The control plane marks a node's inventory stale after
+  45 s and refuses placement, so after an agent restart a healthy node could
+  answer `PLACEMENT_UNSATISFIABLE: inventory is stale` for up to ~30 s. The
+  report now also fires on the first tick after startup and then every 30 s.
 - **`chvctl` exits quietly when its stdout reader closes (#909).** Rust
   ignores `SIGPIPE`, so `chvctl task list | head` panicked from `println!`
   with "failed printing to stdout: Broken pipe". The binary now restores the
