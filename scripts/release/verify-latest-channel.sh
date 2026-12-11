@@ -23,7 +23,9 @@
 # GitHub release metadata is eventually consistent. Both channels retry a
 # bounded number of times. The RC "not latest" result must also persist for a
 # settle window (consecutive non-latest polls) so a single stale-good response
-# cannot pass before the RC is promoted to latest.
+# cannot pass before the RC is promoted to latest. Settle polls require a real
+# delay (--delay >= 2) so they cannot read the same stale replica back-to-back;
+# --settle must fit inside --attempts, and all three knobs are capped.
 #
 # Usage:
 #   verify-latest-channel.sh --repo OWNER/REPO --tag TAG --channel stable|rc \
@@ -33,11 +35,22 @@
 #   GITHUB_TOKEN    Optional bearer token. Sent to the API when set and never
 #                   printed. release.yml passes secrets.GITHUB_TOKEN here.
 #   GITHUB_API_URL  Default API base when --api-url is omitted.
+#   CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY
+#                   Test-only escape hatch. Set to 1 to allow an RC settle
+#                   window (--settle > 1) with --delay below the production
+#                   minimum, including 0. Offline tests use it to avoid
+#                   sleeping; release.yml must never set it.
 #
 # Exit codes: 0 = verified, 1 = violation or the channel could not be verified
 #             after the bounded retries, 2 = usage error.
 
 set -euo pipefail
+
+MAX_ATTEMPTS=1000
+MAX_DELAY=3600
+MAX_SETTLE=1000
+MIN_SETTLE_DELAY=2
+TEST_ALLOW_ZERO_DELAY_ENV="CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY"
 
 API_URL="${GITHUB_API_URL:-https://api.github.com}"
 REPO=""
@@ -129,16 +142,41 @@ if [[ "$CHANNEL" == "rc" && "$TAG" != *-rc.* ]]; then
     echo "Error: rc channel requires an RC tag, got '${TAG}'" >&2
     exit 2
 fi
-if ! [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: --attempts must be a positive integer, got '${ATTEMPTS}'" >&2
+if ! [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
+    || (( ${#ATTEMPTS} > 4 )) \
+    || (( ATTEMPTS > MAX_ATTEMPTS )); then
+    echo "Error: --attempts must be an integer between 1 and ${MAX_ATTEMPTS}, got '${ATTEMPTS}'" >&2
     exit 2
 fi
-if ! [[ "$DELAY" =~ ^[0-9]+$ ]]; then
-    echo "Error: --delay must be a non-negative integer, got '${DELAY}'" >&2
+if ! [[ "$DELAY" =~ ^[0-9]+$ ]] \
+    || (( ${#DELAY} > 4 )) \
+    || (( DELAY > MAX_DELAY )); then
+    echo "Error: --delay must be an integer between 0 and ${MAX_DELAY}, got '${DELAY}'" >&2
     exit 2
 fi
-if ! [[ "$SETTLE" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: --settle must be a positive integer, got '${SETTLE}'" >&2
+if ! [[ "$SETTLE" =~ ^[1-9][0-9]*$ ]] \
+    || (( ${#SETTLE} > 4 )) \
+    || (( SETTLE > MAX_SETTLE )); then
+    echo "Error: --settle must be an integer between 1 and ${MAX_SETTLE}, got '${SETTLE}'" >&2
+    exit 2
+fi
+# Validate the settle window against the attempt budget so a correct channel
+# cannot be failed by an unreachable window. This also rejects an explicitly
+# inconsistent config on stable, where --settle is otherwise unused.
+if (( SETTLE > ATTEMPTS )); then
+    echo "Error: --settle (${SETTLE}) must be <= --attempts (${ATTEMPTS})" >&2
+    exit 2
+fi
+# Back-to-back polls can hit the same stale replica. Require a real gap
+# between settle polls outside the offline tests, which opt in explicitly.
+TEST_ALLOW_ZERO_DELAY=0
+if [[ "${CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY:-}" == "1" ]]; then
+    TEST_ALLOW_ZERO_DELAY=1
+fi
+if [[ "$CHANNEL" == "rc" ]] && (( SETTLE > 1 )) \
+    && (( DELAY < MIN_SETTLE_DELAY )) \
+    && (( TEST_ALLOW_ZERO_DELAY == 0 )); then
+    echo "Error: --settle > 1 requires --delay >= ${MIN_SETTLE_DELAY} so settle polls are not back-to-back; got --delay ${DELAY}. ${TEST_ALLOW_ZERO_DELAY_ENV}=1 is test-only." >&2
     exit 2
 fi
 # Do not send the bearer token over plaintext to a non-loopback host.
@@ -244,6 +282,8 @@ describe_latest_observation() {
 }
 
 GOOD_STREAK=0
+RC_VIOLATION=0
+VIOLATION_REASON=""
 REASON=""
 EXPECTATION="the latest-release channel could not be verified"
 
@@ -287,11 +327,15 @@ for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
                 if [[ "$LATEST_TAG" == "$TAG" ]]; then
                     GOOD_STREAK=0
                     REASON="RC ${TAG} is served as latest"
+                    RC_VIOLATION=1
+                    VIOLATION_REASON="$REASON"
                 elif [[ "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
                     # Another RC on the latest channel is the same incident
                     # class, even when it is not the tag being published.
                     GOOD_STREAK=0
                     REASON="RC ${LATEST_TAG} is served as latest (while verifying ${TAG})"
+                    RC_VIOLATION=1
+                    VIOLATION_REASON="$REASON"
                 else
                     GOOD_STREAK=$((GOOD_STREAK + 1))
                     REASON="releases/latest serves ${LATEST_TAG}"
@@ -319,7 +363,13 @@ for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
     fi
 done
 
-echo "Error: ${EXPECTATION}. Last observation: ${REASON}." >&2
+if [[ "$CHANNEL" == "rc" && "$RC_VIOLATION" -eq 1 ]]; then
+    echo "Error: ${EXPECTATION}. A latest-channel violation was observed: ${VIOLATION_REASON}." >&2
+elif [[ "$CHANNEL" == "rc" && "$GOOD_STREAK" -gt 0 ]]; then
+    echo "Error: settle window not reached: observed only ${GOOD_STREAK}/${SETTLE} consecutive non-latest polls within ${ATTEMPTS} attempts; last observation: ${REASON}." >&2
+else
+    echo "Error: ${EXPECTATION}. Last observation: ${REASON}." >&2
+fi
 if [[ -n "$LAST_ERR_FILE" && -s "$LAST_ERR_FILE" ]]; then
     # curl does not print request headers here, so the token is not exposed.
     sed 's/^/curl: /' "$LAST_ERR_FILE" >&2

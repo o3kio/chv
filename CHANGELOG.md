@@ -156,7 +156,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be served as latest; an RC must not be, and the non-latest state must
   persist for a settle window so a single stale response cannot pass. A
   latest 404 is accepted only after the tag endpoint returned 200, so a
-  missing or unauthorized repository cannot fail open.
+  missing or unauthorized repository cannot fail open. It also rejects
+  `--settle > --attempts`, caps the retry/settle knobs, and requires a real
+  delay between RC settle polls so they cannot read the same stale replica
+  back-to-back.
   This hardens the metadata path behind the `v0.4.0-rc.16` incident: the RC
   was published with `prerelease=false` and became `releases/latest`; on
   2026-12-11 the prerelease flag was corrected and `v0.3.0` was explicitly

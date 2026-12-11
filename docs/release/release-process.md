@@ -304,12 +304,23 @@ when:
 
 For an RC, the "not latest" state must persist for a settle window of
 consecutive polls (default 3, configurable with `--settle`) so a single
-stale-good response cannot pass before the RC is promoted. A `releases/latest`
-404 is treated as "no latest release" only after the release endpoint
-returned 200 in the same poll. A 404/401/403 or network error from the
-release endpoint fails the assertion after the bounded retries instead of
-passing, so a missing, renamed, or unauthorized repository cannot masquerade
-as "no latest".
+stale-good response cannot pass before the RC is promoted. Settle polls must
+not be back-to-back: `--settle > 1` requires `--delay >= 2` (the default is
+5). Zero-delay RC settle polling is rejected in production; the offline test
+suite opts in with the test-only
+`CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY=1`, which `release.yml` never sets.
+The verifier also rejects `--settle > --attempts` and caps
+`--attempts` at 1000, `--delay` at 3600, and `--settle` at 1000, so a bad
+configuration cannot make a correct channel unverifiable or create an
+unbounded retry loop. When an RC fails, the message distinguishes an observed
+latest-channel violation from a settle window that was not reached within the
+attempt budget.
+
+A `releases/latest` 404 is treated as "no latest release" only after the
+release endpoint returned 200 in the same poll. A 404/401/403 or network
+error from the release endpoint fails the assertion after the bounded retries
+instead of passing, so a missing, renamed, or unauthorized repository cannot
+masquerade as "no latest".
 
 If the assertion fails, do not rewrite the tag or its artifacts. Correct the
 release metadata and restore the intended latest release explicitly:
@@ -491,6 +502,16 @@ In dry-run mode:
 With a version supplied, the run checks out **that tag** (never the dispatch
 branch) and asserts the checked-out commit is the tag before building. A
 stable tag older than the final-RC drift gate fails closed, as described above.
+
+Because the `version` input checks out that tag, dispatching a pre-existing
+old tag runs that tag's checked-out tooling, not `main`. Tags cut before
+`scripts/release/verify-latest-channel.sh` existed do not contain the
+post-publication verifier, so re-dispatching them cannot add this check (and
+their older release logic may differ). Repair the existing release's assets
+or metadata in place instead of re-dispatching an old tag; when a full
+pipeline rerun is required, cut a new tag from a tree that contains the
+verifier. Do not change the checkout ref to run current tooling against an
+old tag: checking out the tag is a supply-chain boundary.
 
 ## Changelog requirement
 

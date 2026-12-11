@@ -273,6 +273,13 @@ Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
 ```
 - Repo publish is dry-run by default (no credentials = prints what it would do)
 
+The publish jobs are separate from the GitHub Release, which is created with
+explicit `make_latest` and then checked by
+`scripts/release/verify-latest-channel.sh`. A `workflow_dispatch` that names
+an old `version` checks out that tag's tooling, so tags predating the verifier
+cannot run it; repair the existing release in place rather than re-dispatching
+an old tag.
+
 ---
 
 ## Exact Commands (Copy-Paste)

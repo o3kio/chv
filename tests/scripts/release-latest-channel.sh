@@ -113,11 +113,17 @@ reset_stub() {
 }
 scenario() { printf '%s\n' "$@" > "${FAKE_CURL_SCENARIO}"; }
 
-run_verify() {
-    local expected="$1"
-    shift
+run_verify_mode() {
+    local test_opt_in="$1" expected="$2"
+    shift 2
     set +e
-    OUTPUT="$("${VERIFY}" --repo o3kio/chv --api-url http://127.0.0.1:19999 --delay 0 "$@" 2>&1)"
+    if [[ "${test_opt_in}" == "1" ]]; then
+        OUTPUT="$(env "CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY=1" \
+            "${VERIFY}" --repo o3kio/chv --api-url http://127.0.0.1:19999 --delay 0 "$@" 2>&1)"
+    else
+        OUTPUT="$(env -u CHV_VERIFY_LATEST_TEST_ALLOW_ZERO_DELAY \
+            "${VERIFY}" --repo o3kio/chv --api-url http://127.0.0.1:19999 --delay 0 "$@" 2>&1)"
+    fi
     STATUS=$?
     set -e
     if [[ "${STATUS}" -ne "${expected}" ]]; then
@@ -130,6 +136,11 @@ run_verify() {
     fi
     return 0
 }
+
+# All fast retry/settle tests opt in explicitly; production-shaped invocations
+# use run_verify_no_test_optin below.
+run_verify() { run_verify_mode 1 "$@"; }
+run_verify_no_test_optin() { run_verify_mode 0 "$@"; }
 
 assert_count() {
     local endpoint="$1" expected="$2" actual=0
@@ -146,6 +157,14 @@ expect_output() {
     case "${OUTPUT}" in
         *"${needle}"*) pass "${label}" ;;
         *) FAIL "${label}: missing '${needle}' in output: ${OUTPUT}" ;;
+    esac
+}
+
+reject_output() {
+    local needle="$1" label="$2"
+    case "${OUTPUT}" in
+        *"${needle}"*) FAIL "${label}: unexpectedly found '${needle}' in output: ${OUTPUT}" ;;
+        *) pass "${label}" ;;
     esac
 }
 
@@ -180,7 +199,7 @@ if run_verify 0 --tag v0.4.0 --channel stable --attempts 5; then
 fi
 
 reset_stub; scenario 'tag|200|v0.4.0|true' 'latest|200|v0.4.0'
-if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 1 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     assert_count tag 2
     assert_count latest 0
     expect_output "stable release v0.4.0 is marked prerelease" "stable rejects prerelease=true"
@@ -194,21 +213,21 @@ if run_verify 1 --tag v0.4.0 --channel stable --attempts 3; then
 fi
 
 reset_stub; scenario 'tag|200|v0.4.0|false' 'latest|404|'
-if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 1 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     assert_count tag 2
     assert_count latest 2
     expect_output "releases/latest returned HTTP 404" "stable fails when releases/latest is absent"
 fi
 
 reset_stub; scenario 'tag|200|v0.4.0|false' 'latest|500|'
-if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 1 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     assert_count tag 2
     assert_count latest 2
     expect_output "HTTP 500" "stable fails on an unverifiable latest response"
 fi
 
 reset_stub; scenario 'tag|401|' 'latest|200|v0.4.0'
-if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 1 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     assert_count tag 2
     assert_count latest 0
     expect_output "release v0.4.0 returned HTTP 401" "stable fails when the release endpoint is unauthorized"
@@ -302,9 +321,110 @@ if run_verify 1 --tag v0.4.0-rc.16 --channel rc --attempts 2 --settle 2; then
     expect_output "cannot prove no RC is latest" "network failures on latest are retried then fatal"
 fi
 
+# --- configuration bounds -----------------------------------------------
+reset_stub
+if run_verify 2 --tag v0.4.0-rc.16 --channel rc --attempts 2 --settle 3; then
+    if [[ -s "${FAKE_CURL_LOG}" ]]; then
+        FAIL "settle > attempts still invoked the API"
+    else
+        pass "settle > attempts is rejected before any request"
+    fi
+    expect_output "must be <= --attempts" "settle > attempts is a usage error"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --attempts 2 --settle 3; then
+    expect_output "must be <= --attempts" "settle > attempts is rejected on stable too"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --attempts 1001; then
+    expect_output "between 1 and 1000" "attempts above the cap are rejected"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --attempts 999999999999999999999; then
+    expect_output "between 1 and 1000" "oversized attempts cannot overflow arithmetic"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --delay 3601; then
+    expect_output "between 0 and 3600" "delay above the cap is rejected"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --delay 999999999999999999999; then
+    expect_output "between 0 and 3600" "oversized delay cannot overflow arithmetic"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0-rc.16 --channel rc --attempts 1000 --settle 1001; then
+    expect_output "between 1 and 1000" "settle above the cap is rejected"
+fi
+
+reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --attempts 1000 --settle 999999999999999999999; then
+    expect_output "between 1 and 1000" "oversized settle cannot overflow arithmetic"
+fi
+
+# --- settle delay policy ------------------------------------------------
+reset_stub
+if run_verify_no_test_optin 2 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3; then
+    if [[ -s "${FAKE_CURL_LOG}" ]]; then
+        FAIL "zero-delay settle polling invoked the API before rejection"
+    else
+        pass "production rejects zero-delay settle polling before any request"
+    fi
+    expect_output "requires --delay >= 2" "production zero-delay settle rejection names the minimum"
+    expect_output "test-only" "production rejection identifies the test-only opt-in"
+fi
+
+reset_stub
+if run_verify_no_test_optin 2 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3 --delay 1; then
+    expect_output "requires --delay >= 2" "production rejects sub-minimum settle delays"
+fi
+
+reset_stub; scenario 'tag|200|v0.4.0-rc.16|true' 'latest|200|v0.3.0'
+if run_verify 0 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3; then
+    assert_count latest 3
+    expect_output "OK: RC v0.4.0-rc.16 is not latest after 3 consecutive polls" "test-only zero-delay opt-in allows fast settle polling"
+fi
+
+reset_stub; scenario 'tag|200|v0.4.0-rc.16|true' 'latest|200|v0.3.0'
+if run_verify_no_test_optin 0 --tag v0.4.0-rc.16 --channel rc --attempts 1 --settle 1; then
+    assert_count latest 1
+    expect_output "OK: RC v0.4.0-rc.16 is not latest after 1 consecutive polls" "single-poll RC verification does not require a settle delay"
+fi
+
+# --- failure classification ---------------------------------------------
+reset_stub; scenario \
+    'tag|200|v0.4.0-rc.16|true' \
+    'latest|200|v0.3.0' \
+    'latest|500|' \
+    'latest|200|v0.3.0'
+if run_verify 1 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3; then
+    assert_count tag 3
+    assert_count latest 3
+    expect_output "settle window not reached" "partial settle window is reported distinctly"
+    reject_output "violation was observed" "partial settle window is not misreported as a violation"
+fi
+
+reset_stub; scenario \
+    'tag|200|v0.4.0-rc.16|true' \
+    'latest|200|v0.4.0-rc.16' \
+    'latest|200|v0.3.0' \
+    'latest|200|v0.3.0'
+if run_verify 1 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3; then
+    assert_count tag 3
+    assert_count latest 3
+    expect_output "latest-channel violation was observed" "an earlier latest-channel violation is reported"
+    expect_output "RC v0.4.0-rc.16 is served as latest" "violation detail is preserved"
+    reject_output "settle window not reached" "a violation is not misreported as an incomplete settle window"
+fi
+
 # --- token handling -----------------------------------------------------
 reset_stub; scenario 'tag|200|v0.4.0|false' 'latest|200|v0.4.0'
-if run_verify 0 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 0 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     if [[ "${OUTPUT}" == *"${GITHUB_TOKEN}"* ]]; then
         FAIL "the API token leaked into success output"
     else
@@ -322,7 +442,7 @@ if run_verify 0 --tag v0.4.0 --channel stable --attempts 4; then
 fi
 
 reset_stub; scenario 'tag|200|v0.4.0|false' 'latest|200|v0.3.0'
-if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 1 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     if [[ "${OUTPUT}" == *"${GITHUB_TOKEN}"* ]]; then
         FAIL "the API token leaked into failure output"
     else
@@ -331,7 +451,7 @@ if run_verify 1 --tag v0.4.0 --channel stable --attempts 2; then
 fi
 
 reset_stub; scenario 'tag|200|v0.4.0|false' 'latest|200|v0.4.0'
-if run_verify 0 --tag v0.4.0 --channel stable --attempts 2; then
+if run_verify 0 --tag v0.4.0 --channel stable --attempts 2 --settle 2; then
     auth_headers="$(grep -c '^header: Authorization: Bearer '"${GITHUB_TOKEN}"'$' "${FAKE_CURL_LOG}" || true)"
     requests="$(grep -c '^url: ' "${FAKE_CURL_LOG}" || true)"
     if [[ "${requests}" -gt 0 && "${auth_headers}" -eq "${requests}" ]]; then
@@ -348,7 +468,7 @@ fi
 
 # --- plaintext non-loopback rejection -----------------------------------
 reset_stub
-if run_verify 2 --tag v0.4.0 --channel stable --api-url http://192.0.2.10:8080 --attempts 1; then
+if run_verify 2 --tag v0.4.0 --channel stable --api-url http://192.0.2.10:8080 --attempts 1 --settle 1; then
     if [[ -s "${FAKE_CURL_LOG}" ]]; then
         FAIL "plaintext non-loopback api-url still invoked curl (token may have leaked)"
     else
@@ -357,7 +477,7 @@ if run_verify 2 --tag v0.4.0 --channel stable --api-url http://192.0.2.10:8080 -
 fi
 
 reset_stub
-if run_verify 2 --tag v0.4.0 --channel stable --api-url http://example.com --attempts 1; then
+if run_verify 2 --tag v0.4.0 --channel stable --api-url http://example.com --attempts 1 --settle 1; then
     if [[ -s "${FAKE_CURL_LOG}" ]]; then
         FAIL "plaintext non-loopback hostname api-url still invoked curl"
     else
@@ -366,7 +486,7 @@ if run_verify 2 --tag v0.4.0 --channel stable --api-url http://example.com --att
 fi
 
 reset_stub
-if run_verify 2 --tag v0.4.0 --channel stable --api-url ftp://example.com --attempts 1; then
+if run_verify 2 --tag v0.4.0 --channel stable --api-url ftp://example.com --attempts 1 --settle 1; then
     if [[ -s "${FAKE_CURL_LOG}" ]]; then
         FAIL "non-https api-url still invoked curl"
     else
