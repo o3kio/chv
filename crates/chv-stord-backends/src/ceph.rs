@@ -721,6 +721,19 @@ impl StorageBackend for CephRbdBackend {
         Ok(())
     }
 
+    /// E08: refuse loudly. The ceph class has no file-backed carrier to
+    /// fsync, and it is unqualified for standalone provisioning (#379 §8);
+    /// pretending a durable copy would hide that.
+    async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+        Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: "volume sync is not implemented for the ceph backend \
+                     (the class is unqualified for standalone provisioning; \
+                     refusing loudly instead of pretending a durable copy)"
+                .to_string(),
+        })
+    }
+
     async fn volume_size(&self, volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
         let spec = self.image_spec(volume_id);
         let out = self.run_rbd(&["info", &spec, "--format", "json"]).await?;

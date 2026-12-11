@@ -265,6 +265,127 @@ message ResumeDiskMigrationResponse {
   Result result = 1;
 }
 
+// ---------------------------------------------------------------------------
+// E08: offline local→nfs volume copy
+// ---------------------------------------------------------------------------
+//
+// `CopyVolume` is additive. `TriggerDiskMigration` remains the #394 ONLINE
+// path and MUST NOT be reused for this: its receiver creates the destination
+// at `{runtime_dir}/{volume_id}.img` with no locator on the wire, and its
+// phases assume a running guest. The offline copy instead names both classes
+// and paths explicitly, runs against a detached volume, and stops at a
+// verified temp file — stord never renames it into place.
+
+// Digest/progress options for one offline copy.
+//
+// Versioned on purpose: a future sender using another algorithm must be
+// *detected* and refused, never silently compared against a SHA-256 digest.
+message CopyOptions {
+  // Empty means the current default, "sha256". Any other value is refused
+  // as VOLUME_MIGRATION_UNSUPPORTED.
+  string digest_algo = 1;
+  // Advisory. stord always fsyncs the temp file and its parent directory
+  // before computing the destination digest (D-E08-4): a digest read from
+  // page cache would be a lie and a power loss could truncate an apparently
+  // "verified" volume. Kept on the wire for forward compatibility.
+  bool fsync = 2;
+  // Bounded copy chunk in bytes; 0 means stord's default. Clamped to a sane
+  // maximum so a caller cannot request an unbounded allocation.
+  uint64 chunk_bytes = 3;
+}
+
+// Phase of an offline copy. A separate enum from
+// GetDiskMigrationStatusResponse.Phase: a stopped volume has no dirty-sync
+// rounds and no pause ladder. `COMMITTING` is reserved for a future
+// stord-side commit; this stord leaves the verified temp in place and
+// reports `COMPLETED`, and the control plane performs the rename/commit.
+enum VolumeCopyPhase {
+  VOLUME_COPY_PHASE_UNSPECIFIED = 0;
+  VOLUME_COPY_PHASE_PRECHECK = 1;
+  VOLUME_COPY_PHASE_COPYING = 2;
+  VOLUME_COPY_PHASE_VERIFYING = 3;
+  VOLUME_COPY_PHASE_COMMITTING = 4;
+  VOLUME_COPY_PHASE_COMPLETED = 5;
+  VOLUME_COPY_PHASE_FAILED = 6;
+  VOLUME_COPY_PHASE_ROLLED_BACK = 7;
+}
+
+// Progress and integrity evidence for one copy. Mirrors the shape of
+// GetDiskMigrationStatusResponse with its own phase enum and the two
+// digests.
+message VolumeCopyStatus {
+  VolumeCopyPhase phase = 1;
+  uint64 bytes_copied = 2;
+  uint64 total_bytes = 3;
+  // Versioned digests (`"sha256:" || 32 raw bytes`, hex-rendered here) over
+  // the full logical range, computed by stord on each side. Empty until
+  // VERIFYING completes. Equal SIZE is not evidence: the control plane
+  // compares these strings (D-E08-4). Trust is node-attested — stord
+  // reports, the control plane records and compares.
+  string source_digest = 4;
+  string dest_digest = 5;
+  // Machine-readable failure code (for example
+  // `VOLUME_MIGRATION_CHECKSUM_MISMATCH`) and its human summary. Empty
+  // unless phase is `FAILED`.
+  string error_code = 6;
+  string error_message = 7;
+}
+
+message CopyVolumeRequest {
+  Meta meta = 1;
+  // The FINAL volume id. It does not change on commit: VM specs, snapshots,
+  // and lease rows key on it (D-E08-3), so there is no second identity to
+  // reconcile between stord and the control plane.
+  string volume_id = 2;
+  // Caller-generated idempotency key for this copy. The same `copy_id`
+  // replays to the existing status; a second, different `copy_id` for the
+  // same `volume_id` is refused while the first is live. The temp path is
+  // `{mount}/{volume_id}.migr-{op8}.img` by convention, derived from the
+  // operation, not from `copy_id`.
+  string copy_id = 3;
+  // Source class: local | local-file | localdisk. Any other class (and a
+  // qcow2 source) is `VOLUME_MIGRATION_UNSUPPORTED` (501).
+  BackendLocator source = 4;
+  // Destination class: nfs. `locator` is the TEMP path under the export,
+  // NOT the final `{mount}/{volume_id}.img` — the control plane renames the
+  // verified temp into place after the digests compare equal. The export
+  // identity options (`nfs_mount_path`, `nfs_fsid`, `image_type`,
+  // `migratable`) are the same contract `OpenVolume` validates.
+  BackendLocator dest = 5;
+  // E07.3 grant for the destination export, required for class nfs by the
+  // storage-profile contract. stord does not adjudicate it here: the
+  // control-plane `volume_lease` row is the arbiter and the export witness
+  // is a fence (D-CL1). Carried through so the caller's authority is
+  // auditable end to end, parity with `OpenVolume.lease`.
+  VolumeLeaseGrant dest_lease = 6;
+  CopyOptions options = 7;
+}
+
+message CopyVolumeResponse {
+  Result result = 1;
+  string copy_id = 2;
+  string volume_id = 3;
+  // Source handle stord opened read-only for the copy. The caller closes it
+  // (`CloseVolume`) only after the control-plane commit: D-E08-6 keeps the
+  // copy session live so a racing attach/OpenVolume fails closed in the
+  // window between the rename and the locator switch.
+  string attachment_handle = 4;
+  VolumeCopyStatus status = 5;
+}
+
+message GetVolumeCopyStatusRequest {
+  string copy_id = 1;
+}
+
+message GetVolumeCopyStatusResponse {
+  Result result = 1;
+  VolumeCopyStatus status = 2;
+}
+
+message CancelVolumeCopyRequest {
+  string copy_id = 1;
+}
+
 service StorageService {
   rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
   rpc CloseVolume(CloseVolumeRequest) returns (Result);
@@ -286,4 +407,16 @@ service StorageService {
   rpc TriggerDiskMigration(TriggerDiskMigrationRequest) returns (TriggerDiskMigrationResponse);
   rpc GetDiskMigrationStatus(GetDiskMigrationStatusRequest) returns (GetDiskMigrationStatusResponse);
   rpc ResumeDiskMigration(ResumeDiskMigrationRequest) returns (ResumeDiskMigrationResponse);
+  // E08: start an offline local→nfs copy and return its initial status. The
+  // byte loop runs in the background; poll `GetVolumeCopyStatus` for
+  // progress and the two digests. The destination temp is created with
+  // O_EXCL — an `ALREADY_EXISTS` result means "resume by polling the
+  // existing copy", not "start a new copy".
+  rpc CopyVolume(CopyVolumeRequest) returns (CopyVolumeResponse);
+  rpc GetVolumeCopyStatus(GetVolumeCopyStatusRequest) returns (GetVolumeCopyStatusResponse);
+  // Cooperative cancel: sets a flag checked between copy chunks. The temp
+  // is left in place for the control-plane reaper; a copy cancelled before
+  // completion reports `ROLLED_BACK`. Cancelling a terminal copy is a
+  // benign no-op.
+  rpc CancelVolumeCopy(CancelVolumeCopyRequest) returns (Result);
 }

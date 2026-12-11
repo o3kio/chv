@@ -188,6 +188,20 @@ pub fn nfs_lease_directory(locator: &BackendLocator) -> Result<NfsLeaseLocation,
     })
 }
 
+/// Resolve a fully validated class `nfs` locator to its absolute backing path
+/// under the export.
+///
+/// E08 uses this instead of duplicating locator parsing in `chv-stord-core`:
+/// [`NfsLocatorSpec::parse`] runs the whole contract — required mount root and
+/// fsid, absolute locator, `..` rejection, and component-wise containment
+/// (symlinks included) — so an offline copy's temp path cannot escape the
+/// export. The export *fence* (`statfs` fstype/fsid) is deliberately not run
+/// here: the control plane's preflight is what establishes export health, and
+/// the copy does not open the temp volume through [`StorageBackend::open`].
+pub fn nfs_volume_path(locator: &BackendLocator) -> Result<PathBuf, ChvError> {
+    Ok(NfsLocatorSpec::parse(locator)?.volume_path)
+}
+
 fn required_nfs_option<'a>(locator: &'a BackendLocator, key: &str) -> Result<&'a str, ChvError> {
     match locator.options.get(key).map(|value| value.trim()) {
         Some(value) if !value.is_empty() => Ok(value),
@@ -1570,6 +1584,48 @@ impl StorageBackend for LocalFileBackend {
         Ok(())
     }
 
+    /// E08 (D-E08-4): make the volume durable by fsyncing the backing file and
+    /// then its parent directory.
+    ///
+    /// The directory fsync is what makes a subsequent `rename`/create durable
+    /// on the export; without it a crash can lose the directory entry even
+    /// though the file data reached the server. This is called once by the
+    /// offline copy before digesting — never per [`Self::write_block`] chunk.
+    async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError> {
+        let path = self.path_from_handle(volume_id, handle)?;
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path).map_err(|e| ChvError::Io {
+                path: path.display().to_string(),
+                source: e,
+            })?;
+            file.sync_all().map_err(|e| ChvError::Io {
+                path: path.display().to_string(),
+                source: e,
+            })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .ok_or_else(|| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("volume path '{}' has no parent directory", path.display()),
+                })?;
+            let directory = std::fs::File::open(parent).map_err(|e| ChvError::Io {
+                path: parent.display().to_string(),
+                source: e,
+            })?;
+            directory.sync_all().map_err(|e| ChvError::Io {
+                path: parent.display().to_string(),
+                source: e,
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("sync_volume task panicked: {}", e),
+        })?
+    }
+
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError> {
         let path = self.path_from_handle(volume_id, handle)?;
         let path_clone = path.clone();
@@ -2312,6 +2368,60 @@ mod tests {
         let handle = "local-sz-vol-sized.img";
         let size = backend.volume_size("sz-vol", handle).await.unwrap();
         assert_eq!(size, 16384);
+    }
+
+    /// E08 (D-E08-4): `sync_volume` resolves the backing file *from the
+    /// handle* (the only way the copy path can name the temp), fsyncs it and
+    /// its parent directory, and reports a typed `Io` error when the handle
+    /// points at an absent path.
+    #[tokio::test]
+    async fn sync_volume_opens_by_handle_and_types_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("durable.img");
+        std::fs::write(&path, b"durable bytes").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        backend
+            .sync_volume("sync-vol", "local-sync-vol-durable.img")
+            .await
+            .expect("an existing file must sync file and parent directory");
+
+        let missing = backend
+            .sync_volume("sync-vol", "local-sync-vol-not-there.img")
+            .await
+            .expect_err("a missing path must be a typed error, not a silent success");
+        assert!(
+            matches!(missing, ChvError::Io { ref path, .. } if path.ends_with("not-there.img")),
+            "expected ChvError::Io naming the path, got {missing:?}"
+        );
+
+        // A handle minted by another volume/backend must be refused before any
+        // filesystem access, exactly like the other handle-based primitives.
+        let foreign = backend
+            .sync_volume("sync-vol", "local-other-vol-durable.img")
+            .await
+            .expect_err("a foreign handle must be refused");
+        assert!(matches!(foreign, ChvError::BackendUnavailable { .. }));
+    }
+
+    /// E08: the lighter-weight read-block path stays unchanged (no per-chunk
+    /// fsync); only `sync_volume` makes the file durable.
+    #[tokio::test]
+    async fn write_block_does_not_imply_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hot-path.img");
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(4096).unwrap();
+        }
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend
+            .write_block("hot-vol", "local-hot-vol-hot-path.img", 0, b"chunk")
+            .await
+            .unwrap();
+        // The write is visible to a new reader (page cache) without any call
+        // to `sync_volume`: durability is an explicit, once-per-copy step.
+        assert_eq!(&std::fs::read(&path).unwrap()[..5], b"chunk");
     }
 
     // --- Dirty tracking tests ---

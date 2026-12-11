@@ -736,6 +736,20 @@ impl StorageBackend for LVMBackend {
         Ok(())
     }
 
+    /// E08: refuse loudly. LVM exposes a block device through device-mapper;
+    /// durability is the device's own concern, and the offline copy targets
+    /// the file-backed classes. A silent `Ok(())` would claim an fsync that
+    /// never happened.
+    async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+        Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: "volume sync is not implemented for the lvm backend \
+                     (E08 offline copy targets the file-backed classes; \
+                     refusing loudly instead of pretending a durable copy)"
+                .to_string(),
+        })
+    }
+
     async fn volume_size(&self, volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
         let path = self.volume_path(volume_id)?;
         // Use blockdev to get the size of the block device; metadata().len()

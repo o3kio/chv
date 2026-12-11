@@ -2,6 +2,7 @@ use crate::lease_witness::{self, LeaseGrant, LeaseWitness};
 use crate::migration::sender::{start_migration_to_peer, MigrationTlsConfig};
 use crate::migration::task::{MigrationPhase, MigrationTask, MigrationTaskTable};
 use crate::session::{Session, SessionTable};
+use crate::volume_copy::{self, CopyRequest, VolumeCopyTable};
 use chv_common::migration_auth::MigrationTokenCodec;
 use chv_common::types::{BackendLocator, DevicePolicy};
 use chv_errors::{ChvError, ErrorCode};
@@ -117,6 +118,10 @@ pub struct StorageServiceImpl<B: StorageBackend> {
     migration_tasks: Arc<MigrationTaskTable>,
     migration_dest_allowlist: Vec<String>,
     migration_tls: Option<MigrationTlsConfig>,
+    /// E08 offline local→nfs copies, keyed by `copy_id`. In-memory like the
+    /// migration task table; a stord restart loses the task and the CP reaper
+    /// reclaims the orphan temp.
+    volume_copies: Arc<VolumeCopyTable>,
     /// Bound on awaiting the destination's initial handshake inside
     /// `TriggerDiskMigration`. Production default is
     /// [`TRIGGER_HANDSHAKE_TIMEOUT`]; tests can shorten it through
@@ -149,6 +154,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             migration_tasks: Arc::new(MigrationTaskTable::new()),
             migration_dest_allowlist,
             migration_tls,
+            volume_copies: Arc::new(VolumeCopyTable::new()),
             trigger_handshake_timeout: TRIGGER_HANDSHAKE_TIMEOUT,
         }
     }
@@ -164,6 +170,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
 
     pub fn sessions(&self) -> Arc<SessionTable> {
         self.sessions.clone()
+    }
+
+    /// The E08 copy registry. Exposed for tests and for post-commit cleanup
+    /// wiring; the RPC surface is the supported control path.
+    pub fn volume_copies(&self) -> Arc<VolumeCopyTable> {
+        self.volume_copies.clone()
     }
 
     pub fn set_store(&mut self, store: crate::store::SessionStore) {
@@ -468,6 +480,35 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     ChvError::InvalidArgument {
                         field: "volume_id".to_string(),
                         reason: "volume_id must not be empty".to_string(),
+                    }
+                    .to_proto_result(),
+                ),
+                volume_id: req.volume_id,
+                attachment_handle: String::new(),
+                export_kind: String::new(),
+                export_path: String::new(),
+            }));
+        }
+
+        // D-E08-6: the copy session stays live from admission through the
+        // control plane's rename, so a racing attach/OpenVolume must fail
+        // closed in the window between "temp verified" and "locator
+        // switched". Refusing here (rather than returning the copy handle as
+        // an idempotent open) prevents a guest from being pointed at a file
+        // the CP is still committing.
+        if self
+            .sessions
+            .find_by_volume(&req.volume_id)
+            .is_some_and(|session| session.export_kind == "volume-copy")
+        {
+            return Ok(Response::new(proto::OpenVolumeResponse {
+                result: Some(
+                    ChvError::Conflict {
+                        resource: format!(
+                            "{}: volume copy in progress",
+                            volume_copy::IN_PROGRESS_CODE
+                        ),
+                        id: req.volume_id.clone(),
                     }
                     .to_proto_result(),
                 ),
@@ -1828,6 +1869,184 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             result: Some(Self::ok_result()),
         }))
     }
+
+    /// E08: start the offline local→nfs copy. The expensive setup (source
+    /// open, temp creation) runs before this returns so the caller sees typed
+    /// refusals synchronously; the byte loop and digesting continue in the
+    /// background and are polled through `GetVolumeCopyStatus`.
+    async fn copy_volume(
+        &self,
+        request: Request<proto::CopyVolumeRequest>,
+    ) -> Result<Response<proto::CopyVolumeResponse>, Status> {
+        self.metrics.increment_counter("stord_copy_volume_total");
+        let mut req = request.into_inner();
+        let _span = req
+            .meta
+            .as_ref()
+            .map(|m| operation_span(&m.operation_id))
+            .unwrap_or_else(|| operation_span(""));
+
+        let source = match Self::map_backend_locator(req.source.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(copy_volume_error(&req, &error))),
+        };
+        let dest = match Self::map_backend_locator(req.dest.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(copy_volume_error(&req, &error))),
+        };
+
+        if let Err(error) = self.check_allowlist(&source.backend_class) {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+        if let Err(error) = self.check_allowlist(&dest.backend_class) {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+        if matches!(
+            source.backend_class.as_str(),
+            "local" | "local-file" | "localdisk"
+        ) {
+            if let Err(error) = self.check_path_allowlist(&source.locator) {
+                return Ok(Response::new(copy_volume_error(&req, &error)));
+            }
+        }
+
+        // The CP detaches the volume before the copy; anything still open
+        // under a non-copy session is a stale attach and must be resolved
+        // before stord starts reading the source.
+        if let Some(session) = self
+            .sessions
+            .find_by_volume(&req.volume_id)
+            .filter(|session| session.export_kind != "volume-copy")
+        {
+            let error = ChvError::Conflict {
+                resource: format!("{}: volume already open", volume_copy::IN_PROGRESS_CODE),
+                id: format!("{} (handle {})", req.volume_id, session.attachment_handle),
+            };
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+
+        // A replay of the same copy_id reports the recorded status and must
+        // not re-adjudicate authority that may legitimately have advanced
+        // since the original request.
+        let replay = self.volume_copies.get(&req.copy_id).is_some();
+        if !replay {
+            if let Err(error) =
+                acquire_copy_export_witness(&dest, req.dest_lease.as_ref(), &req.volume_id).await
+            {
+                return Ok(Response::new(copy_volume_error(&req, &error)));
+            }
+        }
+
+        let copy_request = CopyRequest {
+            volume_id: req.volume_id.clone(),
+            copy_id: req.copy_id.clone(),
+            source,
+            dest,
+            dest_lease: req.dest_lease.clone(),
+            options: req.options.clone().unwrap_or_default(),
+        };
+
+        match volume_copy::start_copy(
+            self.backend.clone(),
+            self.sessions.clone(),
+            self.volume_copies.clone(),
+            &self.runtime_dir,
+            copy_request,
+        )
+        .await
+        {
+            Ok(response) => Ok(Response::new(response)),
+            Err(error) => Ok(Response::new(copy_volume_error(&req, &error))),
+        }
+    }
+
+    async fn get_volume_copy_status(
+        &self,
+        request: Request<proto::GetVolumeCopyStatusRequest>,
+    ) -> Result<Response<proto::GetVolumeCopyStatusResponse>, Status> {
+        let req = request.into_inner();
+        match volume_copy::get_status(&self.volume_copies, &req.copy_id).await {
+            Some(status) => Ok(Response::new(proto::GetVolumeCopyStatusResponse {
+                result: Some(Self::ok_result()),
+                status: Some(status),
+            })),
+            None => {
+                let error = ChvError::NotFound {
+                    resource: "volume copy".to_string(),
+                    id: req.copy_id,
+                };
+                Ok(Response::new(proto::GetVolumeCopyStatusResponse {
+                    result: Some(error.to_proto_result()),
+                    status: None,
+                }))
+            }
+        }
+    }
+
+    async fn cancel_volume_copy(
+        &self,
+        request: Request<proto::CancelVolumeCopyRequest>,
+    ) -> Result<Response<proto::Result>, Status> {
+        let req = request.into_inner();
+        match volume_copy::cancel_copy(&self.volume_copies, &req.copy_id).await {
+            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Err(error) => Ok(Response::new(error.to_proto_result())),
+        }
+    }
+}
+
+/// Refuse an `nfs` copy destination that carries no usable CP grant, then
+/// write the export witness exactly like `OpenVolume` does (default mode).
+/// The CP row remains the arbiter; the witness only fences a stale view.
+async fn acquire_copy_export_witness(
+    locator: &BackendLocator,
+    grant: Option<&proto::VolumeLeaseGrant>,
+    volume_id: &str,
+) -> Result<(), ChvError> {
+    if locator.backend_class != "nfs" {
+        return Ok(());
+    }
+    let grant = match grant {
+        Some(grant) if grant.lease_epoch > 0 && !grant.lease_holder_node_id.trim().is_empty() => {
+            grant
+        }
+        _ => return Err(lease_witness::missing_grant(volume_id)),
+    };
+    if grant.lease_operation_id.trim().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "dest_lease.lease_operation_id".to_string(),
+            reason: "NFS_LEASE_INVALID: class nfs copy requires a non-empty lease operation id"
+                .to_string(),
+        });
+    }
+
+    let witness = LeaseWitness::resolve(locator)?;
+    witness
+        .acquire(
+            &LeaseGrant {
+                volume_id: volume_id.to_string(),
+                holder_node_id: grant.lease_holder_node_id.clone(),
+                operation_id: grant.lease_operation_id.clone(),
+                epoch: grant.lease_epoch,
+                expires_unix_ms: grant.lease_expires_unix_ms,
+            },
+            chv_common::now_unix_ms(),
+        )
+        .await?;
+    Ok(())
+}
+
+fn copy_volume_error(
+    req: &proto::CopyVolumeRequest,
+    error: &ChvError,
+) -> proto::CopyVolumeResponse {
+    proto::CopyVolumeResponse {
+        result: Some(error.to_proto_result()),
+        copy_id: req.copy_id.clone(),
+        volume_id: req.volume_id.clone(),
+        attachment_handle: String::new(),
+        status: None,
+    }
 }
 
 #[cfg(test)]
@@ -2250,6 +2469,10 @@ mod tests {
             _offset: u64,
             _data: &[u8],
         ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
             Ok(())
         }
 

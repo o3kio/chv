@@ -53,6 +53,17 @@ impl SessionTable {
         self.inner.iter().map(|r| r.clone()).collect()
     }
 
+    /// Any session for `volume_id`, regardless of handle/path. Used by the
+    /// E08 copy to refuse a volume that is already open (the CP is expected
+    /// to detach before invoking `CopyVolume`) and by `OpenVolume` to fail
+    /// closed while a copy session is live.
+    pub fn find_by_volume(&self, volume_id: &str) -> Option<Session> {
+        self.inner
+            .iter()
+            .find(|r| r.value().volume_id == volume_id)
+            .map(|r| r.clone())
+    }
+
     pub fn update_vm_id(
         &self,
         volume_id: &str,
