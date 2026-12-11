@@ -1219,7 +1219,7 @@ them.
 | `cargo test -p chv-agent-core volume_lease` | 55 passed |
 | `cargo test -p chv-controlplane-store volume_lease` | 17 passed |
 | `cargo test -p chv-controlplane-service` | 742 passed, 6 ignored |
-| `cargo test -p chv-webui-bff` | 526 passed |
+| `cargo test -p chv-webui-bff` | 527 passed |
 | `cargo test -p chv-agent` | 28 passed |
 | `cd ui && npm run build` | clean |
 | `cd ui && npx vitest run` | 453 passed |
