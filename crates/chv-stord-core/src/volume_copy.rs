@@ -3,9 +3,11 @@
 //! The normative procedure is `docs/specs/cluster/nfs-shared-storage-spec.md`
 //! §5.7; the byte loop runs in stord because `LocalFileBackend` serves both
 //! classes in one process (D-E08-1). The control plane orchestrates, journals,
-//! and (after both digests compare equal) renames the temp into its final
-//! `nfs` path. **stord never renames the temp** — it stops at a durable,
-//! digest-verified temp file and reports `COMPLETED`.
+//! compares the two digests, and then calls [`commit_copy`] (the
+//! `CommitVolumeCopy` RPC) to rename the verified temp into its final `nfs`
+//! path. `CopyVolume` itself never renames: it stops at a durable,
+//! digest-verified temp file and reports `COMPLETED`. The CP cannot perform the
+//! rename because it has no datapath and must not mount the export (ADR-004).
 //!
 //! # Trust and authority
 //!
@@ -56,6 +58,7 @@ use tracing::{info, warn};
 pub const UNSUPPORTED_CODE: &str = "VOLUME_MIGRATION_UNSUPPORTED";
 pub const IN_PROGRESS_CODE: &str = "VOLUME_MIGRATION_IN_PROGRESS";
 pub const CHECKSUM_MISMATCH_CODE: &str = "VOLUME_MIGRATION_CHECKSUM_MISMATCH";
+pub const NOT_READY_CODE: &str = "VOLUME_MIGRATION_NOT_READY";
 
 /// Default copy chunk when `CopyOptions.chunk_bytes` is 0.
 pub const DEFAULT_COPY_CHUNK_BYTES: u64 = DIRTY_TRACKING_BLOCK_SIZE;
@@ -74,11 +77,11 @@ pub enum VolumeCopyPhase {
     Copying,
     /// Copy is durable; both full-range digests are being computed.
     Verifying,
-    /// Reserved for a future stord-side rename/commit. This stord leaves the
-    /// verified temp in place and reports [`Completed`](Self::Completed); the
-    /// CP performs the commit. Never emitted by this implementation.
+    /// Reserved. Commit is a synchronous `CommitVolumeCopy` call whose result
+    /// is the outcome, so a copy never reports this phase: a poller that saw
+    /// `Completed` must not later observe a copy moving back to `Committing`.
     Committing,
-    /// Both digests matched; the temp is ready for the CP to rename.
+    /// Both digests matched; the temp is ready for `CommitVolumeCopy`.
     Completed,
     /// The copy failed; the temp is left quarantined (never renamed).
     Failed,
@@ -143,6 +146,9 @@ pub struct VolumeCopyTask {
     /// Empty between admission and a successful source open, then immutable.
     pub source_handle: RwLock<String>,
     pub state: RwLock<VolumeCopyState>,
+    /// Absolute final path once `CommitVolumeCopy` renamed the temp. A replay
+    /// returns this; the temp no longer exists.
+    committed_path: RwLock<Option<PathBuf>>,
     cancel: AtomicBool,
 }
 
@@ -163,6 +169,7 @@ impl VolumeCopyTask {
                 total_bytes,
                 ..VolumeCopyState::default()
             }),
+            committed_path: RwLock::new(None),
             cancel: AtomicBool::new(false),
         }
     }
@@ -183,6 +190,10 @@ impl VolumeCopyTask {
 
     pub async fn is_terminal(&self) -> bool {
         self.state.read().await.phase.is_terminal()
+    }
+
+    pub async fn committed_path(&self) -> Option<PathBuf> {
+        self.committed_path.read().await.clone()
     }
 
     /// Terminal check that never waits. Used by admission while iterating the
@@ -864,6 +875,126 @@ async fn copy_loop<B: StorageBackend>(
     Ok(CopyOutcome::Completed)
 }
 
+/// D-E08-9: rename the verified temp into its final `nfs` path.
+///
+/// The control plane calls this only after both digests match, so this is the
+/// commit's datapath half: stord owns the export and the CP never mounts it
+/// (ADR-004). The temp must be `COMPLETED`, the final locator must sit in the
+/// same directory with the volume's conventional name, and an unrelated file
+/// already at the final path is refused rather than overwritten. A replay
+/// returns the recorded path, so the agent can retry a lost response.
+pub(crate) async fn commit_copy<B: StorageBackend>(
+    backend: &B,
+    copies: &VolumeCopyTable,
+    copy_id: &str,
+    final_locator: &BackendLocator,
+) -> Result<PathBuf, ChvError> {
+    let Some(task) = copies.get(copy_id) else {
+        return Err(ChvError::NotFound {
+            resource: "volume copy".to_string(),
+            id: copy_id.to_string(),
+        });
+    };
+    let final_path = nfs_volume_path(final_locator)?;
+
+    if let Some(committed) = task.committed_path().await {
+        if committed != final_path {
+            return Err(ChvError::InvalidArgument {
+                field: "final_dest.locator".to_string(),
+                reason: format!(
+                    "copy '{copy_id}' already committed to '{}', not '{}'",
+                    committed.display(),
+                    final_path.display()
+                ),
+            });
+        }
+        return Ok(committed);
+    }
+
+    if !task.is_terminal().await {
+        return Err(ChvError::Conflict {
+            resource: format!("{}: volume copy is not verified yet", NOT_READY_CODE),
+            id: copy_id.to_string(),
+        });
+    }
+    let phase = task.state.read().await.phase;
+    if phase != VolumeCopyPhase::Completed {
+        return Err(ChvError::Conflict {
+            resource: format!(
+                "{}: volume copy '{copy_id}' is {phase:?}, not verified",
+                NOT_READY_CODE
+            ),
+            id: copy_id.to_string(),
+        });
+    }
+
+    let expected_name = format!("{}.img", task.volume_id);
+    if final_path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return Err(ChvError::InvalidArgument {
+            field: "final_dest.locator".to_string(),
+            reason: format!(
+                "final path '{}' must be named '{expected_name}'",
+                final_path.display()
+            ),
+        });
+    }
+    if final_path.parent() != task.temp_path.parent() {
+        return Err(ChvError::InvalidArgument {
+            field: "final_dest.locator".to_string(),
+            reason: format!(
+                "final path '{}' must be in the temp's directory '{}'",
+                final_path.display(),
+                task.temp_path.parent().unwrap_or(Path::new("")).display()
+            ),
+        });
+    }
+
+    // Rename overwrites on POSIX, so an existing unrelated final path must be
+    // refused explicitly. The committed-path replay above already returned, so
+    // anything here is not this copy's own output.
+    match tokio::fs::metadata(&final_path).await {
+        Ok(_) => {
+            return Err(ChvError::AlreadyExists {
+                resource: "volume copy destination".to_string(),
+                id: final_path.display().to_string(),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ChvError::Io {
+                path: final_path.display().to_string(),
+                source: error,
+            })
+        }
+    }
+
+    let temp_path = task.temp_path.clone();
+    let rename_to = final_path.clone();
+    tokio::task::spawn_blocking(move || std::fs::rename(&temp_path, &rename_to))
+        .await
+        .map_err(|error| ChvError::Internal {
+            reason: format!("commit rename task panicked: {error}"),
+        })?
+        .map_err(|error| ChvError::Io {
+            path: final_path.display().to_string(),
+            source: error,
+        })?;
+
+    // The rename is only durable once the directory entry is fsynced; reuse
+    // the backend primitive so there is exactly one durability path.
+    let final_handle = handle_for_path(&task.volume_id, &final_path);
+    backend.sync_volume(&task.volume_id, &final_handle).await?;
+
+    *task.committed_path.write().await = Some(final_path.clone());
+    info!(
+        copy_id = %copy_id,
+        volume_id = %task.volume_id,
+        final_path = %final_path.display(),
+        "offline volume copy committed; temp renamed into place"
+    );
+    Ok(final_path)
+}
+
 /// Cooperative cancel for a running copy. A missing `copy_id` is
 /// `NOT_FOUND`; cancelling a terminal copy is a benign no-op so a cancel
 /// racing completion does not manufacture an error.
@@ -934,6 +1065,22 @@ mod tests {
                 ("nfs_fsid".to_string(), NFS_TEST_FSID.to_string()),
                 ("image_type".to_string(), "raw".to_string()),
                 ("migratable".to_string(), "false".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn common_nfs_locator(mount: &Path, locator: &Path) -> BackendLocator {
+        BackendLocator {
+            backend_class: "nfs".to_string(),
+            locator: locator.to_string_lossy().into_owned(),
+            options: [
+                (
+                    "nfs_mount_path".to_string(),
+                    mount.to_string_lossy().into_owned(),
+                ),
+                ("nfs_fsid".to_string(), NFS_TEST_FSID.to_string()),
             ]
             .into_iter()
             .collect(),
@@ -1341,6 +1488,160 @@ mod tests {
             sessions.find_by_volume("vol-1").is_none(),
             "a failed copy releases the source session"
         );
+    }
+
+    /// D-E08-9: the CP compares the digests, then asks stord to rename the
+    /// verified temp. The copy session stays live through the commit so a
+    /// racing attach is still refused until the CP closes it.
+    #[tokio::test]
+    async fn commit_renames_the_verified_temp_and_replays_idempotently() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = root.path().join("source.img");
+        let bytes = pattern(4096, 31);
+        std::fs::write(&source, &bytes).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+        let final_path = mount.join("vol-1.img");
+
+        let svc = service(root.path());
+        let _ = call_copy(
+            &svc,
+            copy_request("vol-1", "copy-1", &source, &mount, &temp, 1024),
+        )
+        .await;
+        let status = wait_terminal(&svc, "copy-1").await;
+        assert_eq!(
+            proto::VolumeCopyPhase::try_from(status.phase).unwrap(),
+            proto::VolumeCopyPhase::Completed
+        );
+
+        let first = StorageService::commit_volume_copy(
+            &svc,
+            Request::new(proto::CommitVolumeCopyRequest {
+                copy_id: "copy-1".to_string(),
+                final_dest: Some(nfs_locator(&mount, &final_path)),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(first.result.expect("result").error_code, "OK");
+        assert_eq!(first.absolute_path, final_path.to_string_lossy());
+        assert!(!temp.exists(), "the temp is renamed, not copied");
+        assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+        assert!(
+            svc.sessions().find_by_volume("vol-1").is_some(),
+            "the copy session stays live until the CP switches the locator"
+        );
+
+        // A lost response is retryable: the same final locator returns the
+        // recorded path instead of ALREADY_EXISTS.
+        let replay = StorageService::commit_volume_copy(
+            &svc,
+            Request::new(proto::CommitVolumeCopyRequest {
+                copy_id: "copy-1".to_string(),
+                final_dest: Some(nfs_locator(&mount, &final_path)),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(replay.result.expect("result").error_code, "OK");
+        assert_eq!(replay.absolute_path, first.absolute_path);
+
+        // A different final locator for the same copy is a caller bug.
+        let other = StorageService::commit_volume_copy(
+            &svc,
+            Request::new(proto::CommitVolumeCopyRequest {
+                copy_id: "copy-1".to_string(),
+                final_dest: Some(nfs_locator(&mount, &mount.join("other.img"))),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(other.result.expect("result").error_code, "INVALID_ARGUMENT");
+    }
+
+    #[tokio::test]
+    async fn commit_before_verification_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+        std::fs::write(&temp, b"not verified").unwrap();
+        let backend = LocalFileBackend::new(root.path().to_path_buf());
+        let copies = VolumeCopyTable::new();
+        copies
+            .admit(Arc::new(VolumeCopyTask::new(
+                "vol-1".to_string(),
+                "copy-1".to_string(),
+                temp.clone(),
+                "local-vol-1-source".to_string(),
+                12,
+            )))
+            .await
+            .unwrap();
+        let final_path = mount.join("vol-1.img");
+
+        let error = commit_copy(
+            &backend,
+            &copies,
+            "copy-1",
+            &common_nfs_locator(&mount, &final_path),
+        )
+        .await
+        .expect_err("an unverified copy must not be committed");
+        match error {
+            ChvError::Conflict { resource, .. } => {
+                assert!(resource.contains(NOT_READY_CODE), "{resource}")
+            }
+            other => panic!("expected a typed not-ready conflict, got {other:?}"),
+        }
+        assert!(temp.exists(), "a refused commit must leave the temp");
+        assert!(!final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_never_overwrites_an_unrelated_final_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = root.path().join("source.img");
+        std::fs::write(&source, pattern(1024, 4)).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+        let final_path = mount.join("vol-1.img");
+        std::fs::write(&final_path, b"someone else's volume").unwrap();
+
+        let svc = service(root.path());
+        let _ = call_copy(
+            &svc,
+            copy_request("vol-1", "copy-1", &source, &mount, &temp, 512),
+        )
+        .await;
+        let _ = wait_terminal(&svc, "copy-1").await;
+
+        let response = StorageService::commit_volume_copy(
+            &svc,
+            Request::new(proto::CommitVolumeCopyRequest {
+                copy_id: "copy-1".to_string(),
+                final_dest: Some(nfs_locator(&mount, &final_path)),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            response.result.expect("result").error_code,
+            "ALREADY_EXISTS"
+        );
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            b"someone else's volume",
+            "rename must not clobber an existing final path"
+        );
+        assert!(temp.exists(), "the verified temp is retained on refusal");
     }
 
     #[tokio::test]

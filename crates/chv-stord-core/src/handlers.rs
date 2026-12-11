@@ -1993,6 +1993,42 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             Err(error) => Ok(Response::new(error.to_proto_result())),
         }
     }
+
+    /// D-E08-9: the control plane asks stord to rename the verified temp into
+    /// its final path. stord owns the export (ADR-004); the CP journals the
+    /// locator switch only after this returns.
+    async fn commit_volume_copy(
+        &self,
+        request: Request<proto::CommitVolumeCopyRequest>,
+    ) -> Result<Response<proto::CommitVolumeCopyResponse>, Status> {
+        let mut req = request.into_inner();
+        let copy_id = req.copy_id.clone();
+        let respond = |result: proto::Result, absolute_path: String| {
+            Ok(Response::new(proto::CommitVolumeCopyResponse {
+                result: Some(result),
+                copy_id: copy_id.clone(),
+                absolute_path,
+            }))
+        };
+        let final_locator = match Self::map_backend_locator(req.final_dest.take()) {
+            Ok(locator) => locator,
+            Err(error) => return respond(error.to_proto_result(), String::new()),
+        };
+        if let Err(error) = self.check_allowlist(&final_locator.backend_class) {
+            return respond(error.to_proto_result(), String::new());
+        }
+        match volume_copy::commit_copy(
+            &*self.backend,
+            &self.volume_copies,
+            &copy_id,
+            &final_locator,
+        )
+        .await
+        {
+            Ok(path) => respond(Self::ok_result(), path.to_string_lossy().into_owned()),
+            Err(error) => respond(error.to_proto_result(), String::new()),
+        }
+    }
 }
 
 /// Refuse an `nfs` copy destination that carries no usable CP grant, then

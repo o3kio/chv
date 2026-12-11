@@ -405,14 +405,17 @@ and journaled by the CP.
    model is node-attested — the same posture as live migration (§9.10 of the
    contract); the CP records both digests rather than claiming it verified bytes
    itself.
-6. **Commit.** `rename(2)` the temp to its final `nfs` path in the same parent,
-   fsync the directory, then one CP transaction switches
+6. **Commit.** The CP compares the two digests, then calls stord's
+   `CommitVolumeCopy`, which `rename(2)`s the temp to `{mount}/{volume_id}.img`
+   in the same parent and fsyncs the directory (the CP never mounts the export;
+   ADR-004). Only then does one CP transaction switch
    `storage_class`/`image_type = raw`/`migratable`/locator/`storage_pool_ref` and
-   bumps `volume_desired_state.desired_generation`. The `volume_id` does not
+   bump `volume_desired_state.desired_generation`. The `volume_id` does not
    change: VM specs, snapshots, and lease rows key on it. The destination lease
    stays `held` by the copying node; `direct=true` is set at the next attach, not
    here (there is no guest during the copy, so buffered I/O is correct and
-   `O_DIRECT` would only slow it).
+   `O_DIRECT` would only slow it). The copy session stays live until the CP
+   closes it after the locator switch, so an attach in that window fails closed.
 7. **Rollback.** Before commit, cancel or error destroys the temp and releases
    the lease (`RolledBack`). After commit the source locator and bytes are
    retained, so rollback is a reverse locator swap performed by the operator
@@ -480,7 +483,7 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `ValidateExport(export_id)` | §5.3 + identity, options, capacity, findings. |
 | `AcquireVolumeLease` / `RenewVolumeLease` / `ReleaseVolumeLease` | §5.6; returns/uses `lease_epoch`; release idempotent. |
 | `GetExportHealth(export_id)` | capacity, latency probe, last error, degraded reason. |
-| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
+| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` / `CommitVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel, and the commit rename to the final path. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;

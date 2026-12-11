@@ -335,7 +335,8 @@ message CopyVolumeRequest {
   Meta meta = 1;
   // The FINAL volume id. It does not change on commit: VM specs, snapshots,
   // and lease rows key on it (D-E08-3), so there is no second identity to
-  // reconcile between stord and the control plane.
+  // reconcile between stord and the control plane. The final basename is
+  // `{volume_id}.img`.
   string volume_id = 2;
   // Caller-generated idempotency key for this copy. The same `copy_id`
   // replays to the existing status; a second, different `copy_id` for the
@@ -347,8 +348,9 @@ message CopyVolumeRequest {
   // qcow2 source) is `VOLUME_MIGRATION_UNSUPPORTED` (501).
   BackendLocator source = 4;
   // Destination class: nfs. `locator` is the TEMP path under the export,
-  // NOT the final `{mount}/{volume_id}.img` — the control plane renames the
-  // verified temp into place after the digests compare equal. The export
+  // NOT the final `{mount}/{volume_id}.img` — stord renames the verified
+  // temp into place on `CommitVolumeCopy`, after the control plane compares
+  // the digests (D-E08-9). stord owns the export; the CP never mounts it. The export
   // identity options (`nfs_mount_path`, `nfs_fsid`, `image_type`,
   // `migratable`) are the same contract `OpenVolume` validates.
   BackendLocator dest = 5;
@@ -386,6 +388,25 @@ message CancelVolumeCopyRequest {
   string copy_id = 1;
 }
 
+message CommitVolumeCopyRequest {
+  string copy_id = 1;
+  // Final class `nfs` locator: `{mount}/{volume_id}.img`, in the SAME directory
+  // as the temp. The control plane sends it only after it has compared the two
+  // digests. stord renames the verified temp here and fsyncs the directory, so
+  // the control plane never touches the export's datapath (ADR-004). A replay
+  // returns the recorded absolute path. A different final locator for an
+  // already-committed copy is INVALID_ARGUMENT; an existing unrelated file at
+  // the final path is ALREADY_EXISTS and is never overwritten.
+  BackendLocator final_dest = 2;
+}
+
+message CommitVolumeCopyResponse {
+  Result result = 1;
+  string copy_id = 2;
+  // Absolute path of the committed volume (the renamed temp).
+  string absolute_path = 3;
+}
+
 service StorageService {
   rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
   rpc CloseVolume(CloseVolumeRequest) returns (Result);
@@ -419,4 +440,9 @@ service StorageService {
   // completion reports `ROLLED_BACK`. Cancelling a terminal copy is a
   // benign no-op.
   rpc CancelVolumeCopy(CancelVolumeCopyRequest) returns (Result);
+  // D-E08-9: rename the verified temp into its final `nfs` path. This is the
+  // commit's datapath half; the control plane journals the locator switch and
+  // the lease only after this succeeds. The copy session stays live until the
+  // control plane closes it post-commit.
+  rpc CommitVolumeCopy(CommitVolumeCopyRequest) returns (CommitVolumeCopyResponse);
 }
