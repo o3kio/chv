@@ -186,6 +186,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **The volume-lease supervisor tests no longer flake on the coverage
+  lane.** Their condition helper now also waits for `spawn_blocking` cache
+  persistence with a real-time deadline instead of exhausting a fixed yield
+  count while the blocking pool is still writing.
 - **Succeeded volume deletes no longer linger as `Deleting` in volume
   list/get (#887).** Once a `DeleteVolume` operation reaches terminal
   `Succeeded`, `POST /v1/volumes` and `/v1/volumes/get` treat the retained

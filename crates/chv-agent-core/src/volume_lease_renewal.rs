@@ -2361,16 +2361,30 @@ mod tests {
     }
 
     /// Run ready tasks until `condition` holds. The supervisor tests drive a
-    /// paused Tokio clock, so sleeping would not make progress; yielding lets
-    /// the worker and mock authority run.
+    /// paused Tokio clock, so a Tokio sleep would advance virtual time instead
+    /// of waiting. Yielding lets the worker and mock authority run.
+    ///
+    /// Some conditions (`enforcement_idle`) also depend on a `spawn_blocking`
+    /// cache write. Those run on the blocking pool and are not visible to a
+    /// pure yield loop, so this helper also gives them a small real-time slice
+    /// and a real deadline. A pure yield loop made the coverage lane flaky.
     async fn yield_until(mut condition: impl FnMut() -> bool) {
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut spins = 0u32;
+        loop {
             if condition() {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition was not reached within 10s"
+            );
             tokio::task::yield_now().await;
+            spins += 1;
+            if spins % 64 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        panic!("condition was not reached");
     }
 
     #[tokio::test]
