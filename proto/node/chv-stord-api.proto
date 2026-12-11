@@ -52,6 +52,17 @@ message OpenVolumeRequest {
   // Additive (E07.3): absent = no grant. Required for class `nfs`, ignored by
   // every other class, so old callers keep their exact behavior.
   VolumeLeaseGrant lease = 5;
+  // Additive (E09, `live-migration-cluster-spec` §5.6): a migration
+  // destination opens the shared volume standby (created, not booted) while
+  // the source still holds the write lease. A standby open carries **no**
+  // `lease` grant and never writes, rewrites, or deletes the witness; stord
+  // only verifies that a live `held` witness exists and that the presented
+  // locator matches its `export_fsid`. The agent is the enforcement point
+  // that refuses a standby open unless its control-plane
+  // `AcquireVolumeLease(handoff_prepare)` call returned the ticket for this
+  // node; stord has no control-plane access and the witness stays forensic,
+  // not authority. Refused for every non-`nfs` class.
+  bool standby = 6;
 }
 
 // E07.3: best-effort witness release. Closing a volume handle never releases

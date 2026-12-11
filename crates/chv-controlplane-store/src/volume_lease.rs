@@ -537,6 +537,20 @@ SET renewed_unix_ms = ?, expires_unix_ms = ?
 WHERE volume_id = ? AND released_unix_ms IS NULL AND epoch = ?
 "#;
 
+/// E09: the destination's first `write` acquire after a CP-internal handoff
+/// activation promotes the completed handoff to the ordinary `held` state.
+/// The contract's `handoff_active` row is a completed handoff owned by the
+/// destination; leaving it in that state would make `verify_start_authority`
+/// (which requires `held`) refuse every explicit restart of the migrated VM
+/// forever. Promotion is guarded in the same `BEGIN IMMEDIATE` transaction as
+/// the ownership check, so a third node can never promote.
+const PROMOTE_HANDOFF_SQL: &str = r#"
+UPDATE volume_lease
+SET state = 'held', renewed_unix_ms = ?, expires_unix_ms = ?
+WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_active'
+    AND epoch = ? AND owner_node_id = ?
+"#;
+
 const PREPARE_HANDOFF_SQL: &str = r#"
 UPDATE volume_lease
 SET
@@ -785,23 +799,44 @@ impl VolumeLeaseRepository {
                                 epoch: lease.epoch,
                             });
                         }
-                        // Idempotent renewal: same epoch, never a new grant.
-                        // Expiry alone does not lose authority to this owner.
-                        let updated = sqlx::query(RENEW_LEASE_SQL)
-                            .bind(now_unix_ms)
-                            .bind(expires_at(now_unix_ms))
-                            .bind(volume_id.as_str())
-                            .bind(i64::try_from(lease.epoch).map_err(|_| {
-                                VolumeLeaseError::Corrupt {
-                                    reason: "epoch does not fit the store".into(),
-                                }
-                            })?)
-                            .execute(&mut *tx)
-                            .await?;
+                        // E09: a completed CP-internal handoff is promoted to
+                        // the ordinary `held` state by the destination's first
+                        // write acquire. Everything else is the idempotent
+                        // same-epoch renewal (expiry alone never loses
+                        // authority to the owner).
+                        let updated = if lease.state == LeaseState::HandoffActive {
+                            sqlx::query(PROMOTE_HANDOFF_SQL)
+                                .bind(now_unix_ms)
+                                .bind(expires_at(now_unix_ms))
+                                .bind(volume_id.as_str())
+                                .bind(i64::try_from(lease.epoch).map_err(|_| {
+                                    VolumeLeaseError::Corrupt {
+                                        reason: "epoch does not fit the store".into(),
+                                    }
+                                })?)
+                                .bind(node_id.as_str())
+                                .execute(&mut *tx)
+                                .await?
+                        } else {
+                            sqlx::query(RENEW_LEASE_SQL)
+                                .bind(now_unix_ms)
+                                .bind(expires_at(now_unix_ms))
+                                .bind(volume_id.as_str())
+                                .bind(i64::try_from(lease.epoch).map_err(|_| {
+                                    VolumeLeaseError::Corrupt {
+                                        reason: "epoch does not fit the store".into(),
+                                    }
+                                })?)
+                                .execute(&mut *tx)
+                                .await?
+                        };
                         if updated.rows_affected() != 1 {
                             return Err(VolumeLeaseError::Corrupt {
                                 reason: "live lease disappeared inside its own transaction".into(),
                             });
+                        }
+                        if lease.state == LeaseState::HandoffActive {
+                            lease.state = LeaseState::Held;
                         }
                         lease.renewed_unix_ms = now_unix_ms;
                         lease.expires_unix_ms = expires_at(now_unix_ms);
@@ -927,21 +962,43 @@ impl VolumeLeaseRepository {
                 current: lease.epoch,
             });
         }
-        let updated = sqlx::query(RENEW_LEASE_SQL)
-            .bind(now_unix_ms)
-            .bind(expires_at(now_unix_ms))
-            .bind(volume_id.as_str())
-            .bind(
-                i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
-                    reason: "epoch does not fit the store".into(),
-                })?,
-            )
-            .execute(&mut *tx)
-            .await?;
+        // E09: a completed handoff converges to `held` on the destination's
+        // first renewal as well (an agent may promote through either the
+        // write acquire or the explicit renew path). Guarded on state, owner,
+        // and epoch inside this transaction.
+        let updated = if lease.state == LeaseState::HandoffActive {
+            sqlx::query(PROMOTE_HANDOFF_SQL)
+                .bind(now_unix_ms)
+                .bind(expires_at(now_unix_ms))
+                .bind(volume_id.as_str())
+                .bind(
+                    i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                        reason: "epoch does not fit the store".into(),
+                    })?,
+                )
+                .bind(node_id.as_str())
+                .execute(&mut *tx)
+                .await?
+        } else {
+            sqlx::query(RENEW_LEASE_SQL)
+                .bind(now_unix_ms)
+                .bind(expires_at(now_unix_ms))
+                .bind(volume_id.as_str())
+                .bind(
+                    i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                        reason: "epoch does not fit the store".into(),
+                    })?,
+                )
+                .execute(&mut *tx)
+                .await?
+        };
         if updated.rows_affected() != 1 {
             return Err(VolumeLeaseError::Corrupt {
                 reason: "live lease disappeared inside its own transaction".into(),
             });
+        }
+        if lease.state == LeaseState::HandoffActive {
+            lease.state = LeaseState::Held;
         }
         lease.renewed_unix_ms = now_unix_ms;
         lease.expires_unix_ms = expires_at(now_unix_ms);
@@ -1828,9 +1885,26 @@ mod tests {
         assert_eq!(active.expires_unix_ms, 1_500 + VOLUME_LEASE_TTL_MS);
 
         // The destination now renews as the writer; the source is refused.
-        repo.renew(&volume("vol-1"), &node("node-dst"), 2, 1_600)
+        // E09: that first renewal promotes the completed handoff to the
+        // ordinary `held` state, which is what explicit start/reboot
+        // authority requires; it never becomes a grant for another node.
+        let renewed = repo
+            .renew(&volume("vol-1"), &node("node-dst"), 2, 1_600)
             .await
             .expect("destination renewal");
+        assert_eq!(
+            renewed.state,
+            LeaseState::Held,
+            "a completed handoff must converge to held on the destination's renewal"
+        );
+        let reloaded = repo
+            .get(&volume("vol-1"))
+            .await
+            .expect("get")
+            .expect("live lease");
+        assert_eq!(reloaded.state, LeaseState::Held);
+        assert_eq!(reloaded.owner_node_id, node("node-dst"));
+        assert_eq!(reloaded.epoch, 2);
         let source_after = repo
             .acquire(
                 &volume("vol-1"),

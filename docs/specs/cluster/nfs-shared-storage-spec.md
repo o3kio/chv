@@ -350,7 +350,10 @@ transfer completes, coincident with the source pausing; the destination then
 activates `E+1`. A standby create without a ticket is refused, confers no
 guest-execution authority, and MUST be revoked (destination VM destroyed) if
 cutover fails. The lease governs write authority and guest execution, not open
-exclusivity.
+exclusivity. The standby open carries **no epoch** and never touches the export
+witness; the destination agent verifies the ticket and stord only checks that a
+live `held` witness exists. [`live-migration-cluster-spec`](live-migration-cluster-spec.md)
+§5.6 pins the mechanics.
 
 **Crash recovery:** a holder crash leaves the lease non-terminal, not stealable
 automatically; the operator/HA path above applies. An NFS server restart may

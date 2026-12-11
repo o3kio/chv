@@ -158,6 +158,7 @@ impl StordClient {
             // E07.3: a class-`nfs` open must carry the committed CP grant;
             // non-`nfs` callers pass `None` and keep the historical bytes.
             lease,
+            standby: false,
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
