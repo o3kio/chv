@@ -2,6 +2,7 @@ use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
+use sqlx::Row;
 
 const INSERT_OPERATION_SQL: &str = r#"
 INSERT INTO operations (
@@ -182,10 +183,78 @@ const CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL: &str = r#"
 UPDATE volume_desired_state
 SET
     attached_vm_id = NULL,
+    -- The BFF prefers desired_status over runtime_status, so a retained
+    -- volume must not keep displaying Attached after the VM is gone.
+    desired_status = 'Detached',
     desired_generation = desired_generation + 1,
     updated_by = $2,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
 WHERE attached_vm_id = $1
+RETURNING volume_id, desired_generation
+"#;
+
+/// #876: a succeeded `DeleteVm` detaches and retains the VM's volumes, but
+/// the agent removes them from both `volume_handles` and `vm_attachments`
+/// during cleanup, so it will never report observed state for them again.
+/// Converge each detached volume's observed row to the generation the detach
+/// itself just minted, in the same transaction. Without this a retained
+/// volume is permanent drift; with it the observed state truthfully says
+/// "available, at this generation" and a later attach/delete still moves it.
+const CONVERGE_VOLUME_OBSERVED_STATE_SQL: &str = r#"
+INSERT INTO volume_observed_state (
+    volume_id,
+    observed_generation,
+    runtime_status,
+    health_status,
+    attached_vm_id,
+    observed_at,
+    updated_at
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    NULL,
+    NULL,
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now')
+)
+ON CONFLICT (volume_id) DO UPDATE SET
+    observed_generation = EXCLUDED.observed_generation,
+    runtime_status = EXCLUDED.runtime_status,
+    health_status = NULL,
+    attached_vm_id = NULL,
+    observed_at = EXCLUDED.observed_at,
+    updated_at = EXCLUDED.updated_at
+-- Monotonic: a late report already in flight must not rewind a converged
+-- detach/delete row.
+WHERE volume_observed_state.observed_generation <= EXCLUDED.observed_generation
+"#;
+
+/// #876 review: `DetachVolume` and `DeleteVolume` complete with the same
+/// guarded-terminal-write discipline as the VM delete hook. The operation
+/// type and resource id are part of the predicate, so a concurrent writer
+/// that already terminalized (or replaced) the row makes this call a no-op:
+/// only the caller that wins the transition converges the volume's observed
+/// row.
+const COMPLETE_VOLUME_OPERATION_STATUS_SQL: &str = r#"
+UPDATE operations
+SET
+    status = $4,
+    error_code = $5,
+    error_message = $6,
+    observed_generation = $7,
+    updated_by = $8,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch'),
+    completed_at = CASE
+        WHEN $4 IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+        THEN strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch')
+        ELSE completed_at
+    END
+WHERE operation_id = $1
+  AND operation_type = $2
+  AND resource_id = $3
+  AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
 "#;
 
 /// #855: a succeeded `DeleteVm` leaves the `vms` row as an internal
@@ -460,6 +529,12 @@ impl OperationRepository {
     /// observed row would leak `Running` state and the ADR-009 drift query
     /// would count that generation gap forever.
     ///
+    /// #876: each detached volume's `volume_observed_state` row is converged
+    /// to the generation the detach itself minted. The agent forgets the
+    /// volume during cleanup, so this is the only observation the control
+    /// plane will get for a retained volume; leaving it absent counted every
+    /// retained volume as permanent drift.
+    ///
     /// The volume data is deliberately retained: only the attachment
     /// pointer is cleared (plus the generation/updated_at bump every
     /// desired-state mutation carries). The backing files and volume rows
@@ -518,12 +593,30 @@ impl OperationRepository {
             return Ok(0);
         }
 
-        let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
+        let detached = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
             .bind(vm_id)
             .bind(&input.updated_by)
             .bind(input.updated_unix_ms)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
+
+        // #876: the agent drops detached volumes from every telemetry
+        // source during the same delete, so the control plane must converge
+        // their observed row to the generation the detach just minted.
+        for row in &detached {
+            let volume_id: String = row.try_get("volume_id")?;
+            let desired_generation: i64 = row.try_get("desired_generation")?;
+            sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
+                .bind(&volume_id)
+                .bind(desired_generation)
+                // #876 review: `Available` is the steady runtime state the
+                // agent reports for a known, unattached volume. The desired
+                // status stays `Detached` above because that is the intent
+                // that was just applied.
+                .bind("Available")
+                .execute(&mut *tx)
+                .await?;
+        }
 
         // #855: converge the retained tombstone's observed row so it cannot
         // leak `Running` and so the ADR-009 drift query sees the delete as
@@ -534,7 +627,74 @@ impl OperationRepository {
             .await?;
 
         tx.commit().await?;
-        Ok(cleared.rows_affected())
+        Ok(detached.len() as u64)
+    }
+
+    /// Terminalize a succeeded `DetachVolume`/`DeleteVolume` and converge the
+    /// volume's observed row in the same transaction.
+    ///
+    /// The agent stops reporting a detached volume from `vm_attachments` and
+    /// a deleted volume from every source, so this completion is the only
+    /// observation the control plane can record for it. Without it the
+    /// observed row keeps the pre-mutation status (for example
+    /// `Attached/healthy`) at the new generation and drift reads zero — a
+    /// false convergence hiding a detach/delete that never happened.
+    ///
+    /// Returns `false` when the guarded status update matched no row: a
+    /// concurrent writer already terminalized the operation, so this call did
+    /// not perform the transition and must not stamp the observed row.
+    pub async fn complete_volume_mutation_succeeded(
+        &self,
+        input: &OperationStatusUpdateInput,
+        operation_type: &str,
+        volume_id: &str,
+        observed_generation: Option<Generation>,
+        runtime_status: &str,
+    ) -> Result<bool, StoreError> {
+        if input.status != OperationStatus::Succeeded {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "complete_volume_mutation_succeeded requires Succeeded, got {}",
+                    input.status.as_str()
+                ),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(COMPLETE_VOLUME_OPERATION_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(operation_type)
+            .bind(volume_id)
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        if updated.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        if let Some(generation) = observed_generation {
+            sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
+                .bind(volume_id)
+                .bind(generation_to_i64(generation)?)
+                .bind(runtime_status)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn mark_for_retry(
@@ -720,6 +880,16 @@ mod tests {
         .expect("read observed state")
     }
 
+    async fn volume_observed_state(pool: &StorePool) -> (String, i64, Option<String>) {
+        sqlx::query_as(
+            "SELECT runtime_status, observed_generation, health_status \
+             FROM volume_observed_state WHERE volume_id = 'vol-delete-guard'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read volume observed state")
+    }
+
     /// #792 review: a completion attempt against an operation that is no
     /// longer in a non-terminal source state must not detach volumes — that
     /// call did not win the terminal transition.
@@ -788,5 +958,166 @@ mod tests {
             ("Deleted".to_string(), 42, None, None),
             "the tombstone's observed row is stamped and converged"
         );
+        assert_eq!(
+            volume_observed_state(&pool).await,
+            ("Available".to_string(), 6, None),
+            "the retained volume's observed row is converged to the detach generation (#876)"
+        );
+    }
+
+    /// #876: a pre-existing observed row for the retained volume is moved to
+    /// the detach generation too; a stale row must not leave permanent drift.
+    #[tokio::test]
+    async fn completion_converges_an_existing_volume_observed_row() {
+        let pool = create_test_pool().await;
+        seed_delete_case(&pool, "Running").await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status) \
+             VALUES ('vol-delete-guard', 2, 'Attached', 'Healthy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed stale volume observed state");
+        let repo = OperationRepository::new(pool.clone());
+
+        repo.complete_delete_vm_succeeded(&completion_input(), VM_ID)
+            .await
+            .expect("completion");
+
+        assert_eq!(
+            volume_observed_state(&pool).await,
+            ("Available".to_string(), 6, None),
+            "the retained volume's stale observed row is converged"
+        );
+    }
+
+    async fn seed_volume_operation(
+        pool: &StorePool,
+        operation_id: &str,
+        operation_type: &str,
+        desired_generation: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES ('vol-complete', 'vol', 1024)",
+        )
+        .execute(pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-complete', $1, 'Attached', NULL)",
+        )
+        .bind(desired_generation)
+        .execute(pool)
+        .await
+        .expect("seed volume desired state");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES ($1, $1, 'volume', 'vol-complete',
+                       $2, 'Running', 'tester', $3,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(operation_id)
+        .bind(operation_type)
+        .bind(desired_generation)
+        .execute(pool)
+        .await
+        .expect("seed volume operation");
+    }
+
+    async fn completed_volume_row(
+        pool: &StorePool,
+        operation_id: &str,
+    ) -> (String, String, i64, Option<String>) {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(operation_id)
+                .fetch_one(pool)
+                .await
+                .expect("read operation status");
+        let (runtime, generation, health): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT runtime_status, observed_generation, health_status \
+             FROM volume_observed_state WHERE volume_id = 'vol-complete'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read volume observed state");
+        (status, runtime, generation, health)
+    }
+
+    #[tokio::test]
+    async fn detach_completion_stamps_the_detach_generation() {
+        let pool = create_test_pool().await;
+        seed_volume_operation(&pool, "op-detach-complete", "DetachVolume", 8).await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status) \
+             VALUES ('vol-complete', 8, 'Attached', 'healthy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed stale attached observation");
+        let repo = OperationRepository::new(pool.clone());
+
+        let converged = repo
+            .complete_volume_mutation_succeeded(
+                &completion_input_with("op-detach-complete"),
+                "DetachVolume",
+                "vol-complete",
+                Some(Generation::new(8)),
+                "Available",
+            )
+            .await
+            .expect("detach completion");
+        assert!(converged);
+        assert_eq!(
+            completed_volume_row(&pool, "op-detach-complete").await,
+            ("Succeeded".to_string(), "Available".to_string(), 8, None),
+            "the detach must replace Attached with Available at the detach generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_completion_stamps_the_delete_generation() {
+        let pool = create_test_pool().await;
+        seed_volume_operation(&pool, "op-delete-complete", "DeleteVolume", 9).await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let converged = repo
+            .complete_volume_mutation_succeeded(
+                &completion_input_with("op-delete-complete"),
+                "DeleteVolume",
+                "vol-complete",
+                Some(Generation::new(9)),
+                "Deleted",
+            )
+            .await
+            .expect("delete completion");
+        assert!(converged);
+        assert_eq!(
+            completed_volume_row(&pool, "op-delete-complete").await,
+            ("Succeeded".to_string(), "Deleted".to_string(), 9, None),
+            "the delete must stamp Deleted at the delete generation"
+        );
+    }
+
+    fn completion_input_with(operation_id: &str) -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),
+            status: OperationStatus::Succeeded,
+            error_code: None,
+            error_message: None,
+            observed_generation: None,
+            updated_by: Some("tester".into()),
+            updated_unix_ms: 1_700_000_000_000,
+        }
     }
 }

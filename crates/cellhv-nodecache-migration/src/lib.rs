@@ -478,6 +478,16 @@ struct NodeCacheV1 {
     last_certificate_rotation_unix_ms: Option<i64>,
     vm_generations: BTreeMap<String, String>,
     volume_generations: BTreeMap<String, String>,
+    /// #876 review: per-VM raw disks that predate a reconcile create
+    /// attempt, mapped to the generation known for each (empty = unknown).
+    /// Kept outside `volume_generations` because a raw boot disk has no
+    /// volume fragment. The importer derives definitions from the VM spec
+    /// and has no use for the agent's attempt marker, but
+    /// `deny_unknown_fields` requires the field be declared; it is accepted
+    /// and ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
     network_generations: BTreeMap<String, String>,
     vm_fragments: BTreeMap<String, LegacyFragment>,
     volume_fragments: BTreeMap<String, LegacyFragment>,
@@ -531,6 +541,12 @@ struct LegacyFragment {
 struct LegacyAttachments {
     #[serde(default)]
     volume_ids: Vec<String>,
+    /// #876: per-attachment create generations for raw disks. The importer
+    /// derives VM/volume definitions from the spec and has no use for the
+    /// agent's observed generation, but `deny_unknown_fields` requires the
+    /// field be declared.
+    #[serde(default, rename = "volume_generations")]
+    _volume_generations: BTreeMap<String, String>,
     #[serde(default)]
     nics: Vec<LegacyNicAttachment>,
 }
@@ -705,6 +721,48 @@ mod tests {
         let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(plan.definitions()[0].resource_version.get(), 4);
+    }
+
+    #[test]
+    fn pre_existing_raw_disk_markers_are_accepted_and_ignored_by_the_migration() {
+        // #876 review: a failed reconcile create leaves a per-VM marker for
+        // raw boot disks that predate the attempt. Those volumes have no
+        // `volume_fragments` entry, so the marker must live outside
+        // `volume_generations`; `deny_unknown_fields` still requires the
+        // migration schema to declare it. The definitions must import
+        // unchanged.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("3")).unwrap();
+        let mut spec: serde_json::Value = serde_json::from_slice(
+            &value["vm_fragments"]["vm-a"]["spec_json"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        spec["disks"] = json!([{ "volume_id": "vol-raw" }]);
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        value["vm_attachments"] = json!({
+            "vm-a": {
+                "volume_ids": ["vol-raw"],
+                "volume_generations": { "vol-raw": "" },
+                "nics": []
+            }
+        });
+        value["pre_existing_volume_generations"] = json!({
+            "vm-a": { "vol-raw": "" }
+        });
+        assert!(
+            value["volume_fragments"].as_object().unwrap().is_empty(),
+            "the raw disk must not have a volume fragment"
+        );
+
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let definition = &plan.definitions()[0];
+        assert_eq!(definition.id.as_str(), "vm-a");
+        assert_eq!(definition.storage.len(), 1);
+        assert_eq!(definition.storage[0].storage_ref, "vol-raw");
     }
 
     #[test]

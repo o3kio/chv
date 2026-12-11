@@ -657,6 +657,17 @@ impl AgentServer {
         }
     }
 
+    /// Record that a lifecycle intent was applied under the control plane's
+    /// generation (#860). Both readers must agree: legacy telemetry reports
+    /// the `VmRuntime` record while the Core projection reports the fragment,
+    /// so update the runtime record and the cache before the next tick.
+    async fn record_applied_vm_generation(&self, vm_id: &str, generation: &str) {
+        self.vm_runtime.observe_generation(vm_id, generation).await;
+        let mut cache = self.cache.lock().await;
+        cache.observe_vm_generation(vm_id, generation);
+        self.persist_cache(&cache).await;
+    }
+
     /// Reject a control-plane request whose asserted `node_id` is not this
     /// agent's identity, before any side effect.
     ///
@@ -1556,14 +1567,15 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
 
-        let spec_json = {
+        let (spec_json, generation) = {
             let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
             let mut spec_json = None;
+            let mut generation = None;
             if let Some(frag) = inner.fragment {
-                cache.observe_generation("volume", &inner.volume_id, &frag.generation);
                 spec_json = Some(frag.spec_json.clone());
+                generation = Some(frag.generation.clone());
                 cache.store_fragment(
                     "volume",
                     &inner.volume_id,
@@ -1579,27 +1591,40 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 );
                 self.persist_cache(&cache).await;
             }
-            spec_json
+            (spec_json, generation)
             // lock dropped here
         };
 
         if let Some(spec_json) = spec_json {
             let spec = serde_json::from_slice::<serde_json::Value>(&spec_json)
                 .map_err(|e| Status::invalid_argument(format!("invalid spec_json: {}", e)))?;
-            if let Some(vm_id) = spec
+            let vm_id = spec
                 .get("vm_id")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(vm_id) = vm_id {
                 let handle = self
                     .open_and_attach_volume(&inner.volume_id, vm_id, &spec_json, &meta.operation_id)
                     .await?;
 
                 let mut cache = self.cache.lock().await;
                 cache.volume_handles.insert(inner.volume_id.clone(), handle);
-                cache.observe_vm_attachment(vm_id, std::slice::from_ref(&inner.volume_id), &[]);
+                if let Some(generation) = generation.as_deref() {
+                    cache.observe_generation("volume", &inner.volume_id, generation);
+                    cache.observe_vm_attachment_with_generation(
+                        vm_id,
+                        std::slice::from_ref(&inner.volume_id),
+                        &[],
+                        generation,
+                    );
+                }
                 self.persist_cache(&cache).await;
             }
+            // A fragment without a VM attach is only desired state: nothing
+            // was created or opened here, so recording its generation would
+            // report a volume this node has not observed and hide drift. The
+            // standalone CreateVolume handler records the generation once the
+            // backing store actually exists.
         }
 
         let observed_generation = self.cache.lock().await.observed_generation.clone();
@@ -2643,7 +2668,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     mac_address: nic.mac_address.clone(),
                 })
                 .collect::<Vec<_>>();
-            cache.observe_vm_attachment(&vm.vm_id, &volume_ids, &nics);
+            cache.observe_vm_generation(&vm.vm_id, &meta.desired_state_version);
+            // #876: the CreateVm carrier opens these raw disks, but there is
+            // no per-volume attach intent to record their generation. Freeze
+            // the create generation as the disk's attach generation.
+            cache.observe_vm_attachment_with_generation(
+                &vm.vm_id,
+                &volume_ids,
+                &nics,
+                &meta.desired_state_version,
+            );
             self.persist_cache(&cache).await;
         }
         prepared.record_attachment_observed();
@@ -2790,15 +2824,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )));
         }
         {
-            let mut cache = self.cache.lock().await;
+            let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            // Track the committed generation so a later destroy can require
-            // equality with the caller's expected_generation (contract
-            // §4 rule 10). Every volume mutation records its acceptance
-            // generation for the same reason.
-            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
-            // lock dropped here
+            // The applied generation is recorded only after the volume exists:
+            // an ack for a failed open would make the node's telemetry claim a
+            // generation the backing store never reached.
         }
         let spec = serde_json::from_slice::<serde_json::Value>(&vol.volume_spec_json)
             .map_err(|e| Status::invalid_argument(format!("invalid volume spec_json: {}", e)))?;
@@ -3046,6 +3077,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // not a live session, and storing it would make a later close/destroy
         // target a dead handle.
         cache.volume_handles.remove(&vol.volume_id);
+        // Record the successfully applied generation (contract §4 rule 10's
+        // equality check for a later destroy), and keep the volume in the
+        // telemetry inventory now that its provisioning session is closed.
+        cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
         self.persist_cache(&cache).await;
         let observed_generation = cache.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -3327,11 +3362,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::internal(format!("destroy_volume failed: {}", e)))?;
 
-        // Evict the cache entry (if any) and persist: a stale handle
-        // must never outlive the backing store it names.
+        // Evict every local fact (handle, attachment, created-volume
+        // inventory) and persist: nothing may keep reporting a volume whose
+        // backing store is gone.
         let observed_generation = {
             let mut cache = self.cache.lock().await;
-            cache.volume_handles.remove(&inner.volume_id);
+            cache.forget_volume(&inner.volume_id);
             self.persist_cache(&cache).await;
             cache.observed_generation.clone()
         };
@@ -3609,6 +3645,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         // An explicit, successful operator start is one of the only two ways
         // to lift a lease fence (the other is a successful reboot). A failed
         // start returns above and keeps the fence, and no automatic path
@@ -3695,6 +3733,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .stop_vm(&inner.vm_id, inner.force, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -3779,11 +3819,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.vm_runtime
+            .observe_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        cache.observe_vm_generation(&inner.vm_id, &meta.desired_state_version);
         // As with `StartVm`: only a successful explicit reboot lifts the
         // lease fence; a failure keeps it.
-        if cache.clear_lease_fence(&inner.vm_id) {
-            self.persist_cache(&cache).await;
-        }
+        cache.clear_lease_fence(&inner.vm_id);
+        self.persist_cache(&cache).await;
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -3920,6 +3963,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -3955,11 +4000,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing volume"))?;
         {
-            let mut cache = self.cache.lock().await;
+            let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
-            // lock dropped here
         }
 
         let handle = self
@@ -3973,7 +4016,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         let mut cache = self.cache.lock().await;
         cache.volume_handles.insert(vol.volume_id.clone(), handle);
-        cache.observe_vm_attachment(&vol.vm_id, std::slice::from_ref(&vol.volume_id), &[]);
+        cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
+        cache.observe_vm_attachment_with_generation(
+            &vol.vm_id,
+            std::slice::from_ref(&vol.volume_id),
+            &[],
+            &meta.desired_state_version,
+        );
         self.persist_cache(&cache).await;
 
         let observed_generation = cache.observed_generation.clone();
@@ -4008,14 +4057,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
 
         // Extract what we need from cache, then drop the lock before I/O
-        let (volume_handle, observed_generation) = {
-            let mut cache = self.cache.lock().await;
+        let volume_handle = {
+            let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
-            let handle = cache.volume_handles.get(&inner.volume_id).cloned();
-            let gen = cache.observed_generation.clone();
-            (handle, gen)
+            cache.volume_handles.get(&inner.volume_id).cloned()
         };
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -4060,12 +4106,20 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .await;
         }
 
-        // Re-acquire lock only for cache mutation
-        {
+        // Re-acquire lock only for cache mutation. The detach is confirmed
+        // (stord acknowledged it), so the attachment must disappear before
+        // this RPC acks: otherwise the next telemetry tick would keep
+        // reporting the volume as Attached at the detach generation and hide
+        // a real detach failure as converged drift.
+        let observed_generation = {
             let mut cache = self.cache.lock().await;
             cache.volume_handles.remove(&inner.volume_id);
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
+            cache.observe_vm_detachment(&inner.vm_id, std::slice::from_ref(&inner.volume_id), &[]);
+            cache.forget_pre_existing_volume(&inner.vm_id, &inner.volume_id);
             self.persist_cache(&cache).await;
-        }
+            cache.observed_generation.clone()
+        };
 
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -4098,11 +4152,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
-        drop(cache);
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
             .await
@@ -4147,7 +4201,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }
         }
 
-        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let observed_generation = {
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
+            self.persist_cache(&cache).await;
+            cache.observed_generation.clone()
+        };
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -4179,11 +4238,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
-        drop(cache);
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
             .await
@@ -4198,7 +4257,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::internal(format!("prepare_snapshot failed: {}", e)))?;
 
-        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let observed_generation = {
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
+            self.persist_cache(&cache).await;
+            cache.observed_generation.clone()
+        };
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -4230,11 +4294,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
-        drop(cache);
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
             .await
@@ -4249,7 +4313,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::internal(format!("restore_snapshot failed: {}", e)))?;
 
-        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let observed_generation = {
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
+            self.persist_cache(&cache).await;
+            cache.observed_generation.clone()
+        };
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -4281,11 +4350,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
-        drop(cache);
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
             .await
@@ -4300,7 +4369,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::internal(format!("delete_snapshot failed: {}", e)))?;
 
-        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let observed_generation = {
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
+            self.persist_cache(&cache).await;
+            cache.observed_generation.clone()
+        };
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -4332,15 +4406,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.source_volume_id)
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(
+                meta,
+                &cache,
+                "volume",
+                &inner.source_volume_id,
+            )
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        cache.observe_generation(
-            "volume",
-            &inner.source_volume_id,
-            &meta.desired_state_version,
-        );
-        drop(cache);
+        }
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
             .await
@@ -4355,7 +4430,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::internal(format!("prepare_clone failed: {}", e)))?;
 
-        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let observed_generation = {
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation(
+                "volume",
+                &inner.source_volume_id,
+                &meta.desired_state_version,
+            );
+            self.persist_cache(&cache).await;
+            cache.observed_generation.clone()
+        };
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -4548,6 +4632,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .pause_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -4611,6 +4697,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .resume_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -6038,6 +6126,43 @@ mod tests {
         let server = test_server();
         server.shutdown_migrations();
         assert_eq!(server.migration_tasks.len(), 0);
+    }
+
+    /// #876 review: legacy telemetry reads the `VmRuntime` record while the
+    /// drift check reads the cache. Under out-of-order completion (gen 9
+    /// then 8) both must stay at 9, or the CP would accept an older
+    /// generation from one of them.
+    #[tokio::test]
+    async fn applied_generation_does_not_regress_runtime_or_cache() {
+        let server = test_server();
+        server
+            .vm_runtime
+            .record_adopted("vm-a", "9".to_string(), 1, 1024, "Running")
+            .await;
+
+        server.record_applied_vm_generation("vm-a", "9").await;
+        server.record_applied_vm_generation("vm-a", "8").await;
+
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("vm", "vm-a")
+                .cloned(),
+            Some("9".to_string()),
+            "the cache must keep the newer generation"
+        );
+        assert_eq!(
+            server
+                .vm_runtime
+                .get("vm-a")
+                .await
+                .unwrap()
+                .observed_generation,
+            "9",
+            "the runtime record telemetry reads must agree with the cache"
+        );
     }
 
     fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
@@ -10124,6 +10249,89 @@ mod tests {
                 "destroy:vol-e2e".to_string(),
             ],
             "the attached-then-detached lifecycle must interleave open→close→open→detach→close→destroy"
+        );
+    }
+
+    /// #876 review: a confirmed detach must remove the attachment from the
+    /// agent's cache before it acks. Otherwise the next telemetry tick keeps
+    /// reporting the volume as `Attached` at the detach generation, which is
+    /// exactly the "observed" generation the control plane stamped — a false
+    /// convergence hiding a detach the agent never applied.
+    #[tokio::test]
+    async fn detach_drops_the_attachment_before_ack_and_telemetry_reports_available() {
+        let (server, _opens, _dir) = create_volume_test_server().await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-detach",
+                br#"{"size_bytes":1073741824}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "create must succeed: {:?}", resp.err());
+
+        let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(proto::AttachVolumeRequest {
+                meta: Some(test_meta("2")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: "vol-detach".to_string(),
+                    vm_id: "vm-detach".to_string(),
+                    volume_spec_json: br#"{"locator":"vol-detach.img"}"#.to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_ok(), "attach must succeed: {:?}", resp.err());
+
+        {
+            let cache = server.cache.lock().await;
+            let states = crate::telemetry::volume_states_for_tick(
+                &cache.volume_handles,
+                &cache.volume_generations,
+                &cache.vm_attachments,
+            );
+            let state = states.get("vol-detach").expect("attached volume report");
+            assert_eq!(state.runtime_status, "Attached");
+            assert_eq!(state.observed_generation, "2");
+        }
+
+        let resp = proto::lifecycle_service_server::LifecycleService::detach_volume(
+            &server,
+            Request::new(proto::DetachVolumeRequest {
+                meta: Some(test_meta("3")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-detach".to_string(),
+                volume_id: "vol-detach".to_string(),
+                force: false,
+            }),
+        )
+        .await;
+        assert!(resp.is_ok(), "detach must succeed: {:?}", resp.err());
+
+        let cache = server.cache.lock().await;
+        assert!(
+            cache.vm_attachment_state("vm-detach").is_none(),
+            "the detach must remove the volume from the VM's attachment before acking"
+        );
+        assert!(
+            !cache.volume_handles.contains_key("vol-detach"),
+            "the detached volume's handle must be evicted"
+        );
+        let states = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        let state = states
+            .get("vol-detach")
+            .expect("a detached but undeleted volume stays reported");
+        assert_eq!(state.runtime_status, "Available");
+        assert_eq!(
+            state.observed_generation, "3",
+            "the report must carry the detach generation, not the stale attach one"
         );
     }
 

@@ -2951,25 +2951,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
 
-        let volume_generations: std::collections::HashMap<String, String> = {
+        let volume_states = {
             let cache = cache.lock().await;
-            cache
-                .volume_handles
-                .keys()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        cache.volume_generations.get(k).cloned().unwrap_or_default(),
-                    )
-                })
-                .collect()
+            chv_agent_core::telemetry::volume_states_for_tick(
+                &cache.volume_handles,
+                &cache.volume_generations,
+                &cache.vm_attachments,
+            )
         };
-        for (volume_id, observed_generation) in volume_generations {
+        for (volume_id, state) in volume_states {
             let vol_report = reporter.volume_state_report(
                 &volume_id,
-                "Attached",
-                observed_generation.as_str(),
-                "Healthy",
+                state.runtime_status,
+                state.observed_generation.as_str(),
+                // The agent cannot measure per-volume health; report the
+                // shared unknown casing instead of inventing "Healthy".
+                "unknown",
             );
             send_or_defer_control_plane_message(
                 &cache,

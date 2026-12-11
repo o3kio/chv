@@ -15,6 +15,29 @@ const CACHE_VERSION: u32 = 1;
 const CACHE_FILE_MODE: u32 = 0o600;
 type SaveHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
+/// Whether `incoming` is a strictly older generation than `current`.
+///
+/// Generations are decimal strings on the wire. A pair that does not parse
+/// is not ordered here: the caller keeps the existing non-numeric behaviour
+/// rather than silently refusing an update it cannot compare.
+fn is_lower_generation(incoming: &str, current: &str) -> bool {
+    match (incoming.parse::<u64>(), current.parse::<u64>()) {
+        (Ok(incoming), Ok(current)) => incoming < current,
+        _ => false,
+    }
+}
+
+/// Insert `incoming` only when it does not move a resource's observed
+/// generation backwards (#876 review).
+fn record_monotonic_generation(map: &mut HashMap<String, String>, id: &str, incoming: String) {
+    if let Some(current) = map.get(id) {
+        if is_lower_generation(&incoming, current) {
+            return;
+        }
+    }
+    map.insert(id.to_string(), incoming);
+}
+
 #[derive(Default)]
 struct SaveOrder {
     next: u64,
@@ -212,6 +235,14 @@ pub struct VmNicAttachment {
 pub struct VmAttachmentState {
     #[serde(default)]
     pub volume_ids: Vec<String>,
+    /// #876: the generation of the intent that attached each raw disk. A
+    /// `CreateVm` opens its disks without a per-volume mutation, so this
+    /// captures the create generation the volume's control-plane desired row
+    /// was written with. Kept separate from `NodeCache::volume_generations`,
+    /// whose id set must exactly match `volume_fragments` (a migration
+    /// invariant): a VM-attached raw disk has no volume fragment.
+    #[serde(default)]
+    pub volume_generations: HashMap<String, String>,
     #[serde(default)]
     pub nics: Vec<VmNicAttachment>,
 }
@@ -484,6 +515,18 @@ pub struct NodeCache {
     pub last_certificate_rotation_unix_ms: Option<i64>,
     pub vm_generations: HashMap<String, String>,
     pub volume_generations: HashMap<String, String>,
+    /// #876 review: per-VM volumes that predate a reconcile create attempt,
+    /// mapped to the generation known for each (empty = unknown).
+    ///
+    /// Deliberately NOT stored in `volume_generations`, whose id set must
+    /// exactly match `volume_fragments` for the Core migration. A raw boot
+    /// disk has no volume fragment, so a marker there would make the cache
+    /// unimportable. This map survives a failed create's attachment unwind
+    /// (and a restart), so the retry still treats those disks as
+    /// pre-existing instead of freezing the VM's newer intent generation.
+    /// The legacy migration schema declares and ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
     pub network_generations: HashMap<String, String>,
     pub vm_fragments: HashMap<String, DesiredStateFragment>,
     pub volume_fragments: HashMap<String, DesiredStateFragment>,
@@ -533,6 +576,7 @@ impl NodeCache {
             last_certificate_rotation_unix_ms: None,
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),
+            pre_existing_volume_generations: BTreeMap::new(),
             network_generations: HashMap::new(),
             vm_fragments: HashMap::new(),
             volume_fragments: HashMap::new(),
@@ -615,18 +659,52 @@ impl NodeCache {
         })
     }
 
+    /// Record the generation a resource's mutation applied.
+    ///
+    /// VM and volume generations are monotonic maxima (#876 review). The
+    /// orchestrator accepts several operations per resource and dispatches
+    /// them concurrently, so a newer intent may finish before an older one.
+    /// An unconditional insert let the older completion regress the cache,
+    /// and the control-plane observed-state upsert would then accept the
+    /// stale value (for VMs permanently). Equal generations still refresh.
     pub fn observe_generation(&mut self, kind: &str, id: &str, generation: impl Into<String>) {
         let gen = generation.into();
         match kind {
-            "vm" => self.vm_generations.insert(id.to_string(), gen),
-            "volume" => self.volume_generations.insert(id.to_string(), gen),
-            "network" => self.network_generations.insert(id.to_string(), gen),
+            "vm" => record_monotonic_generation(&mut self.vm_generations, id, gen),
+            "volume" => record_monotonic_generation(&mut self.volume_generations, id, gen),
+            "network" => {
+                self.network_generations.insert(id.to_string(), gen);
+            }
             "node" => {
                 self.observed_generation = gen;
-                None
             }
-            _ => None,
+            _ => {}
         };
+    }
+
+    /// Record the control-plane generation a VM lifecycle intent applied.
+    ///
+    /// A power-op projection patches only the fragment's desired state, so
+    /// without this the fragment (and therefore telemetry) would keep
+    /// reporting the older Core/create generation while the control plane's
+    /// `vm_desired_state.desired_generation` advanced — the #860 scale
+    /// mismatch. Updating both the map and the projected fragment keeps the
+    /// two legacy-compatibility readers (`get_generation` and
+    /// `reported_vms`) on the same authority.
+    pub fn observe_vm_generation(&mut self, vm_id: &str, generation: impl Into<String>) {
+        let generation = generation.into();
+        // #876 review: post-I/O completions race. A newer operation may finish
+        // first, so an older one must not regress either the map or the
+        // fragment it feeds to telemetry.
+        if let Some(current) = self.vm_generations.get(vm_id) {
+            if is_lower_generation(&generation, current) {
+                return;
+            }
+        }
+        if let Some(fragment) = self.vm_fragments.get_mut(vm_id) {
+            fragment.generation = generation.clone();
+        }
+        self.vm_generations.insert(vm_id.to_string(), generation);
     }
 
     pub fn get_generation(&self, kind: &str, id: &str) -> Option<&String> {
@@ -709,11 +787,145 @@ impl NodeCache {
         };
     }
 
+    /// Record a VM's attached volumes/NICs without claiming an attach
+    /// generation.
+    ///
+    /// Callers that know which intent opened the disks must use
+    /// [`Self::observe_vm_attachment_with_generation`]; this form is for
+    /// callers that only observed the attachment (lease renewal, an already
+    /// cached record) and must not invent a generation from the VM's current
+    /// one. #876 review: a plausible-but-wrong generation would be persisted
+    /// by the monotonic observed-state upsert and could not be corrected.
     pub fn observe_vm_attachment(
         &mut self,
         vm_id: &str,
         volume_ids: &[String],
         nics: &[VmNicAttachment],
+    ) {
+        self.observe_vm_attachment_inner(vm_id, volume_ids, nics, None);
+    }
+
+    /// Record a VM's attached volumes/NICs and freeze the generation of the
+    /// intent that attached them (#876). The raw disks opened by `CreateVm`
+    /// or reconciliation have no per-volume mutation, so this is the only
+    /// generation telemetry can report for them. An existing entry is never
+    /// overwritten: a later VM power op must not move a volume whose desired
+    /// row never moved.
+    pub fn observe_vm_attachment_with_generation(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nics: &[VmNicAttachment],
+        generation: &str,
+    ) {
+        self.observe_vm_attachment_inner(vm_id, volume_ids, nics, Some(generation));
+    }
+
+    /// Record a VM's attached volumes/NICs and freeze `generation` only for
+    /// volumes that were not already known to this node.
+    ///
+    /// Reconcile create can re-open a disk a pre-fix cache already attached
+    /// but never gave a per-disk generation (#876 review). That disk's
+    /// attach generation is not the VM's current intent generation, and the
+    /// monotonic CP upsert would make a wrong value permanent, so it must
+    /// stay unknown (visible drift). Only an id genuinely attached for the
+    /// first time in this call may freeze `generation`.
+    ///
+    /// "Already known" means the persisted attachment row, the managed
+    /// `volume_generations` registry, or a
+    /// [`Self::pre_existing_volume_generations`] marker. The marker survives
+    /// a failed create's unwind and restart, so a retry still treats the
+    /// boot disks as pre-existing instead of adopting the VM's newer
+    /// power-op generation.
+    pub fn observe_vm_attachment_first_attach_generation(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nics: &[VmNicAttachment],
+        generation: &str,
+    ) {
+        let pre_existing: std::collections::HashSet<String> = self
+            .vm_attachments
+            .get(vm_id)
+            .map(|state| state.volume_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        let marked_pre_existing = self.pre_existing_volume_generations.get(vm_id);
+        let newly_attached: Vec<String> = volume_ids
+            .iter()
+            .filter(|volume_id| {
+                !pre_existing.contains(*volume_id)
+                    && !self.volume_generations.contains_key(*volume_id)
+                    && !marked_pre_existing.is_some_and(|markers| markers.contains_key(*volume_id))
+            })
+            .cloned()
+            .collect();
+        self.observe_vm_attachment_inner(vm_id, volume_ids, nics, None);
+        if !newly_attached.is_empty() {
+            self.observe_volume_attachment_generations(vm_id, &newly_attached, generation);
+        }
+    }
+
+    /// Record volumes that predate a reconcile create attempt and the
+    /// generation known for each (empty = unknown).
+    ///
+    /// A volume already attached before the attempt must stay identifiable
+    /// as pre-existing even if the attempt fails and its unwind removes the
+    /// `vm_attachments` row. The marker lives outside `volume_generations`
+    /// (whose id set must match `volume_fragments`), survives the unwind and
+    /// restart, and preserves a known per-attachment/per-volume generation
+    /// instead of downgrading it to unknown.
+    pub fn remember_pre_existing_volumes(&mut self, vm_id: &str, volume_ids: &[String]) {
+        if volume_ids.is_empty() {
+            return;
+        }
+        let attachment_generations = self
+            .vm_attachments
+            .get(vm_id)
+            .map(|state| state.volume_generations.clone())
+            .unwrap_or_default();
+        let markers = self
+            .pre_existing_volume_generations
+            .entry(vm_id.to_string())
+            .or_default();
+        for volume_id in volume_ids {
+            let known = attachment_generations
+                .get(volume_id)
+                .filter(|generation| !generation.is_empty())
+                .or_else(|| {
+                    self.volume_generations
+                        .get(volume_id)
+                        .filter(|generation| !generation.is_empty())
+                })
+                .cloned()
+                .or_else(|| markers.get(volume_id).cloned())
+                .unwrap_or_default();
+            let entry = markers.entry(volume_id.clone()).or_default();
+            if !known.is_empty() && (entry.is_empty() || is_lower_generation(entry, &known)) {
+                *entry = known;
+            }
+        }
+    }
+
+    /// Drop a volume's pre-existing marker for one VM after a confirmed
+    /// detach, so a later genuine attach can record its own generation.
+    pub fn forget_pre_existing_volume(&mut self, vm_id: &str, volume_id: &str) {
+        let remove_vm = if let Some(markers) = self.pre_existing_volume_generations.get_mut(vm_id) {
+            markers.remove(volume_id);
+            markers.is_empty()
+        } else {
+            false
+        };
+        if remove_vm {
+            self.pre_existing_volume_generations.remove(vm_id);
+        }
+    }
+
+    fn observe_vm_attachment_inner(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nics: &[VmNicAttachment],
+        attach_generation: Option<&str>,
     ) {
         let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
         for volume_id in volume_ids {
@@ -738,6 +950,45 @@ impl NodeCache {
                 None => state.nics.push(nic.clone()),
             }
         }
+        // A pre-existing disk with a known generation keeps it even when a
+        // failed create removed the attachment row: restore it from the
+        // surviving marker so telemetry never downgrades a known generation
+        // to empty (#876 review).
+        if let Some(markers) = self.pre_existing_volume_generations.get(vm_id).cloned() {
+            for volume_id in volume_ids {
+                if let Some(generation) = markers
+                    .get(volume_id)
+                    .filter(|generation| !generation.is_empty())
+                {
+                    state
+                        .volume_generations
+                        .entry(volume_id.clone())
+                        .or_insert_with(|| generation.clone());
+                }
+            }
+        }
+        if let Some(generation) = attach_generation {
+            self.observe_volume_attachment_generations(vm_id, volume_ids, generation);
+        }
+    }
+
+    /// Record the generation of the VM intent that attached each volume
+    /// (#876). Existing entries are preserved: a later power op must not move
+    /// the volume's reported generation, and a volume previously attached by
+    /// its own mutation keeps that mutation's generation.
+    pub fn observe_volume_attachment_generations(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        generation: &str,
+    ) {
+        let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
+        for volume_id in volume_ids {
+            state
+                .volume_generations
+                .entry(volume_id.clone())
+                .or_insert_with(|| generation.to_string());
+        }
     }
 
     /// Drop the given volumes/NICs from a VM's cached attachment record,
@@ -755,9 +1006,47 @@ impl NodeCache {
             state
                 .volume_ids
                 .retain(|volume_id| !volume_ids.contains(volume_id));
+            state
+                .volume_generations
+                .retain(|volume_id, _| !volume_ids.contains(volume_id));
             state.nics.retain(|nic| !nic_ids.contains(&nic.nic_id));
             if state.volume_ids.is_empty() && state.nics.is_empty() {
                 self.vm_attachments.remove(vm_id);
+            }
+        }
+    }
+
+    /// Forget every local fact about a volume whose backing store is gone.
+    ///
+    /// A confirmed `DeleteVolume` destroys the backing file, so the volume
+    /// must disappear from telemetry (handle, attachment and created-volume
+    /// inventory) in the same cache write that acks the delete. Leaving any
+    /// of them behind would keep reporting a deleted volume forever.
+    pub fn forget_volume(&mut self, volume_id: &str) {
+        self.volume_handles.remove(volume_id);
+        self.volume_generations.remove(volume_id);
+        let marker_vms = self
+            .pre_existing_volume_generations
+            .iter()
+            .filter(|(_, markers)| markers.contains_key(volume_id))
+            .map(|(vm_id, _)| vm_id.clone())
+            .collect::<Vec<_>>();
+        for vm_id in marker_vms {
+            self.forget_pre_existing_volume(&vm_id, volume_id);
+        }
+        let attached_vms = self
+            .vm_attachments
+            .iter()
+            .filter(|(_, state)| state.volume_ids.iter().any(|id| id == volume_id))
+            .map(|(vm_id, _)| vm_id.clone())
+            .collect::<Vec<_>>();
+        for vm_id in attached_vms {
+            if let Some(state) = self.vm_attachments.get_mut(&vm_id) {
+                state.volume_ids.retain(|id| id != volume_id);
+                state.volume_generations.remove(volume_id);
+                if state.volume_ids.is_empty() && state.nics.is_empty() {
+                    self.vm_attachments.remove(&vm_id);
+                }
             }
         }
     }
@@ -773,6 +1062,7 @@ impl NodeCache {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
+        self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
     }
@@ -1099,6 +1389,29 @@ impl NodeCache {
         updated_at: String,
         updated_by: String,
     ) {
+        self.project_vm_with_generation(
+            def,
+            def.resource_version.get().to_string(),
+            updated_at,
+            updated_by,
+        );
+    }
+
+    /// Project a Core VM under an explicit observed generation.
+    ///
+    /// The generation recorded here is the value telemetry reports, not
+    /// necessarily the Core `resource_version`: a legacy control-plane
+    /// lifecycle carries its monotonic generation in operation metadata, and
+    /// #860 requires the agent to echo that value rather than the unrelated
+    /// Core counter. Rebuild callers pass the generation already observed in
+    /// the persistent cache so a restart does not regress a converged VM.
+    pub fn project_vm_with_generation(
+        &mut self,
+        def: &cellhv_core_types::VmDefinition,
+        generation: String,
+        updated_at: String,
+        updated_by: String,
+    ) {
         let vm_id = def.id.as_str();
         let desired_state = match def.requested_power_state {
             cellhv_core_types::RequestedPowerState::Running => "Running",
@@ -1151,7 +1464,6 @@ impl NodeCache {
             "cloud_init_userdata": def.cloud_init_userdata.clone(),
             "hypervisor_overrides": hypervisor_overrides,
         });
-        let generation = def.resource_version.get().to_string();
         self.store_fragment(
             "vm",
             vm_id,
@@ -1165,7 +1477,7 @@ impl NodeCache {
                 updated_by,
             },
         );
-        self.observe_generation("vm", vm_id, generation);
+        self.observe_generation("vm", vm_id, generation.clone());
         let volume_ids = def
             .storage
             .iter()
@@ -1180,7 +1492,10 @@ impl NodeCache {
                 mac_address: network.mac_address.clone().unwrap_or_default(),
             })
             .collect::<Vec<_>>();
-        self.observe_vm_attachment(vm_id, &volume_ids, &nics);
+        // Freeze the projected generation for each raw disk (#876): this is
+        // the create/projected intent that opened them, so it is the volume's
+        // observed generation until a per-volume mutation supersedes it.
+        self.observe_vm_attachment_with_generation(vm_id, &volume_ids, &nics, &generation);
     }
 
     /// Rebuild the compatibility VM axis of the cache from the Core store's
@@ -1193,11 +1508,60 @@ impl NodeCache {
     /// entry is projected with `"core-rebuild"` attribution so a rebuilt entry
     /// is distinguishable from a live projection.
     pub fn rebuild_from_core(&mut self, vms: &[cellhv_core_types::VmDefinition]) {
+        // #860: the observed generation is a local fact (the last lifecycle
+        // intent this node applied), not a Core field. Preserve it for VMs
+        // that survive the rebuild; re-projecting `resource_version` here
+        // would undo a converged legacy lifecycle on every agent restart.
+        let observed_generations = self.vm_generations.clone();
+        // The per-volume attach generation is a separate local fact (the
+        // generation that opened the disk), so preserve it independently of
+        // the VM's current generation.
+        let observed_attachment_generations: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = self
+            .vm_attachments
+            .iter()
+            .map(|(vm_id, state)| (vm_id.clone(), state.volume_generations.clone()))
+            .collect();
         self.vm_fragments.clear();
         self.vm_generations.clear();
         self.vm_attachments.clear();
         for def in vms {
-            self.project_vm(def, "core-rebuild".to_string(), "core".to_string());
+            let generation = observed_generations
+                .get(def.id.as_str())
+                .cloned()
+                .unwrap_or_else(|| def.resource_version.get().to_string());
+            self.project_vm_with_generation(
+                def,
+                generation,
+                "core-rebuild".to_string(),
+                "core".to_string(),
+            );
+            if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
+                // #876 review: Core's `resource_version` is not the legacy
+                // attach generation, so a rebuild must not freeze the
+                // projected value for a disk whose real attach generation is
+                // unknown. Start empty and restore only generations the
+                // persistent cache actually recorded; an unknown disk then
+                // reports no generation (visible drift) instead of a
+                // plausible-but-wrong one that the monotonic upsert would
+                // make permanent.
+                state.volume_generations.clear();
+                if let Some(previous) = observed_attachment_generations.get(def.id.as_str()) {
+                    // Only carry generations for disks the rebuilt definition
+                    // still attaches; a disk removed from Core is no longer
+                    // reported and its entry would be dead weight.
+                    let volume_ids = state.volume_ids.clone();
+                    for volume_id in volume_ids {
+                        if let Some(generation) = previous.get(&volume_id) {
+                            state
+                                .volume_generations
+                                .insert(volume_id, generation.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1708,6 +2072,69 @@ mod tests {
     }
 
     #[test]
+    fn vm_generations_use_the_cp_authority_and_survive_rebuild() {
+        let mut cache = NodeCache::new("node-1");
+        // A legacy Core lifecycle carries the control-plane generation, which
+        // is unrelated to (and much larger than) `resource_version` (#860).
+        cache.project_vm_with_generation(
+            &projected_definition("vm-a"),
+            "1760000000000".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        assert_eq!(
+            cache.get_generation("vm", "vm-a"),
+            Some(&"1760000000000".to_string())
+        );
+        assert_eq!(
+            cache.get_fragment("vm", "vm-a").unwrap().generation,
+            "1760000000000"
+        );
+        // The raw disk's create generation is frozen at attach time (#876)
+        // so later VM power ops cannot move the volume report away from its
+        // volume desired generation.
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string())
+        );
+
+        cache.observe_vm_generation("vm-a", "1760000000001");
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string()),
+            "a VM power op must not rewrite the volume's attach generation"
+        );
+
+        // A restart rebuild must not regress the observed VM generation to
+        // the Core counter, and must retain the volume generation.
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+        assert_eq!(
+            cache.get_generation("vm", "vm-a"),
+            Some(&"1760000000001".to_string())
+        );
+        assert_eq!(
+            cache.get_fragment("vm", "vm-a").unwrap().generation,
+            "1760000000001"
+        );
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string())
+        );
+    }
+
+    #[test]
     fn rebuild_from_core_replaces_only_the_vm_axis() {
         let mut cache = NodeCache::new("node-1");
         // Pre-existing VM axis state the rebuild must discard...
@@ -1752,6 +2179,162 @@ mod tests {
         assert_eq!(
             cache.get_generation("network", "net-keep"),
             Some(&"2".to_string())
+        );
+    }
+
+    #[test]
+    fn rebuild_from_core_does_not_invent_attach_generations() {
+        // #876 review: a pre-fix cache has an attachment but no per-disk
+        // generation. Core's `resource_version` (or the VM's current
+        // generation after a power op) is NOT that generation: freezing it
+        // would persist a plausible-but-wrong value through the monotonic CP
+        // upsert and hide the real drift permanently.
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-a", &["vol-0".to_string()], &[]);
+        cache.observe_generation("vm", "vm-a", "42");
+        cache.observe_generation("vm", "vm-a", "43"); // a later power op
+
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "an unknown attach generation must stay unknown after a rebuild"
+        );
+        let reports = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert_eq!(
+            reports.get("vol-0").map(|s| s.observed_generation.as_str()),
+            Some(""),
+            "the tick must report no generation (visible drift), never the VM's"
+        );
+    }
+
+    #[test]
+    fn rebuild_from_core_preserves_a_known_per_disk_attach_generation() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment_with_generation("vm-a", &["vol-0".to_string()], &[], "41");
+        cache.observe_generation("vm", "vm-a", "43");
+
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert_eq!(
+            state.volume_generations.get("vol-0"),
+            Some(&"41".to_string()),
+            "the real attach generation must survive a restart, not the VM's current one"
+        );
+    }
+
+    #[test]
+    fn first_attach_generation_does_not_backfill_a_pre_existing_disk() {
+        // #876 review: a pre-fix cache attached the disk but recorded no
+        // generation. A power op then advanced the VM's current intent to
+        // 43. Reconcile create re-opens the same disk and must not freeze 43
+        // as its attach generation: the volume's desired row is still at 1,
+        // and the monotonic CP upsert would turn 43 into permanent false
+        // drift. The unknown generation must stay empty (visible drift).
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-a", &["vol-0".to_string()], &[]);
+        cache.observe_vm_generation("vm-a", "43");
+
+        cache.observe_vm_attachment_first_attach_generation(
+            "vm-a",
+            &["vol-0".to_string()],
+            &[],
+            "43",
+        );
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "a pre-existing disk without a known generation must not adopt the VM's current one"
+        );
+        let reports = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert_eq!(
+            reports.get("vol-0").map(|s| s.observed_generation.as_str()),
+            Some(""),
+            "the tick must report empty (visible drift), never the power-op generation"
+        );
+    }
+
+    #[test]
+    fn first_attach_generation_freezes_only_genuinely_new_disks() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-a", &["vol-old".to_string()], &[]);
+
+        cache.observe_vm_attachment_first_attach_generation(
+            "vm-a",
+            &["vol-old".to_string(), "vol-new".to_string()],
+            &[],
+            "7",
+        );
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert_eq!(
+            state.volume_generations.get("vol-old"),
+            None,
+            "the already-attached disk keeps its unknown generation"
+        );
+        assert_eq!(
+            state.volume_generations.get("vol-new"),
+            Some(&"7".to_string()),
+            "a disk attached for the first time in this call freezes the intent generation"
+        );
+    }
+
+    #[test]
+    fn generation_writes_do_not_regress_under_out_of_order_completion() {
+        // #876 review: the orchestrator dispatches accepted operations for
+        // one resource concurrently, so generation 9 can complete before
+        // generation 8. The older completion must not move either axis back.
+        let mut cache = NodeCache::new("node-1");
+        let fragment = DesiredStateFragment {
+            id: "vm-a".to_string(),
+            kind: "vm".to_string(),
+            generation: "9".to_string(),
+            spec_json: b"{}".to_vec(),
+            policy_json: vec![],
+            updated_at: "2024-01-01T00:00:00Z".to_string(),
+            updated_by: "cp".to_string(),
+        };
+        cache.store_fragment("vm", "vm-a", fragment);
+
+        cache.observe_vm_generation("vm-a", "9");
+        cache.observe_vm_generation("vm-a", "8");
+        cache.observe_generation("vm", "vm-a", "8");
+        assert_eq!(
+            cache.get_generation("vm", "vm-a"),
+            Some(&"9".to_string()),
+            "an older VM completion must not regress the map"
+        );
+        assert_eq!(
+            cache.get_fragment("vm", "vm-a").unwrap().generation,
+            "9",
+            "the projected fragment telemetry reads must not regress either"
+        );
+
+        cache.observe_generation("volume", "vol-a", "9");
+        cache.observe_generation("volume", "vol-a", "8");
+        assert_eq!(
+            cache.get_generation("volume", "vol-a"),
+            Some(&"9".to_string()),
+            "an older volume completion must not regress the map"
+        );
+
+        // Equal still refreshes and a newer generation still advances.
+        cache.observe_generation("volume", "vol-a", "9");
+        cache.observe_generation("volume", "vol-a", "10");
+        assert_eq!(
+            cache.get_generation("volume", "vol-a"),
+            Some(&"10".to_string())
         );
     }
 
