@@ -1681,6 +1681,87 @@ async fn clone_serializes_with_its_source_volume() {
     stop(f).await;
 }
 
+/// #706/E04 review: an unresolved clone has no trustworthy source/target
+/// state, so both volume locks are restart-quarantined. Resolving the clone
+/// must un-quarantine both, or a single ambiguous clone would block every
+/// later snapshot of its source and target for the process lifetime.
+#[tokio::test]
+async fn resolving_inspect_required_clone_unquarantines_source_and_target() {
+    let f = fixture();
+    f.authority
+        .submit(submit_clone_volume("vol-a", "vol-new", "clone-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "snap-src"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-new", "snap-tgt"))
+        .await
+        .unwrap();
+    f.execution
+        .claim_attempt(
+            OperationId::new("clone-1").unwrap(),
+            AttemptToken::new("prior").unwrap(),
+        )
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: Some(serde_json::json!({"ok": true})),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let blocked = executor.scan_ready().await.unwrap();
+    assert_eq!(
+        blocked.inspect_required,
+        vec![OperationId::new("clone-1").unwrap()]
+    );
+    assert_eq!(blocked.quarantined.len(), 2, "both clone subjects are held");
+    assert!(blocked
+        .quarantined
+        .contains(&OperationId::new("snap-src").unwrap()));
+    assert!(blocked
+        .quarantined
+        .contains(&OperationId::new("snap-tgt").unwrap()));
+
+    // Operator inspection resolves the ambiguous clone as failed.
+    let resolved = f
+        .authority
+        .resolve_inspect_required(
+            OperationId::new("clone-1").unwrap(),
+            false,
+            "operator verified the clone never started".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.entry.operation.status,
+        cellhv_core_types::OperationStatus::Failed
+    );
+
+    // The next scan releases both the source and target subject.
+    let scan = executor.scan_ready().await.unwrap();
+    assert!(scan.inspect_required.is_empty());
+    assert!(scan.quarantined.is_empty());
+    assert_eq!(
+        scan.scheduled.len(),
+        2,
+        "both queued snapshots must be admitted after resolution"
+    );
+    assert!(scan
+        .scheduled
+        .contains(&OperationId::new("snap-src").unwrap()));
+    assert!(scan
+        .scheduled
+        .contains(&OperationId::new("snap-tgt").unwrap()));
+    executor.shutdown().await.unwrap();
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 2);
+    stop(f).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_operations_serialize_by_volume() {
     struct VolumeConcurrency {

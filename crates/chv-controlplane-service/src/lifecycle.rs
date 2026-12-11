@@ -3633,11 +3633,10 @@ impl LifecycleService for LifecycleServiceImplementation {
                 "operation_id is required".into(),
             ));
         }
-        if request.vm_id.trim().is_empty() {
-            return Err(ControlPlaneServiceError::InvalidArgument(
-                "vm_id is required".into(),
-            ));
-        }
+        // `vm_id` is informational and volume-subject operations have no VM
+        // identity; the agent binds it to the journal subject (and rejects a
+        // missing/mismatched id for VM subjects). Do not reject emptiness
+        // here, or a volume operation could never be resolved by id.
         // Fail fast on the shapes the agent would reject, so the caller gets
         // a clear InvalidArgument here instead of an opaque relay error: the
         // note must be present and single-line (audit evidence), and the

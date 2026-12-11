@@ -1198,6 +1198,77 @@ mod tests {
         );
     }
 
+    /// #706/E04 review: `SnapshotVm` does not change desired state, but the
+    /// journal must still refuse a stale or missing generation at the service
+    /// boundary (the store re-checks under its write lock). Neither rejection
+    /// may journal an operation.
+    #[test]
+    fn snapshot_vm_rejects_stale_or_missing_vm_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-1",
+                "create-key",
+                1,
+            ))
+            .unwrap();
+
+        let stale = service
+            .submit(submission(
+                MutationCommand::SnapshotVm {
+                    vm_id: VmId::new("a").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                },
+                "snap-stale",
+                "snap-stale-key",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                OperationServiceError::Store(StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "expected stale-version rejection, got {stale:?}"
+        );
+
+        let missing = service
+            .submit(submission(
+                MutationCommand::SnapshotVm {
+                    vm_id: VmId::new("missing").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                },
+                "snap-missing",
+                "snap-missing-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing,
+                OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+            ),
+            "expected missing-VM rejection, got {missing:?}"
+        );
+
+        for operation in ["snap-stale", "snap-missing"] {
+            assert!(
+                service
+                    .operation(&OperationId::new(operation).unwrap())
+                    .is_err(),
+                "{operation} must not be journaled after a subject check failure"
+            );
+        }
+    }
+
     #[test]
     fn legacy_submit_requires_a_legacy_generation() {
         let (_dir, _path, mut service) = service();

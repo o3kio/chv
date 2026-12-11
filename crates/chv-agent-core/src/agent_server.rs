@@ -5892,14 +5892,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         // Informational field, but it is echoed on the single-line audit
         // record: hold it to the same injection boundary as the note. (The
-        // identifier! constructor only rejects empty strings.)
+        // identifier! constructor only rejects empty strings.) A
+        // volume-subject operation has no VM identity, so emptiness is
+        // validated only when the journal subject is a VM (below).
         if inner.vm_id.chars().any(|c| c.is_control()) {
             return Err(Status::invalid_argument(
                 "vm_id must not contain control characters",
             ));
         }
-        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let operation_id = cellhv_core_types::OperationId::new(&inner.operation_id)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let succeeded = match inner.disposition.as_str() {
@@ -5965,6 +5965,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(map_authority_error)?;
         if let Some(subject_vm) = entry.operation.subject.vm_id() {
+            // VM subjects require a matching, well-formed identity. The
+            // proto marks `vm_id` informational but operation_id
+            // authoritative; this compare is the anti-misattribution guard.
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
             if subject_vm != &vm_id {
                 return Err(Status::invalid_argument(format!(
                     "operation {} belongs to VM {}, not the requested VM {}",
@@ -5984,7 +5989,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         tracing::info!(
             operation_id = %resolved.entry.operation.id.as_str().escape_debug(),
             subject = %resolved.entry.operation.subject.as_str().escape_debug(),
-            requested_vm_id = %vm_id,
+            requested_vm_id = %inner.vm_id,
             succeeded,
             note,
             requested_by,
@@ -13488,10 +13493,6 @@ mod tests {
                 request("vm-1\nforged", "op-1", "succeeded", "operator inspected"),
             ),
             (
-                "empty vm_id",
-                request("", "op-1", "succeeded", "operator inspected"),
-            ),
-            (
                 "empty operation_id",
                 request("vm-1", "", "failed", "operator inspected"),
             ),
@@ -13524,6 +13525,21 @@ mod tests {
             err.code(),
             tonic::Code::Unimplemented,
             "resolve must stay core-routed in core-managed mode"
+        );
+        // `vm_id` is informational and volume-subject operations have no VM
+        // identity, so emptiness is not a local parse error; the subject
+        // check is what binds a VM operation to its id.
+        let resp =
+            proto::lifecycle_service_server::LifecycleService::resolve_inspect_required_operation(
+                &server,
+                Request::new(request("", "op-1", "failed", "operator inspected")),
+            )
+            .await;
+        let err = resp.unwrap_err();
+        assert_ne!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "an empty informational vm_id must not be rejected locally"
         );
     }
 
@@ -13575,7 +13591,8 @@ mod tests {
                 &server,
                 Request::new(proto::ResolveInspectRequiredOperationRequest {
                     meta: Some(test_meta("9")),
-                    vm_id: "vm-informational".to_string(),
+                    // No VM identity: the subject is the clone's volumes.
+                    vm_id: String::new(),
                     operation_id: operation_id.as_str().to_string(),
                     disposition: "failed".to_string(),
                     note: "operator verified the clone never started".to_string(),
@@ -13593,6 +13610,84 @@ mod tests {
                 .status,
             cellhv_core_types::OperationStatus::Failed
         );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// A VM-subject operation still requires the matching identity: an empty
+    /// or mismatched `vm_id` is `InvalidArgument`, even though emptiness is
+    /// accepted for volume subjects. `operation_id` is authoritative, but a
+    /// wrong VM id is an anti-misattribution guard, not a wildcard.
+    #[tokio::test]
+    async fn resolve_inspect_required_rejects_wrong_vm_id_for_vm_subject() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_id = cellhv_core_types::VmId::new("vm-resolve-subject").unwrap();
+        let operation_id = cellhv_core_types::OperationId::new("op-vm-resolve").unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: operation_id.clone(),
+                idempotency_scope: "resolve-tests".to_owned(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("vm-resolve").unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::new(1).unwrap()),
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: "external-resolve".to_owned(),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: cellhv_core_types::VmDefinition {
+                        id: vm_id.clone(),
+                        name: "vm-resolve-subject".to_owned(),
+                        boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                        compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                        storage: vec![],
+                        networks: vec![],
+                        requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+                        observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                        resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        cloud_init_userdata: None,
+                        hypervisor_tuning: None,
+                        vsock: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let token = cellhv_core_operations::AttemptToken::new("attempt-vm-resolve").unwrap();
+        let execution = authority.execution_handle();
+        assert!(matches!(
+            execution
+                .claim_attempt(operation_id.clone(), token)
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        execution
+            .mark_operation_abandoned(operation_id.clone(), "ambiguous".to_owned())
+            .await
+            .unwrap();
+
+        for (label, wrong_vm_id) in [("empty", ""), ("mismatched", "vm-other")] {
+            let resp =
+                proto::lifecycle_service_server::LifecycleService::resolve_inspect_required_operation(
+                    &server,
+                    Request::new(proto::ResolveInspectRequiredOperationRequest {
+                        meta: Some(test_meta("9")),
+                        vm_id: wrong_vm_id.to_string(),
+                        operation_id: operation_id.as_str().to_string(),
+                        disposition: "failed".to_string(),
+                        note: "operator verified the VM never started".to_string(),
+                    }),
+                )
+                .await;
+            assert_eq!(
+                resp.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{label} vm_id must be rejected for a VM-subject operation"
+            );
+        }
 
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();

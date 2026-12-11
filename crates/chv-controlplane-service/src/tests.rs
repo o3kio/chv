@@ -8054,12 +8054,14 @@ async fn resolve_relay_validates_payload_before_egress() {
         LifecycleService::resolve_inspect_required_operation(&service, request).await,
         Err(ControlPlaneServiceError::InvalidArgument(_))
     ));
-    // Empty vm_id → invalid argument, no relay.
+    // Empty vm_id → the relay is still attempted: `vm_id` is informational
+    // and volume-subject operations have no VM identity, so emptiness must
+    // not be a control-plane-side rejection.
     let mut request = resolve_request(&meta);
-    request.vm_id = " ".into();
+    request.vm_id = String::new();
     assert!(matches!(
         LifecycleService::resolve_inspect_required_operation(&service, request).await,
-        Err(ControlPlaneServiceError::InvalidArgument(_))
+        Err(ControlPlaneServiceError::NodeUnavailable(_))
     ));
     // A target_node_id that is not a single safe path component would be
     // substituted into the agent socket pattern: rejected at the request
