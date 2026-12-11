@@ -20,7 +20,7 @@ not a zero-downtime path and is not production-qualified by these tests.
 | Source | branch `feat/e08-volume-migration`, the commit landing this file |
 | OS | Linux container host, one kernel |
 | Rust | workspace `rust-toolchain.toml` pin |
-| Database | SQLite in-memory through `run_migrations` (unit), plus the file-backed CP migration `0088_volume_migrations.sql` |
+| Database | SQLite in-memory through `run_migrations` (unit), plus the file-backed CP migration `0089_volume_migrations.sql` |
 | NFS server | **none** — no real export was mounted for these tests |
 | KVM | **none** — no nested-KVM hypervisor or guest was booted |
 | CP + 3-node / 5-node | **not available** in this environment |
@@ -32,11 +32,11 @@ not a zero-downtime path and is not production-qualified by these tests.
 | stord (`chv-stord-core`) | `CopyVolume`, status, cancel, commit (`renameat2(RENAME_NOREPLACE)`), close, and reaper `DestroyVolumeCopy` over the temp-only `{mount}/{volume_id}.migr-{op8}.img` path. Already on the branch; **not** re-implemented here. |
 | agent (`chv-agent-core`) | Carrier for start/status/cancel/commit/close and a new `DestroyVolumeMigration` relay to `StordClient::destroy_volume_copy`. The agent derives the temp/final locators from its own export configuration and refuses a wire locator (D-E08-10). |
 | CP service | New `volume_migration` module: read-only preflight (§5.7 step 1), one `BEGIN IMMEDIATE` operation + journal row (step 2), destination `held` write lease (step 3), start/progress (step 4), digest compare (step 5), commit + single-transaction class/format/generation swap (step 6), rollback/terminalisation (step 7), attach/start guards (step 8), and a dedicated `VolumeCopyReaper` (step 9). |
-| CP storage | `cmd/chv-controlplane/migrations/0088_volume_migrations.sql`: durable `volume_migrations` journal plus a partial unique index admitting only one non-terminal row per volume. |
+| CP storage | `cmd/chv-controlplane/migrations/0089_volume_migrations.sql`: durable `volume_migrations` journal plus a partial unique index admitting only one non-terminal row per volume. |
 | Proto / wire | `DestroyVolumeMigration` added to `control-plane-node.proto`; the existing E08 request/response messages are used unchanged. `chv-errors` now attaches the contract refusal code as gRPC response metadata (`chv-refusal-code`) and the CP recovers it, so a relayed `VOLUME_MIGRATION_*` refusal terminalises instead of being flattened to `Internal` and retried. |
 | BFF | `POST /v1/volumes/migrate` and `POST /v1/volumes/migration-status`; `MutationService::{migrate_volume,volume_migration_status}` with a default `NOT_IMPLEMENTED` so unrelated test adapters keep compiling. The accept response is explicit that the operation is offline. |
 | CLI | `chvctl volume migrate <volume_id> --to-class nfs [--expected-generation N] [--wait]` and `chvctl volume migration-status <volume_id>`. Without `--expected-generation` the migrate verb reads the current generation from `/v1/volumes/get` (the same rule-10 pattern as `volume delete`); `--wait` polls real bytes/phase, exits non-zero on a terminal failure, and fails rather than returning success if it never observes a terminal phase. |
-| Control loop | The orchestrator dispatch arm only starts/replays the copy and returns; `advance_volume_migrations()` advances progress/verification/commit/close each tick. `MigrateVolume` is in the 7200 s stuck-operation bucket so the generic reaper cannot re-issue it. |
+| Control loop | The orchestrator dispatch arm only starts/replays the copy and returns; `advance_volume_migrations()` advances progress/verification/commit/close each tick. `MigrateVolume` is in the 7200 s stuck-operation bucket, so the generic reaper can reset it after that window; re-dispatch is idempotent (the journal's one-live-copy row and generation-scoped key make a second dispatch converge rather than start a second copy). |
 
 ### Design refinements recorded honestly
 

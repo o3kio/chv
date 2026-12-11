@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Offline `local`→`nfs` volume migration (cluster-1.0 E08).**
+  `POST /v1/volumes/migrate` and `chvctl volume migrate` copy a detached raw
+  volume to a validated NFS export with SHA-256 verification, an atomic
+  no-replace commit, a single-transaction class/format/generation swap, and a
+  reaper for stale copies and temps. The path is offline and source-retained:
+  it refuses a running VM or an attached volume, keeps the source authoritative
+  until commit, and makes no zero-downtime claim.
+  `0089_volume_migrations.sql` adds the durable one-live-copy journal.
+  Evidence is unit/contract only; the epic's 3-node and 5-node KVM lanes were
+  not run.
 - **Shared-storage live migration, lab lane (cluster-1.0 E09).** A
   memory-only migration mode for `nfs` volumes an operator has marked
   migratable: `POST /v1/vms/mutate` `action: migrate` with

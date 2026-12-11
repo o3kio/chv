@@ -48,6 +48,7 @@ use chv_stord_api::chv_stord_api as proto;
 use chv_stord_backends::local::nfs_volume_path;
 use chv_stord_backends::{StorageBackend, DIRTY_TRACKING_BLOCK_SIZE};
 use dashmap::DashMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -708,6 +709,9 @@ async fn create_temp(path: &Path, size_bytes: u64) -> Result<(), ChvError> {
         let file = match std::fs::File::options()
             .write(true)
             .create_new(true)
+            // §5.4: copy temps (and the final they are renamed to) must be
+            // owner-only on the shared export. `rename` preserves the mode.
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => file,
@@ -1481,6 +1485,14 @@ mod tests {
 
         // Temp content matches and the source is retained.
         assert_eq!(std::fs::read(&temp).unwrap(), original);
+        // §5.4: the copy temp is owner-only on the shared export.
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&temp).unwrap().permissions()
+            ) & 0o777,
+            0o600,
+            "copy temp must be 0600"
+        );
         assert!(
             source.exists(),
             "the source must never be deleted by the copy"
@@ -1784,6 +1796,14 @@ mod tests {
         assert_eq!(first.absolute_path, final_path.to_string_lossy());
         assert!(!temp.exists(), "the temp is renamed, not copied");
         assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+        // §5.4: `rename` preserves the temp's owner-only mode.
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&final_path).unwrap().permissions()
+            ) & 0o777,
+            0o600,
+            "committed final volume must be 0600"
+        );
         assert!(
             svc.sessions().find_by_volume("vol-1").is_some(),
             "the copy session stays live until the CP switches the locator"
