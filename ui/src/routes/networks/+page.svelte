@@ -64,6 +64,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const columns = [
 		{ key: 'name', label: 'Network Fabric' },
 		{ key: 'scope', label: 'Scope' },
+		{ key: 'vlan_id', label: 'VLAN', align: 'center' as const },
+		{ key: 'uplink_iface', label: 'Uplink' },
 		{ key: 'health', label: 'Fabric Posture' },
 		{ key: 'attached_vms', label: 'Workloads', align: 'center' as const },
 		{ key: 'exposure', label: 'Exposure', align: 'center' as const },
@@ -168,6 +170,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 									<span class="fabric-tag">CORE</span>
 								{/if}
 							</div>
+						{:else if column.key === 'vlan_id'}
+							<span class="cell-text">{row.vlan_id ?? 'Untagged'}</span>
+						{:else if column.key === 'uplink_iface'}
+							<span class="cell-text">{row.uplink_iface ?? 'None'}</span>
 						{:else if isBadge(val)}
 							<StatusBadge label={val.label} tone={val.tone} />
 						{:else}

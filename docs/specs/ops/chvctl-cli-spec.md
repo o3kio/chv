@@ -53,12 +53,9 @@ Volume show is not implemented. No pre-`volume create` volume is deletable (ever
 
 ### Networks
 - `chvctl network list` — List networks
-- `chvctl network create <name> --cidr <cidr>` — Create a network
+- `chvctl network create <name> --cidr <cidr> [--vlan <1-4094>] [--uplink <iface>] [--dhcp <external|chv|none>] [--mtu <1280-9000>] [--l2-segment <id>] [--migratable] [--role <management|migration|storage|tenant>] [--untagged]`: Create a network. Without access-mode flags this is the legacy host-local bridge network. With an uplink it declares an access-mode network: `--vlan` tags one VLAN on that uplink, and `--untagged` uses the uplink native VLAN. A tagged network must not also pass `--untagged`; the CLI forwards both when both flags are given, and the BFF rejects the contradictory pair with `VLAN_INVALID`. `--l2-segment` declares the shared L2 segment and is required with `--migratable`; a migratable network cannot use CHV DHCP because CHV's dnsmasq is single-host. The BFF rejects `vlan_id` outside 1-4094 with `VLAN_INVALID`, an access-mode network without an uplink with `UPLINK_MISSING`, and any trunk/VLAN-list field with `VLAN_TRUNK_UNSUPPORTED`. Access-mode networking is gated by `[network.vlan] enabled = true`; with the gate off these flags return `FEATURE_DISABLED` instead of being silently ignored. Uplinks must be declared in nwd's `[network.uplinks]`.
+- `chvctl network update <network_id> [--vlan <1-4094>] [--uplink <iface>] [--dhcp <external|chv|none>] [--mtu <1280-9000>] [--l2-segment <id>] [--migratable] [--role <management|migration|storage|tenant>] [--untagged]`: Update the mutable access-mode fields (`dhcp`, `mtu`, `migratable`). `vlan_id`, `uplink_iface`, `l2_segment_id`, and `role` are network identity: once set, the BFF refuses a change with `VLAN_CONFLICT` or `ROLE_IMMUTABLE`, so create a new network and migrate VMs instead. An `l2_segment_id` that is still NULL may be set exactly once, which nwd treats as the legacy-row upgrade path.
 - `chvctl network delete <network_id>` — Delete a network
-
-There is no `--vlan` flag: VLAN tagging does not exist at any layer of
-the platform today and the flag was silently ignored when it existed
-(#372); #517 tracks the real implementation.
 
 ### Tasks / Operations
 - `chvctl task list` — List tasks/operations

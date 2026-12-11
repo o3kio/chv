@@ -617,6 +617,8 @@ export type MutationActionResult = {
 };
 
 export type IpamMode = 'internal' | 'external' | 'none';
+export type DhcpMode = 'external' | 'chv' | 'none';
+export type NetworkRole = 'management' | 'migration' | 'storage' | 'tenant';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Backup types
@@ -719,6 +721,15 @@ export interface CreateNetworkInput {
 	dhcp_enabled?: boolean;
 	ipam_mode?: IpamMode;
 	is_default?: boolean;
+	vlan_id?: number;
+	uplink_iface?: string;
+	uplink?: string;
+	l2_segment_id?: string;
+	mtu?: number;
+	dhcp_mode?: DhcpMode;
+	migratable?: boolean;
+	untagged?: boolean;
+	role?: NetworkRole;
 }
 
 export interface UpdateNetworkInput {
@@ -729,6 +740,15 @@ export interface UpdateNetworkInput {
 	dhcp_enabled?: boolean;
 	ipam_mode?: IpamMode;
 	is_default?: boolean;
+	vlan_id?: number;
+	uplink_iface?: string;
+	uplink?: string;
+	l2_segment_id?: string;
+	mtu?: number;
+	dhcp_mode?: DhcpMode;
+	migratable?: boolean;
+	untagged?: boolean;
+	role?: NetworkRole;
 }
 
 export interface NetworkListItem {
@@ -742,6 +762,17 @@ export interface NetworkListItem {
 	dhcp_enabled: boolean;
 	ipam_mode: string;
 	is_default: boolean;
+	bridge_name?: string;
+	bridge?: string;
+	vlan_id: number | null;
+	uplink_iface: string | null;
+	uplink: string | null;
+	l2_segment_id: string | null;
+	mtu: number;
+	dhcp_mode: DhcpMode | null;
+	migratable: boolean;
+	untagged: boolean;
+	role: NetworkRole | null;
 }
 
 export interface NetworkDetailModel {
@@ -756,6 +787,17 @@ export interface NetworkDetailModel {
 	dhcp_enabled: boolean;
 	ipam_mode: string;
 	is_default: boolean;
+	bridge_name?: string;
+	bridge?: string;
+	vlan_id: number | null;
+	uplink_iface: string | null;
+	uplink: string | null;
+	l2_segment_id: string | null;
+	mtu: number;
+	dhcp_mode: DhcpMode | null;
+	migratable: boolean;
+	untagged: boolean;
+	role: NetworkRole | null;
 	attached_vms: Array<{
 		vm_id: string;
 		display_name: string;
