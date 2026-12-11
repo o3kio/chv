@@ -911,6 +911,33 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             reason: "missing".to_string(),
         })
     }
+
+    /// Defence in depth for direct/legacy callers that bypass the agent: a
+    /// network whose resolved `dhcp_mode` is not `chv` has no CHV dnsmasq, so
+    /// a DHCP or DNS scope for it is a contradiction. The agent already gates
+    /// this; refusing here keeps an unvalidated caller from starting one.
+    fn refuse_scope_for_non_chv_dhcp(&self, network_id: &str) -> Result<(), ChvError> {
+        let Some(state) = self.topologies.get(network_id) else {
+            // No topology means there is nothing to contradict; the executor
+            // still validates its own inputs.
+            return Ok(());
+        };
+        let mode = if state.l2.dhcp_mode.is_empty() {
+            "chv"
+        } else {
+            state.l2.dhcp_mode.as_str()
+        };
+        if mode != "chv" {
+            return Err(ChvError::Precondition {
+                code: "DHCP_SCOPE_NOT_CHV".to_string(),
+                reason: format!(
+                    "network {network_id} uses dhcp_mode {mode}; a CHV DHCP/DNS scope \
+                     is not applicable"
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -1949,6 +1976,10 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
 
+        if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
+
         match self
             .executor
             .ensure_dhcp_scope(
@@ -1985,6 +2016,10 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(s) => s,
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
+
+        if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
 
         let fw: Vec<&str> = scope.forwarders.iter().map(|s| s.as_str()).collect();
         let static_records: std::collections::HashMap<String, String> =

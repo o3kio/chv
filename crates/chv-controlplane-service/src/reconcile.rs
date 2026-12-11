@@ -254,6 +254,19 @@ impl ReconcileServiceImplementation {
                 .is_some_and(|r| !r.trim().is_empty() && r.trim() != "tenant")
     }
 
+    /// Resolve the fragment's effective DHCP mode exactly once, so validation
+    /// and the store write agree (E03 review M2 round 2). An access-mode
+    /// fragment that omits `dhcp_mode` means `external` — never the store's
+    /// historical `chv` default, which would trip the segment/migratable
+    /// refusal as an after-commit `Internal` error. A legacy fragment keeps
+    /// `None` ("match whatever the row already has").
+    fn resolved_fragment_dhcp_mode(spec: &NetworkSpec, access_mode: bool) -> Option<&str> {
+        match spec.dhcp_mode.as_deref() {
+            Some(mode) => Some(mode),
+            None => access_mode.then_some("external"),
+        }
+    }
+
     /// Definition-time gate for the network fragment path (E03 review M1).
     /// The BFF already validates, but a direct/legacy fragment writer reaches
     /// this RPC without passing through it. Refuse an access-mode declaration
@@ -286,10 +299,7 @@ impl ReconcileServiceImplementation {
                 )));
             }
         }
-        let dhcp_mode =
-            spec.dhcp_mode
-                .as_deref()
-                .unwrap_or(if access_mode { "external" } else { "chv" });
+        let dhcp_mode = Self::resolved_fragment_dhcp_mode(spec, access_mode).unwrap_or("chv");
         if !matches!(dhcp_mode, "external" | "chv" | "none") {
             return Err(ControlPlaneServiceError::InvalidArgument(format!(
                 "dhcp_mode {dhcp_mode:?} is not one of external/chv/none"
@@ -878,6 +888,9 @@ impl ReconcileService for ReconcileServiceImplementation {
         } else {
             spec.network_class.clone()
         };
+        // Resolve once, before any `spec` field is moved into the store input.
+        let resolved_dhcp_mode =
+            Self::resolved_fragment_dhcp_mode(&spec, access_mode).map(str::to_string);
 
         let exposures: Vec<NetworkExposureInput> = spec
             .exposures
@@ -944,7 +957,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                         uplink_iface: spec.uplink_iface,
                         l2_segment_id: spec.l2_segment_id,
                         mtu: spec.mtu,
-                        dhcp_mode: spec.dhcp_mode,
+                        dhcp_mode: resolved_dhcp_mode,
                         migratable: spec.migratable,
                         untagged: spec.untagged,
                         role: spec.role,

@@ -4413,6 +4413,88 @@ async fn test_apply_network_desired_state_binds_access_mode_to_vlan_access_class
     assert_eq!(dhcp, "external");
 }
 
+/// E03 review M2 (round 2): an access-mode fragment that omits `dhcp_mode`
+/// means `external`, and that resolved value must be what the store writes.
+/// The historical NULL → 'chv' default would otherwise (a) trip the
+/// segment/migratable trigger as an after-commit `Internal` (500) or (b)
+/// silently record CHV DHCP on a tag-only access network.
+#[tokio::test]
+async fn test_apply_access_fragment_without_dhcp_mode_resolves_external() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-e03-dhcp', 'host-e03-dhcp', 'host-e03-dhcp')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = ReconcileServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+    )
+    .with_network_features(chv_config::NetworkFeatures {
+        vlan: chv_config::FeatureGate { enabled: true },
+        ..Default::default()
+    });
+
+    // No segment: validation believed `external` but the store used to write
+    // `chv`; with a segment the same mismatch tripped the trigger (a 500).
+    let shapes = [
+        (
+            "net-e03-no-segment",
+            r#"{"network_class": null, "vlan_id": 101, "uplink_iface": "eno1", "untagged": false}"#,
+        ),
+        (
+            "net-e03-segment",
+            r#"{"network_class": null, "vlan_id": 102, "uplink_iface": "eno1", "l2_segment_id": "rack-a/leaf1", "untagged": false}"#,
+        ),
+    ];
+    for (network_id, spec_json) in shapes {
+        service
+            .apply_network_desired_state(
+                proto::ApplyNetworkDesiredStateRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test-user".into(),
+                        target_node_id: "node-e03-dhcp".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-e03-dhcp".into(),
+                    network_id: network_id.into(),
+                    fragment: Some(proto::DesiredStateFragment {
+                        id: network_id.into(),
+                        kind: "Network".into(),
+                        generation: "1".into(),
+                        spec_json: spec_json.as_bytes().to_vec(),
+                        policy_json: vec![],
+                        updated_at: "2024-01-01T00:00:00Z".into(),
+                        updated_by: "test-user".into(),
+                    }),
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{network_id} must apply, got {e:?}"));
+
+        let dhcp: String =
+            sqlx::query_scalar("SELECT dhcp_mode FROM networks WHERE network_id = ?")
+                .bind(network_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            dhcp, "external",
+            "{network_id} must resolve an omitted dhcp_mode to external"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_apply_rejects_non_numeric_generation() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;

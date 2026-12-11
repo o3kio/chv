@@ -636,6 +636,16 @@ impl LinuxExecutor {
             .map(|pair| pair[1])
     }
 
+    /// Link alias from `ip -d -o link show` (`alias chv:network:<id>`), if any.
+    fn parse_ip_link_alias(output: &str) -> Option<&str> {
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0] == "alias")
+            .map(|pair| pair[1])
+    }
+
     /// Administrative link state from `ip -d -o link show` (`state DOWN`).
     /// `UNKNOWN` is the kernel's ordinary answer for several virtual devices
     /// and is not evidence of a down link, so only an explicit DOWN refuses.
@@ -908,15 +918,42 @@ impl LinuxExecutor {
         format!("chv:network:{network_id}")
     }
 
+    /// Whether an existing derived-name link may be adopted/stamped as this
+    /// network's bridge. `None` means yes; `Some((code, reason))` is a
+    /// fail-closed refusal. Adopting an operator bridge is supported, but only
+    /// when it really is a bridge and does not already carry another
+    /// network's CHV alias.
+    fn bridge_adoption_refusal(
+        detail: &str,
+        bridge_name: &str,
+        network_id: &str,
+    ) -> Option<(&'static str, String)> {
+        if Self::parse_ip_link_kind(detail) != Some("bridge") {
+            return Some((
+                "BRIDGE_NAME_CONFLICT",
+                format!("refusing to adopt {bridge_name}: the existing link is not a Linux bridge"),
+            ));
+        }
+        let alias = Self::bridge_alias(network_id);
+        if let Some(existing) = Self::parse_ip_link_alias(detail) {
+            if existing != alias && existing.starts_with("chv:network:") {
+                return Some((
+                    "BRIDGE_OWNED_BY_OTHER_NETWORK",
+                    format!(
+                        "refusing to adopt {bridge_name}: it already carries another \
+                         network's CHV ownership alias"
+                    ),
+                ));
+            }
+        }
+        None
+    }
+
     /// Verify the link is a Linux bridge carrying this network's CHV alias.
     fn bridge_owned_by_network(detail: &str, network_id: &str) -> bool {
         let alias = Self::bridge_alias(network_id);
         Self::parse_ip_link_kind(detail) == Some("bridge")
-            && detail
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|pair| pair[0] == "alias" && pair[1] == alias)
+            && Self::parse_ip_link_alias(detail) == Some(alias.as_str())
     }
 
     async fn run_ip(args: &[&str]) -> Result<(), ChvError> {
@@ -1747,13 +1784,28 @@ impl NetworkExecutor for LinuxExecutor {
             Self::validate_vlan_uplink(uplink, requested_mtu, Some(&spec.bridge_name)).await?;
         }
 
-        // Bridge
-        if !Self::bridge_exists(&spec.bridge_name).await {
+        // Bridge. Adopting a pre-existing derived-name link is only safe when
+        // it really is a bridge owned by nobody else; refusing here keeps a
+        // name collision from stamping CHV ownership onto (and later deleting)
+        // an operator's unrelated device.
+        let bridge_existed = Self::bridge_exists(&spec.bridge_name).await;
+        if !bridge_existed {
             Self::run_ip(&["link", "add", &spec.bridge_name, "type", "bridge"]).await?;
         }
-        Self::run_ip(&["link", "set", &spec.bridge_name, "up"]).await?;
         // Ownership marker: created or adopted here, the bridge is CHV's.
         let alias = Self::bridge_alias(&spec.network_id);
+        if bridge_existed {
+            let detail = Self::link_detail(&spec.bridge_name).await?;
+            if let Some((code, reason)) =
+                Self::bridge_adoption_refusal(&detail, &spec.bridge_name, &spec.network_id)
+            {
+                return Err(ChvError::Precondition {
+                    code: code.to_string(),
+                    reason,
+                });
+            }
+        }
+        Self::run_ip(&["link", "set", &spec.bridge_name, "up"]).await?;
         Self::run_ip(&["link", "set", "dev", &spec.bridge_name, "alias", &alias]).await?;
 
         // Access-mode realization: create/reuse the tagged subinterface (or
@@ -2884,6 +2936,42 @@ mod tests {
                        link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
                        bridge forward_delay 1500";
         assert!(!LinuxExecutor::bridge_owned_by_network(foreign, "net"));
+    }
+
+    #[test]
+    fn bridge_adoption_requires_a_real_bridge_and_no_foreign_alias() {
+        let bridge = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                      link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                      bridge forward_delay 1500";
+        // An operator bridge with no CHV alias is adoptable.
+        assert_eq!(
+            LinuxExecutor::bridge_adoption_refusal(bridge, "br-net", "net"),
+            None
+        );
+        // The same bridge already stamped for this network is still adoptable.
+        let own = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                   link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                   alias chv:network:net numtxqueues 1\\    bridge forward_delay 1500";
+        assert_eq!(
+            LinuxExecutor::bridge_adoption_refusal(own, "br-net", "net"),
+            None
+        );
+        // Another network's alias must never be overwritten.
+        let foreign = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                       link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                       alias chv:network:other numtxqueues 1\\    bridge forward_delay 1500";
+        let (code, reason) =
+            LinuxExecutor::bridge_adoption_refusal(foreign, "br-net", "net").unwrap();
+        assert_eq!(code, "BRIDGE_OWNED_BY_OTHER_NETWORK");
+        assert!(reason.contains("another"), "{reason}");
+
+        // A non-bridge link that happens to have the derived name is refused
+        // before CHV stamps ownership onto it.
+        let veth = "3: br-net@if2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    veth";
+        let (code, reason) = LinuxExecutor::bridge_adoption_refusal(veth, "br-net", "net").unwrap();
+        assert_eq!(code, "BRIDGE_NAME_CONFLICT");
+        assert!(reason.contains("not a Linux bridge"), "{reason}");
     }
 
     #[test]

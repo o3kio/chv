@@ -36,9 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   active-only `(uplink, vlan)` / untagged-uplink indexes so a `Deleting`
   tombstone no longer reserves a live L2 identity (delete → recreate works).
   The control-plane fragment path now enforces the gate, the resolved shape,
-  and identity immutability, and the inventory advertises `vlan-access` and
-  per-uplink MTUs only when the gate is on, so placement fails closed against
-  a node that cannot realize the network. DHCP/DNS scopes derive from
+  and identity immutability; an omitted `dhcp_mode` on an access-mode fragment
+  resolves to `external` and that resolved value is what the store writes. The
+  inventory advertises `vlan-access` and per-uplink MTUs only when the gate is
+  on, so placement fails closed against a node that cannot realize the
+  network, while an empty (pre-E03) capability list is read as legacy
+  "bridge only" so a CP-first upgrade keeps default bridge networks
+  placeable. Adopting an existing derived-name bridge fails closed unless it is
+  really a Linux bridge with no other network's CHV alias, and a DHCP/DNS
+  scope is refused for a topology whose `dhcp_mode` is not `chv`. DHCP/DNS
+  scopes derive from
   `dhcp_mode`; `external`/`none` clear a stored CHV scope. **Upgrade note:**
   `0089` defaults every pre-E03 row to the host-local behavior
   (`migratable = 0`, `dhcp_mode = 'chv'`, `mtu = 1500`, untagged). A VM on a
@@ -48,7 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `migratable = true`, and uses `external`/`none` DHCP. Enabling
   `network.vlan.enabled` does not rewrite existing network intent.
   `network.vlan.enabled` being disabled on restart preserves (does not
-  re-apply) journaled access topologies and keeps nwd serving. Verified by
+  re-apply) journaled access topologies and keeps nwd serving; that replay
+  restores journal/state but does not re-verify the kernel datapath (bounded
+  to gate-off + reboot with no live VMs). The uplink exclusion depends on the
+  explicit reserved-interface list plus a denylist of known virtual link kinds.
+  This is an unreleased branch: `TopologySpec.vlan_device_owned` (field 19) has
+  no mixed pre-release upgrade path, and migration `0089` is final rather than
+  re-created, so a database from an earlier unreleased `0089` must be rebuilt.
+  Verified by
   workspace unit/handler tests and a root-only host fixture in a private
   network namespace (5/5: tagged bond uplink, untagged uplink, untagged tap
   ownership, operator-created device survival, alias-gated bridge teardown);

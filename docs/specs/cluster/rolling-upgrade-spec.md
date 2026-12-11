@@ -188,6 +188,11 @@ fields and must not be asked to realize it.
   gate is enabled and an uplink is declared. Placement therefore refuses an
   access-mode request on a node whose agent has not advertised the capability,
   instead of committing intent the agent cannot apply.
+- A CP-first upgrade must not strand legacy bridge networks. An N-1 agent
+  persists an empty `network_capabilities` list; placement reads that as
+  "legacy: bridge only", so a `bridge`-class network (every pre-E03 row) still
+  schedules against it. `vlan-access` and a named uplink remain fail-closed
+  until the agent advertises them; a non-empty list is binding for every class.
 - During a mixed-version window, do not enable `network.vlan` fleet-wide until
   every agent is upgraded. Create/update access-mode networks only on
   target-version nodes.

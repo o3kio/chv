@@ -13,7 +13,7 @@ qualification.
 
 | Field | Value |
 |---|---|
-| Source | `feat/e03-vlan-networking`, review-fix commit on top of `eadec02c` |
+| Source | `feat/e03-vlan-networking`, rebased on main `6268ae34`; second review-fix commit |
 | OS | Linux (container host), single kernel |
 | Privileges | root + `CAP_NET_ADMIN`; host fixture run inside `unshare -n -m` |
 | Kernel datapath | `ip` / Linux bridge / 802.1Q VLAN / bond |
@@ -35,13 +35,18 @@ Verified here:
    names over the 15-byte Linux limit. nwd additionally reads the live link and
    refuses a missing, administratively-down or `NO-CARRIER`, already-mastered,
    IP-bearing, non-physical, or too-small-MTU uplink, and rejects a derived
-   `<uplink>.<vlan>` name that exceeds IFNAMSIZ.
+   `<uplink>.<vlan>` name that exceeds IFNAMSIZ. The reserved set is an explicit
+   operator list, and `parse_ip_link_kind` is a denylist of known virtual kinds;
+   an unknown-but-wrong link is caught only by the live state/master/address
+   checks.
 2. **Device ownership.** nwd records `vlan_device_owned` when it creates the
    `<uplink>.<vlan>` device. Re-ensuring the same identity preserves that bit.
    Teardown deletes only CHV-owned subinterfaces; an operator-created device is
    reused, validated, and left in place. The per-network bridge carries
    `chv:network:<network_id>`; teardown verifies that alias before deleting a
-   bridge, including the journal-loss derived-names path.
+   bridge, including the journal-loss derived-names path. Adoption of an
+   existing derived-name link fails closed unless it is really a Linux bridge
+   and does not already carry another network's CHV alias.
 3. **Identity reuse after delete.** `0089_network_vlan_fields.sql` adds
    `l2_identity_active`, maintained by `network_desired_state.desired_status`.
    Both unique indexes (`(uplink, vlan)` and untagged-uplink) are active-only,
@@ -56,12 +61,16 @@ Verified here:
 5. **Control-plane fragment path.** `ApplyNetworkDesiredState` enforces the
    gate, the resolved access-mode shape (VLAN range, uplink required, MTU,
    DHCP/role enums, untagged contradictions, migratable segment), the L2
-   identity immutability rules, and preserves an omitted `network_class`.
-6. **Placement.** A node with empty network capabilities fails a constrained
-   placement closed. The inventory advertises `vlan-access` only when the gate
-   is enabled and at least one uplink is declared, plus
-   `vlan-uplink:<name>` and `vlan-uplink:<name>:mtu=<n>`. A requested uplink
-   must be advertised exactly.
+   identity immutability rules, and preserves an omitted `network_class`. An
+   access-mode fragment that omits `dhcp_mode` resolves to `external` once and
+   that resolved value is what the store writes (no NULL→`chv` mismatch).
+6. **Placement.** A pre-E03 agent that persists an empty capability list is
+   treated as legacy "bridge only": a `bridge`-class network still places
+   (preserving the documented CP-first rolling upgrade), while `vlan-access`
+   and a named uplink stay fail-closed. A non-empty list is binding for every
+   class. The inventory advertises `vlan-access` only when the gate is enabled
+   and at least one uplink is declared, plus `vlan-uplink:<name>` and
+   `vlan-uplink:<name>:mtu=<n>`. A requested uplink must be advertised exactly.
 7. **API validation.** The BFF rejects unknown top-level network fields, an
    explicit `trunk`/trunk-list request, a contradictory
    `untagged = false` + uplink + no tag, and reads back the resolved `untagged`
@@ -137,7 +146,7 @@ The workspace run is the release gate:
 |---|---|
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
-| `cargo test --workspace --no-fail-fast` | 162 suites, 4309 passed, 0 failed, 33 ignored |
+| `cargo test --workspace --no-fail-fast` | 162 suites, 4351 passed, 0 failed, 33 ignored |
 | `cargo test --workspace --doc` | 39 doc-test suites, exit 0 |
 
 ## 3. What each negative row proves
@@ -158,6 +167,10 @@ The workspace run is the release gate:
 | `contradictory_untagged_flag_is_refused_on_the_route` | M6 contradictory shape is refused |
 | `non_chv_dhcp_never_records_a_chv_scope` | external/none clears CHV DHCP **and** DNS scope |
 | `network_read_model_reports_the_resolved_untagged_flag` | read model derives `untagged` from state |
+| `bridge_adoption_requires_a_real_bridge_and_no_foreign_alias` | a non-bridge or another network's bridge is refused before stamping |
+| `dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv` | external/none cannot start a CHV scope via a direct caller |
+| `test_apply_access_fragment_without_dhcp_mode_resolves_external` | omitted fragment DHCP stores `external`, never a post-commit 500 |
+| `empty_capabilities_mean_legacy_bridge_only` | CP-first upgrade keeps `bridge` placeable while `vlan-access` stays refused |
 
 ## 4. Not run
 
@@ -173,6 +186,8 @@ about them:
   MAC/IP at the switch.
 - KVM guest traffic at MTU 1500 and 9000.
 - Multi-host fence/partition behaviour around a network delete.
+- CI execution of the host fixture: it is `#[ignore]`d and runs only on a
+  privileged local host.
 
 These are explicitly listed in the epic test plan and the VLAN spec §14. A
 container leg or several processes on one kernel does not count as
@@ -188,3 +203,23 @@ container leg or several processes on one kernel does not count as
   serialized. A delete after journal loss relies on the deterministic names and
   the CHV bridge alias, and refuses to delete an unaliased bridge.
 - IPv6 guest traffic is not filtered by the E03 policy set.
+- H1 is only as strong as its inputs: the management/migration exclusion relies
+  on the explicit `network.reserved_interfaces` list, and
+  `parse_ip_link_kind` is a denylist of known virtual kinds. A misconfigured
+  reserved list or an unknown virtual kind is caught only by the live
+  state/master/address checks, not by name.
+- Gate-off replay restores the journaled topology and in-memory state; it does
+  **not** re-verify the kernel datapath (bridge, subinterface, tap). It is
+  bounded to "gate off + reboot while no live VMs are attached"; a missing
+  device is not repaired until the gate is re-enabled and the network is
+  re-applied.
+- The host fixture is a local, `#[ignore]`d test that is **not** run in CI. It
+  proves the `ip` datapath in a private netns, not a CI gate.
+- Unreleased-branch limitation: `TopologySpec.vlan_device_owned` (field 19) has
+  no wire-compatible upgrade path from an earlier unreleased E03 build. The
+  branch was never released, so the safe default (`false` = preserve the
+  device) is the only contract; do not deploy a mixed pre-release build and
+  expect ownership to be recovered.
+- Unreleased-branch limitation: migration `0089` is final for this branch and
+  was not re-created. A database that applied an earlier unreleased `0089`
+  must be rebuilt; there is no in-place upgrade from those throwaway schemas.

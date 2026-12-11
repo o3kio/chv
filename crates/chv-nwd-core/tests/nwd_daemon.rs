@@ -502,6 +502,76 @@ async fn handler_recover_exposures_excludes_fabric_backed_topology() {
     assert_eq!(recovery_calls[0], "recover_exposures:net-bridge");
 }
 
+/// E03 low (round 2): a direct/legacy caller must not be able to start a CHV
+/// dnsmasq or DNS scope for a network resolved to external/none DHCP, even
+/// though the agent normally gates it. Defence in depth on the handler.
+#[tokio::test]
+async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let table = Arc::new(TopologyTable::new());
+    let mut external = recovered_topology_state("net-external", false);
+    external.l2.dhcp_mode = "external".to_string();
+    table.upsert(external);
+    let mut chv = recovered_topology_state("net-chv", false);
+    chv.l2.dhcp_mode = "chv".to_string();
+    table.upsert(chv);
+
+    let service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        table,
+        Arc::new(Metrics::new()),
+    );
+
+    let dhcp = |network_id: &str| EnsureDhcpScopeRequest {
+        meta: None,
+        scope: Some(DhcpScope {
+            network_id: network_id.to_string(),
+            cidr: "10.0.9.0/24".to_string(),
+            range_start: "10.0.9.50".to_string(),
+            range_end: "10.0.9.100".to_string(),
+            dns_servers: vec!["10.0.9.1".to_string()],
+            mtu: 0,
+        }),
+    };
+    let dns = |network_id: &str| EnsureDnsScopeRequest {
+        meta: None,
+        scope: Some(DnsScope {
+            network_id: network_id.to_string(),
+            forwarders: vec!["8.8.8.8".to_string()],
+            static_records: Default::default(),
+        }),
+    };
+
+    let refused = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-external")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refused.status, "OK");
+    assert!(refused.human_summary.contains("dhcp_mode"), "{refused:?}");
+
+    let refused = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-external")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refused.status, "OK");
+    assert!(refused.human_summary.contains("dhcp_mode"), "{refused:?}");
+
+    // A CHV-mode topology still passes the guard and reaches the executor.
+    let allowed = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-chv")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed.status, "OK", "{allowed:?}");
+}
+
 async fn make_channel(socket: PathBuf) -> tonic::transport::Channel {
     Endpoint::try_from("http://[::]:50051")
         .unwrap()

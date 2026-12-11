@@ -481,16 +481,23 @@ fn is_valid_group_id(group_id: &str) -> bool {
 }
 
 /// The network-capability binding. No requested class is unconstrained
-/// (`Some(true)`); a requested class requires an affirmative advertisement.
-/// An empty capability list is `Some(false)` (fail closed): after E03 every
-/// agent advertises at least `bridge`, so an empty list is a stale/legacy or
-/// broken reporter, and scheduling a classed network there would fail after
-/// commit. Comparison is trim + ASCII-lowercase so a probe's casing cannot
-/// create a spurious refusal.
+/// (`Some(true)`). A pre-E03 agent persists an empty capability list; it can
+/// realize the historical bridge network (which is what every legacy row is),
+/// so an empty list means "legacy: bridge only" rather than "anything goes".
+/// `vlan-access`/`vlan-uplink:*` stay fail-closed because only a post-E03
+/// agent can realize them. A non-empty list is binding for every class.
+/// Comparison is trim + ASCII-lowercase so a probe's casing cannot create a
+/// spurious refusal.
 fn node_offers_network_class(advertised: &[String], requested: Option<&str>) -> Option<bool> {
     let Some(requested) = requested.map(str::trim).filter(|class| !class.is_empty()) else {
         return Some(true);
     };
+    if advertised.is_empty() {
+        // CP-first rolling upgrade, pre-E03 agent: NULL/empty capabilities
+        // means the legacy bridge-only datapath. Refusing `bridge` here would
+        // break VM create on the default network until every agent upgrades.
+        return Some(requested.eq_ignore_ascii_case("bridge"));
+    }
     Some(
         advertised
             .iter()
@@ -1291,19 +1298,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_class_requires_an_explicit_advertisement() {
+    async fn empty_capabilities_mean_legacy_bridge_only() {
         let pool = test_pool().await;
         seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
         let repo = PlacementRepository::new(pool.clone());
         let mut placement = request(PlacementPolicy::Explicit);
         placement.node_id = Some("n-a".into());
+
+        // CP-first rolling upgrade: a pre-E03 agent persists no capabilities
+        // and realizes the historical bridge network. `bridge` must remain
+        // placeable or default-network VM create breaks until every agent is
+        // upgraded (rolling-upgrade spec §5.6/§5.9).
+        placement.network_class = Some("bridge".into());
+        repo.decide(&placement)
+            .await
+            .expect("legacy bridge network must place on an empty-capability agent");
+
+        // Access-mode classes stay fail-closed on that same legacy agent.
         placement.network_class = Some("vlan-access".into());
-        // No capabilities reported: fail closed (E03 review M2). Every
-        // post-E03 agent advertises at least `bridge`; an empty list is a
-        // stale/broken reporter, not an "anything goes" node.
         let error = repo.decide(&placement).await.unwrap_err();
         assert!(error.to_string().contains("network class"), "{error}");
 
+        // A post-E03 bridge-only advertisement still refuses vlan-access.
         set_network_capabilities(&pool, "n-a", &["bridge"]).await;
         let error = repo.decide(&placement).await.unwrap_err();
         assert!(error.to_string().contains("network class"), "{error}");
@@ -1323,6 +1339,21 @@ mod tests {
         placement.network_uplink = Some("bond0".into());
 
         set_network_capabilities(&pool, "n-a", &["bridge", "vlan-access"]).await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("uplink"), "{error}");
+
+        // A different declared uplink must not satisfy the request.
+        set_network_capabilities(
+            &pool,
+            "n-a",
+            &[
+                "bridge",
+                "vlan-access",
+                "vlan-uplink:eno2",
+                "vlan-uplink:eno2:mtu=9000",
+            ],
+        )
+        .await;
         let error = repo.decide(&placement).await.unwrap_err();
         assert!(error.to_string().contains("uplink"), "{error}");
 
