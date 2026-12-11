@@ -55,7 +55,10 @@
 //! [`NFS_LEASE_SELF_PAUSED_MARKER`] marker. The final pause+stop failure also
 //! logs the stable `NFS_WRITE_UNFENCED:` marker and calls
 //! [`VolumeLeaseManager::report_write_unfenced`], which closes the CP row as
-//! `suspect`. The renewal tick never waits for the 10 s + 10 s ladder: it hands
+//! `suspect`. The reported reason bounds each stage's error text
+//! ([`LEASE_ENFORCEMENT_ERROR_MAX_BYTES`]) so it fits the control plane's
+//! 512-byte contract; the full, untruncated runtime errors are logged locally
+//! at `error`. The renewal tick never waits for the 10 s + 10 s ladder: it hands
 //! a job to a dedicated supervised enforcement worker.
 
 use std::collections::{HashMap, HashSet};
@@ -71,7 +74,8 @@ use tokio::task::JoinSet;
 use crate::cache::LeaseRecordHint;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
-    is_definitive_lease_loss, VolumeLeaseManager, REASON_PENDING_RELEASE_RETRY,
+    bound_violation_reason, is_definitive_lease_loss, VolumeLeaseManager,
+    REASON_PENDING_RELEASE_RETRY, VIOLATION_REASON_MAX_BYTES,
 };
 
 /// Lease TTL from D-CL1 §"Expiry, renewal, and runtime enforcement".
@@ -98,6 +102,45 @@ pub const NFS_WRITE_UNFENCED_MARKER: &str = "NFS_WRITE_UNFENCED:";
 /// Stable marker logged by legacy `reconcile_vms` when it refuses to start or
 /// re-create a VM that lease-loss enforcement fenced.
 pub const NFS_LEASE_FENCED_VM_MARKER: &str = "NFS_LEASE_FENCED_VM:";
+
+/// Byte budget for one enforcement stage's error text in the `write_unfenced`
+/// reason reported to the control plane.
+///
+/// Runtime errors are unbounded: the Cloud Hypervisor adapter embeds a whole
+/// `vm.info` response body (accepted up to 8 MiB) in its parse error, which
+/// alone dwarfs [`VIOLATION_REASON_MAX_BYTES`]. Two stages of 180 bytes plus
+/// the fixed `pause failed: ` / `; stop failed: ` markers always fit that
+/// bound, so a long pause error can never crowd out the `stop failed` marker.
+pub const LEASE_ENFORCEMENT_ERROR_MAX_BYTES: usize = 180;
+
+/// Compile-time guard: both bounded stages and their markers fit the
+/// control-plane limit the report must satisfy.
+const _: () = assert!(
+    LEASE_ENFORCEMENT_ERROR_MAX_BYTES * 2 + "pause failed: ".len() + "; stop failed: ".len()
+        <= VIOLATION_REASON_MAX_BYTES
+);
+
+/// Bound one enforcement stage's error text, truncating on a UTF-8 character
+/// boundary and marking the cut.
+fn bounded_enforcement_error(error: &ChvError) -> String {
+    bound_violation_reason(&error.to_string(), LEASE_ENFORCEMENT_ERROR_MAX_BYTES)
+}
+
+/// Compose the `write_unfenced` reason reported after a pause failed and the
+/// D-CL1 hard-stop fallback also failed.
+///
+/// Each stage is bounded to [`LEASE_ENFORCEMENT_ERROR_MAX_BYTES`] individually,
+/// so the composed reason always carries **both** `pause failed` and
+/// `stop failed` markers and always fits [`VIOLATION_REASON_MAX_BYTES`]; the
+/// control plane therefore records the durable `suspect` signal instead of
+/// refusing an over-limit reason.
+pub fn write_unfenced_reason(pause_detail: &str, stop_detail: &str) -> String {
+    format!(
+        "{}; stop failed: {}",
+        bound_violation_reason(pause_detail, LEASE_ENFORCEMENT_ERROR_MAX_BYTES),
+        bound_violation_reason(stop_detail, LEASE_ENFORCEMENT_ERROR_MAX_BYTES),
+    )
+}
 
 /// A single renewal tick must finish well inside the cadence. Volumes are
 /// renewed concurrently and each step has its own [`LEASE_VOLUME_STEP_TIMEOUT`],
@@ -658,25 +701,20 @@ async fn enforce_one_vm(
             Some(crate::cache::LeaseFenceAction::Stopped)
         }
         Ok(Err(error)) => {
-            tracing::warn!(
+            // Operators keep the full runtime error; only the reason sent to
+            // the control plane is bounded (D-CL1 rule 3 must stay fail-closed).
+            tracing::error!(
                 volume_id = %job.volume_id,
                 epoch = job.epoch,
                 vm = %vm_id,
                 reason = job.reason,
                 error = %error,
-                "failed to pause vm {vm_id} on volume {} at epoch {}; trying the D-CL1 hard stop fallback",
+                "failed to pause vm {vm_id} on volume {} at epoch {}; full error preserved here, the write_unfenced reason will be bounded; trying the D-CL1 hard stop fallback",
                 job.volume_id,
                 job.epoch
             );
-            stop_after_unconfirmed_pause(
-                manager,
-                pauser,
-                book,
-                job,
-                vm_id,
-                &format!("pause failed: {error}"),
-            )
-            .await
+            let pause_detail = format!("pause failed: {}", bounded_enforcement_error(&error));
+            stop_after_unconfirmed_pause(manager, pauser, book, job, vm_id, &pause_detail).await
         }
         Err(_) => {
             tracing::warn!(
@@ -735,14 +773,21 @@ async fn stop_after_unconfirmed_pause(
             Some(crate::cache::LeaseFenceAction::Stopped)
         }
         Ok(Err(error)) => {
-            report_unfenced(
-                manager,
-                book,
-                job,
-                vm_id,
-                &format!("{pause_detail}; stop failed: {error}"),
-            )
-            .await
+            // Full stop error at error level: the reported reason is bounded,
+            // but operators must not lose the detail.
+            tracing::error!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                pause_detail,
+                error = %error,
+                "failed to stop vm {vm_id} on volume {} at epoch {} after an unconfirmed pause; full error preserved here, the write_unfenced reason will be bounded",
+                job.volume_id,
+                job.epoch
+            );
+            let detail = write_unfenced_reason(pause_detail, &error.to_string());
+            report_unfenced(manager, book, job, vm_id, &detail).await
         }
         Err(_) => {
             report_unfenced(
@@ -772,6 +817,9 @@ async fn report_unfenced(
     if !enforcement_epoch_is_current(manager, job).await {
         return None;
     }
+    // Final local guard: the composed detail is already bounded per stage, but
+    // the report must never exceed the control-plane limit.
+    let detail = bound_violation_reason(detail, VIOLATION_REASON_MAX_BYTES);
     lock_book(book).mark_unfenced(&job.volume_id, job.epoch, vm_id);
     tracing::warn!(
         volume_id = %job.volume_id,
@@ -786,7 +834,7 @@ async fn report_unfenced(
         job.epoch
     );
     let reported = manager
-        .report_write_unfenced(&job.volume_id, job.epoch, detail)
+        .report_write_unfenced(&job.volume_id, job.epoch, &detail)
         .await;
     if !reported {
         // The CP is unreachable. Keep the VM in `unfenced_vms`: the next tick
@@ -1446,6 +1494,10 @@ mod tests {
             *self.stop_fail.lock().unwrap() = Some(error);
         }
 
+        fn set_fail(&self, error: ChvError) {
+            *self.fail.lock().unwrap() = Some(error);
+        }
+
         fn set(&self, vm_id: &str, outcome: LeasePauseOutcome) {
             self.outcomes
                 .lock()
@@ -1535,6 +1587,7 @@ mod tests {
 
         #[derive(Clone, Debug)]
         pub struct CapturedWarn {
+            pub level: tracing::Level,
             pub fields: Vec<(String, String)>,
         }
 
@@ -1553,12 +1606,28 @@ mod tests {
 
         #[derive(Clone, Default)]
         pub struct WarnCollector {
-            warnings: Arc<StdMutex<Vec<CapturedWarn>>>,
+            events: Arc<StdMutex<Vec<CapturedWarn>>>,
         }
 
         impl WarnCollector {
             pub fn warnings(&self) -> Vec<CapturedWarn> {
-                self.warnings.lock().unwrap().clone()
+                self.at_level(tracing::Level::WARN)
+            }
+
+            /// Error-level events only. The enforcement ladder logs the full
+            /// runtime error at `error` before reporting a bounded reason.
+            pub fn errors(&self) -> Vec<CapturedWarn> {
+                self.at_level(tracing::Level::ERROR)
+            }
+
+            fn at_level(&self, level: tracing::Level) -> Vec<CapturedWarn> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.level == level)
+                    .cloned()
+                    .collect()
             }
         }
 
@@ -1577,7 +1646,10 @@ mod tests {
 
         impl Subscriber for WarnCollector {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                *metadata.level() == tracing::Level::WARN
+                matches!(
+                    *metadata.level(),
+                    tracing::Level::WARN | tracing::Level::ERROR
+                )
             }
 
             fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -1591,10 +1663,10 @@ mod tests {
             fn event(&self, event: &Event<'_>) {
                 let mut visitor = FieldVisitor(Vec::new());
                 event.record(&mut visitor);
-                self.warnings
-                    .lock()
-                    .unwrap()
-                    .push(CapturedWarn { fields: visitor.0 });
+                self.events.lock().unwrap().push(CapturedWarn {
+                    level: *event.metadata().level(),
+                    fields: visitor.0,
+                });
             }
 
             fn enter(&self, _span: &Id) {}
@@ -2750,6 +2822,81 @@ mod tests {
             "the unfenced VM is retried on the next tick"
         );
         assert_eq!(authority.reports().len(), 2);
+    }
+
+    /// D-CL1 rule 3 data-safety regression: runtime errors are unbounded (the
+    /// Cloud Hypervisor adapter embeds a whole `vm.info` response body, up to
+    /// 8 MiB, in its parse error) while the control plane refuses a
+    /// `write_unfenced` reason over 512 bytes. When pause **and** stop both
+    /// fail, the agent must still report a reason the CP accepts, carrying both
+    /// stage markers, without losing the full error locally.
+    #[tokio::test(start_paused = true)]
+    async fn oversized_pause_and_stop_errors_report_a_bounded_reason_with_both_markers() {
+        fn oversized_vm_info_error() -> ChvError {
+            // Same shape as the adapter's `vm.info` parse error, which embeds
+            // the response body verbatim. 8 KiB is a realistic malformed body;
+            // the API transport accepts up to 8 MiB. The multibyte payload
+            // forces the truncation to land on a UTF-8 character boundary.
+            let body = format!("{{\"state\":\"Runn{}END-OF-BODY", "é".repeat(4 * 1024));
+            ChvError::Internal {
+                reason: format!("failed to parse vm.info response: EOF while parsing: {body}"),
+            }
+        }
+
+        let logs = warn_capture::WarnCollector::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        let pause_error = oversized_vm_info_error();
+        let stop_error = oversized_vm_info_error();
+        let pause_text = pause_error.to_string();
+        let stop_text = stop_error.to_string();
+        pauser.set_fail(pause_error);
+        pauser.set_stop_fail(stop_error);
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(1).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        let reports = authority.reports();
+        assert_eq!(reports.len(), 1, "the fail-closed report must be sent");
+        let reason = &reports[0].3;
+        assert!(
+            reason.len() <= VIOLATION_REASON_MAX_BYTES,
+            "reason is {} bytes, the control plane accepts at most {VIOLATION_REASON_MAX_BYTES}: {reason}",
+            reason.len()
+        );
+        assert!(
+            reason.contains("pause failed"),
+            "a long pause error must not hide the pause marker: {reason}"
+        );
+        assert!(
+            reason.contains("stop failed"),
+            "a long pause error must not crowd out the stop marker: {reason}"
+        );
+        assert!(
+            reason.contains("(truncated)"),
+            "the bounded reason must show that it was truncated: {reason}"
+        );
+
+        // The full, untruncated errors stay in the local error log.
+        let errors = logs.errors();
+        for full in [pause_text, stop_text] {
+            assert!(
+                full.len() > 8 * 1024,
+                "the fixture must exceed the control-plane limit"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .any(|event| event.field("error") == Some(full.as_str())),
+                "the full runtime error must be logged at error level"
+            );
+        }
     }
 
     /// E07 D-CL1 rule 3: a confirmed pause must leave a **durable** fence so

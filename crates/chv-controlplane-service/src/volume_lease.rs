@@ -863,6 +863,117 @@ mod tests {
         );
     }
 
+    /// D-CL1 rule 3 data-safety regression, control-plane half: the reason the
+    /// agent now produces for a realistically oversized runtime error (the
+    /// Cloud Hypervisor adapter embeds a `vm.info` body of up to 8 MiB) is
+    /// accepted by the real service validation and leaves the volume durably
+    /// `suspect`. The same error pre-fix produced an unbounded reason that this
+    /// boundary refused with `INVALID_ARGUMENT`, so the fail-closed signal was
+    /// lost; this test pins both halves without relaxing the bound.
+    #[tokio::test]
+    async fn bounded_agent_reason_for_oversized_runtime_errors_closes_the_volume_suspect() {
+        use chv_agent_core::volume_lease_renewal::write_unfenced_reason;
+
+        let (_db, service) = fixture().await;
+        service
+            .acquire_volume_lease(acquire_request(
+                "node-a",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect("acquire");
+
+        // A malformed `vm.info` body is embedded verbatim in the adapter's
+        // parse error; 8 KiB already exceeds the 512-byte reason contract. The
+        // multibyte payload also proves truncation lands on a UTF-8 boundary
+        // (an invalid split would not be a valid protobuf string).
+        let body = format!("{{\"state\":\"Runn{}END-OF-BODY", "é".repeat(4 * 1024));
+        let pause_error = format!("failed to parse vm.info response: EOF while parsing: {body}");
+        let stop_error = format!("vmm gone while stopping: {body}");
+
+        // The pre-fix ladder composed this unbounded string and the CP refused
+        // it, so no violation was ever recorded.
+        let unbounded = format!("pause failed: {pause_error}; stop failed: {stop_error}");
+        assert!(unbounded.len() > VIOLATION_REASON_MAX_BYTES);
+        let refused = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                "write_unfenced",
+                &unbounded,
+            ))
+            .await
+            .expect_err("the control-plane bound must stay in force");
+        assert_eq!(tonic::Status::from(refused).code(), Code::InvalidArgument);
+        let held = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("live row");
+        assert_eq!(held.state, proto::VolumeLeaseState::Held as i32);
+        assert!(
+            held.violation_reason.is_none(),
+            "a refused report must not write a reason"
+        );
+
+        // The bounded reason the ladder actually produces is accepted and the
+        // volume reaches the durable fail-closed state.
+        let bounded = write_unfenced_reason(&format!("pause failed: {pause_error}"), &stop_error);
+        assert!(bounded.len() <= VIOLATION_REASON_MAX_BYTES);
+        assert!(bounded.contains("pause failed"), "{bounded}");
+        assert!(bounded.contains("stop failed"), "{bounded}");
+        let recorded = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                "write_unfenced",
+                &bounded,
+            ))
+            .await
+            .expect("the bounded reason must be accepted");
+        assert!(recorded.recorded);
+
+        let fetched = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("suspect row");
+        assert_eq!(fetched.state, proto::VolumeLeaseState::Suspect as i32);
+        let reason = fetched.violation_reason.expect("violation reason recorded");
+        assert!(
+            reason.contains("pause failed") && reason.contains("stop failed"),
+            "the durable reason must keep both stage markers: {reason}"
+        );
+
+        // Durable fail-closed: the volume refuses every new grant.
+        let refused = service
+            .acquire_volume_lease(acquire_request(
+                "node-b",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect_err("a suspect volume must refuse a new grant");
+        let status = tonic::Status::from(refused);
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(
+            status.message().contains("NFS_LEASE_SUSPECT"),
+            "{}",
+            status.message()
+        );
+    }
+
     #[tokio::test]
     async fn write_unfenced_report_rejects_an_empty_kind() {
         let (_db, service) = fixture().await;
