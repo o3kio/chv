@@ -1864,6 +1864,55 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    /// E08: the offline volume copy is dispatched control-plane → agent
+    /// (`MigrateVolume` on the node channel). There is no agent→control-plane
+    /// caller of this surface; the orchestration/journal slice lands the
+    /// actual dispatch. Keep the shim closed rather than pretend.
+    async fn migrate_volume(
+        &self,
+        _request: Request<proto::MigrateVolumeRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "migrate_volume is dispatched control-plane to agent",
+        ))
+    }
+
+    async fn get_volume_migration_status(
+        &self,
+        _request: Request<proto::GetVolumeMigrationStatusRequest>,
+    ) -> Result<Response<proto::VolumeMigrationStatusResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "get_volume_migration_status is dispatched control-plane to agent",
+        ))
+    }
+
+    async fn cancel_volume_migration(
+        &self,
+        _request: Request<proto::CancelVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "cancel_volume_migration is dispatched control-plane to agent",
+        ))
+    }
+
+    async fn commit_volume_migration(
+        &self,
+        _request: Request<proto::CommitVolumeMigrationRequest>,
+    ) -> Result<Response<proto::CommitVolumeMigrationResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "commit_volume_migration is dispatched control-plane to agent",
+        ))
+    }
+
+    async fn close_volume_migration(
+        &self,
+        _request: Request<proto::CloseVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "close_volume_migration is dispatched control-plane to agent",
+        ))
+    }
+
     async fn update_overlay(
         &self,
         request: Request<proto::UpdateOverlayRequest>,

@@ -7,12 +7,14 @@ use chv_nwd_api::chv_nwd_api::{
     UpdateOverlayRequest, WithdrawServiceExposureRequest,
 };
 use chv_stord_api::chv_stord_api::{
-    storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, CloseVolumeRequest,
-    DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
-    GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
-    PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
-    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest,
-    TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
+    storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, BackendLocator,
+    CancelVolumeCopyRequest, CloseVolumeRequest, CommitVolumeCopyRequest, CommitVolumeCopyResponse,
+    CopyVolumeRequest, CopyVolumeResponse, DeleteSnapshotRequest, DestroyVolumeCopyRequest,
+    DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy, GetDiskMigrationStatusRequest,
+    GetVolumeCopyStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest, PrepareCloneRequest,
+    PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest, RestoreSnapshotRequest,
+    ResumeDiskMigrationRequest, SetDevicePolicyRequest, TriggerDiskMigrationRequest,
+    VolumeCopyStatus, VolumeHealthRequest, VolumeLeaseGrant,
 };
 use std::path::Path;
 use tokio::net::UnixStream;
@@ -42,6 +44,39 @@ fn check_stord_result(
         }
     }
     Ok(())
+}
+
+/// Like [`check_stord_result`], but a contract refusal is preserved as a
+/// coded `ChvError::Precondition` instead of being flattened to
+/// `BACKEND_UNAVAILABLE`. stord puts the contract code in `error_code` for
+/// these (see its `to_proto_result`).
+fn check_stord_coded(
+    result: Option<&chv_stord_api::chv_stord_api::Result>,
+    operation: &str,
+) -> Result<(), ChvError> {
+    let Some(res) = result else {
+        return Ok(());
+    };
+    if res.status.eq_ignore_ascii_case("ok")
+        || res.status.eq_ignore_ascii_case("0")
+        || res.status.is_empty()
+    {
+        return Ok(());
+    }
+    if res.error_code.starts_with("VOLUME_MIGRATION_") || res.error_code == "NFS_CAPACITY_EXHAUSTED"
+    {
+        return Err(ChvError::Precondition {
+            code: res.error_code.clone(),
+            reason: res.human_summary.clone(),
+        });
+    }
+    Err(ChvError::BackendUnavailable {
+        backend: "stord".to_string(),
+        reason: format!(
+            "stord {operation} failed (code {}): {}",
+            res.error_code, res.human_summary
+        ),
+    })
 }
 
 fn with_operation_id<T>(req: T, operation_id: Option<&str>) -> tonic::Request<T> {
@@ -372,6 +407,186 @@ impl StordClient {
             })?
             .into_inner();
         check_stord_result(Some(&resp), "close_volume")
+    }
+
+    /// E08: start/observe/cancel/commit/destroy an offline volume copy.
+    ///
+    /// The agent is only a carrier: stord owns the datapath and the export
+    /// (ADR-004). Coded refusals (`VOLUME_MIGRATION_*`,
+    /// `NFS_CAPACITY_EXHAUSTED`) are preserved as `ChvError::Precondition` so
+    /// the control plane branches on a code, not a message.
+    pub async fn copy_volume(
+        &mut self,
+        req: CopyVolumeRequest,
+    ) -> Result<CopyVolumeResponse, ChvError> {
+        let operation_id = req
+            .meta
+            .as_ref()
+            .map(|meta| meta.operation_id.clone())
+            .unwrap_or_default();
+        let span = tracing::info_span!("copy_volume", operation_id = %operation_id);
+        let resp = self
+            .inner
+            .copy_volume(with_operation_id(req, Some(&operation_id)))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        check_stord_coded(resp.result.as_ref(), "copy_volume")?;
+        Ok(resp)
+    }
+
+    pub async fn get_volume_copy_status(
+        &mut self,
+        copy_id: &str,
+    ) -> Result<Option<VolumeCopyStatus>, ChvError> {
+        let span = tracing::info_span!("get_volume_copy_status", copy_id);
+        let resp = self
+            .inner
+            .get_volume_copy_status(GetVolumeCopyStatusRequest {
+                copy_id: copy_id.to_string(),
+            })
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        if let Some(result) = resp.result.as_ref() {
+            if result.error_code == "NOT_FOUND" {
+                return Ok(None);
+            }
+            check_stord_coded(Some(result), "get_volume_copy_status")?;
+        }
+        Ok(resp.status)
+    }
+
+    pub async fn cancel_volume_copy(
+        &mut self,
+        copy_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let span = tracing::info_span!("cancel_volume_copy", copy_id);
+        let resp = self
+            .inner
+            .cancel_volume_copy(with_operation_id(
+                CancelVolumeCopyRequest {
+                    copy_id: copy_id.to_string(),
+                },
+                operation_id,
+            ))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        check_stord_coded(Some(&resp), "cancel_volume_copy")
+    }
+
+    pub async fn commit_volume_copy(
+        &mut self,
+        copy_id: &str,
+        final_dest: BackendLocator,
+        operation_id: Option<&str>,
+    ) -> Result<CommitVolumeCopyResponse, ChvError> {
+        let span = tracing::info_span!("commit_volume_copy", copy_id);
+        let resp = self
+            .inner
+            .commit_volume_copy(with_operation_id(
+                CommitVolumeCopyRequest {
+                    copy_id: copy_id.to_string(),
+                    final_dest: Some(final_dest),
+                },
+                operation_id,
+            ))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        check_stord_coded(resp.result.as_ref(), "commit_volume_copy")?;
+        Ok(resp)
+    }
+
+    pub async fn destroy_volume_copy(
+        &mut self,
+        volume_id: &str,
+        copy_id: &str,
+        temp: BackendLocator,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let span = tracing::info_span!("destroy_volume_copy", copy_id);
+        let resp = self
+            .inner
+            .destroy_volume_copy(with_operation_id(
+                DestroyVolumeCopyRequest {
+                    meta: Some(chv_stord_api::chv_stord_api::Meta {
+                        operation_id: operation_id.unwrap_or("").to_string(),
+                        request_unix_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64,
+                    }),
+                    volume_id: volume_id.to_string(),
+                    copy_id: copy_id.to_string(),
+                    temp: Some(temp),
+                },
+                operation_id,
+            ))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        check_stord_coded(Some(&resp), "destroy_volume_copy")
+    }
+
+    /// E08: close the copy session after the control plane has switched the
+    /// locator (D-E08-6). The session is the fence that keeps a racing attach
+    /// out between the rename and the switch, so this is the last step. The
+    /// source handle is discovered from stord's session table rather than
+    /// remembered in the agent; stord remains the authority.
+    pub async fn close_volume_copy_session(
+        &mut self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<usize, ChvError> {
+        let span = tracing::info_span!("close_volume_copy_session", volume_id);
+        let handles: Vec<String> = self
+            .inner
+            .list_volume_sessions(tonic::Request::new(ListVolumeSessionsRequest {}))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!("list_volume_sessions for {volume_id}: {e}"),
+            })?
+            .into_inner()
+            .sessions
+            .into_iter()
+            .filter(|session| {
+                session.volume_id == volume_id
+                    && session.export_kind == "volume-copy"
+                    && session.vm_id.is_empty()
+                    && !session.attachment_handle.is_empty()
+            })
+            .map(|session| session.attachment_handle)
+            .collect();
+        let count = handles.len();
+        for handle in handles {
+            self.close_volume(volume_id, &handle, operation_id).await?;
+        }
+        Ok(count)
     }
 
     /// Close every session for `volume_id` that a detach marked `detached`
@@ -1808,6 +2023,13 @@ mod tests {
             _req: Request<chv_stord_api::chv_stord_api::CommitVolumeCopyRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::CommitVolumeCopyResponse>, Status>
         {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn destroy_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
             Err(Status::unimplemented(""))
         }
 

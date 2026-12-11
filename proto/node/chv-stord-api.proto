@@ -329,6 +329,9 @@ message VolumeCopyStatus {
   // unless phase is `FAILED`.
   string error_code = 6;
   string error_message = 7;
+  // Absolute temp path stord created (for the CP journal and reaper). Empty
+  // before the temp exists. The control plane never composes this path.
+  string temp_locator = 8;
 }
 
 message CopyVolumeRequest {
@@ -407,6 +410,18 @@ message CommitVolumeCopyResponse {
   string absolute_path = 3;
 }
 
+// E08 reaper: destroy a copy's temp when no live session should own it.
+// stord validates that the temp is `{mount}/{volume_id}.migr-{8hex}.img`
+// under the named export, so a stale journal entry cannot delete an
+// arbitrary file. Idempotent: a missing temp is success.
+message DestroyVolumeCopyRequest {
+  Meta meta = 1;
+  string volume_id = 2;
+  string copy_id = 3;
+  // Class `nfs` locator naming the temp and its export identity.
+  BackendLocator temp = 4;
+}
+
 service StorageService {
   rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
   rpc CloseVolume(CloseVolumeRequest) returns (Result);
@@ -445,4 +460,5 @@ service StorageService {
   // the lease only after this succeeds. The copy session stays live until the
   // control plane closes it post-commit.
   rpc CommitVolumeCopy(CommitVolumeCopyRequest) returns (CommitVolumeCopyResponse);
+  rpc DestroyVolumeCopy(DestroyVolumeCopyRequest) returns (Result);
 }

@@ -1875,6 +1875,41 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn migrate_volume(
+            &self,
+            _request: tonic::Request<proto::MigrateVolumeRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn get_volume_migration_status(
+            &self,
+            _request: tonic::Request<proto::GetVolumeMigrationStatusRequest>,
+        ) -> Result<tonic::Response<proto::VolumeMigrationStatusResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_migration(
+            &self,
+            _request: tonic::Request<proto::CancelVolumeMigrationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn commit_volume_migration(
+            &self,
+            _request: tonic::Request<proto::CommitVolumeMigrationRequest>,
+        ) -> Result<tonic::Response<proto::CommitVolumeMigrationResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn close_volume_migration(
+            &self,
+            _request: tonic::Request<proto::CloseVolumeMigrationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         async fn send_gratuitous_arp(
             &self,
             _request: tonic::Request<proto::SendGratuitousArpRequest>,

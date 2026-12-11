@@ -3710,6 +3710,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn destroy_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,

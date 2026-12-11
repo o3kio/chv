@@ -357,6 +357,7 @@ pub async fn status_proto(task: &VolumeCopyTask) -> proto::VolumeCopyStatus {
             .unwrap_or_default(),
         error_code: state.error_code.clone(),
         error_message: state.error_message.clone(),
+        temp_locator: task.temp_path.display().to_string(),
     }
 }
 
@@ -1144,6 +1145,107 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<Rename
         }
         Err(error) => Err(error),
     }
+}
+
+/// E08 reaper: unlink a copy's temp when no live copy should own it.
+///
+/// The control plane journals the absolute temp locator the agent reported,
+/// so a control-plane restart can reclaim a temp whose stord task is gone.
+/// stord validates the basename (`{volume_id}.migr-{8hex}.img`) and the
+/// export identity, so a stale/corrupt journal entry cannot delete an
+/// arbitrary file. Idempotent: a missing temp is success.
+pub(crate) async fn destroy_copy_temp<B: StorageBackend>(
+    backend: &B,
+    copies: &VolumeCopyTable,
+    sessions: &SessionTable,
+    volume_id: &str,
+    copy_id: &str,
+    temp_locator: &BackendLocator,
+) -> Result<(), ChvError> {
+    let temp_path = nfs_volume_path(temp_locator)?;
+    validate_temp_name(volume_id, &temp_path)?;
+
+    // A live, un-cancelled copy still owns the temp. The reaper only calls
+    // this for a terminal or missing row; a live one is a control-plane bug
+    // and must fail closed rather than truncate an in-flight copy.
+    if let Some(task) = copies.get(copy_id) {
+        if !task.is_terminal().await && !task.is_cancel_requested() {
+            return Err(coded_error(
+                NOT_READY_CODE,
+                format!("volume copy '{copy_id}' is still live"),
+            ));
+        }
+    }
+
+    backend.verify_export(temp_locator).await?;
+
+    let remove_path = temp_path.clone();
+    match tokio::task::spawn_blocking(move || match std::fs::remove_file(&remove_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(copy_io_error(&temp_path, error)),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!("destroy temp task panicked: {error}"),
+            })
+        }
+    }
+
+    // Drop the copy session (exact handle when the task is still present,
+    // else any volume-copy session) and the registry entry.
+    if let Some(task) = copies.get(copy_id) {
+        let handle = task.source_handle().await;
+        sessions.remove(volume_id, &handle);
+        copies.remove_task(&task);
+    } else {
+        sessions.remove_copy_sessions(volume_id);
+    }
+
+    // Make the unlink durable: a reaper that reports success after a power
+    // loss must not leave the temp resurrected.
+    if let Some(parent) = temp_path.parent() {
+        let parent = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::File::open(&parent)?.sync_all())
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!("destroy temp fsync task panicked: {error}"),
+            })?
+            .map_err(|error| copy_io_error(&temp_path, error))?;
+    }
+    Ok(())
+}
+
+/// `{volume_id}.migr-{8 lowercase-hex}.img`.
+fn validate_temp_name(volume_id: &str, path: &Path) -> Result<(), ChvError> {
+    let invalid = || ChvError::InvalidArgument {
+        field: "temp.locator".to_string(),
+        reason: format!(
+            "temp '{}' must be named '{{volume_id}}.migr-{{8hex}}.img'",
+            path.display()
+        ),
+    };
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let prefix = format!("{volume_id}.migr-");
+    let tag = name
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(".img"))
+        .ok_or_else(invalid)?;
+    if tag.len() != 8
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Cooperative cancel for a running copy. A missing `copy_id` is
@@ -1972,6 +2074,72 @@ mod tests {
         assert_eq!(status.phase, completed.phase);
         assert_eq!(status.source_digest, completed.source_digest);
         assert_eq!(status.dest_digest, completed.dest_digest);
+    }
+
+    /// The reaper's temp reclaim: a cancelled/terminal copy's temp is
+    /// unlinked, idempotently; a live copy is refused; a crafted temp path
+    /// cannot delete an unrelated file.
+    #[tokio::test]
+    async fn destroy_copy_temp_reclaims_only_a_valid_temp() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        let backend = LocalFileBackend::new(root.path().to_path_buf())
+            .with_nfs_statfs(|_| Ok((0x6969_i64, 0xab_u64)));
+        let copies = VolumeCopyTable::new();
+        let sessions = SessionTable::new();
+        let task = Arc::new(VolumeCopyTask::new(
+            "vol-1".to_string(),
+            "copy-1".to_string(),
+            temp.clone(),
+            "handle-1".to_string(),
+            7,
+        ));
+        copies.admit(task.clone()).await.unwrap();
+        sessions.upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "handle-1".to_string(),
+            export_kind: "volume-copy".to_string(),
+            export_path: temp.to_string_lossy().into_owned(),
+            runtime_status: "copying".to_string(),
+        });
+
+        let locator = common_nfs_locator(&mount, &temp);
+
+        // Still live: refuse rather than truncate an in-flight copy.
+        let error = destroy_copy_temp(&backend, &copies, &sessions, "vol-1", "copy-1", &locator)
+            .await
+            .expect_err("a live copy must not be reclaimed");
+        assert!(matches!(error, ChvError::Precondition { .. }));
+        assert!(temp.exists());
+
+        // A crafted basename is refused before any unlink.
+        let unrelated = mount.join("other.img");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let bad = common_nfs_locator(&mount, &unrelated);
+        let error = destroy_copy_temp(&backend, &copies, &sessions, "vol-1", "copy-1", &bad)
+            .await
+            .expect_err("an unrelated file must never be unlinked");
+        assert!(matches!(error, ChvError::InvalidArgument { .. }));
+        assert!(unrelated.exists());
+
+        // Cancelled: the reaper reclaims the temp and the session.
+        task.request_cancel();
+        destroy_copy_temp(&backend, &copies, &sessions, "vol-1", "copy-1", &locator)
+            .await
+            .unwrap();
+        assert!(!temp.exists());
+        assert!(sessions.find_by_volume("vol-1").is_none());
+        assert!(copies.get("copy-1").is_none());
+
+        // Idempotent: a second reclaim succeeds.
+        destroy_copy_temp(&backend, &copies, &sessions, "vol-1", "copy-1", &locator)
+            .await
+            .unwrap();
     }
 
     /// The commit's no-overwrite guarantee must be atomic. A `metadata` then

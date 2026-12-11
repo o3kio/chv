@@ -443,8 +443,13 @@ and journaled by the CP.
    switch is covered.
 9. **Reaper.** A dedicated `VolumeCopyReaper` (not the VM-shaped
    `MigrationReaper`) terminalises stale rows and destroys every temp named by a
-   terminal or missing operation after a grace window. Destroy is idempotent and
-   session-gated, which is what makes reclaim safe; it never touches a live copy.
+   terminal or missing operation after a grace window, through stord's
+   `DestroyVolumeCopy(copy_id, temp locator)`. stord validates the basename
+   (`{volume_id}.migr-{8hex}.img`) and export identity before unlinking, so a
+   stale or corrupt journal entry cannot delete an unrelated file; destroy is
+   idempotent and refuses a live, un-cancelled copy. The absolute temp path is
+   reported on `VolumeCopyStatus.temp_locator` and journaled by the CP (which
+   still composes no path).
 
 **5.7.1 Sparse sources.** The local backend has no `SEEK_HOLE`/`FIEMAP` fast path
 and writes zeros for holes, so a copy materialises them. Capacity is therefore
@@ -497,7 +502,7 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `ValidateExport(export_id)` | §5.3 + identity, options, capacity, findings. |
 | `AcquireVolumeLease` / `RenewVolumeLease` / `ReleaseVolumeLease` | §5.6; returns/uses `lease_epoch`; release idempotent. |
 | `GetExportHealth(export_id)` | capacity, latency probe, last error, degraded reason. |
-| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` / `CommitVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel, and the commit rename to the final path. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
+| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` / `CommitVolumeCopy` / `DestroyVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel, and the commit rename to the final path. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;

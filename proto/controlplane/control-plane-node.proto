@@ -713,6 +713,20 @@ service LifecycleService {
   rpc StopNetwork(StopNetworkRequest) returns (AckResponse);
   rpc RestartNetwork(RestartNetworkRequest) returns (AckResponse);
   rpc MigrateVm(MigrateVmRequest) returns (AckResponse);
+  // E08: offline local→nfs volume copy (nfs-shared-storage-spec §5.7).
+  // The control plane orchestrates and journals; the agent is a carrier for
+  // stord's `CopyVolume` family. Paths are node-local: the request names the
+  // export identity and lease, never a file path (D-E08-10).
+  rpc MigrateVolume(MigrateVolumeRequest) returns (AckResponse);
+  rpc GetVolumeMigrationStatus(GetVolumeMigrationStatusRequest)
+    returns (VolumeMigrationStatusResponse);
+  rpc CancelVolumeMigration(CancelVolumeMigrationRequest) returns (AckResponse);
+  rpc CommitVolumeMigration(CommitVolumeMigrationRequest)
+    returns (CommitVolumeMigrationResponse);
+  // Closes the stord copy session after the control plane has switched the
+  // locator. Kept separate from commit so the session fences a racing attach
+  // through the locator switch (D-E08-6).
+  rpc CloseVolumeMigration(CloseVolumeMigrationRequest) returns (AckResponse);
   rpc UpdateOverlay(UpdateOverlayRequest) returns (AckResponse);
   rpc SendGratuitousArp(SendGratuitousArpRequest) returns (AckResponse);
   // Operator egress for restart-interrupted (InspectRequired) operations.
@@ -885,6 +899,97 @@ enum MigrationMode {
 message MigrationVolumeAuthorization {
   string volume_id = 1;
   string token = 2;
+}
+
+// E08: control-plane → agent offline local→nfs volume copy.
+message MigrateVolumeRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  // The CP operation id; the agent derives stord's `copy_id` from it so a
+  // retried dispatch is idempotent.
+  string operation_id = 4;
+  // Source class: "local" | "local-file" | "localdisk" (raw only).
+  string source_class = 5;
+  // Destination class; only "nfs" is valid for v1.
+  string target_class = 6;
+  // Destination export identity (the registered storage profile the agent
+  // already advertises). These are the same fields `OpenVolume` validates;
+  // the agent derives the temp and final volume locators from them and NEVER
+  // accepts a locator on the wire (D-E08-10).
+  string nfs_mount_path = 7;
+  string nfs_fsid = 8;
+  // Lease the CP acquired for the copying node (D-CL1).
+  VolumeMigrationLease lease = 9;
+  // Fully-allocated capacity budget; stord refuses an oversubscribed copy.
+  uint64 capacity_bytes = 10;
+  // "sha256" (default) or empty.
+  string digest_algo = 11;
+  // 0 = stord default.
+  uint64 chunk_bytes = 12;
+}
+
+// Mirrors stord's VolumeLeaseGrant without importing the node package.
+message VolumeMigrationLease {
+  uint64 lease_epoch = 1;
+  string lease_holder_node_id = 2;
+  string lease_operation_id = 3;
+  int64 lease_expires_unix_ms = 4;
+}
+
+message GetVolumeMigrationStatusRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+}
+
+message VolumeMigrationStatusResponse {
+  ResultMeta meta = 1;
+  string volume_id = 2;
+  // Pending | Copying | Verifying | Completed | Failed | RolledBack
+  string phase = 3;
+  uint64 bytes_copied = 4;
+  uint64 total_bytes = 5;
+  string source_digest = 6;
+  string dest_digest = 7;
+  // Absolute temp path stord created, reported for the CP journal and reaper.
+  string temp_locator = 8;
+  // Machine-readable failure code and summary. Empty unless the copy failed.
+  string error_code = 9;
+  string error_message = 10;
+}
+
+message CancelVolumeMigrationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+}
+
+message CommitVolumeMigrationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+  // Target export identity, so the agent can derive the final
+  // `{mount}/{volume_id}.img` without receiving a locator (D-E08-10).
+  string nfs_mount_path = 5;
+  string nfs_fsid = 6;
+}
+
+message CommitVolumeMigrationResponse {
+  ResultMeta meta = 1;
+  string volume_id = 2;
+  // Absolute final path the temp was renamed to.
+  string final_locator = 3;
+}
+
+message CloseVolumeMigrationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
 }
 
 message CancelMigrationRequest {

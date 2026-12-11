@@ -2059,6 +2059,35 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             Err(error) => respond(error.to_proto_result(), String::new()),
         }
     }
+
+    /// E08 reaper: reclaim a copy's temp. The control plane journals the
+    /// absolute locator the agent reported; stord validates it and unlinks.
+    async fn destroy_volume_copy(
+        &self,
+        request: Request<proto::DestroyVolumeCopyRequest>,
+    ) -> Result<Response<proto::Result>, Status> {
+        let mut req = request.into_inner();
+        let temp = match Self::map_backend_locator(req.temp.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(error.to_proto_result())),
+        };
+        if let Err(error) = self.check_allowlist(&temp.backend_class) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        match volume_copy::destroy_copy_temp(
+            &*self.backend,
+            &self.volume_copies,
+            &self.sessions,
+            &req.volume_id,
+            &req.copy_id,
+            &temp,
+        )
+        .await
+        {
+            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Err(error) => Ok(Response::new(error.to_proto_result())),
+        }
+    }
 }
 
 /// Refuse an `nfs` copy destination that carries no usable CP grant, then

@@ -645,6 +645,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn destroy_volume_copy(
+            &self,
+            _req: Request<stord_proto::DestroyVolumeCopyRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn open_volume(
             &self,
             req: Request<stord_proto::OpenVolumeRequest>,
