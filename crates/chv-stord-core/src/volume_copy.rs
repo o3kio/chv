@@ -59,6 +59,7 @@ pub const UNSUPPORTED_CODE: &str = "VOLUME_MIGRATION_UNSUPPORTED";
 pub const IN_PROGRESS_CODE: &str = "VOLUME_MIGRATION_IN_PROGRESS";
 pub const CHECKSUM_MISMATCH_CODE: &str = "VOLUME_MIGRATION_CHECKSUM_MISMATCH";
 pub const NOT_READY_CODE: &str = "VOLUME_MIGRATION_NOT_READY";
+pub const CAPACITY_EXHAUSTED_CODE: &str = "NFS_CAPACITY_EXHAUSTED";
 
 /// Default copy chunk when `CopyOptions.chunk_bytes` is 0.
 pub const DEFAULT_COPY_CHUNK_BYTES: u64 = DIRTY_TRACKING_BLOCK_SIZE;
@@ -146,9 +147,17 @@ pub struct VolumeCopyTask {
     /// Empty between admission and a successful source open, then immutable.
     pub source_handle: RwLock<String>,
     pub state: RwLock<VolumeCopyState>,
-    /// Absolute final path once `CommitVolumeCopy` renamed the temp. A replay
-    /// returns this; the temp no longer exists.
+    /// Absolute final path once `CommitVolumeCopy` renamed the temp and the
+    /// directory sync succeeded. A replay returns this; the temp no longer
+    /// exists.
     committed_path: RwLock<Option<PathBuf>>,
+    /// Set the moment the rename/link succeeds, before the directory fsync. A
+    /// retry must treat this file as this task's own output and finish the
+    /// durability step, never as an unrelated `ALREADY_EXISTS`.
+    renamed_path: RwLock<Option<PathBuf>>,
+    /// Serializes commits of one copy: two concurrent calls must not both
+    /// rename/fsync/replay against the same temp.
+    commit_lock: tokio::sync::Mutex<()>,
     cancel: AtomicBool,
 }
 
@@ -170,6 +179,8 @@ impl VolumeCopyTask {
                 ..VolumeCopyState::default()
             }),
             committed_path: RwLock::new(None),
+            renamed_path: RwLock::new(None),
+            commit_lock: tokio::sync::Mutex::new(()),
             cancel: AtomicBool::new(false),
         }
     }
@@ -194,6 +205,10 @@ impl VolumeCopyTask {
 
     pub async fn committed_path(&self) -> Option<PathBuf> {
         self.committed_path.read().await.clone()
+    }
+
+    async fn renamed_path(&self) -> Option<PathBuf> {
+        self.renamed_path.read().await.clone()
     }
 
     /// Terminal check that never waits. Used by admission while iterating the
@@ -266,30 +281,60 @@ impl VolumeCopyTable {
     /// * the same `copy_id` returns the existing task (never a second loop);
     /// * a different live `copy_id` for the same `volume_id` is refused as
     ///   busy (`VOLUME_MIGRATION_IN_PROGRESS`).
-    pub async fn admit(&self, task: Arc<VolumeCopyTask>) -> Result<Arc<VolumeCopyTask>, ChvError> {
+    ///
+    /// The outcome distinguishes "I created it" from "someone else did". Only
+    /// the creator may open the source, create the temp, and start the loop:
+    /// a loser that ran setup would fail with `AlreadyExists` and then remove
+    /// the *winner's* registry entry.
+    pub async fn admit(&self, task: Arc<VolumeCopyTask>) -> Result<AdmitOutcome, ChvError> {
         let _guard = self.admission.lock().await;
         if let Some(existing) = self.get(&task.copy_id) {
-            return Ok(existing);
+            return Ok(AdmitOutcome::Existing(existing));
         }
         if let Some(live) = self.find_live_for_volume(&task.volume_id) {
             return Err(busy_error(&task.volume_id, &live.copy_id));
         }
         self.inner.insert(task.copy_id.clone(), task.clone());
-        Ok(task)
+        Ok(AdmitOutcome::Created(task))
+    }
+
+    /// Remove `task` only while the registry still points at this exact
+    /// allocation. A blind `remove(copy_id)` could delete a retry's or a
+    /// winner's entry after a losing attempt failed its own setup.
+    pub fn remove_task(&self, task: &Arc<VolumeCopyTask>) {
+        self.inner
+            .remove_if(&task.copy_id, |_, existing| Arc::ptr_eq(existing, task));
+    }
+}
+
+/// Whether [`VolumeCopyTable::admit`] created the task or found an existing
+/// one for the same `copy_id`.
+#[derive(Debug)]
+pub enum AdmitOutcome {
+    Created(Arc<VolumeCopyTask>),
+    Existing(Arc<VolumeCopyTask>),
+}
+
+/// Every refusal in this module is a coded precondition: deterministic, never
+/// retried, and carrying the contract code on the wire. `ChvError::Conflict`
+/// has no code field and would surface a bare `CONFLICT`, forcing the agent to
+/// string-match `human_summary`.
+fn coded_error(code: &str, reason: impl Into<String>) -> ChvError {
+    ChvError::Precondition {
+        code: code.to_string(),
+        reason: reason.into(),
     }
 }
 
 fn unsupported_error(reason: impl Into<String>) -> ChvError {
-    ChvError::Unimplemented {
-        reason: format!("{UNSUPPORTED_CODE}: {}", reason.into()),
-    }
+    coded_error(UNSUPPORTED_CODE, reason)
 }
 
 fn busy_error(volume_id: &str, copy_id: &str) -> ChvError {
-    ChvError::Conflict {
-        resource: format!("{IN_PROGRESS_CODE}: volume copy already live"),
-        id: format!("{volume_id} (copy_id {copy_id})"),
-    }
+    coded_error(
+        IN_PROGRESS_CODE,
+        format!("volume {volume_id} already has a live copy (copy_id {copy_id})"),
+    )
 }
 
 /// Render a status for the wire. Content-free by construction: digests are
@@ -376,6 +421,11 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     validate_classes(&request.source, &request.dest)?;
     let chunk_bytes = validate_options(&request.options)?;
 
+    // The export fence, before anything is written through the mount. The
+    // control plane's preflight ran on a different host at a different time;
+    // it cannot prove this mount is still the expected NFS export.
+    backend.verify_export(&request.dest).await?;
+
     let temp_path = nfs_volume_path(&request.dest)?;
     let final_name = format!("{volume_id}.img");
     if temp_path.file_name().and_then(|name| name.to_str()) == Some(final_name.as_str()) {
@@ -427,17 +477,25 @@ pub(crate) async fn start_copy<B: StorageBackend>(
         String::new(),
         0,
     ));
-    let task = match copies.admit(task).await {
-        Ok(task) => task,
-        Err(error) => return Err(error),
+    let task = match copies.admit(task).await? {
+        AdmitOutcome::Created(task) => task,
+        AdmitOutcome::Existing(existing) => return Ok(copy_response(&existing).await),
     };
 
     // From here every error must release the reservation and the temporary
     // resources acquired for this attempt.
+    // A read-only copy source must never be created. The local backend's
+    // `open` creates/seeds a missing path by default, so without this a source
+    // removed between the metadata check above and this call would be
+    // recreated as sparse zeros and "verified" against itself.
+    let mut source_locator = request.source.clone();
+    source_locator
+        .options
+        .insert("create_if_missing".to_string(), "false".to_string());
     let source = match backend
         .open(
             &volume_id,
-            &request.source,
+            &source_locator,
             &DevicePolicy {
                 read_only: true,
                 ..DevicePolicy::default()
@@ -447,7 +505,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     {
         Ok(export) => export,
         Err(error) => {
-            copies.remove(&copy_id);
+            copies.remove_task(&task);
             return Err(error);
         }
     };
@@ -458,7 +516,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     {
         Ok(size) => size,
         Err(error) => {
-            copies.remove(&copy_id);
+            copies.remove_task(&task);
             let _ = backend.close(&volume_id, &source.attachment_handle).await;
             return Err(error);
         }
@@ -467,7 +525,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     if let Err(error) =
         ensure_raw_source(&*backend, &volume_id, &source.attachment_handle, size_bytes).await
     {
-        copies.remove(&copy_id);
+        copies.remove_task(&task);
         let _ = backend.close(&volume_id, &source.attachment_handle).await;
         return Err(error);
     }
@@ -476,7 +534,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     // the resume signal, not a new copy (the CP/agent polls the same
     // copy_id). ENOSPC maps to the contract's capacity code.
     if let Err(error) = create_temp(&temp_path, size_bytes).await {
-        copies.remove(&copy_id);
+        copies.remove_task(&task);
         let _ = backend.close(&volume_id, &source.attachment_handle).await;
         return Err(error);
     }
@@ -515,6 +573,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
         source_handle: source.attachment_handle.clone(),
         dest_handle: handle_for_path(&volume_id, &temp_path),
         temp_path: temp_path.clone(),
+        dest_locator: request.dest.clone(),
         size_bytes,
         chunk_bytes,
     };
@@ -523,7 +582,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
     Ok(copy_response(&task).await)
 }
 
-async fn copy_response(task: &VolumeCopyTask) -> proto::CopyVolumeResponse {
+pub(crate) async fn copy_response(task: &VolumeCopyTask) -> proto::CopyVolumeResponse {
     proto::CopyVolumeResponse {
         result: Some(proto::Result {
             status: chv_errors::ErrorCode::OK.to_string(),
@@ -631,12 +690,10 @@ async fn ensure_raw_source<B: StorageBackend>(
 /// plain `Io` naming the path.
 fn copy_io_error(path: &Path, error: std::io::Error) -> ChvError {
     if error.raw_os_error() == Some(libc::ENOSPC) {
-        return ChvError::ResourceExhausted {
-            reason: format!(
-                "NFS_CAPACITY_EXHAUSTED: copy to '{}' ran out of space: {error}",
-                path.display()
-            ),
-        };
+        return coded_error(
+            CAPACITY_EXHAUSTED_CODE,
+            format!("copy to '{}' ran out of space: {error}", path.display()),
+        );
     }
     ChvError::Io {
         path: path.display().to_string(),
@@ -663,12 +720,10 @@ async fn create_temp(path: &Path, size_bytes: u64) -> Result<(), ChvError> {
                 });
             }
             Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
-                return Err(ChvError::ResourceExhausted {
-                    reason: format!(
-                        "NFS_CAPACITY_EXHAUSTED: failed to create copy temp '{}': {error}",
-                        path.display()
-                    ),
-                });
+                return Err(coded_error(
+                    CAPACITY_EXHAUSTED_CODE,
+                    format!("failed to create copy temp '{}': {error}", path.display()),
+                ));
             }
             Err(error) => return Err(copy_io_error(&path, error)),
         };
@@ -689,6 +744,8 @@ struct CopyJob {
     source_handle: String,
     dest_handle: String,
     temp_path: PathBuf,
+    /// The class `nfs` locator for the temp, re-fenced before digesting.
+    dest_locator: BackendLocator,
     size_bytes: u64,
     chunk_bytes: u64,
 }
@@ -840,27 +897,28 @@ async fn copy_loop<B: StorageBackend>(
         .await
         .map_err(CopyError::Other)?;
 
+    // Re-prove the mount before hashing: the digest is the evidence the CP
+    // commits on, so it must be read through the export this locator names.
+    backend
+        .verify_export(&job.dest_locator)
+        .await
+        .map_err(CopyError::Other)?;
+
     task.set_phase(VolumeCopyPhase::Verifying).await;
 
     // The single digest implementation: `compute_volume_digest` streams the
     // full logical range through `read_block` on both sides. A second
     // implementation is exactly the failure this epic exists to prevent.
+    // Errors are preserved (not wrapped as `Internal`) so the caller still
+    // sees the real code (I/O, unmounted export, …).
     let source_digest =
         compute_volume_digest(backend, &job.volume_id, &job.source_handle, job.size_bytes)
             .await
-            .map_err(|error| {
-                CopyError::Other(ChvError::Internal {
-                    reason: format!("source digest failed: {error}"),
-                })
-            })?;
+            .map_err(|message| digest_error(&job.volume_id, "source", message))?;
     let dest_digest =
         compute_volume_digest(backend, &job.volume_id, &job.dest_handle, job.size_bytes)
             .await
-            .map_err(|error| {
-                CopyError::Other(ChvError::Internal {
-                    reason: format!("destination digest failed: {error}"),
-                })
-            })?;
+            .map_err(|message| digest_error(&job.volume_id, "destination", message))?;
 
     task.store_digests(source_digest.clone(), dest_digest.clone())
         .await;
@@ -897,6 +955,10 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
     };
     let final_path = nfs_volume_path(final_locator)?;
 
+    // Serialize commits of one copy: two concurrent calls must not both
+    // rename/fsync/replay against the same temp.
+    let _commit = task.commit_lock.lock().await;
+
     if let Some(committed) = task.committed_path().await {
         if committed != final_path {
             return Err(ChvError::InvalidArgument {
@@ -911,21 +973,40 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
         return Ok(committed);
     }
 
+    // A rename that succeeded but whose directory fsync failed leaves this
+    // task's own output at `renamed_path`. Finish the durability step instead
+    // of classifying our own file as an unrelated `ALREADY_EXISTS`; otherwise
+    // one EIO on the directory makes commit permanently unrecoverable.
+    if let Some(renamed) = task.renamed_path().await {
+        if renamed != final_path {
+            return Err(ChvError::InvalidArgument {
+                field: "final_dest.locator".to_string(),
+                reason: format!(
+                    "copy '{copy_id}' was renamed to '{}', not '{}'",
+                    renamed.display(),
+                    final_path.display()
+                ),
+            });
+        }
+        backend.verify_export(final_locator).await?;
+        let final_handle = handle_for_path(&task.volume_id, &final_path);
+        backend.sync_volume(&task.volume_id, &final_handle).await?;
+        *task.committed_path.write().await = Some(final_path.clone());
+        return Ok(final_path);
+    }
+
     if !task.is_terminal().await {
-        return Err(ChvError::Conflict {
-            resource: format!("{}: volume copy is not verified yet", NOT_READY_CODE),
-            id: copy_id.to_string(),
-        });
+        return Err(coded_error(
+            NOT_READY_CODE,
+            format!("volume copy '{copy_id}' is not verified yet"),
+        ));
     }
     let phase = task.state.read().await.phase;
     if phase != VolumeCopyPhase::Completed {
-        return Err(ChvError::Conflict {
-            resource: format!(
-                "{}: volume copy '{copy_id}' is {phase:?}, not verified",
-                NOT_READY_CODE
-            ),
-            id: copy_id.to_string(),
-        });
+        return Err(coded_error(
+            NOT_READY_CODE,
+            format!("volume copy '{copy_id}' is {phase:?}, not verified"),
+        ));
     }
 
     let expected_name = format!("{}.img", task.volume_id);
@@ -949,28 +1030,17 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
         });
     }
 
-    // Rename overwrites on POSIX, so an existing unrelated final path must be
-    // refused explicitly. The committed-path replay above already returned, so
-    // anything here is not this copy's own output.
-    match tokio::fs::metadata(&final_path).await {
-        Ok(_) => {
-            return Err(ChvError::AlreadyExists {
-                resource: "volume copy destination".to_string(),
-                id: final_path.display().to_string(),
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(ChvError::Io {
-                path: final_path.display().to_string(),
-                source: error,
-            })
-        }
-    }
+    // The mount can be unmounted or replaced while the copy was in flight;
+    // re-prove it immediately before the rename, the last write of the
+    // operation.
+    backend.verify_export(final_locator).await?;
 
+    // Atomic no-replace. A `metadata`-then-`rename` check is a TOCTOU: two
+    // commits (or another process) could both see the final path absent, and
+    // the second `rename(2)` would silently replace the first volume.
     let temp_path = task.temp_path.clone();
     let rename_to = final_path.clone();
-    tokio::task::spawn_blocking(move || std::fs::rename(&temp_path, &rename_to))
+    let outcome = tokio::task::spawn_blocking(move || rename_noreplace(&temp_path, &rename_to))
         .await
         .map_err(|error| ChvError::Internal {
             reason: format!("commit rename task panicked: {error}"),
@@ -979,6 +1049,18 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
             path: final_path.display().to_string(),
             source: error,
         })?;
+    match outcome {
+        RenameOutcome::Renamed => {}
+        RenameOutcome::AlreadyExists => {
+            return Err(ChvError::AlreadyExists {
+                resource: "volume copy destination".to_string(),
+                id: final_path.display().to_string(),
+            })
+        }
+    }
+    // Record our own output before the fsync, so a retry after an fsync error
+    // completes the commit instead of refusing its own file.
+    *task.renamed_path.write().await = Some(final_path.clone());
 
     // The rename is only durable once the directory entry is fsynced; reuse
     // the backend primitive so there is exactly one durability path.
@@ -993,6 +1075,75 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
         "offline volume copy committed; temp renamed into place"
     );
     Ok(final_path)
+}
+
+/// `compute_volume_digest` reports a `String`; the copy needs a typed error so
+/// the agent is not handed `INTERNAL_ERROR` for an unreadable file or a
+/// vanished mount. It is an I/O-class failure, not a logic error.
+fn digest_error(volume_id: &str, side: &str, message: String) -> CopyError {
+    CopyError::Other(ChvError::Io {
+        path: format!("{side} of volume {volume_id}"),
+        source: std::io::Error::other(message),
+    })
+}
+
+enum RenameOutcome {
+    Renamed,
+    AlreadyExists,
+}
+
+/// Atomic no-replace rename.
+///
+/// `RENAME_NOREPLACE` is the primary path. Filesystems that do not implement
+/// it (NFS servers vary) fall back to `link(2)` + `unlink(2)`: `link` fails
+/// with `EEXIST` atomically, which is the guarantee we need, and the unlink is
+/// best-effort because a leftover hard link to the commit output is harmless
+/// (the reaper reclaims it) while a failure to report success would not be.
+fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<RenameOutcome> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src = std::ffi::CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let dst = std::ffi::CString::new(destination.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: both pointers are valid NUL-terminated strings for the
+        // duration of the call; `renameat2` does not retain them.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(RenameOutcome::Renamed);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EEXIST) => return Ok(RenameOutcome::AlreadyExists),
+            // The filesystem/kernel does not support the flag: fall through to
+            // the portable link-based path.
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {}
+            _ => return Err(error),
+        }
+    }
+
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => {
+            // The final name now exists with the full content; removing the
+            // temp name is cleanup, not part of the atomic guarantee.
+            let _ = std::fs::remove_file(source);
+            Ok(RenameOutcome::Renamed)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(RenameOutcome::AlreadyExists)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Cooperative cancel for a running copy. A missing `copy_id` is
@@ -1040,8 +1191,12 @@ mod tests {
     const NFS_TEST_FSID: &str = "00000000000000ab";
 
     fn service(root: &Path) -> StorageServiceImpl<LocalFileBackend> {
+        // The copy path re-runs the export fence; the test mount is a plain
+        // directory, so fake the statfs result to match `NFS_TEST_FSID`.
+        let backend = LocalFileBackend::new(root.to_path_buf())
+            .with_nfs_statfs(|_| Ok((0x6969_i64, 0xab_u64)));
         StorageServiceImpl::new(
-            Arc::new(LocalFileBackend::new(root.to_path_buf())),
+            Arc::new(backend),
             Arc::new(SessionTable::new()),
             Arc::new(Metrics::new()),
             root.to_path_buf(),
@@ -1281,12 +1436,8 @@ mod tests {
         )
         .await;
         let result = response.result.expect("result must be present");
-        assert_eq!(result.error_code, "UNIMPLEMENTED");
-        assert!(
-            result.human_summary.contains(UNSUPPORTED_CODE),
-            "the refusal must name the contract code: {}",
-            result.human_summary
-        );
+        assert_eq!(result.error_code, UNSUPPORTED_CODE);
+        assert_eq!(result.status, "FAILED_PRECONDITION");
         assert!(!temp.exists(), "a refused copy must not create the temp");
     }
 
@@ -1397,12 +1548,8 @@ mod tests {
         )
         .await;
         let result = second.result.expect("result must be present");
-        assert_eq!(result.error_code, "CONFLICT");
-        assert!(
-            result.human_summary.contains(IN_PROGRESS_CODE),
-            "the refusal must name the busy code: {}",
-            result.human_summary
-        );
+        assert_eq!(result.error_code, IN_PROGRESS_CODE);
+        assert_eq!(result.status, "FAILED_PRECONDITION");
         assert!(!temp_b.exists(), "a refused copy must not create its temp");
     }
 
@@ -1456,6 +1603,11 @@ mod tests {
                 source_handle,
                 dest_handle: handle_for("vol-1", &decoy),
                 temp_path: temp.clone(),
+                dest_locator: BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: temp.to_string_lossy().into_owned(),
+                    options: Default::default(),
+                },
                 size_bytes: bytes.len() as u64,
                 chunk_bytes: 1024,
             },
@@ -1594,10 +1746,10 @@ mod tests {
         .await
         .expect_err("an unverified copy must not be committed");
         match error {
-            ChvError::Conflict { resource, .. } => {
-                assert!(resource.contains(NOT_READY_CODE), "{resource}")
+            ChvError::Precondition { code, .. } => {
+                assert_eq!(code, NOT_READY_CODE, "{code}")
             }
-            other => panic!("expected a typed not-ready conflict, got {other:?}"),
+            other => panic!("expected a coded not-ready refusal, got {other:?}"),
         }
         assert!(temp.exists(), "a refused commit must leave the temp");
         assert!(!final_path.exists());
@@ -1713,8 +1865,8 @@ mod tests {
         request.options.as_mut().unwrap().digest_algo = "blake3".to_string();
         let response = call_copy(&svc, request).await;
         let result = response.result.expect("result must be present");
-        assert_eq!(result.error_code, "UNIMPLEMENTED");
-        assert!(result.human_summary.contains(UNSUPPORTED_CODE));
+        assert_eq!(result.error_code, UNSUPPORTED_CODE);
+        assert_eq!(result.status, "FAILED_PRECONDITION");
     }
 
     #[tokio::test]
@@ -1758,7 +1910,7 @@ mod tests {
             1,
         ));
         let error = table.admit(second).await.expect_err("busy volume");
-        assert!(matches!(error, ChvError::Conflict { .. }));
+        assert!(matches!(error, ChvError::Precondition { .. }));
         assert!(error.to_string().contains(IN_PROGRESS_CODE));
 
         // Same copy_id returns the existing task rather than a second one.
@@ -1770,7 +1922,82 @@ mod tests {
             1,
         ));
         let admitted = table.admit(replay).await.unwrap();
+        let AdmitOutcome::Existing(admitted) = admitted else {
+            panic!("a repeated copy_id must reuse the existing task");
+        };
         assert!(Arc::ptr_eq(&admitted, &first));
         assert!(table.find_live_for_volume("vol-1").is_some());
+    }
+
+    /// A copy that completed and was committed is followed by a normal attach
+    /// as the control plane closes the copy session. A lost-response retry of
+    /// the original `CopyVolume` must report the recorded status, not trip the
+    /// non-copy session gate as `VOLUME_MIGRATION_IN_PROGRESS`.
+    #[tokio::test]
+    async fn replay_after_a_normal_attach_returns_the_recorded_status() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = root.path().join("source.img");
+        let bytes = pattern(2048, 13);
+        std::fs::write(&source, &bytes).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+
+        let svc = service(root.path());
+        let request = copy_request("vol-1", "copy-1", &source, &mount, &temp, 512);
+        let _ = call_copy(&svc, request.clone()).await;
+        let completed = wait_terminal(&svc, "copy-1").await;
+        assert_eq!(
+            proto::VolumeCopyPhase::try_from(completed.phase).unwrap(),
+            proto::VolumeCopyPhase::Completed
+        );
+
+        // The CP has moved on: the copy session is gone and the volume is
+        // attached normally in the guest's runtime directory.
+        let attached = root.path().join("vol-1.img");
+        std::fs::write(&attached, &bytes).unwrap();
+        svc.sessions().upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: Some("vm-1".to_string()),
+            attachment_handle: handle_for("vol-1", &attached),
+            export_kind: "disk".to_string(),
+            export_path: attached.to_string_lossy().into_owned(),
+            runtime_status: "open".to_string(),
+        });
+
+        let replay = call_copy(&svc, request).await;
+        let result = replay.result.expect("result must be present");
+        assert_eq!(result.error_code, "OK");
+        let status = replay.status.expect("status must be present");
+        assert_eq!(status.phase, completed.phase);
+        assert_eq!(status.source_digest, completed.source_digest);
+        assert_eq!(status.dest_digest, completed.dest_digest);
+    }
+
+    /// The commit's no-overwrite guarantee must be atomic. A `metadata` then
+    /// `rename` would let a second commit replace the first, so the rename
+    /// itself has to refuse an existing final name.
+    #[test]
+    fn rename_noreplace_never_replaces_an_existing_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.img");
+        let second = dir.path().join("second.img");
+        let final_path = dir.path().join("vol-1.img");
+        std::fs::write(&first, b"committed").unwrap();
+        std::fs::write(&second, b"intruder").unwrap();
+
+        assert!(matches!(
+            rename_noreplace(&first, &final_path).unwrap(),
+            RenameOutcome::Renamed
+        ));
+        assert!(matches!(
+            rename_noreplace(&second, &final_path).unwrap(),
+            RenameOutcome::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"committed");
+        assert!(
+            second.exists(),
+            "the losing rename must not consume its source"
+        );
     }
 }

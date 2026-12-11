@@ -963,6 +963,15 @@ impl StorageBackend for IscsiBackend {
         })
     }
 
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+        if locator.backend_class == "nfs" {
+            return Err(ChvError::Unimplemented {
+                reason: "class nfs is served by the local backend, not this one".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn volume_size(&self, volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
         let path = self.device_path(volume_id);
         // Use blockdev to get size of iSCSI device.

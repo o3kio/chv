@@ -242,6 +242,15 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// unqualified primitives.
     async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError>;
 
+    /// Re-prove that a class `nfs` locator's mount is still the expected NFS
+    /// export (`fstype` + `fsid`). Non-`nfs` classes return `Ok(())`.
+    ///
+    /// E08: the offline copy writes, fsyncs, digests, and renames through the
+    /// mount, so it re-runs the fence at each of those points. Control-plane
+    /// preflight cannot close the window — it runs before the write and the
+    /// export can be unmounted or replaced afterwards.
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError>;
+
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError>;
 
     async fn create_receiving_volume(
@@ -469,6 +478,10 @@ impl StorageBackend for Box<dyn StorageBackend> {
 
     async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError> {
         (**self).sync_volume(volume_id, handle).await
+    }
+
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+        (**self).verify_export(locator).await
     }
 
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError> {

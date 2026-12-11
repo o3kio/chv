@@ -397,11 +397,16 @@ and journaled by the CP.
    `{mount}/{volume_id}.migr-{op8}.img` from its own export configuration. The
    CP journals the temp/final locators the agent reports back, for the reaper
    and for evidence.
-4. **Copy (stord).** `CopyVolume` opens the source read-only, creates the temp
-   with `O_EXCL`, sizes it to `capacity_bytes`, copies in bounded chunks, and
-   **fsyncs the file and the parent directory before any digest is computed**.
-   A missing `fsync` would let a digest be computed from page cache and a power
-   loss truncate an apparently "verified" volume.
+4. **Copy (stord).** `CopyVolume` re-proves the export identity (`fstype` +
+   `fsid`) before writing anything through the mount, opens the source
+   read-only **with create-on-missing disabled** (a vanished source must fail,
+   never be reseeded as zeros), creates the temp with `O_EXCL`, sizes it to
+   `capacity_bytes`, copies in bounded chunks, and **fsyncs the file and the
+   parent directory before any digest is computed**. A missing `fsync` would
+   let a digest be computed from page cache and a power loss truncate an
+   apparently "verified" volume. The fence is re-run before the destination
+   digest: CP preflight runs on another host at another time and cannot prove
+   this mount is still the expected export.
 5. **Verify.** SHA-256 (`"sha256:" || 32 bytes`) over the full logical range,
    computed by stord for the source and the temp and compared by the CP. Equal
    size is not evidence. A mismatch is `VOLUME_MIGRATION_CHECKSUM_MISMATCH`: the
@@ -410,9 +415,14 @@ and journaled by the CP.
    contract); the CP records both digests rather than claiming it verified bytes
    itself.
 6. **Commit.** The CP compares the two digests, then calls stord's
-   `CommitVolumeCopy`, which `rename(2)`s the temp to `{mount}/{volume_id}.img`
-   in the same parent and fsyncs the directory (the CP never mounts the export;
-   ADR-004). Only then does one CP transaction switch
+   `CommitVolumeCopy`, which re-runs the export fence, renames the temp to
+   `{mount}/{volume_id}.img` in the same parent with an **atomic no-replace**
+   operation (`renameat2(RENAME_NOREPLACE)`, `link(2)` fallback) and fsyncs the
+   directory; it records the renamed path before the fsync so a post-rename
+   fsync failure is finished on retry rather than refused as an unrelated file.
+   A `metadata`-then-`rename` check would let two commits both observe the final
+   path absent and the second silently replace the first volume manifest. The CP
+   never mounts the export (ADR-004). Only then does one CP transaction switch
    `storage_class`/`image_type = raw`/`migratable`/locator/`storage_pool_ref` and
    bump `volume_desired_state.desired_generation`. The `volume_id` does not
    change: VM specs, snapshots, and lease rows key on it. The destination lease

@@ -42,6 +42,18 @@ pub enum ChvError {
     #[error("unimplemented: {reason}")]
     Unimplemented { reason: String },
 
+    /// A deterministic refusal that carries a stable contract code
+    /// (`VOLUME_MIGRATION_UNSUPPORTED`, `VOLUME_MIGRATION_IN_PROGRESS`, …).
+    ///
+    /// The code is the machine-readable half of the refusal: callers branch on
+    /// it, never on the message, and must not retry it. Maps to
+    /// `FAILED_PRECONDITION` (HTTP 409, gRPC `FAILED_PRECONDITION`). Raw
+    /// `Result.error_code` fields that predate this variant keep their
+    /// transport code; stord's copy RPCs surface `code` itself so the agent
+    /// does not string-match `human_summary`.
+    #[error("precondition failed: {code} — {reason}")]
+    Precondition { code: String, reason: String },
+
     /// A cluster capability is present but disabled by configuration
     /// (`cluster.enabled`/`migration.live.enabled`/… is false). Distinct from
     /// `Unimplemented` so callers and operators can tell "not built" from
@@ -194,10 +206,10 @@ impl ChvError {
             ChvError::ResourceExhausted { .. } => ErrorCode::RESOURCE_EXHAUSTED,
             ChvError::NetworkUnavailable { .. } => ErrorCode::NETWORK_UNAVAILABLE,
             ChvError::Unimplemented { .. } => ErrorCode::UNIMPLEMENTED,
+            ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::FeatureDisabled { .. } => ErrorCode::FEATURE_DISABLED,
             ChvError::TopologyMismatch { .. } => ErrorCode::TOPOLOGY_MISMATCH,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
-            ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
@@ -294,6 +306,9 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::unavailable(format!("{resource} unavailable"))
             }
             ChvError::Unimplemented { reason } => tonic::Status::unimplemented(reason.clone()),
+            ChvError::Precondition { code, reason } => {
+                tonic::Status::failed_precondition(format!("{code}: {reason}"))
+            }
             ChvError::FeatureDisabled { feature } => {
                 tonic::Status::unimplemented(format!("feature disabled: {feature}"))
             }
@@ -442,6 +457,25 @@ mod tests {
                 .contains("MIGRATION_DEST_PATH_MISMATCH"),
             "{}",
             tonic_status.message()
+        );
+    }
+
+    /// E08: a coded refusal keeps its contract code as the machine-readable
+    /// code, and the transport class is `FAILED_PRECONDITION` (409) so a
+    /// caller never retries it as a transient failure.
+    #[test]
+    fn precondition_keeps_the_contract_code_and_maps_to_failed_precondition() {
+        let err = ChvError::Precondition {
+            code: "VOLUME_MIGRATION_IN_PROGRESS".to_string(),
+            reason: "another copy is live".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::FAILED_PRECONDITION);
+        let status = tonic::Status::from(err);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("VOLUME_MIGRATION_IN_PROGRESS"),
+            "the contract code must survive the transport mapping: {}",
+            status.message()
         );
     }
 }

@@ -734,6 +734,15 @@ impl StorageBackend for CephRbdBackend {
         })
     }
 
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+        if locator.backend_class == "nfs" {
+            return Err(ChvError::Unimplemented {
+                reason: "class nfs is served by the local backend, not this one".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn volume_size(&self, volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
         let spec = self.image_spec(volume_id);
         let out = self.run_rbd(&["info", &spec, "--format", "json"]).await?;

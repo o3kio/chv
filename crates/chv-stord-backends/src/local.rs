@@ -202,6 +202,28 @@ pub fn nfs_volume_path(locator: &BackendLocator) -> Result<PathBuf, ChvError> {
     Ok(NfsLocatorSpec::parse(locator)?.volume_path)
 }
 
+/// Re-run the export-identity fence for a class `nfs` locator.
+///
+/// [`nfs_volume_path`] parses and containment-checks the locator but
+/// deliberately does not `statfs`; a caller that is about to *write* through
+/// the mount (the offline copy, and the witness it writes) must also prove the
+/// mount is still the expected NFS export. CP preflight cannot close this
+/// window: it runs before the write and the export can be unmounted or
+/// replaced in between. Runs on the blocking pool.
+pub async fn verify_nfs_export_identity(locator: &BackendLocator) -> Result<(), ChvError> {
+    let spec = NfsLocatorSpec::parse(locator)?;
+    let mount = spec.mount_path;
+    let expected_fsid = spec.expected_fsid;
+    tokio::task::spawn_blocking(move || {
+        verify_nfs_export_with(&mount, &expected_fsid, statfs_export)
+    })
+    .await
+    .map_err(|error| ChvError::BackendUnavailable {
+        backend: "nfs".to_string(),
+        reason: format!("NFS_EXPORT_UNMOUNTED: statfs task failed: {error}"),
+    })?
+}
+
 fn required_nfs_option<'a>(locator: &'a BackendLocator, key: &str) -> Result<&'a str, ChvError> {
     match locator.options.get(key).map(|value| value.trim()) {
         Some(value) if !value.is_empty() => Ok(value),
@@ -377,9 +399,14 @@ fn statfs_export(mount: &Path) -> std::io::Result<(i64, u64)> {
     Ok((stat.f_type as i64, fsid))
 }
 
+/// The injectable `statfs` seam: production is [`statfs_export`]; tests
+/// replace it so the NFS fence decision can run against a plain directory.
+type NfsStatfs = dyn Fn(&Path) -> std::io::Result<(i64, u64)> + Send + Sync;
+
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
+    nfs_statfs: Arc<NfsStatfs>,
 }
 
 impl LocalFileBackend {
@@ -387,7 +414,20 @@ impl LocalFileBackend {
         Self {
             runtime_dir,
             dirty_trackers: Arc::new(RwLock::new(HashMap::new())),
+            nfs_statfs: Arc::new(statfs_export),
         }
+    }
+
+    /// Test seam for the NFS export-identity fence. Production code must not
+    /// call this: the real fence is the only thing standing between a
+    /// mis-mounted export and a verified copy.
+    #[doc(hidden)]
+    pub fn with_nfs_statfs<F>(mut self, statfs: F) -> Self
+    where
+        F: Fn(&Path) -> std::io::Result<(i64, u64)> + Send + Sync + 'static,
+    {
+        self.nfs_statfs = Arc::new(statfs);
+        self
     }
 
     fn resolve_path(&self, locator: &BackendLocator) -> PathBuf {
@@ -411,8 +451,9 @@ impl LocalFileBackend {
     async fn verify_nfs_export(&self, mount: &Path, expected_fsid: &str) -> Result<(), ChvError> {
         let mount = mount.to_path_buf();
         let expected_fsid = expected_fsid.to_string();
+        let statfs = self.nfs_statfs.clone();
         tokio::task::spawn_blocking(move || {
-            verify_nfs_export_with(&mount, &expected_fsid, statfs_export)
+            verify_nfs_export_with(&mount, &expected_fsid, |path| statfs(path))
         })
         .await
         .map_err(|error| ChvError::BackendUnavailable {
@@ -776,6 +817,20 @@ impl StorageBackend for LocalFileBackend {
             })?;
 
         if !path_exists {
+            // E08: a read-only consumer (the offline copy) must never create or
+            // seed its source. A source that disappears between the caller's
+            // metadata check and this open would otherwise be recreated as a
+            // sparse file of zeros, copied, and "verified" against itself.
+            if locator
+                .options
+                .get("create_if_missing")
+                .is_some_and(|value| value.trim() == "false")
+            {
+                return Err(ChvError::NotFound {
+                    resource: "volume file".to_string(),
+                    id: path.display().to_string(),
+                });
+            }
             let size_bytes = self.parse_size_bytes(locator)?;
             let seed_from = locator
                 .options
@@ -1624,6 +1679,15 @@ impl StorageBackend for LocalFileBackend {
             backend: "local".to_string(),
             reason: format!("sync_volume task panicked: {}", e),
         })?
+    }
+
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+        if locator.backend_class != "nfs" {
+            return Ok(());
+        }
+        let spec = NfsLocatorSpec::parse(locator)?;
+        self.verify_nfs_export(&spec.mount_path, &spec.expected_fsid)
+            .await
     }
 
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError> {
@@ -2853,6 +2917,74 @@ mod tests {
                 "{class} must be refused"
             );
         }
+    }
+
+    /// E08: the copy path re-runs the export fence through `verify_export`.
+    /// A matching `(fstype, fsid)` passes; a replaced mount is refused before
+    /// anything is written through it.
+    #[tokio::test]
+    async fn verify_export_checks_fstype_and_fsid_for_nfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        let matching = LocalFileBackend::new(dir.path().to_path_buf())
+            .with_nfs_statfs(|_| Ok((NFS_SUPER_MAGIC as i64, 0xab_u64)));
+        matching
+            .verify_export(&locator)
+            .await
+            .expect("a matching export must pass");
+
+        let wrong_fstype = LocalFileBackend::new(dir.path().to_path_buf())
+            .with_nfs_statfs(|_| Ok((0xef53_i64, 0xab_u64)));
+        let (backend, reason) = backend_unavailable_reason(
+            wrong_fstype
+                .verify_export(&locator)
+                .await
+                .expect_err("a local filesystem is not the export"),
+        );
+        assert_eq!(backend, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "unexpected reason: {reason}"
+        );
+
+        let wrong_fsid = LocalFileBackend::new(dir.path().to_path_buf())
+            .with_nfs_statfs(|_| Ok((NFS_SUPER_MAGIC as i64, 0xcd_u64)));
+        assert!(
+            wrong_fsid.verify_export(&locator).await.is_err(),
+            "a replaced export has a different fsid"
+        );
+    }
+
+    /// E08: a copy source is opened with `create_if_missing=false`, so a
+    /// volume that vanished must fail instead of being reseeded as zeros and
+    /// copied as if it were real data.
+    #[tokio::test]
+    async fn open_without_create_refuses_a_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let missing = dir.path().join("missing.img");
+        let mut locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: missing.to_string_lossy().into_owned(),
+            options: Default::default(),
+        };
+        locator
+            .options
+            .insert("create_if_missing".to_string(), "false".to_string());
+
+        let result = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await;
+        match result {
+            Err(ChvError::NotFound { .. }) => {}
+            Err(other) => panic!("expected NotFound, got {other}"),
+            Ok(_) => panic!("a missing no-create source must not be opened"),
+        }
+        assert!(
+            !missing.exists(),
+            "the failed open must not create the file"
+        );
     }
 
     #[tokio::test]

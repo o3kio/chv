@@ -32,6 +32,17 @@ pub(crate) trait ChvErrorProtoExt {
 
 impl ChvErrorProtoExt for ChvError {
     fn to_proto_result(&self) -> proto::Result {
+        // E08: a coded precondition puts the *contract* code in `error_code`,
+        // the field the agent branches on. The generic `FAILED_PRECONDITION`
+        // class stays in `status`, so an agent can still recognise the
+        // transport class without string-matching `human_summary`.
+        if let ChvError::Precondition { code, reason } = self {
+            return proto::Result {
+                status: chv_errors::ErrorCode::FAILED_PRECONDITION.to_string(),
+                error_code: code.clone(),
+                human_summary: reason.clone(),
+            };
+        }
         let (status, error_code, human_summary) = self.to_result_fields();
         proto::Result {
             status: status.to_string(),
@@ -1910,6 +1921,26 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         }
 
+        // Idempotency first. A repeated copy_id reports the recorded status
+        // and must not re-adjudicate sessions, lease authority, or freshness:
+        // once the copy committed, the CP legitimately closes the copy session
+        // and attaches the volume normally, so a lost-response retry would
+        // otherwise hit the non-copy session gate below and turn a success
+        // into `VOLUME_MIGRATION_IN_PROGRESS`.
+        if let Some(existing) = self.volume_copies.get(&req.copy_id) {
+            if existing.volume_id != req.volume_id {
+                let error = ChvError::InvalidArgument {
+                    field: "copy_id".to_string(),
+                    reason: format!(
+                        "copy_id '{}' belongs to volume '{}', not '{}'",
+                        req.copy_id, existing.volume_id, req.volume_id
+                    ),
+                };
+                return Ok(Response::new(copy_volume_error(&req, &error)));
+            }
+            return Ok(Response::new(volume_copy::copy_response(&existing).await));
+        }
+
         // The CP detaches the volume before the copy; anything still open
         // under a non-copy session is a stale attach and must be resolved
         // before stord starts reading the source.
@@ -1925,16 +1956,15 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             return Ok(Response::new(copy_volume_error(&req, &error)));
         }
 
-        // A replay of the same copy_id reports the recorded status and must
-        // not re-adjudicate authority that may legitimately have advanced
-        // since the original request.
-        let replay = self.volume_copies.get(&req.copy_id).is_some();
-        if !replay {
-            if let Err(error) =
-                acquire_copy_export_witness(&dest, req.dest_lease.as_ref(), &req.volume_id).await
-            {
-                return Ok(Response::new(copy_volume_error(&req, &error)));
-            }
+        if let Err(error) = acquire_copy_export_witness(
+            &*self.backend,
+            &dest,
+            req.dest_lease.as_ref(),
+            &req.volume_id,
+        )
+        .await
+        {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
         }
 
         let copy_request = CopyRequest {
@@ -2034,7 +2064,8 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 /// Refuse an `nfs` copy destination that carries no usable CP grant, then
 /// write the export witness exactly like `OpenVolume` does (default mode).
 /// The CP row remains the arbiter; the witness only fences a stale view.
-async fn acquire_copy_export_witness(
+async fn acquire_copy_export_witness<B: StorageBackend>(
+    backend: &B,
     locator: &BackendLocator,
     grant: Option<&proto::VolumeLeaseGrant>,
     volume_id: &str,
@@ -2042,6 +2073,10 @@ async fn acquire_copy_export_witness(
     if locator.backend_class != "nfs" {
         return Ok(());
     }
+    // The witness lives on the export. Prove the mount is still the expected
+    // one before writing `.chv/leases`, or a stale mount would record a lease
+    // on the wrong filesystem.
+    backend.verify_export(locator).await?;
     let grant = match grant {
         Some(grant) if grant.lease_epoch > 0 && !grant.lease_holder_node_id.trim().is_empty() => {
             grant
@@ -2509,6 +2544,10 @@ mod tests {
         }
 
         async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn verify_export(&self, _locator: &BackendLocator) -> Result<(), ChvError> {
             Ok(())
         }
 
