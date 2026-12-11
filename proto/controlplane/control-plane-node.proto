@@ -727,6 +727,11 @@ service LifecycleService {
   // locator. Kept separate from commit so the session fences a racing attach
   // through the locator switch (D-E08-6).
   rpc CloseVolumeMigration(CloseVolumeMigrationRequest) returns (AckResponse);
+  // E08 reaper: destroy a temp whose operation is terminal or missing.
+  // stord validates the `{volume_id}.migr-{8hex}.img` basename and the
+  // export identity, so a stale journal entry cannot delete an unrelated
+  // file. Idempotent; a live, un-cancelled copy is refused.
+  rpc DestroyVolumeMigration(DestroyVolumeMigrationRequest) returns (AckResponse);
   rpc UpdateOverlay(UpdateOverlayRequest) returns (AckResponse);
   rpc SendGratuitousArp(SendGratuitousArpRequest) returns (AckResponse);
   // Operator egress for restart-interrupted (InspectRequired) operations.
@@ -990,6 +995,20 @@ message CloseVolumeMigrationRequest {
   string node_id = 2;
   string volume_id = 3;
   string operation_id = 4;
+}
+
+message DestroyVolumeMigrationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+  // Destination export identity, so the agent rebuilds the same locator
+  // options stord's export fence validates.
+  string nfs_mount_path = 5;
+  string nfs_fsid = 6;
+  // Absolute temp path stord reported on `VolumeCopyStatus.temp_locator`.
+  // The agent never composes it (D-E08-10); stord re-validates the basename.
+  string temp_locator = 7;
 }
 
 message CancelMigrationRequest {

@@ -1913,6 +1913,15 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         ))
     }
 
+    async fn destroy_volume_migration(
+        &self,
+        _request: Request<proto::DestroyVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        Err(tonic::Status::unimplemented(
+            "destroy_volume_migration is dispatched control-plane to agent",
+        ))
+    }
+
     async fn update_overlay(
         &self,
         request: Request<proto::UpdateOverlayRequest>,

@@ -476,6 +476,17 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             "/v1/volumes/clone",
             post(crate::handlers::volumes::clone_volume),
         )
+        // cluster-1.0 E08: offline local→nfs copy. `migration-status` is the
+        // progress/status surface the CLI and UI poll; both are BFF POSTs so
+        // the existing bearer/ownership checks apply unchanged.
+        .route(
+            "/v1/volumes/migrate",
+            post(crate::handlers::volumes::migrate_volume),
+        )
+        .route(
+            "/v1/volumes/migration-status",
+            post(crate::handlers::volumes::volume_migration_status),
+        )
         .route(
             "/v1/vm-templates",
             post(crate::handlers::templates::create_vm_template),

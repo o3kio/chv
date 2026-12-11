@@ -1408,7 +1408,38 @@ pub async fn build_service(
             .await
     });
 
-    let reaper_handle = tokio::spawn(migration_reaper.run(shutdown_rx));
+    let reaper_handle = tokio::spawn(migration_reaper.run(shutdown_rx.clone()));
+
+    // cluster-1.0 E08: independent reaper for offline volume copies. It
+    // fail-closes stalled `volume_migrations` rows and reclaims orphaned
+    // temps after a grace window; it shares the node client pool but no
+    // state with the VM migration reaper.
+    let mut volume_copy_reaper = chv_controlplane_service::VolumeCopyReaper::new(
+        pool.clone(),
+        node_client_pool.clone(),
+        agent_transport.clone(),
+    );
+    if let Ok(raw) = std::env::var("CHV_VOLUME_COPY_STALL_TIMEOUT_SECS") {
+        match raw.parse::<i64>() {
+            Ok(secs) if secs > 0 => {
+                tracing::info!(
+                    stall_timeout_secs = secs,
+                    "volume copy reaper stall timeout overridden by CHV_VOLUME_COPY_STALL_TIMEOUT_SECS"
+                );
+                volume_copy_reaper = volume_copy_reaper.with_timeout_secs(secs);
+            }
+            Ok(secs) => tracing::warn!(
+                value = secs,
+                "CHV_VOLUME_COPY_STALL_TIMEOUT_SECS must be positive; using default"
+            ),
+            Err(e) => tracing::warn!(
+                value = %raw,
+                error = %e,
+                "CHV_VOLUME_COPY_STALL_TIMEOUT_SECS is not an integer; using default"
+            ),
+        }
+    }
+    let volume_copy_reaper_handle = tokio::spawn(volume_copy_reaper.run(shutdown_rx.clone()));
 
     Ok(ControlPlaneService::new(
         runtime,
@@ -1428,6 +1459,7 @@ pub async fn build_service(
             backup_worker_handle,
             netbox_projection_worker_handle,
             reaper_handle,
+            volume_copy_reaper_handle,
             monitoring_worker_handle,
             alert_evaluator_handle,
             notification_dispatcher_handle,

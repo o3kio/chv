@@ -1910,6 +1910,13 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn destroy_volume_migration(
+            &self,
+            _request: tonic::Request<proto::DestroyVolumeMigrationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         async fn send_gratuitous_arp(
             &self,
             _request: tonic::Request<proto::SendGratuitousArpRequest>,

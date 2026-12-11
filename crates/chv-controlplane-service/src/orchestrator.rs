@@ -533,6 +533,15 @@ impl Orchestrator {
         self.reap_stuck_operations().await?;
         self.check_node_liveness().await?;
 
+        // E08: advance in-flight offline volume copies. A copy is long-running
+        // (the dispatch arm only starts it); progress, digest comparison,
+        // commit, and the locator swap happen here on later ticks. Failure of
+        // one row never fails the tick — the row is terminalised truthfully
+        // and the operator sees it in `volume_migrations`/the BFF.
+        if let Err(e) = self.advance_volume_migrations().await {
+            warn!(error = %e, "failed to advance volume migrations");
+        }
+
         // Atomically claim operations by marking them Running and resolve node_id
         // in the same statement using correlated subqueries in the RETURNING clause.
         // This prevents double-dispatch if tick overlaps (takes longer than interval)
@@ -989,6 +998,43 @@ impl Orchestrator {
         }
     }
 
+    /// Advance every in-flight E08 volume copy owned by a `Running`
+    /// `MigrateVolume` operation. Bounded per tick so one slow copy cannot
+    /// starve lifecycle work; a per-row failure is logged and retried next
+    /// tick, while terminal refusals are journaled by the module itself.
+    async fn advance_volume_migrations(&self) -> Result<(), ChvError> {
+        let operation_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT m.operation_id FROM volume_migrations m \
+             JOIN operations o ON o.operation_id = m.operation_id \
+             WHERE o.status = 'Running' \
+               AND m.phase NOT IN ('completed','failed','rolled_back') \
+             ORDER BY m.updated_at ASC LIMIT 25",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to list in-flight volume migrations: {e}"),
+        })?;
+
+        for operation_id in operation_ids {
+            if let Err(e) = crate::volume_migration::advance(
+                &self.pool,
+                &self.node_client_pool,
+                &self.agent_transport,
+                &operation_id,
+            )
+            .await
+            {
+                warn!(
+                    operation_id = %operation_id,
+                    error = %e,
+                    "volume migration advance failed; will retry next tick"
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn reap_stuck_operations(&self) -> Result<u64, ChvError> {
         let result = sqlx::query(
             r#"
@@ -997,11 +1043,13 @@ impl Orchestrator {
               AND (
                 (operation_type = 'MigrateVm' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7200 seconds'))
                 OR
+                (operation_type = 'MigrateVolume' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7200 seconds'))
+                OR
                 (operation_type IN ('SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-600 seconds'))
                 OR
                 (operation_type = 'StartVm' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-300 seconds'))
                 OR
-                (operation_type NOT IN ('MigrateVm', 'SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume', 'StartVm') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))
+                (operation_type NOT IN ('MigrateVm', 'MigrateVolume', 'SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume', 'StartVm') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))
               )
             "#,
         )
@@ -1381,6 +1429,35 @@ impl Orchestrator {
             return self
                 .dispatch_update_network_policy(&row.operation_id, &row.resource_id)
                 .await;
+        }
+
+        // cluster-1.0 E08: the offline volume copy is long-running. This arm
+        // only starts (or idempotently replays) the stord copy and returns;
+        // `advance_volume_migrations` owns progress, verification, commit, and
+        // the locator swap on later ticks. `start` journals its own terminal
+        // failures, so a deterministic refusal does not re-enter the generic
+        // retry curve.
+        if row.operation_type == "MigrateVolume" {
+            return crate::volume_migration::start(
+                &self.pool,
+                &self.node_client_pool,
+                &self.agent_transport,
+                &row.operation_id,
+            )
+            .await;
+        }
+
+        // cluster-1.0 E08 attach/start guards (D-E08-6): an active copy owns
+        // the volume, and a VM whose attached volume is mid-copy must not
+        // start. Both are defense in depth behind the accept-time checks; a
+        // refusal here is reported on the operation and retried later, never
+        // dispatched to an agent that would open the moving locator.
+        if row.operation_type == "AttachVolume" {
+            crate::volume_migration::ensure_no_active(&self.pool, &row.resource_id).await?;
+        }
+        if row.operation_type == "StartVm" {
+            crate::volume_migration::ensure_vm_volumes_not_migrating(&self.pool, &row.resource_id)
+                .await?;
         }
 
         let node_id = row
@@ -8862,6 +8939,13 @@ mod tests {
         async fn close_volume_migration(
             &self,
             _request: tonic::Request<proto::CloseVolumeMigrationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn destroy_volume_migration(
+            &self,
+            _request: tonic::Request<proto::DestroyVolumeMigrationRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }

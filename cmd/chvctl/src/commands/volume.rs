@@ -52,6 +52,33 @@ pub enum VolumeCommands {
         /// Volume identifier
         volume_id: String,
     },
+    /// Offline-migrate a local raw volume to the shared NFS class
+    ///
+    /// This is an OFFLINE operation: detach the volume first. The source
+    /// stays authoritative until the destination copy verifies and commits,
+    /// and no attach or VM start is allowed in the meantime.
+    Migrate {
+        /// Volume identifier
+        volume_id: String,
+        /// Destination storage class (only `nfs` is supported)
+        #[arg(long, default_value = "nfs", value_name = "CLASS")]
+        to_class: String,
+        /// Contract rule 10 precondition; read from `/v1/volumes/get` when
+        /// omitted
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Poll migration status until the copy is terminal
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show the latest offline-migration status for a volume
+    ///
+    /// Reports the real phase, bytes copied, digests, and any terminal error
+    /// code for the most recent `volume migrate` attempt.
+    MigrationStatus {
+        /// Volume identifier
+        volume_id: String,
+    },
 }
 
 pub async fn execute(
@@ -194,6 +221,130 @@ pub async fn execute(
             let resp = client.post("/v1/volumes/delete", &body).await?;
             println!("Volume {volume_id} deleted.");
             output::print_value(&resp, format);
+        }
+        VolumeCommands::Migrate {
+            volume_id,
+            to_class,
+            expected_generation,
+            wait,
+        } => {
+            let to_class = to_class.trim();
+            if to_class != "nfs" {
+                return Err(CliError::Usage(format!(
+                    "unsupported --to-class {to_class:?}: only 'nfs' is supported"
+                )));
+            }
+            let expected_generation = match expected_generation {
+                Some(generation) if generation > 0 => generation,
+                Some(_) => {
+                    return Err(CliError::Usage(
+                        "--expected-generation must be greater than zero".into(),
+                    ))
+                }
+                None => {
+                    let view = client
+                        .post("/v1/volumes/get", &json!({ "volume_id": volume_id }))
+                        .await?;
+                    view.pointer("/summary/desired_generation")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|generation| *generation > 0)
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "volume {volume_id} did not report a desired_generation; \
+                                 pass --expected-generation"
+                            ))
+                        })?
+                }
+            };
+
+            // The downtime disclosure is deliberate (epic §10): an operator
+            // must never infer zero-downtime from this verb.
+            println!(
+                "WARNING: this is an OFFLINE volume migration. The volume must be \
+                 detached and stays offline for the whole copy; attach/VM start are \
+                 refused until it verifies and commits."
+            );
+            let body = json!({
+                "volume_id": volume_id,
+                "target_class": to_class,
+                "expected_generation": expected_generation,
+            });
+            let resp = client.post("/v1/volumes/migrate", &body).await?;
+            println!("Volume migration accepted for {volume_id} -> {to_class}.");
+            output::print_value(&resp, format);
+
+            if wait {
+                let mut last_phase = String::new();
+                let mut terminal_seen = false;
+                for _ in 0..3600 {
+                    let status = client
+                        .post(
+                            "/v1/volumes/migration-status",
+                            &json!({ "volume_id": volume_id }),
+                        )
+                        .await?;
+                    let phase = status
+                        .get("phase")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let copied = status
+                        .get("bytes_copied")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let total = status
+                        .get("total_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let percent = status
+                        .get("progress_percent")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    if phase != last_phase || phase == "copying" || phase == "verifying" {
+                        println!("phase={phase} progress={copied}/{total} ({percent:.1}%)");
+                        last_phase = phase.clone();
+                    }
+                    let terminal = status
+                        .get("terminal")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if terminal {
+                        terminal_seen = true;
+                        if phase != "completed" {
+                            let code = status
+                                .get("error_code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("VOLUME_MIGRATION_FAILED");
+                            let message = status
+                                .get("error_message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            return Err(CliError::Task(format!(
+                                "volume {volume_id} migration ended {phase}: {code}: {message}"
+                            )));
+                        }
+                        println!("Volume {volume_id} migration completed; source retained.");
+                        output::print_value(&status, format);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                if !terminal_seen {
+                    return Err(CliError::Task(format!(
+                        "volume {volume_id} migration did not reach a terminal phase before \
+                         --wait gave up; run `chvctl volume migration-status {volume_id}`"
+                    )));
+                }
+            }
+        }
+        VolumeCommands::MigrationStatus { volume_id } => {
+            let status = client
+                .post(
+                    "/v1/volumes/migration-status",
+                    &json!({ "volume_id": volume_id }),
+                )
+                .await?;
+            output::print_value(&status, format);
         }
     }
     Ok(())

@@ -760,6 +760,21 @@ impl MutationService for ControlPlaneMutationService {
         let ack = match action.as_str() {
             "attach" => {
                 let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
+                // D-E08-6: a non-terminal offline copy owns the volume. Refuse
+                // the attach at accept time rather than let the agent open a
+                // locator that is about to be renamed.
+                crate::volume_migration::ensure_no_active(&self.pool, &volume_id)
+                    .await
+                    .map_err(|error| match error {
+                        chv_errors::ChvError::Precondition { code, reason } => {
+                            BffError::ClusterApi {
+                                status: 409,
+                                code,
+                                message: reason,
+                            }
+                        }
+                        other => BffError::Internal(other.to_string()),
+                    })?;
                 // E07/E09: an `nfs` attach carries the same fresh export
                 // identity the create carrier sends, resolved through the
                 // shared create-path facts gate.
@@ -1073,6 +1088,52 @@ impl MutationService for ControlPlaneMutationService {
         })
     }
 
+    async fn migrate_volume(
+        &self,
+        volume_id: String,
+        target_class: String,
+        expected_generation: u64,
+        requested_by: String,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        // E08 accept: preflight (detached, local raw, fresh writable export,
+        // fully-allocated capacity) + journal + destination lease in the
+        // control-plane service. This adapter is the operator-facing 409/501
+        // carrier; the module owns the transaction and the contract codes.
+        let accepted = crate::volume_migration::accept(
+            &self.pool,
+            crate::volume_migration::NewVolumeMigration {
+                volume_id: volume_id.clone(),
+                target_class: target_class.clone(),
+                expected_generation,
+                requested_by,
+            },
+        )
+        .await
+        .map_err(map_volume_migration_error)?;
+
+        Ok(MutateVolumeResponse {
+            accepted: true,
+            task_id: accepted.operation_id,
+            volume_id,
+            summary: format!(
+                "volume migration to {target_class} accepted; the volume stays offline until the copy verifies and commits"
+            ),
+        })
+    }
+
+    async fn volume_migration_status(
+        &self,
+        volume_id: String,
+    ) -> Result<serde_json::Value, BffError> {
+        let row = crate::volume_migration::latest_for_volume(&self.pool, &volume_id)
+            .await
+            .map_err(map_volume_migration_error)?
+            .ok_or_else(|| {
+                BffError::NotFound(format!("volume {volume_id} has no migration record"))
+            })?;
+        Ok(crate::volume_migration::status_json(&row))
+    }
+
     async fn mutate_network(
         &self,
         network_id: String,
@@ -1148,6 +1209,81 @@ impl MutationService for ControlPlaneMutationService {
             network_id,
             summary: result.human_summary,
         })
+    }
+}
+
+/// E08: map the contract's migration refusals onto the HTTP carrier and
+/// preserve the greppable code. Statuses follow the E08 epic table:
+/// `Precondition`/`LeaseRefused`/`StaleGeneration` → 409, capacity → 409,
+/// `Unimplemented` → 501, missing volume → 404, malformed input → 400.
+fn map_volume_migration_error(error: chv_errors::ChvError) -> BffError {
+    use chv_errors::ChvError;
+    match error {
+        ChvError::NotFound { resource, id } => {
+            BffError::NotFound(format!("{resource} {id} not found"))
+        }
+        ChvError::InvalidArgument { field, reason } => {
+            BffError::BadRequest(format!("{field}: {reason}"))
+        }
+        ChvError::BadRequest { reason } => BffError::BadRequest(reason),
+        ChvError::Precondition { code, reason } => BffError::ClusterApi {
+            status: 409,
+            code,
+            message: reason,
+        },
+        ChvError::LeaseRefused {
+            code,
+            volume_id,
+            message,
+        } => BffError::ClusterApi {
+            status: 409,
+            code,
+            message: format!("volume {volume_id}: {message}"),
+        },
+        ChvError::StaleGeneration {
+            resource,
+            id,
+            expected,
+            got,
+        } => BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: format!(
+                "{resource} {id} generation changed: expected {expected}, caller sent {got}"
+            ),
+        },
+        ChvError::StaleGenerationRefused { reason } => BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: reason,
+        },
+        ChvError::ResourceExhausted { reason } => {
+            let code = reason
+                .split(':')
+                .next()
+                .unwrap_or("NFS_CAPACITY_EXHAUSTED")
+                .trim()
+                .to_string();
+            BffError::ClusterApi {
+                status: 409,
+                code,
+                message: reason,
+            }
+        }
+        ChvError::Unimplemented { reason } => {
+            let code = reason
+                .split(':')
+                .next()
+                .unwrap_or("VOLUME_MIGRATION_UNSUPPORTED")
+                .trim()
+                .to_string();
+            BffError::ClusterApi {
+                status: 501,
+                code,
+                message: reason,
+            }
+        }
+        other => BffError::Internal(other.to_string()),
     }
 }
 
@@ -2287,5 +2423,83 @@ mod tests {
             }
             other => panic!("expected BffError::BadRequest, got {other:?}"),
         }
+    }
+
+    /// E08: the migration closure maps contract refusals to the documented
+    /// HTTP statuses (epic §7) and preserves the greppable code, so the CLI
+    /// and UI can distinguish a stale generation from a capacity refusal
+    /// from an unsupported target.
+    #[test]
+    fn volume_migration_errors_map_to_the_documented_http_statuses() {
+        use chv_errors::ChvError;
+
+        fn mapped(error: ChvError) -> (u16, String) {
+            match map_volume_migration_error(error) {
+                BffError::ClusterApi {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert!(!message.is_empty(), "a refusal must carry a message");
+                    (status, code)
+                }
+                BffError::NotFound(message) => (404, message),
+                BffError::BadRequest(message) => (400, message),
+                other => panic!("unexpected mapping: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            mapped(ChvError::Precondition {
+                code: crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS.into(),
+                reason: "already copying".into(),
+            }),
+            (409, "VOLUME_MIGRATION_IN_PROGRESS".into())
+        );
+        assert_eq!(
+            mapped(ChvError::LeaseRefused {
+                code: "NFS_LEASE_HELD".into(),
+                volume_id: "vol-1".into(),
+                message: "held".into(),
+            }),
+            (409, "NFS_LEASE_HELD".into())
+        );
+        assert_eq!(
+            mapped(ChvError::StaleGeneration {
+                resource: "volume".into(),
+                id: "vol-1".into(),
+                expected: "8".into(),
+                got: "7".into(),
+            }),
+            (409, "STALE_GENERATION".into())
+        );
+        assert_eq!(
+            mapped(ChvError::ResourceExhausted {
+                reason: "NFS_CAPACITY_EXHAUSTED: need 1 GiB".into(),
+            }),
+            (409, "NFS_CAPACITY_EXHAUSTED".into())
+        );
+        assert_eq!(
+            mapped(ChvError::Unimplemented {
+                reason: "VOLUME_MIGRATION_UNSUPPORTED: target class 'ceph' is not nfs".into(),
+            }),
+            (501, "VOLUME_MIGRATION_UNSUPPORTED".into())
+        );
+        assert_eq!(
+            mapped(ChvError::NotFound {
+                resource: "volume".into(),
+                id: "vol-1".into(),
+            })
+            .0,
+            404
+        );
+        assert_eq!(
+            mapped(ChvError::InvalidArgument {
+                field: "volume_id".into(),
+                reason: "malformed".into(),
+            })
+            .0,
+            400
+        );
     }
 }

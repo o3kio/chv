@@ -6056,6 +6056,77 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    async fn destroy_volume_migration(
+        &self,
+        req: Request<proto::DestroyVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "destroy_volume_migration")
+            .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument(format!(
+                "'{}' is not a safe volume id",
+                inner.volume_id
+            )));
+        }
+        if inner.nfs_mount_path.is_empty() || inner.nfs_fsid.is_empty() {
+            return Err(Status::invalid_argument(
+                "class nfs destroy requires the export identity (nfs_mount_path, nfs_fsid)",
+            ));
+        }
+        if inner.temp_locator.is_empty() {
+            return Err(Status::invalid_argument(
+                "class nfs destroy requires the reported temp locator",
+            ));
+        }
+        let nfs = crate::spec::NfsVolumeSpec {
+            mount_path: inner.nfs_mount_path.clone(),
+            fsid: inner.nfs_fsid.clone(),
+            image_type: "raw".to_string(),
+            migratable: true,
+        };
+        let options = nfs.locator_options().map_err(Status::invalid_argument)?;
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        stord
+            .destroy_volume_copy(
+                &inner.volume_id,
+                &operation_id,
+                chv_stord_api::chv_stord_api::BackendLocator {
+                    backend_class: "nfs".to_string(),
+                    locator: inner.temp_locator,
+                    options,
+                },
+                Some(&operation_id),
+            )
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy temp destroyed".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
     async fn update_overlay(
         &self,
         req: Request<proto::UpdateOverlayRequest>,

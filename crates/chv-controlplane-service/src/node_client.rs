@@ -1,5 +1,7 @@
 use chv_controlplane_store::CertificateRevocationRepository;
-use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+use chv_errors::{
+    ChvError, REFUSAL_CODE_METADATA_KEY, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL,
+};
 use control_plane_node_api::control_plane_node_api as proto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -170,6 +172,22 @@ where
             // explanation (e.g. "snapshot_volume is unsupported in
             // core-managed mode") still rides the error. Every other tonic
             // code flattens exactly as before.
+            //
+            // E08: a typed `ChvError::Precondition` relayed from an agent
+            // carries its contract code (`VOLUME_MIGRATION_*`,
+            // `NFS_*`) as metadata. Recover it here so the operation
+            // terminalises with the contract code instead of retrying a
+            // deterministic refusal as a generic `Internal`.
+            if let Some(code) = e
+                .metadata()
+                .get(REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok())
+            {
+                return ChvError::Precondition {
+                    code: code.to_string(),
+                    reason: format!("{method} failed: {e}"),
+                };
+            }
             match e.code() {
                 tonic::Code::Unimplemented => ChvError::Unimplemented {
                     reason: format!("{method} failed: {e}"),
@@ -1881,6 +1899,285 @@ impl NodeClient {
         result
     }
 
+    /// E08: start (or idempotently replay) the offline local→nfs copy on the
+    /// copying node. The request carries the export identity and lease, never
+    /// a path (D-E08-10).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn migrate_volume(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        source_class: &str,
+        target_class: &str,
+        nfs_mount_path: &str,
+        nfs_fsid: &str,
+        lease: proto::VolumeMigrationLease,
+        capacity_bytes: u64,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::MigrateVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                // The copy is an offline operation with no desired VM
+                // generation; the volume generation is journaled on the
+                // CP operation row instead.
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+            source_class: source_class.to_string(),
+            target_class: target_class.to_string(),
+            nfs_mount_path: nfs_mount_path.to_string(),
+            nfs_fsid: nfs_fsid.to_string(),
+            lease: Some(lease),
+            capacity_bytes,
+            digest_algo: "sha256".to_string(),
+            chunk_bytes: 0,
+        };
+        let method = "migrate_volume";
+        let span = tracing::info_span!("migrate_volume", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .migrate_volume(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    pub async fn get_volume_migration_status(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+    ) -> Result<proto::VolumeMigrationStatusResponse, ChvError> {
+        let req = proto::GetVolumeMigrationStatusRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+        };
+        let method = "get_volume_migration_status";
+        let span = tracing::info_span!("get_volume_migration_status", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .get_volume_migration_status(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    pub async fn cancel_volume_migration(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::CancelVolumeMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+        };
+        let method = "cancel_volume_migration";
+        let span = tracing::info_span!("cancel_volume_migration", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .cancel_volume_migration(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    pub async fn commit_volume_migration(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        nfs_mount_path: &str,
+        nfs_fsid: &str,
+    ) -> Result<proto::CommitVolumeMigrationResponse, ChvError> {
+        let req = proto::CommitVolumeMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+            nfs_mount_path: nfs_mount_path.to_string(),
+            nfs_fsid: nfs_fsid.to_string(),
+        };
+        let method = "commit_volume_migration";
+        let span = tracing::info_span!("commit_volume_migration", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .commit_volume_migration(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    pub async fn close_volume_migration(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::CloseVolumeMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+        };
+        let method = "close_volume_migration";
+        let span = tracing::info_span!("close_volume_migration", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .close_volume_migration(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn destroy_volume_migration(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        nfs_mount_path: &str,
+        nfs_fsid: &str,
+        temp_locator: &str,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::DestroyVolumeMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            operation_id: operation_id.to_string(),
+            nfs_mount_path: nfs_mount_path.to_string(),
+            nfs_fsid: nfs_fsid.to_string(),
+            temp_locator: temp_locator.to_string(),
+        };
+        let method = "destroy_volume_migration";
+        let span = tracing::info_span!("destroy_volume_migration", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .destroy_volume_migration(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn migrate_vm(
         &mut self,
@@ -2466,7 +2763,9 @@ mod tests {
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
     };
     use chv_controlplane_types::domain::NodeId;
-    use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+    use chv_errors::{
+        ChvError, REFUSAL_CODE_METADATA_KEY, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL,
+    };
     use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
 
@@ -2555,6 +2854,39 @@ mod tests {
                 ChvError::Internal { reason } if reason.contains("incomplete")
             ),
             "an unmarked retryable precondition must keep the historical flattening, got {err:?}"
+        );
+    }
+
+    /// E08: a contract refusal relayed from an agent (e.g.
+    /// `VOLUME_MIGRATION_CHECKSUM_MISMATCH`) arrives as
+    /// `FAILED_PRECONDITION` tagged with `chv-refusal-code`. The CP must
+    /// recover the typed code so the operation terminalises instead of
+    /// retrying a deterministic refusal as a generic `Internal`.
+    #[tokio::test]
+    async fn with_timeout_recovers_the_relayed_contract_refusal_code() {
+        let mut marked = tonic::Status::failed_precondition(
+            "VOLUME_MIGRATION_CHECKSUM_MISMATCH: source and destination differ",
+        );
+        marked.metadata_mut().insert(
+            REFUSAL_CODE_METADATA_KEY,
+            "VOLUME_MIGRATION_CHECKSUM_MISMATCH"
+                .parse()
+                .expect("static ASCII"),
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(marked) },
+            "agent",
+            "commit_volume_migration",
+        )
+        .await
+        .expect_err("the refusal must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::Precondition { code, .. }
+                    if code == "VOLUME_MIGRATION_CHECKSUM_MISMATCH"
+            ),
+            "a marked contract refusal must keep its code, got {err:?}"
         );
     }
 

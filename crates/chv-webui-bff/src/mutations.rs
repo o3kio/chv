@@ -156,6 +156,33 @@ pub trait MutationService: Send + Sync {
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
 
+    /// cluster-1.0 E08: start the offline local→nfs copy.
+    ///
+    /// Defaults to a deterministic refusal so test doubles and alternate
+    /// adapters keep compiling without silently pretending the copy started.
+    async fn migrate_volume(
+        &self,
+        _volume_id: String,
+        _target_class: String,
+        _expected_generation: u64,
+        _requested_by: String,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        Err(BffError::NotImplemented(
+            "volume migration is not supported by this mutation adapter".into(),
+        ))
+    }
+
+    /// cluster-1.0 E08: the latest migration row for a volume, or a typed
+    /// 404 when the volume has never been migrated.
+    async fn volume_migration_status(
+        &self,
+        _volume_id: String,
+    ) -> Result<serde_json::Value, BffError> {
+        Err(BffError::NotImplemented(
+            "volume migration status is not supported by this mutation adapter".into(),
+        ))
+    }
+
     async fn mutate_network(
         &self,
         network_id: String,
