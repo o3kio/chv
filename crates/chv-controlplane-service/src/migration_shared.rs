@@ -60,7 +60,15 @@ const ACTIVATION_POLL: Duration = Duration::from_secs(2);
 const SEND_REPORT_POLL: Duration = Duration::from_secs(2);
 
 /// The raw `volume_desired_state`/`volumes` projection preflight validates.
-type PlannedVolumeRow = (String, Option<String>, String, Option<bool>, Option<bool>);
+/// `(volume_id, storage_class, image_type, migratable, read_only, snapshot_op)`
+type PlannedVolumeRow = (
+    String,
+    Option<String>,
+    String,
+    Option<bool>,
+    Option<bool>,
+    Option<String>,
+);
 
 /// A volume the shared path will hand off.
 #[derive(Debug, Clone)]
@@ -729,23 +737,39 @@ async fn shared_preflight(
 ) -> Result<SharedPlan, ChvError> {
     let pool = orchestrator.store_pool();
 
-    let vm_row: Option<(Option<bool>, Option<bool>, Option<String>)> = sqlx::query_as(
-        r#"SELECT v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
+    let vm_row: Option<(Option<String>, Option<bool>, Option<bool>, Option<String>)> =
+        sqlx::query_as(
+            r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
            FROM vms v
            JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
            WHERE v.vm_id = ?"#,
-    )
-    .bind(&state.vm_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to read VM hypervisor settings: {e}"),
-    })?;
-    let (vm_memory_shared, vm_memory_hugepages, desired_power_state) =
-        vm_row.ok_or_else(|| ChvError::NotFound {
+        )
+        .bind(&state.vm_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read VM hypervisor settings: {e}"),
+        })?;
+    let (vm_node_id, vm_memory_shared, vm_memory_hugepages, desired_power_state) = vm_row
+        .ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
             id: state.vm_id.clone(),
         })?;
+
+    // The request's `source` must be the VM's durable placement. Migrating
+    // from a node that does not hold the VM would dispatch `send-migration`
+    // to an agent that owns nothing, after committing handoff tickets.
+    if let Some(node_id) = vm_node_id.as_deref() {
+        if node_id != state.source_node_id {
+            return Err(refusal(
+                "MIGRATION_PRECONDITION_FAILED",
+                format!(
+                    "vm {} is placed on node {node_id}, not the requested source {}",
+                    state.vm_id, state.source_node_id
+                ),
+            ));
+        }
+    }
 
     let global = HypervisorSettingsRepository::new(pool.clone())
         .get_settings()
@@ -899,7 +923,8 @@ async fn shared_preflight(
 
     // Every disk must be migratable raw on the shared `nfs` class.
     let volume_rows: Vec<PlannedVolumeRow> = sqlx::query_as(
-        r#"SELECT vds.volume_id, v.storage_class, v.image_type, v.migratable, vds.read_only
+        r#"SELECT vds.volume_id, v.storage_class, v.image_type, v.migratable, vds.read_only,
+                  vds.snapshot_op
                FROM volume_desired_state vds
                JOIN volumes v ON v.volume_id = vds.volume_id
                WHERE vds.attached_vm_id = ?
@@ -913,7 +938,18 @@ async fn shared_preflight(
     })?;
 
     let mut volumes = Vec::with_capacity(volume_rows.len());
-    for (volume_id, storage_class, image_type, migratable, read_only) in volume_rows {
+    for (volume_id, storage_class, image_type, migratable, read_only, snapshot_op) in volume_rows {
+        // Preflight check 12: a pending/completed snapshot intent means the
+        // volume's backing state is not the quiescent disk a migration expects.
+        if snapshot_op.is_some() {
+            return Err(refusal(
+                "MIGRATION_VM_UNHEALTHY",
+                format!(
+                    "volume {volume_id} has a snapshot operation in progress ({:?})",
+                    snapshot_op
+                ),
+            ));
+        }
         if storage_class.as_deref() != Some("nfs") {
             return Err(refusal(
                 "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
@@ -1884,6 +1920,46 @@ mod tests {
             .expect_err("overlay must refuse");
         assert!(
             error.to_string().contains("MIGRATION_UNSUPPORTED_NETWORK"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_a_vm_not_placed_on_the_requested_source() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query("UPDATE vms SET node_id = 'node-b' WHERE vm_id = 'vm-a'")
+            .execute(&pool)
+            .await
+            .expect("move placement");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a source mismatch must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_PRECONDITION_FAILED"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_refuses_an_attached_volume_with_a_snapshot_in_progress() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query(
+            "UPDATE volume_desired_state SET snapshot_op = 'create' WHERE volume_id = 'vol-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark snapshot");
+        let error = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a snapshot in progress must refuse");
+        assert!(
+            error.to_string().contains("MIGRATION_VM_UNHEALTHY"),
             "{error}"
         );
     }
