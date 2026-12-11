@@ -36,7 +36,7 @@ pub struct RecordedOperation {
     pub operation_id: String,
     pub status: String,
     /// The caller-supplied precondition journaled with the operation
-    /// (`operations.expected_generation`, migration `0083`). A retry is
+    /// (`operations.expected_generation`, migration `0084`). A retry is
     /// only a replay when it repeats the same precondition; callers that
     /// gate on one must compare this value. `None` means the row was
     /// recorded before the column existed.

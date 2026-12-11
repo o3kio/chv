@@ -417,6 +417,14 @@ pub struct NodeCache {
     pub private_key_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_path: Option<String>,
+    /// Node-server certificate the TCP listener serves (ADR-029 §3). Distinct
+    /// from `certificate_path`, which is the clientAuth-only node-client
+    /// credential and must never be served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_certificate_path: Option<String>,
+    /// Private key for `server_certificate_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_private_key_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_certificate_rotation_unix_ms: Option<i64>,
     pub vm_generations: HashMap<String, String>,
@@ -459,6 +467,8 @@ impl NodeCache {
             certificate_path: None,
             private_key_path: None,
             ca_path: None,
+            server_certificate_path: None,
+            server_private_key_path: None,
             last_certificate_rotation_unix_ms: None,
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),

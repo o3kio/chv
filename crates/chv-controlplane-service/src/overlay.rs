@@ -6,8 +6,10 @@
 //! kernel MAC learning plus gratuitous ARP provide correctness, and plan
 //! (re-)dispatch is owned by the orchestrator's UpdateOverlay arm.
 
-use crate::migration::resolve_agent_socket;
 use crate::node_client_pool::NodeClientPool;
+use crate::node_endpoint::resolve_node_endpoint;
+use chv_config::AgentTransportConfig;
+use chv_controlplane_store::NodeRepository;
 use chv_errors::ChvError;
 use tracing::{info, warn};
 
@@ -30,25 +32,32 @@ use tracing::{info, warn};
 #[derive(Clone)]
 pub struct OverlayManager {
     node_pool: NodeClientPool,
-    agent_socket_pattern: String,
+    node_repo: NodeRepository,
+    agent_transport: AgentTransportConfig,
 }
 
 impl OverlayManager {
-    pub fn new(node_pool: NodeClientPool, agent_socket_pattern: String) -> Self {
+    pub fn new(
+        node_pool: NodeClientPool,
+        node_repo: NodeRepository,
+        agent_transport: impl Into<AgentTransportConfig>,
+    ) -> Self {
         Self {
             node_pool,
-            agent_socket_pattern,
+            node_repo,
+            agent_transport: agent_transport.into(),
         }
     }
 
-    /// Resolve the Unix socket path for a node and connect through the
-    /// client pool for the ADR-021 fabric fan-out.
+    /// Resolve the node's agent endpoint and connect through the client pool
+    /// for the ADR-021 fabric fan-out.
     async fn connect_node(
         &self,
         node_id: &str,
     ) -> Result<crate::node_client::NodeClient, ChvError> {
-        let socket_path = resolve_agent_socket(&self.agent_socket_pattern, node_id)?;
-        self.node_pool.get_or_connect(node_id, &socket_path).await
+        let resolved =
+            resolve_node_endpoint(&self.node_repo, &self.agent_transport, node_id).await?;
+        self.node_pool.get_or_connect(node_id, &resolved).await
     }
 
     /// Fan out compiled ADR-021 fabric plans: every participating node

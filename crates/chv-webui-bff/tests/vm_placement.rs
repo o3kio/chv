@@ -623,3 +623,65 @@ async fn node_list_projects_schedulability_and_committed_capacity() {
         serde_json::json!("healthy")
     );
 }
+
+#[tokio::test]
+async fn node_list_health_is_derived_not_the_last_agent_declaration() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "n-stale", 8, 8 * 1024 * 1024 * 1024).await;
+    // The agent still says healthy, but its last receipt is past t_unreachable.
+    sqlx::query(
+        "UPDATE node_observed_state \
+         SET health_status = 'healthy', \
+             last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-40 seconds') \
+         WHERE node_id = 'n-stale'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("age the heartbeat");
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes",
+        &token,
+        r#"{"page":1,"page_size":50,"filters":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let node = &body["items"][0];
+    assert_eq!(node["health"], serde_json::json!("unreachable"));
+    assert_eq!(
+        node["placement"]["derived_health"],
+        serde_json::json!("unreachable")
+    );
+    assert_eq!(node["schedulable"], serde_json::json!(false));
+}
+
+#[tokio::test]
+async fn fresh_agent_warning_renders_degraded() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "n-warn", 8, 8 * 1024 * 1024 * 1024).await;
+    sqlx::query(
+        "UPDATE node_observed_state SET health_status = 'warning' WHERE node_id = 'n-warn'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("set warning");
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes",
+        &token,
+        r#"{"page":1,"page_size":50,"filters":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let node = &body["items"][0];
+    assert_eq!(node["health"], serde_json::json!("degraded"));
+    assert_eq!(
+        node["placement"]["derived_health"],
+        serde_json::json!("suspect")
+    );
+    assert_eq!(node["schedulable"], serde_json::json!(false));
+}

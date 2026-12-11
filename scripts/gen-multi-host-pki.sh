@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Generate the cluster-1.0 multi-host credential set (ADR-029 §3).
+#
+# Three independent trust domains, never interchangeable:
+#
+#   node CA        -> node-client (clientAuth) and node-server (serverAuth)
+#                     certificates. The control plane issues these at
+#                     enrollment; this script only creates the CA so the
+#                     control plane can sign with it.
+#   CP server CA   -> the control-plane TLS server certificate agents verify
+#                     (agents' [agent].control_plane_ca_cert_path).
+#   CP client CA   -> the control-plane client identity node listeners verify
+#                     ([agent.grpc].client_ca_path / allowed_client_identity).
+#
+# Any holder of a node certificate must not be able to impersonate the control
+# plane, so the CP server certificate MUST NOT chain to the node CA. This
+# script refuses to reuse a key and proves the separation before exiting.
+#
+# Usage:
+#   gen-multi-host-pki.sh [options] <outdir> <cp-ip> [cp-dns]
+#
+#     --force          overwrite existing files
+#     --months N       leaf lifetime in months (default 27)
+#     --ca-years N     CA lifetime in years (default 10)
+#
+# Examples:
+#   gen-multi-host-pki.sh /etc/chv/pki 192.168.122.1 chv-cp.lab
+#   gen-multi-host-pki.sh --force /etc/chv/pki 10.0.0.10
+#
+# The output directory ends up owning private keys: it is created 0750 and
+# every key is 0600. Copy the CP server key + certificate and the client
+# identity to the control plane, the node CA certificate (public) to every
+# agent, and the CP client CA certificate (public) to every agent's
+# [agent.grpc].client_ca_path. Never copy a node CA private key to an agent.
+set -euo pipefail
+
+FORCE=0
+LEAF_MONTHS=27
+CA_YEARS=10
+
+usage() {
+  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' | sed '/^$/q'
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --force) FORCE=1; shift ;;
+  --months) LEAF_MONTHS=${2:?--months needs a value}; shift 2 ;;
+  --ca-years) CA_YEARS=${2:?--ca-years needs a value}; shift 2 ;;
+  -h | --help) usage ;;
+  --*) echo "unknown option: $1" >&2; usage ;;
+  *) break ;;
+  esac
+done
+
+OUT=${1:-}
+CP_IP=${2:-}
+CP_DNS=${3:-}
+if [[ -z $OUT || -z $CP_IP ]]; then
+  echo "usage: $0 [--force] <outdir> <cp-ip> [cp-dns]" >&2
+  exit 1
+fi
+
+for tool in openssl base64 cmp; do
+  command -v "$tool" >/dev/null || {
+    echo "FATAL: $tool is required" >&2
+    exit 1
+  }
+done
+
+# A DNS SAN is optional but an IP SAN is not: agents dial the address, and
+# ADR-029 §3.3 refuses a server certificate without one.
+if [[ -n ${CP_DNS:-} && ! $CP_DNS =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+  echo "FATAL: '$CP_DNS' is not a valid DNS name" >&2
+  exit 1
+fi
+if [[ ! $CP_IP =~ ^[0-9.]+$ && ! $CP_IP =~ : ]]; then
+  echo "FATAL: '$CP_IP' is not an IP address (use the address agents dial)" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT"
+chmod 750 "$OUT"
+
+refuse_existing() {
+  local path=$1
+  if [[ -e $path && $FORCE -eq 0 ]]; then
+    echo "FATAL: $path already exists (use --force to overwrite)" >&2
+    exit 1
+  fi
+}
+
+san_for() {
+  local san="IP:$CP_IP"
+  if [[ -n ${CP_DNS:-} ]]; then
+    san="DNS:$CP_DNS,$san"
+  fi
+  printf '%s' "$san"
+}
+
+gen_ca() {
+  local name=$1 cn=$2
+  refuse_existing "$OUT/$name.key"
+  refuse_existing "$OUT/$name.crt"
+  openssl genrsa -out "$OUT/$name.key" 4096 2>/dev/null
+  openssl req -x509 -new -nodes -key "$OUT/$name.key" -sha256 \
+    -days $((CA_YEARS * 365)) \
+    -subj "/O=CHV/CN=$cn" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "$OUT/$name.crt" 2>/dev/null
+  chmod 600 "$OUT/$name.key"
+  chmod 644 "$OUT/$name.crt"
+}
+
+leaf() {
+  local ca=$1 name=$2 cn=$3 eku=$4 san=$5
+  refuse_existing "$OUT/$name.key"
+  refuse_existing "$OUT/$name.crt"
+  local extfile
+  extfile=$(mktemp)
+  trap 'rm -f "$extfile" "$OUT/$name.csr"' RETURN
+  printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=%s\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' \
+    "$san" "$eku" >"$extfile"
+  openssl genrsa -out "$OUT/$name.key" 2048 2>/dev/null
+  openssl req -new -key "$OUT/$name.key" -out "$OUT/$name.csr" \
+    -subj "/O=CHV/CN=$cn" 2>/dev/null
+  openssl x509 -req -in "$OUT/$name.csr" \
+    -CA "$OUT/$ca.crt" -CAkey "$OUT/$ca.key" -CAcreateserial \
+    -days $((LEAF_MONTHS * 31)) -sha256 \
+    -extfile "$extfile" -out "$OUT/$name.crt" 2>/dev/null
+  rm -f "$OUT/$name.csr"
+  chmod 600 "$OUT/$name.key"
+  chmod 644 "$OUT/$name.crt"
+  openssl verify -CAfile "$OUT/$ca.crt" "$OUT/$name.crt" >/dev/null
+}
+
+echo "==> node CA (issues node identities at enrollment)"
+gen_ca node-ca chv-node-ca
+echo "==> control-plane server CA"
+gen_ca cp-server-ca chv-control-plane-server-ca
+echo "==> control-plane client CA"
+gen_ca cp-client-ca chv-control-plane-client-ca
+
+echo "==> control-plane server certificate (agents verify this)"
+leaf cp-server-ca cp-server chv-controlplane-server serverAuth "$(san_for)"
+
+echo "==> control-plane client identity (node listeners verify this)"
+# The CN is the allowlist token node listeners check; it is not a node id.
+leaf cp-client-ca cp-client chv-controlplane-client clientAuth \
+  "DNS:chv-controlplane-client"
+
+# ---------------------------------------------------------------------------
+# Separation proofs. These are the properties the control plane re-checks at
+# startup (E01.3b); failing here is cheaper than failing there.
+# ---------------------------------------------------------------------------
+fail() {
+  echo "FATAL: $*" >&2
+  exit 1
+}
+
+for pair in "node-ca cp-server-ca" "node-ca cp-client-ca" "cp-server-ca cp-client-ca"; do
+  # shellcheck disable=SC2086
+  set -- $pair
+  cmp -s "$OUT/$1.crt" "$OUT/$2.crt" && fail "$1 and $2 are the same certificate"
+done
+
+if openssl verify -CAfile "$OUT/node-ca.crt" "$OUT/cp-server.crt" >/dev/null 2>&1; then
+  fail "cp-server.crt verifies against the node CA; a node certificate holder could impersonate the control plane (ADR-029 §3)"
+fi
+if openssl verify -CAfile "$OUT/node-ca.crt" "$OUT/cp-client.crt" >/dev/null 2>&1; then
+  fail "cp-client.crt verifies against the node CA; node certificates must not authenticate as the control plane (ADR-029 §3)"
+fi
+
+# The server certificate must carry the address agents dial.
+if ! openssl x509 -in "$OUT/cp-server.crt" -noout -ext subjectAltName |
+  grep -q "IP Address:$CP_IP"; then
+  fail "cp-server.crt has no IP SAN $CP_IP; agents cannot verify the endpoint they dial (ADR-029 §3.3)"
+fi
+
+cat <<EOF
+
+PKI written to $OUT
+
+  control plane (server identity)
+    [tls]
+    server_cert_path = "$OUT/cp-server.crt"
+    server_key_path  = "$OUT/cp-server.key"
+    client_ca_path   = "$OUT/node-ca.crt"        # verifies node client certs (incl. bootstrap)
+    ca_cert_path     = "$OUT/node-ca.crt"        # issues node identities
+    ca_key_path      = "$OUT/node-ca.key"
+
+  control plane (dispatch identity, [agent_transport.tls])
+    client_cert_path = "$OUT/cp-client.crt"
+    client_key_path  = "$OUT/cp-client.key"
+    ca_cert_path     = "$OUT/node-ca.crt"        # verifies agent node-server certs
+
+  every agent
+    [agent]
+    control_plane_ca_cert_path = "$OUT/cp-server-ca.crt"
+    [agent.grpc]
+    client_ca_path = "$OUT/cp-client-ca.crt"
+    allowed_client_identity = "chv-controlplane-client"
+
+  never copy cp-server.key, cp-client.key, or node-ca.key to an agent.
+EOF

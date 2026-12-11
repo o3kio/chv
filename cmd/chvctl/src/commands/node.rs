@@ -180,19 +180,35 @@ pub async fn execute(
                 body["expires_at"] = json!(expires_at);
             }
             let resp = client.post("/v1/nodes/revoke-certificate", &body).await?;
-            let serial = resp
-                .get("certificate_serial")
-                .and_then(|value| value.as_str())
-                .unwrap_or("<unknown>");
+            let serials: Vec<String> = resp
+                .get("revoked_serials")
+                .and_then(|value| value.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+                .filter(|values: &Vec<String>| !values.is_empty())
+                .unwrap_or_else(|| {
+                    vec![resp
+                        .get("certificate_serial")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("<unknown>")
+                        .to_string()]
+                });
+            let serials = serials.join(", ");
             let already = resp
                 .get("already_revoked")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
             if already {
-                println!("Certificate serial {serial} for node {node_id} was already revoked.");
+                println!(
+                    "Certificate serial(s) {serials} for node {node_id} were already revoked."
+                );
             } else {
                 println!(
-                    "Revoked certificate serial {serial} for node {node_id}. \
+                    "Revoked certificate serial(s) {serials} for node {node_id}. \
                      The node must re-enroll with a fresh bootstrap token before it can \
                      authenticate or rotate again."
                 );

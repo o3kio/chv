@@ -35,9 +35,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 axum = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 cellhv-core-types = { path = "../../crates/cellhv-core-types" }
 chv-monitoring-store = { path = "../../crates/chv-monitoring-store" }

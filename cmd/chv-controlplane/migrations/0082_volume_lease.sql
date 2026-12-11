@@ -33,7 +33,7 @@
 -- `fenced` has no transition producer yet; the columns exist so the store
 -- can refuse every grant/renew/release and a later operator reconciliation
 -- slice can set them without another migration. `suspect` is produced by the
--- violation-report path (`ReportVolumeLeaseViolation`, migration 0080): a live
+-- violation-report path (`ReportVolumeLeaseViolation`, migration 0083): a live
 -- row moves to `suspect` and records `violation_reason` when a holder reports
 -- that it could not fence its writers.
 

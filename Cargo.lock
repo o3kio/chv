@@ -1105,6 +1105,7 @@ dependencies = [
  "control-plane-node-api",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1146,11 +1147,14 @@ dependencies = [
  "metrics",
  "nix",
  "prost",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "toml",
@@ -1158,6 +1162,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

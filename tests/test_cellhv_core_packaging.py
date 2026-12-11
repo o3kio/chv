@@ -34,6 +34,51 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("ExecStopPost=-/bin/rm -f /run/chv/agent/api.sock", unit)
         self.assertNotRegex(unit, r"rm\s+-f\s+/run/chv/core/core-v1\.sock")
 
+    def test_agent_unit_creates_sidecar_runtime_dirs_on_every_boot(self):
+        # The agent supervises chv-stord/chv-nwd as the unprivileged `chv`
+        # user. `/run/chv` is recreated root-owned on every boot, so without
+        # explicit install -d the sidecars fail with EACCES and the node stays
+        # Failed after a reboot.
+        #
+        # `/run/netns` is nwd's mount-namespace anchor and needs the same
+        # existence guarantee, but it must keep the ownership the shipped
+        # tmpfiles entry pins (`root:chv 0770`): the install.sh qual leg asserts
+        # `CHECK /run/netns 770 root:chv` after the units are up, and creating
+        # it as `chv:chv 0775` from this root ExecStartPre hands the service
+        # user ownership of a root-owned anchor on every boot.
+        netns_line = (
+            "ExecStartPre=+/usr/bin/install -d -m 0770 -o root -g chv /run/netns"
+        )
+        sidecar_line = (
+            "ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv "
+            "/run/chv/stord /run/chv/nwd"
+        )
+        tmpfiles = (ROOT / "packaging/tmpfiles/chv-node.conf").read_text()
+        self.assertIn("d /run/netns 0770 root chv -", tmpfiles)
+        for relative in (
+            "packaging/systemd/chv-agent.service",
+            "docs/examples/systemd/chv-agent.service",
+        ):
+            unit = (ROOT / relative).read_text()
+            self.assertIn(sidecar_line, unit)
+            self.assertIn(netns_line, unit)
+            netns_managers = [
+                line
+                for line in unit.splitlines()
+                if line.startswith("ExecStartPre=") and "/run/netns" in line
+            ]
+            self.assertEqual(
+                netns_managers,
+                [netns_line],
+                f"{relative} must manage /run/netns from exactly one root-owned "
+                "line that matches the tmpfiles ownership",
+            )
+            self.assertNotIn(
+                "/run/chv/stord /run/chv/nwd /run/netns",
+                unit,
+                f"{relative} must not create /run/netns as chv-owned",
+            )
+
     def test_agent_unit_restart_preserves_vms_and_sibling_runtime_dirs(self):
         # Field-qualification blocker: `KillMode=mixed` SIGKILLs the whole
         # cgroup when the main process exits (killing every running VMM),

@@ -21,9 +21,11 @@
 //! paused and an operator warning is logged rather than unpausing a VM
 //! underneath a live sender.
 
-use crate::migration::{resolve_agent_socket, SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS, STALE_ROW_SECS};
+use crate::migration::{SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS, STALE_ROW_SECS};
 use crate::node_client_pool::NodeClientPool;
-use chv_controlplane_store::{MigrationRepository, PendingAgentCancel, StorePool};
+use crate::node_endpoint::resolve_node_endpoint;
+use chv_config::AgentTransportConfig;
+use chv_controlplane_store::{MigrationRepository, NodeRepository, PendingAgentCancel, StorePool};
 use chv_errors::ChvError;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -78,7 +80,7 @@ pub struct MigrationReaper {
     interval: Duration,
     stall_timeout_secs: i64,
     node_client_pool: NodeClientPool,
-    agent_socket_pattern: String,
+    agent_transport: AgentTransportConfig,
     pending_cancel_timeout: Duration,
 }
 
@@ -86,14 +88,14 @@ impl MigrationReaper {
     pub fn new(
         pool: StorePool,
         node_client_pool: NodeClientPool,
-        agent_socket_pattern: String,
+        agent_transport: impl Into<AgentTransportConfig>,
     ) -> Self {
         Self {
             pool,
             interval: Duration::from_secs(REAPER_INTERVAL_SECS),
             stall_timeout_secs: DEFAULT_MIGRATION_STALL_TIMEOUT_SECS,
             node_client_pool,
-            agent_socket_pattern,
+            agent_transport: agent_transport.into(),
             pending_cancel_timeout: PENDING_CANCEL_TIMEOUT,
         }
     }
@@ -411,18 +413,20 @@ impl MigrationReaper {
     /// Signal one endpoint of a migration. Never panics; every failure is
     /// classified as retryable or permanent so the drain stays bounded.
     async fn cancel_on_node(&self, row: &PendingAgentCancel, node_id: &str) -> NodeCancelOutcome {
-        let socket = match resolve_agent_socket(&self.agent_socket_pattern, node_id) {
-            Ok(socket) => socket,
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved = match resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await
+        {
+            Ok(resolved) => resolved,
             Err(e) => {
                 warn!(
                     migration_id = %row.migration_id,
                     node_id = %node_id,
                     error = %e,
-                    "migration reaper: cannot resolve agent socket for pending cancel"
+                    "migration reaper: cannot resolve agent endpoint for pending cancel"
                 );
                 return if matches!(e, ChvError::InvalidArgument { .. }) {
                     NodeCancelOutcome::Permanent {
-                        reason: "invalid source/destination node id".to_string(),
+                        reason: "invalid source/destination node id or endpoint".to_string(),
                     }
                 } else {
                     NodeCancelOutcome::Retry {
@@ -436,7 +440,7 @@ impl MigrationReaper {
         // accepts but never completes HTTP/2 must not stall the reap loop.
         let client = match tokio::time::timeout(
             self.pending_cancel_timeout,
-            self.node_client_pool.get_or_connect(node_id, &socket),
+            self.node_client_pool.get_or_connect(node_id, &resolved),
         )
         .await
         {
@@ -1052,10 +1056,12 @@ impl MigrationReaper {
             _ => "1".to_string(),
         };
 
-        let socket = resolve_agent_socket(&self.agent_socket_pattern, &row.source_node_id)?;
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved =
+            resolve_node_endpoint(&node_repo, &self.agent_transport, &row.source_node_id).await?;
         let mut client = self
             .node_client_pool
-            .get_or_connect(&row.source_node_id, &socket)
+            .get_or_connect(&row.source_node_id, &resolved)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!(
@@ -1300,6 +1306,21 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert migration");
+
+        // Dispatch resolves the endpoint from the persisted node row
+        // (ADR-029 §5). A row inserted without an advertisement keeps the
+        // schema's Unix default, which is what these tests assume.
+        for node in ["source-node", "dest-node"] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(node)
+            .execute(pool)
+            .await
+            .expect("seed node row");
+        }
     }
 
     fn stuck_row(id: &str) -> StuckMigrationRow {
@@ -1860,7 +1881,7 @@ mod tests {
     async fn future_source_heartbeat_is_not_treated_as_live() {
         let test_db = TestDb::new().await;
         sqlx::query(
-            "INSERT INTO nodes (node_id, hostname, display_name) \
+            "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) \
              VALUES ('source-node', 'source-node', 'source-node')",
         )
         .execute(&test_db.pool)
@@ -2096,7 +2117,7 @@ mod tests {
         let test_db = TestDb::new().await;
         seed_migration(&test_db.pool, "settled-resume", "Failed", -10_800, -10_800).await;
         sqlx::query(
-            "INSERT INTO nodes (node_id, hostname, display_name) \
+            "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) \
              VALUES ('source-node', 'source-node', 'source-node')",
         )
         .execute(&test_db.pool)

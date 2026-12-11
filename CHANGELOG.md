@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   released/expired lease and a caller-supplied `expected_generation`: the BFF
   compares it to the current volume generation inside the tombstone
   transaction, journals it on the operation (migration
-  `0083_operations_expected_generation.sql`), and the agent requires equality
+  `0084_operations_expected_generation.sql`), and the agent requires equality
   with its last observation; dispatch backfills that observation over the
   side-effect-free `ObserveVolumeGeneration` RPC for volumes created or
   attached before the agent recorded generations. A same-key delete retry
@@ -55,6 +55,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   export was mounted, no 3-node/5-node KVM lane ran, attach/detach still has
   no lease gate, a stopped VM still requires an explicit detach/delete before
   another node can take the volume, and no multi-host capability is claimed.
+- **Node transport and identity (cluster-1.0 E01).** Nodes now hold paired
+  node-client and node-server certificate identities, minted at enrollment and
+  rotated together in process: a rotation stages a complete `current`/`previous`
+  generation, commits by pointer rename, and keeps the old identity serving
+  until the swap succeeds. Ordinary startup considers only `current`/`previous`
+  (plus the legacy cache/flat layout) and requires a recovered certificate's
+  subject CN to name the configured/cached node id; pointerless adoption is
+  limited to marker-gated enrollment finalization. The agent serves gRPC over
+  TCP mTLS with an exact control-plane client CN and refuses any CA bundle
+  whose trust set contains the enrolled node CA. The control plane dials
+  per-node TCP endpoints over a pooled, generation-evicted channel and
+  independently requires the presented node-server subject CN to equal the
+  dialled node id (a matching DNS SAN with a different CN is refused).
+  Rotation recovery from a lost response is single-use and limited to a 24 h
+  window: the predecessor proof is consumed, the displaced current credential
+  is promoted, and an expired or replayed predecessor cannot rotate. Node
+  removal revokes the whole recorded lineage (current, predecessor, and every
+  issued serial) in the tombstone transaction, already-tombstoned nodes remain
+  remediable, and volume/network reports from a removed node are refused like
+  VM/node reports. Multi-host remains **unqualified**: the evidence is
+  unit/contract tests plus a nested-KVM lab capture, not bare-metal or
+  3/5-node qualification.
 - **Node lifecycle completion (cluster-1.0 E02).** Nodes now have a durable
   removal tombstone: `RemoveNode` (admin-only gRPC/`POST /v1/nodes/mutate`/
   `chvctl node remove`) refuses unsafe removals with typed

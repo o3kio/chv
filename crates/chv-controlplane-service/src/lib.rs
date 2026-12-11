@@ -9,6 +9,7 @@ pub mod compat;
 mod container;
 pub mod convergence_metrics;
 mod denial_audit;
+pub mod dispatch_tls;
 mod enrollment;
 mod error;
 mod fabric_planner;
@@ -23,6 +24,7 @@ mod netbox_projection_worker;
 pub mod netbox_demo;
 mod node_client;
 mod node_client_pool;
+pub mod node_endpoint;
 mod orchestrator;
 pub mod overlay;
 pub mod peer_identity;
@@ -30,6 +32,7 @@ mod reconcile;
 mod revocation;
 mod server;
 mod telemetry;
+pub mod tls_identity;
 mod volume_lease;
 
 pub mod monitoring_agent;
@@ -52,7 +55,7 @@ pub use container::{ControlPlaneComponents, ControlPlaneRuntime, ControlPlaneSer
 pub use convergence_metrics::{ConvergenceMetrics, SharedConvergenceMetrics};
 pub use enrollment::{
     CaBackedCertificateIssuer, CertificateIssuer, EnrollmentService,
-    EnrollmentServiceImplementation, IssuedCertificate,
+    EnrollmentServiceImplementation, IssuedCertificate, IssuedNodeIdentities,
 };
 pub use error::ControlPlaneServiceError;
 pub use fabric_planner::{CompiledFabricPlan, FabricPlanner};

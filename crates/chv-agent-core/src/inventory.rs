@@ -1,4 +1,4 @@
-use chv_config::AgentAuthorityMode;
+use chv_config::{AgentAuthorityMode, AgentGrpcConfig};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::path::Path;
 use tracing::warn;
@@ -63,6 +63,11 @@ pub struct InventoryReporter {
     /// config default (`core-managed`, fail-closed); callers that own the
     /// configured mode override it with [`Self::with_authority_mode`].
     authority_mode: AgentAuthorityMode,
+    /// The parsed `[agent.grpc]` listener declaration (ADR-029 §4). `None`
+    /// means the agent serves only the Unix socket, so inventory advertises
+    /// the Unix transport. Set once at construction, so every tick reports
+    /// the same advertisement.
+    agent_grpc: Option<AgentGrpcConfig>,
 }
 
 impl InventoryReporter {
@@ -72,6 +77,7 @@ impl InventoryReporter {
             hostname: hostname.into(),
             stord_backend: StordBackendInfo::default(),
             authority_mode: AgentAuthorityMode::default(),
+            agent_grpc: None,
         }
     }
 
@@ -87,6 +93,14 @@ impl InventoryReporter {
     /// (#378).
     pub fn with_authority_mode(mut self, authority_mode: AgentAuthorityMode) -> Self {
         self.authority_mode = authority_mode;
+        self
+    }
+
+    /// Set the parsed `[agent.grpc]` listener declaration (ADR-029 §4).
+    /// Passing `None` advertises the Unix transport; passing `Some` advertises
+    /// the configured unicast address and port over TCP.
+    pub fn with_agent_grpc(mut self, agent_grpc: Option<AgentGrpcConfig>) -> Self {
+        self.agent_grpc = agent_grpc;
         self
     }
 
@@ -141,6 +155,17 @@ impl InventoryReporter {
             crate::nfs_advertisement::to_proto_facts(&report.facts)
         });
 
+        // ADR-029 §4: advertise the parsed listener declaration verbatim. The
+        // endpoint is never derived from the node id or socket path.
+        let (agent_transport, agent_advertise_addr, agent_grpc_port) = match &self.agent_grpc {
+            Some(grpc) => (
+                proto::AgentTransport::Tcp,
+                grpc.advertise_addr.to_string(),
+                u32::from(grpc.port),
+            ),
+            None => (proto::AgentTransport::Unix, String::new(), 0),
+        };
+
         proto::NodeInventory {
             node_id: self.node_id.clone(),
             hostname: self.hostname.clone(),
@@ -162,6 +187,9 @@ impl InventoryReporter {
             wireguard_public_key: fabric.wireguard_public_key,
             underlay_mtu: fabric.underlay_mtu,
             authority_mode: authority_mode_proto(self.authority_mode.clone()).into(),
+            agent_transport: agent_transport as i32,
+            agent_advertise_addr,
+            agent_grpc_port,
             nfs_mount,
         }
     }
@@ -220,6 +248,37 @@ mod tests {
         let inventory = reporter.build_inventory();
         assert_eq!(inventory.node_id, "node-abc");
         assert_eq!(inventory.hostname, "host-1");
+    }
+
+    #[test]
+    fn inventory_advertises_the_configured_grpc_listener() {
+        let reporter =
+            InventoryReporter::new("node-abc", "host-1").with_agent_grpc(Some(AgentGrpcConfig {
+                bind: "0.0.0.0:9443".parse().expect("bind"),
+                advertise_addr: "192.168.10.20".parse().expect("advertise"),
+                port: 9443,
+                allow_wildcard_bind: true,
+                client_ca_path: "/etc/chv/tls/control-plane-client-ca.crt".into(),
+                cert_path: None,
+                key_path: None,
+                allowed_client_identity: "chv-controlplane-client".to_string(),
+            }));
+        let inventory = reporter.build_inventory();
+        assert_eq!(inventory.agent_transport, proto::AgentTransport::Tcp as i32);
+        assert_eq!(inventory.agent_advertise_addr, "192.168.10.20");
+        assert_eq!(inventory.agent_grpc_port, 9443);
+    }
+
+    #[test]
+    fn inventory_advertises_unix_without_a_grpc_listener() {
+        let reporter = InventoryReporter::new("node-abc", "host-1");
+        let inventory = reporter.build_inventory();
+        assert_eq!(
+            inventory.agent_transport,
+            proto::AgentTransport::Unix as i32
+        );
+        assert_eq!(inventory.agent_advertise_addr, "");
+        assert_eq!(inventory.agent_grpc_port, 0);
     }
 
     #[test]

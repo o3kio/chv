@@ -2262,12 +2262,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it() {
+    async fn migration_0083_applies_to_a_database_at_0082_and_reporting_works_after_it() {
         use crate::ControlPlaneStoreConfig;
 
-        // Stage only the migrations up to and including 0079 so the database
-        // stops there regardless of how many later migrations exist (0080 is
-        // the one under test; 0083+ must not be dragged in either).
+        // Stage only the migrations up to and including 0082 so the database
+        // stops there regardless of how many later migrations exist (0083 is
+        // the one under test; 0084+ must not be dragged in either).
         let source_dir = crate::migrations_path(None).into_owned();
         let staging = tempfile::tempdir().expect("staging dir");
         for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
@@ -2277,7 +2277,7 @@ mod tests {
                 Some(version) => version,
                 None => continue,
             };
-            if version > 79 {
+            if version > 82 {
                 continue;
             }
             std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
@@ -2307,23 +2307,23 @@ mod tests {
         };
         crate::migrator(Some(&old_config))
             .await
-            .expect("build 0079 migrator")
+            .expect("build 0082 migrator")
             .run(&pool)
             .await
-            .expect("apply migrations through 0079");
+            .expect("apply migrations through 0082");
 
         let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .expect("max applied version");
-        assert_eq!(applied, 79, "the fixture must stop at 0079");
+        assert_eq!(applied, 82, "the fixture must stop at 0082");
 
         crate::migrator(None)
             .await
             .expect("build full migrator")
             .run(&pool)
             .await
-            .expect("apply 0080 to a 0079 database");
+            .expect("apply 0083 to an 0082 database");
 
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('volume_lease')")
@@ -2332,7 +2332,7 @@ mod tests {
                 .expect("table info");
         assert!(
             columns.iter().any(|column| column == "violation_reason"),
-            "0080 must add violation_reason"
+            "0083 must add violation_reason"
         );
 
         seed_node(&pool, "node-a").await;
@@ -2346,7 +2346,7 @@ mod tests {
             1_000,
         )
         .await
-        .expect("acquire after 0080");
+        .expect("acquire after 0083");
         assert!(repo
             .report_write_unfenced(
                 &volume("vol-1"),
@@ -2357,11 +2357,11 @@ mod tests {
                 1_100,
             )
             .await
-            .expect("report after 0080"));
+            .expect("report after 0083"));
         let lease = repo
             .get(&volume("vol-1"))
             .await
-            .expect("get after 0080")
+            .expect("get after 0083")
             .expect("live row");
         assert_eq!(lease.state, LeaseState::Suspect);
         assert_eq!(

@@ -48,12 +48,28 @@ message NodeInventory {
   // (pre-field agents); consumers must fail OPEN on it — the agent's
   // fail-closed dispatch remains the enforcement boundary.
   AuthorityMode authority_mode = 13;
+  // Agent gRPC listener advertisement (ADR-029 §4). Reported at enrollment
+  // and on every periodic inventory cycle. The control plane persists these
+  // values verbatim and MUST NOT derive an endpoint from node_id, a hostname
+  // convention, or a socket path.
+  AgentTransport agent_transport = 14;
+  // Unicast IP literal (never a hostname) the control plane dials. Empty for
+  // the Unix transport.
+  string agent_advertise_addr = 15;
+  // Advertised agent gRPC port. 0 for the Unix transport.
+  uint32 agent_grpc_port = 16;
   // Operator-provided NFS mount facts for the interim `nfs` class
   // (ADR-031 §1.1, E07). Absent means "not reported / class not offered";
   // the control plane deletes any previously persisted row so stale facts
-  // never outlive the report that withdrew them. 16 is reserved by the E01
-  // transport branch.
+  // never outlive the report that withdrew them.
   NfsMountFacts nfs_mount = 17;
+}
+
+// Agent gRPC transport advertised in inventory (ADR-029 §1/§4).
+enum AgentTransport {
+  AGENT_TRANSPORT_UNSPECIFIED = 0; // pre-E01 agent: no advertisement
+  AGENT_TRANSPORT_UNIX = 1;
+  AGENT_TRANSPORT_TCP = 2; // implies mTLS (ADR-029 §1)
 }
 
 // Validation status of an operator-provided NFS mount (E07 §8). The probe
@@ -124,6 +140,10 @@ message EnrollmentResponse {
   bytes certificate_pem = 3;
   bytes private_key_pem = 4;
   bytes ca_pem = 5;
+  // node-server identity (EKU serverAuth): the control plane dials the agent
+  // with this leaf. Additive; older agents ignore it.
+  bytes server_certificate_pem = 6;
+  bytes server_private_key_pem = 7;
 }
 
 message RotateNodeCertificateRequest {
@@ -136,6 +156,9 @@ message RotateNodeCertificateResponse {
   bytes certificate_pem = 2;
   bytes private_key_pem = 3;
   bytes ca_pem = 4;
+  // node-server identity (EKU serverAuth), rotated in the same commit.
+  bytes server_certificate_pem = 5;
+  bytes server_private_key_pem = 6;
 }
 
 message ReportBootstrapResultRequest {

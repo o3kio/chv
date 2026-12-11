@@ -12,16 +12,20 @@ use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::net::{TcpListener, UnixListener};
+use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::service::InterceptorLayer;
+use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
+
+use crate::controlplane_identity::ControlPlaneIdentity;
 
 /// Interval between agent-auth rejection warnings. Prevents a broken or
 /// hostile local client from flooding the log while still surfacing the
@@ -198,6 +202,133 @@ pub struct AgentServer {
     /// E07.3: class-`nfs` lease coordinator. `None` fails closed for `nfs`
     /// opens (no grant can be obtained); non-`nfs` paths are byte-identical.
     pub volume_leases: Option<VolumeLeaseManager>,
+    /// Defence in depth for ADR-029: when the deployment is `multi-host`, the
+    /// Unix-only `serve` entry point refuses to start if no TCP listener was
+    /// configured. Config validation already enforces this; the flag makes a
+    /// mis-wired caller fail closed too.
+    require_tcp: bool,
+}
+
+/// Resolved mTLS material for the agent's TCP listener.
+///
+/// Paths are read by the caller at startup; this type only carries the PEM
+/// bytes. `from_pem` refuses empty material so a mis-resolution can never
+/// produce a listener that silently trusts nobody (or falls back to plaintext).
+#[derive(Clone)]
+pub struct TcpListenerConfig {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    client_ca_pem: Vec<u8>,
+    allowed_client_identity: String,
+}
+
+impl TcpListenerConfig {
+    pub fn from_pem(
+        cert_pem: Vec<u8>,
+        key_pem: Vec<u8>,
+        client_ca_pem: Vec<u8>,
+        allowed_client_identity: impl Into<String>,
+    ) -> Result<Self, ChvError> {
+        if cert_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].cert_path".to_string(),
+                reason: "node-server certificate PEM is empty".to_string(),
+            });
+        }
+        if key_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].key_path".to_string(),
+                reason: "node-server private key PEM is empty".to_string(),
+            });
+        }
+        if client_ca_pem.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].client_ca_path".to_string(),
+                reason: "control-plane client CA PEM is empty; refusing to build a TCP \
+                         listener without client-certificate verification"
+                    .to_string(),
+            });
+        }
+        let allowed_client_identity = allowed_client_identity.into();
+        if allowed_client_identity.trim().is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "[agent.grpc].allowed_client_identity".to_string(),
+                reason: "must be a non-empty control-plane client certificate CN".to_string(),
+            });
+        }
+        Ok(Self {
+            cert_pem,
+            key_pem,
+            client_ca_pem,
+            allowed_client_identity,
+        })
+    }
+
+    /// Read the listener material from disk and validate the bundle before it
+    /// replaces a running identity.
+    ///
+    /// This is the only path a certificate rotation uses to build a new
+    /// [`TcpListenerConfig`]: the files are read after the rotation write has
+    /// been made durable, and a malformed certificate, key, or CA returns
+    /// `Err` here rather than reaching a live listener. Callers keep serving
+    /// the previous configuration on `Err`.
+    pub async fn from_files(
+        cert_path: &Path,
+        key_path: &Path,
+        client_ca_path: &Path,
+        allowed_client_identity: impl Into<String>,
+    ) -> Result<Self, ChvError> {
+        let cert_pem = read_listener_pem(cert_path, "node-server certificate").await?;
+        let key_pem = read_listener_pem(key_path, "node-server private key").await?;
+        let client_ca_pem = read_listener_pem(client_ca_path, "control-plane client CA").await?;
+        let config = Self::from_pem(
+            cert_pem,
+            key_pem,
+            client_ca_pem,
+            allowed_client_identity.into(),
+        )?;
+        // Prove the cert/key/CA parse and the key matches the certificate
+        // before the caller signals a reload. The bytes are never logged.
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Parse the configured material exactly as [`AgentServer::serve_tcp`]
+    /// will, without binding a socket. Startup tests use this to prove that
+    /// persisted key material is accepted before a listener is assembled.
+    pub fn validate(&self) -> Result<(), ChvError> {
+        tonic::transport::Server::builder()
+            .tls_config(self.server_tls_config())
+            .map(|_| ())
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "[agent.grpc] tls".to_string(),
+                reason: format!(
+                    "cannot build the mTLS server configuration (cert/key/client_ca): {e}"
+                ),
+            })
+    }
+
+    fn server_tls_config(&self) -> ServerTlsConfig {
+        // `client_ca_root` is what makes rustls require a client certificate;
+        // `client_auth_optional` is deliberately never set. A missing or
+        // unparseable CA/identity makes `Server::tls_config` fail in
+        // `serve_tcp`, so a broken TLS configuration can never serve.
+        ServerTlsConfig::new()
+            .identity(Identity::from_pem(
+                self.cert_pem.clone(),
+                self.key_pem.clone(),
+            ))
+            .client_ca_root(Certificate::from_pem(self.client_ca_pem.clone()))
+    }
+}
+
+/// Read one listener PEM file. The role and path are included in the error;
+/// contents are never logged.
+async fn read_listener_pem(path: &Path, role: &str) -> Result<Vec<u8>, ChvError> {
+    tokio::fs::read(path).await.map_err(|e| ChvError::Io {
+        path: format!("{role} at {}", path.display()),
+        source: e,
+    })
 }
 
 impl AgentServer {
@@ -225,6 +356,7 @@ impl AgentServer {
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
             volume_leases: None,
+            require_tcp: false,
         }
     }
 
@@ -338,6 +470,14 @@ impl AgentServer {
             })
     }
 
+    /// Require this process to serve the TCP listener. Set for
+    /// `deployment.topology = multi-host`; a Unix-only [`AgentServer::serve`]
+    /// then fails instead of running a node the control plane cannot dial.
+    pub fn with_require_tcp(mut self, require_tcp: bool) -> Self {
+        self.require_tcp = require_tcp;
+        self
+    }
+
     /// Install the inbound control-plane authentication policy (#662).
     pub fn with_agent_auth(mut self, auth: AgentAuth) -> Self {
         self.auth = auth;
@@ -393,6 +533,35 @@ impl AgentServer {
                 tracing::warn!(error = %e, "failed to persist cache");
             }
         }
+    }
+
+    /// Reject a control-plane request whose asserted `node_id` is not this
+    /// agent's identity, before any side effect.
+    ///
+    /// The control plane is trusted-but-buggy, and a fleet mix-up (a dispatch
+    /// addressed to the wrong node) must never let one node's request mutate
+    /// another node's cache or provider state. The cache's `node_id` is the
+    /// enrolled identity this process serves; a mismatch is an authorization
+    /// failure, not a retryable precondition. Runs before `into_inner()` and
+    /// before any lock/provider call, so a refusal provably writes nothing.
+    async fn ensure_request_targets_this_node(
+        &self,
+        asserted_node_id: &str,
+        method: &'static str,
+    ) -> Result<(), Status> {
+        let agent_node_id = self.cache.lock().await.node_id.clone();
+        if asserted_node_id == agent_node_id {
+            return Ok(());
+        }
+        tracing::warn!(
+            asserted_node_id = %asserted_node_id,
+            agent_node_id = %agent_node_id,
+            method,
+            "rejecting request: node_id does not match this agent"
+        );
+        Err(Status::permission_denied(format!(
+            "request node_id does not match this agent's enrolled identity; refusing {method}"
+        )))
     }
 
     /// Persist whatever the shared create/unwind helper just changed. The
@@ -508,7 +677,33 @@ impl AgentServer {
         Ok(handle)
     }
 
-    pub async fn serve(self, socket_path: &Path) -> Result<(), ChvError> {
+    /// Build the complete agent gRPC service set once, so the Unix and TCP
+    /// listeners cannot drift.
+    fn agent_services<L: Clone>(
+        mut builder: tonic::transport::Server<L>,
+        server: &AgentServer,
+    ) -> tonic::transport::server::Router<L> {
+        builder
+            .add_service(
+                proto::reconcile_service_server::ReconcileServiceServer::new(server.clone()),
+            )
+            .add_service(
+                proto::lifecycle_service_server::LifecycleServiceServer::new(server.clone()),
+            )
+            .add_service(
+                proto::migration_control_service_server::MigrationControlServiceServer::new(
+                    server.clone(),
+                ),
+            )
+    }
+
+    /// Serve the control plane over the Unix socket (the default transport).
+    ///
+    /// Behaviour is unchanged from E01: 0600 socket, peer-UID gate, and the
+    /// bearer-token interceptor. Used directly by existing callers/tests and
+    /// by [`AgentServer::serve`], which additionally enforces the multi-host
+    /// "TCP must be configured" defence.
+    pub async fn serve_unix(self, socket_path: &Path) -> Result<(), ChvError> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -545,6 +740,7 @@ impl AgentServer {
         // Pre-auth peer-credential gate (#662): a peer whose UID is not in
         // the allowlist is dropped before HTTP/2 is spoken, so an
         // unauthorized local process cannot even reach the token check.
+        // Unix-only: TCP peers have no peer credentials.
         let auth_for_peers = self.auth.clone();
         let uds_stream = UnixListenerStream::new(uds).filter_map(move |item| {
             let auth = auth_for_peers.clone();
@@ -575,19 +771,221 @@ impl AgentServer {
                 }
             }
         });
-        tonic::transport::Server::builder()
+        let builder = tonic::transport::Server::builder()
             .layer(chv_observability::GrpcMetricsLayer::new())
-            .layer(InterceptorLayer::new(self.auth.clone()))
-            .add_service(proto::reconcile_service_server::ReconcileServiceServer::new(self.clone()))
-            .add_service(proto::lifecycle_service_server::LifecycleServiceServer::new(self.clone()))
-            .add_service(
-                proto::migration_control_service_server::MigrationControlServiceServer::new(self),
-            )
+            .layer(InterceptorLayer::new(self.auth.clone()));
+        Self::agent_services(builder, &self)
             .serve_with_incoming(uds_stream)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!("agent server error: {e}"),
             })
+    }
+
+    /// Serve the control plane over an mTLS TCP listener (ADR-029 §1–§3).
+    ///
+    /// The Unix path is not modified or disabled by this method; callers that
+    /// need both transports must run [`AgentServer::serve_unix`] and
+    /// [`AgentServer::serve_tcp`] concurrently. A TLS-build failure or a bind
+    /// failure returns `Err` synchronously enough that the caller can abort the
+    /// Unix future instead of running a Unix-only agent.
+    pub async fn serve_tcp(self, bind: SocketAddr, tls: TcpListenerConfig) -> Result<(), ChvError> {
+        let listener = TcpListener::bind(bind).await.map_err(|e| ChvError::Io {
+            path: bind.to_string(),
+            source: e,
+        })?;
+        self.serve_tcp_listener(listener, tls).await
+    }
+
+    /// Serve an already-bound listening socket and reload its TLS identity
+    /// whenever a new [`TcpListenerConfig`] arrives on `reload`.
+    ///
+    /// The caller binds the socket once (`std::net::TcpListener`, non-blocking)
+    /// and this future owns it for the process lifetime. Every serve iteration
+    /// clones that socket (`try_clone` shares the kernel listen queue) and
+    /// hands the clone to a fresh tonic server, so a rotation changes the
+    /// presented certificate without closing the port or racing a rebind.
+    ///
+    /// A reload is a drain, not a cut. The outgoing iteration stops accepting
+    /// and finishes every connection it already accepted, so an in-flight
+    /// migration or lifecycle RPC is never reset by a twelve-hourly
+    /// certificate rotation; the incoming iteration accepts new connections
+    /// from the same kernel queue as soon as the swap begins.
+    ///
+    /// The configuration must be fully built and validated before it is sent:
+    /// a malformed replacement is rejected by the sender and never reaches
+    /// this loop. Errors from the listener itself are fatal — the caller's
+    /// both-transports-or-exit invariant still applies. A closed reload
+    /// channel is not an error: the current identity keeps serving.
+    pub async fn serve_tcp_with_reload(
+        self,
+        listener: std::net::TcpListener,
+        initial: TcpListenerConfig,
+        mut reload: tokio::sync::watch::Receiver<TcpListenerConfig>,
+    ) -> Result<(), ChvError> {
+        // `from_std` requires a non-blocking socket. The caller normally sets
+        // this at bind time; doing it here as well keeps the public entry point
+        // honest for any caller and is idempotent.
+        listener.set_nonblocking(true).map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        let mut current = initial;
+        loop {
+            // Each iteration owns its own dup of the process socket, so the
+            // spawned drain below borrows nothing from this stack frame.
+            let iteration_listener = listener.try_clone().map_err(|e| ChvError::Io {
+                path: "agent gRPC TCP listener".to_string(),
+                source: e,
+            })?;
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut serving = Box::pin(self.clone().serve_tcp_bound(
+                iteration_listener,
+                current.clone(),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            tokio::select! {
+                result = &mut serving => return result,
+                changed = reload.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            let next = reload.borrow_and_update().clone();
+                            // Signal the outgoing iteration to stop accepting
+                            // and drain its accepted connections. It is not
+                            // aborted: tonic finishes the in-flight RPCs and
+                            // then closes idle pooled connections. The
+                            // process-owned listening socket stays bound.
+                            let _ = stop_tx.send(());
+                            tokio::spawn(async move {
+                                match serving.await {
+                                    Ok(()) => info!(
+                                        "agent gRPC TCP listener drained the previous \
+                                         node-server identity"
+                                    ),
+                                    Err(e) => warn!(
+                                        error = %e,
+                                        "draining agent gRPC TCP listener exited with an error"
+                                    ),
+                                }
+                            });
+                            info!(
+                                "agent gRPC TCP listener reloaded its node-server identity"
+                            );
+                            current = next;
+                        }
+                        Err(_) => {
+                            // No sender remains, so no further reload can
+                            // arrive. Keep serving the last valid identity
+                            // rather than exiting the agent. `stop_tx` is
+                            // still alive here, so the current iteration is
+                            // never asked to shut down.
+                            info!(
+                                "agent gRPC TCP listener reload channel closed; \
+                                 continuing with the current identity"
+                            );
+                            return serving.await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Serve one iteration on a clone of the process-owned socket.
+    ///
+    /// Kept private: callers go through [`AgentServer::serve_tcp_with_reload`]
+    /// and never assemble raw TLS plumbing.
+    async fn serve_tcp_bound<F>(
+        self,
+        listener: std::net::TcpListener,
+        tls: TcpListenerConfig,
+        shutdown: F,
+    ) -> Result<(), ChvError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::from_std(listener).map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        self.serve_tcp_listener_until(listener, tls, shutdown).await
+    }
+
+    /// Serve on an already-bound TCP listener. Private so tests can bind
+    /// `127.0.0.1:0` and learn the ephemeral port before serving; production
+    /// always goes through [`AgentServer::serve_tcp`].
+    async fn serve_tcp_listener(
+        self,
+        listener: TcpListener,
+        tls: TcpListenerConfig,
+    ) -> Result<(), ChvError> {
+        self.serve_tcp_listener_until(listener, tls, std::future::pending::<()>())
+            .await
+    }
+
+    /// Serve a TCP listener until `shutdown` resolves, then stop accepting and
+    /// drain the connections already accepted.
+    async fn serve_tcp_listener_until<F>(
+        self,
+        listener: TcpListener,
+        tls: TcpListenerConfig,
+        shutdown: F,
+    ) -> Result<(), ChvError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let local_addr = listener.local_addr().map_err(|e| ChvError::Io {
+            path: "agent gRPC TCP listener".to_string(),
+            source: e,
+        })?;
+        // `Server::tls_config` parses the identity/key/CA and is where a bad
+        // PEM bundle is refused. It runs before any connection is accepted;
+        // `client_ca_root` is mandatory and `client_auth_optional` is never
+        // set, so rustls requires a trusted client certificate at handshake.
+        let tls_builder = tonic::transport::Server::builder()
+            .layer(chv_observability::GrpcMetricsLayer::new())
+            .layer(InterceptorLayer::new(self.auth.clone()))
+            .layer(InterceptorLayer::new(ControlPlaneIdentity::new(
+                tls.allowed_client_identity.clone(),
+            )))
+            .tls_config(tls.server_tls_config())
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "[agent.grpc] tls".to_string(),
+                reason: format!(
+                    "cannot build the mTLS server configuration (cert/key/client_ca): {e}"
+                ),
+            })?;
+
+        info!(
+            listener = %local_addr,
+            transport = "tcp",
+            tls = "mutual",
+            allowed_client_identity = %tls.allowed_client_identity,
+            "agent gRPC TCP listener bound (mTLS required; client certificate CN enforced)"
+        );
+
+        Self::agent_services(tls_builder, &self)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("agent TCP server error: {e}"),
+            })
+    }
+
+    /// Unix-only entry point kept for existing callers. In a `multi-host`
+    /// deployment ([`AgentServer::with_require_tcp`]) it refuses to start,
+    /// because the control plane cannot dial a node that never bound TCP.
+    pub async fn serve(self, socket_path: &Path) -> Result<(), ChvError> {
+        if self.require_tcp {
+            return Err(ChvError::TopologyMismatch {
+                reason: "deployment.topology = multi-host requires the agent TCP listener, \
+                         but no TCP configuration was supplied"
+                    .to_string(),
+            });
+        }
+        self.serve_unix(socket_path).await
     }
 }
 
@@ -597,6 +995,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyNodeDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_node_desired_state")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy node desired-state write side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -632,6 +1032,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyVmDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_vm_desired_state")
+            .await?;
         // M2.5 dispatch shim: in core-managed mode the NodeCache VM axis is
         // a projection of Core execution only, so this legacy desired-state
         // dispatch never writes the cache directly — it routes through the
@@ -943,6 +1345,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyVolumeDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_volume_desired_state")
+            .await?;
         // M2.2b single-writer enforcement: this legacy path performs a direct
         // stord open+attach provider side effect and writes the cache behind
         // the Core authority's back. In core-managed mode it must fail closed
@@ -1081,6 +1485,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::ApplyNetworkDesiredStateRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(
+            &req.get_ref().node_id,
+            "apply_network_desired_state",
+        )
+        .await?;
         // M2.2b single-writer enforcement: this legacy path performs nwd
         // provider side effects and writes the network axis behind the Core
         // authority's back. In core-managed mode it must fail closed.
@@ -1333,6 +1742,11 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         &self,
         req: Request<proto::AcknowledgeDesiredStateVersionRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(
+            &req.get_ref().node_id,
+            "acknowledge_desired_state_version",
+        )
+        .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -1533,6 +1947,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CreateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "create_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2003,6 +2419,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CreateVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "create_volume")
+            .await?;
         // #513 DP7 (the #378/#495 posture): standalone volume
         // provisioning is a legacy-path stord side effect; on a
         // core-managed node the single writer is Core, which cannot
@@ -2182,10 +2600,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             .await
                             .map_err(|error| {
                                 Status::unavailable(format!(
-                                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed \
-                                     but its lease release was not confirmed: {}",
-                                    vol.volume_id, error
-                                ))
+                                "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed \
+                                 but its lease release was not confirmed: {}",
+                                vol.volume_id, error
+                            ))
                             })?;
                         let mut cache = self.cache.lock().await;
                         cache.volume_handles.remove(&vol.volume_id);
@@ -2314,6 +2732,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume")
+            .await?;
         // #522 DP10 (the #378/#495 posture, mirroring create_volume):
         // the destroy is a legacy-path stord side effect; on a
         // core-managed node the single writer is Core. Fail closed
@@ -2599,6 +3019,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ApplyNetworkPolicyRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "apply_network_policy")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -2749,6 +3171,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StartVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "start_vm")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -2856,6 +3280,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StopVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "stop_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -2928,6 +3354,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RebootVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "reboot_vm")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3012,6 +3440,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_vm")
+            .await?;
         if let Some(ref authority) = self.core_authority {
             let inner = req.into_inner();
             let meta = inner
@@ -3102,6 +3532,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_vm")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "resize_vm is unsupported in core-managed mode",
@@ -3142,6 +3574,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AttachVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "attach_volume")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "attach_volume is unsupported in core-managed mode",
@@ -3195,6 +3629,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DetachVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "detach_volume")
+            .await?;
         if self.core_authority.is_some() {
             return Err(Status::unimplemented(
                 "detach_volume is unsupported in core-managed mode",
@@ -3282,6 +3718,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume resize (+ hypervisor disk resize) side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3360,6 +3798,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SnapshotVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume snapshot side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3408,6 +3848,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestoreVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume restore side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3456,6 +3898,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DeleteVolumeSnapshotRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume_snapshot")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume snapshot delete side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3504,6 +3948,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CloneVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "clone_volume")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy stord volume clone side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3556,6 +4002,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PauseNodeSchedulingRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "pause_node_scheduling")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3581,6 +4029,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResumeNodeSchedulingRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resume_node_scheduling")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3606,6 +4056,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::DrainNodeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "drain_node")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3631,6 +4083,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::EnterMaintenanceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "enter_maintenance")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3656,6 +4110,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ExitMaintenanceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "exit_maintenance")
+            .await?;
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -3694,6 +4150,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PauseVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "pause_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor pause side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3731,6 +4189,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResumeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resume_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor resume side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3791,6 +4251,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PowerButtonVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "power_button_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor power-button side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3828,6 +4290,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AddDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "add_disk")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3874,6 +4338,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RemoveDeviceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "remove_device")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3911,6 +4377,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::AddNetRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "add_net")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3957,6 +4425,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::ResizeDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_disk")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live device topology side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -3999,6 +4469,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SnapshotVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor snapshot side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4036,6 +4508,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestoreSnapshotRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_snapshot")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor snapshot restore side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4073,6 +4547,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::CoredumpVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "coredump_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy hypervisor coredump side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4110,6 +4586,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "start_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -4171,6 +4649,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::StopNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "stop_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -4212,6 +4692,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::RestartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "restart_network")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed mode so
         // no legacy nwd side effect runs behind the Core authority.
         if self.core_authority.is_some() {
@@ -4276,6 +4758,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::PingVmmRequest>,
     ) -> Result<Response<proto::PingVmmResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "ping_vmm")
+            .await?;
         let inner = req.into_inner();
         let result = self
             .vm_runtime
@@ -4289,6 +4773,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::MigrateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_vm")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy live migration side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4572,6 +5058,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::UpdateOverlayRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "update_overlay")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy nwd overlay update side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4741,6 +5229,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::SendGratuitousArpRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "send_gratuitous_arp")
+            .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
         // mode so this legacy nwd gratuitous ARP side effect can never run behind the
         // Core authority (Core M1 does not model it).
@@ -4806,28 +5296,18 @@ impl proto::migration_control_service_server::MigrationControlService for AgentS
             ));
         }
 
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "cancel_migration")
+            .await?;
+
         let inner = req.into_inner();
         if inner.operation_id.trim().is_empty() {
             return Err(Status::invalid_argument("operation_id is required"));
         }
 
         // A misrouted cancel must never abort another node's task. The
-        // control plane resolves the source agent socket per row, so an empty
-        // or mismatched id is a routing bug, not a wildcard.
-        let my_node_id = self.cache.lock().await.node_id.clone();
-        if inner.node_id != my_node_id {
-            // Do not echo node ids back to the caller (or into CP logs): the
-            // caller already knows the value it sent, and a mismatch is a
-            // routing bug, not a lookup service.
-            tracing::warn!(
-                requested_node_id = %inner.node_id,
-                operation_id = %inner.operation_id,
-                "refusing migration cancel addressed to another node"
-            );
-            return Err(Status::invalid_argument(
-                "node_id does not match this agent's migration source identity",
-            ));
-        }
+        // control-plane resolves the source agent socket per row, so an empty
+        // or mismatched id is a routing bug, not a wildcard; the shared check
+        // above refuses it before this handler touches the task registry.
 
         // `false` means the registry has no task for this operation — the
         // task already finished, or this agent restarted. Both are success
@@ -5169,7 +5649,12 @@ mod tests {
             )
             .await
             .expect_err("cancel for another node must be rejected");
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "the refusal must use the stable node-binding wording: {}",
+            err.message()
+        );
         assert!(
             !err.message().contains("node-2") && !err.message().contains("node-1"),
             "the refusal must not echo node ids: {}",
@@ -5584,6 +6069,79 @@ mod tests {
         let cache = server.cache.lock().await;
         assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"5".to_string()));
         assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_foreign_node_id_before_writing() {
+        let server = test_server();
+        let foreign = proto::ApplyNodeDesiredStateRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-2".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "node-2".to_string(),
+                kind: "node".to_string(),
+                generation: "2".to_string(),
+                ..Default::default()
+            }),
+        };
+        let before_generation = server.cache.lock().await.observed_generation.clone();
+        let err = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
+            &server,
+            Request::new(foreign),
+        )
+        .await
+        .expect_err("a request for another node must be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(
+            server.cache.lock().await.observed_generation,
+            before_generation,
+            "a foreign request must not advance the cache"
+        );
+
+        // The agent's own node id still works: this is a binding check, not a
+        // blanket refusal.
+        let own = node_desired_state_request();
+        let response = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
+            &server,
+            Request::new(own),
+        )
+        .await
+        .expect("the enrolled node id is accepted");
+        assert_eq!(
+            response.into_inner().result.expect("result meta").status,
+            "ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_refuses_a_foreign_node_id_before_side_effects() {
+        let server = test_server();
+        let foreign = proto::StartVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-2".to_string(),
+            vm_id: "vm-foreign".to_string(),
+        };
+        let err = proto::lifecycle_service_server::LifecycleService::start_vm(
+            &server,
+            Request::new(foreign),
+        )
+        .await
+        .expect_err("a lifecycle request for another node must be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("does not match this agent"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            server.vm_runtime.get("vm-foreign").await.is_none(),
+            "the refused request must not reach the VM runtime"
+        );
     }
 
     #[tokio::test]
@@ -11393,12 +11951,18 @@ mod tests {
         // fail-closed behavior is pinned by the dedicated shim tests.)
         let node = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
             &server,
-            Request::new(proto::ApplyNodeDesiredStateRequest::default()),
+            Request::new(proto::ApplyNodeDesiredStateRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let net = proto::lifecycle_service_server::LifecycleService::start_network(
             &server,
-            Request::new(proto::StartNetworkRequest::default()),
+            Request::new(proto::StartNetworkRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [("apply_node_desired_state", node), ("start_network", net)] {
@@ -11412,12 +11976,18 @@ mod tests {
         // Storage-plane effectors.
         let resize = proto::lifecycle_service_server::LifecycleService::resize_volume(
             &server,
-            Request::new(proto::ResizeVolumeRequest::default()),
+            Request::new(proto::ResizeVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let snap_vol = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
             &server,
-            Request::new(proto::SnapshotVolumeRequest::default()),
+            Request::new(proto::SnapshotVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         // #513 DP7: the standalone volume-create carrier joins the
@@ -11425,7 +11995,10 @@ mod tests {
         // stord side effect behind Core's back).
         let create_vol = proto::lifecycle_service_server::LifecycleService::create_volume(
             &server,
-            Request::new(proto::CreateVolumeRequest::default()),
+            Request::new(proto::CreateVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         // #522 DP10: the volume-delete carrier joins the same set —
@@ -11435,7 +12008,10 @@ mod tests {
         // Unimplemented fast-fail, no retry).
         let delete_vol = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
-            Request::new(proto::DeleteVolumeRequest::default()),
+            Request::new(proto::DeleteVolumeRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [
@@ -11454,22 +12030,34 @@ mod tests {
         // VM/hypervisor effectors.
         let pause = proto::lifecycle_service_server::LifecycleService::pause_vm(
             &server,
-            Request::new(proto::PauseVmRequest::default()),
+            Request::new(proto::PauseVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let add_disk = proto::lifecycle_service_server::LifecycleService::add_disk(
             &server,
-            Request::new(proto::AddDiskRequest::default()),
+            Request::new(proto::AddDiskRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let migrate = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
-            Request::new(proto::MigrateVmRequest::default()),
+            Request::new(proto::MigrateVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let coredump = proto::lifecycle_service_server::LifecycleService::coredump_vm(
             &server,
-            Request::new(proto::CoredumpVmRequest::default()),
+            Request::new(proto::CoredumpVmRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [
@@ -11488,12 +12076,18 @@ mod tests {
         // NWD data-plane effectors.
         let overlay = proto::lifecycle_service_server::LifecycleService::update_overlay(
             &server,
-            Request::new(proto::UpdateOverlayRequest::default()),
+            Request::new(proto::UpdateOverlayRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         let arp = proto::lifecycle_service_server::LifecycleService::send_gratuitous_arp(
             &server,
-            Request::new(proto::SendGratuitousArpRequest::default()),
+            Request::new(proto::SendGratuitousArpRequest {
+                node_id: "node-1".into(),
+                ..Default::default()
+            }),
         )
         .await;
         for (name, result) in [("update_overlay", overlay), ("send_gratuitous_arp", arp)] {
@@ -11927,8 +12521,8 @@ mod tests {
             &server,
             Request::new(proto::StartVmRequest {
                 meta: Some(test_meta("9")),
+                node_id: "node-1".to_string(),
                 vm_id: "vm-unknown".to_string(),
-                ..Default::default()
             }),
         )
         .await;
@@ -12743,11 +13337,628 @@ mod tests {
             &server,
             Request::new(proto::DrainNodeRequest {
                 meta: Some(test_meta("5")),
+                node_id: "node-1".to_string(),
                 ..Default::default()
             }),
         )
         .await;
         assert!(resp.is_ok());
         assert_eq!(server.cache.lock().await.node_state, "Draining");
+    }
+
+    // -----------------------------------------------------------------
+    // ADR-029 §1–§3: agent TCP mTLS listener (E01.2b).
+    // -----------------------------------------------------------------
+
+    struct TcpTestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert_pem: Vec<u8>,
+        cert_der: Vec<u8>,
+    }
+
+    impl TcpTestCa {
+        fn new(common_name: &str) -> Self {
+            let key = rcgen::KeyPair::generate().expect("CA keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            let cert = params.self_signed(&key).expect("CA certificate");
+            Self {
+                params,
+                key,
+                cert_pem: cert.pem().into_bytes(),
+                cert_der: cert.der().to_vec(),
+            }
+        }
+
+        fn issue(&self, common_name: &str, server: bool) -> (Vec<u8>, Vec<u8>) {
+            use rcgen::string::Ia5String;
+
+            let key = rcgen::KeyPair::generate().expect("leaf keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            params.is_ca = rcgen::IsCa::NoCa;
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![if server {
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth
+            } else {
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth
+            }];
+            if server {
+                params.subject_alt_names.push(rcgen::SanType::DnsName(
+                    Ia5String::try_from("localhost").expect("DNS SAN"),
+                ));
+                params.subject_alt_names.push(rcgen::SanType::IpAddress(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                ));
+            }
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).expect("leaf certificate");
+            (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+        }
+    }
+
+    struct TcpTestPki {
+        server_ca: TcpTestCa,
+        client_ca: TcpTestCa,
+        server_cert: Vec<u8>,
+        server_key: Vec<u8>,
+    }
+
+    impl TcpTestPki {
+        fn new() -> Self {
+            // ring is the workspace-wide rustls provider. Process-level
+            // installation is required before any TLS handshake in tests.
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            });
+            let server_ca = TcpTestCa::new("agent-server-ca");
+            let client_ca = TcpTestCa::new("control-plane-client-ca");
+            let (server_cert, server_key) = server_ca.issue("node-1", true);
+            Self {
+                server_ca,
+                client_ca,
+                server_cert,
+                server_key,
+            }
+        }
+
+        fn listener_config(&self, allowed_client_identity: &str) -> TcpListenerConfig {
+            TcpListenerConfig::from_pem(
+                self.server_cert.clone(),
+                self.server_key.clone(),
+                self.client_ca.cert_pem.clone(),
+                allowed_client_identity,
+            )
+            .expect("valid TCP listener config")
+        }
+
+        fn client_tls(
+            &self,
+            client_cert: Vec<u8>,
+            client_key: Vec<u8>,
+        ) -> tonic::transport::ClientTlsConfig {
+            tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(self.server_ca.cert_pem.clone()))
+                .identity(Identity::from_pem(client_cert, client_key))
+                .domain_name("localhost")
+        }
+    }
+
+    async fn spawn_tcp_agent(
+        pki: &TcpTestPki,
+        auth: AgentAuth,
+        allowed_client_identity: &str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let addr = listener.local_addr().expect("listener addr");
+        let tls = pki.listener_config(allowed_client_identity);
+        let server = test_server().with_agent_auth(auth);
+        let handle = tokio::spawn(async move {
+            let _ = server.serve_tcp_listener(listener, tls).await;
+        });
+        (addr, handle)
+    }
+
+    async fn connect_tcp_reconcile(
+        addr: SocketAddr,
+        tls: tonic::transport::ClientTlsConfig,
+    ) -> proto::reconcile_service_client::ReconcileServiceClient<tonic::transport::Channel> {
+        let channel =
+            tonic::transport::Endpoint::try_from(format!("https://localhost:{}", addr.port()))
+                .expect("endpoint")
+                .tls_config(tls)
+                .expect("client TLS config")
+                .connect()
+                .await
+                .expect("mTLS connect");
+        proto::reconcile_service_client::ReconcileServiceClient::new(channel)
+    }
+
+    fn tcp_test_auth() -> AgentAuth {
+        AgentAuth::new(TEST_AGENT_TOKEN, false, Vec::new())
+    }
+
+    /// Complete a real mTLS handshake and return the DER of the certificate
+    /// the listener presented. Used by the reload test: a tonic client hides
+    /// the peer chain, and the assertion is specifically about which leaf
+    /// serial is on the wire.
+    async fn presented_server_certificate(
+        addr: SocketAddr,
+        pki: &TcpTestPki,
+    ) -> Result<Vec<u8>, String> {
+        use rustls::pki_types::pem::PemObject;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                pki.server_ca.cert_der.clone(),
+            ))
+            .map_err(|e| format!("cannot add the test server CA: {e}"))?;
+
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let cert_chain = vec![
+            rustls::pki_types::CertificateDer::from_pem_slice(&client_cert)
+                .map_err(|e| format!("cannot parse the test client certificate: {e}"))?,
+        ];
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&client_key)
+            .map_err(|e| format!("cannot parse the test client key: {e}"))?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("cannot build the test TLS versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, key)
+            .map_err(|e| format!("cannot build the test client identity: {e}"))?;
+
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("cannot connect to the agent listener: {e}"))?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|e| format!("invalid test server name: {e}"))?
+            .to_owned();
+        let stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("the mTLS handshake failed: {e}"))?;
+        let (_, session) = stream.get_ref();
+        session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.as_ref().to_vec())
+            .ok_or_else(|| "the listener presented no certificate".to_string())
+    }
+
+    fn leaf_serial(der: &[u8]) -> String {
+        x509_parser::parse_x509_certificate(der)
+            .expect("parse the presented leaf certificate")
+            .1
+            .tbs_certificate
+            .raw_serial_as_string()
+    }
+
+    fn leaf_serial_from_pem(pem: &[u8]) -> String {
+        use rustls::pki_types::pem::PemObject;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(pem)
+            .expect("parse the test leaf certificate PEM");
+        leaf_serial(der.as_ref())
+    }
+
+    /// tonic's `Endpoint::connect` can be lazy, so a refused mTLS handshake
+    /// may only surface on the first RPC. Treat either outcome as a refusal;
+    /// a successful RPC is the only failure.
+    async fn assert_tcp_handshake_refused(
+        addr: SocketAddr,
+        tls: tonic::transport::ClientTlsConfig,
+    ) {
+        let endpoint =
+            tonic::transport::Endpoint::try_from(format!("https://localhost:{}", addr.port()))
+                .expect("endpoint")
+                .tls_config(tls)
+                .expect("client TLS config");
+        let refused = match endpoint.connect().await {
+            Err(_) => true,
+            Ok(channel) => {
+                let mut client =
+                    proto::reconcile_service_client::ReconcileServiceClient::new(channel);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.apply_node_desired_state(with_token(
+                        node_desired_state_request(),
+                        TEST_AGENT_TOKEN,
+                    )),
+                )
+                .await
+                .map(|result| result.is_err())
+                .unwrap_or(true)
+            }
+        };
+        assert!(
+            refused,
+            "the mTLS handshake must be refused before any RPC can succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_accepts_the_control_plane_identity_over_mtls() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let ack = client
+            .apply_node_desired_state(with_token(node_desired_state_request(), TEST_AGENT_TOKEN))
+            .await
+            .expect("authorized control-plane client must reach the handler");
+        assert_eq!(ack.into_inner().result.expect("result").status, "ok");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_reload_presents_the_rotated_serial_without_restart() {
+        let pki = TcpTestPki::new();
+        // Same CA, same CN: exactly the shape a node-server rotation issues.
+        let (leaf_a, key_a) = pki.server_ca.issue("node-1", true);
+        let (leaf_b, key_b) = pki.server_ca.issue("node-1", true);
+        let expected_a = leaf_serial_from_pem(&leaf_a);
+        let expected_b = leaf_serial_from_pem(&leaf_b);
+        assert_ne!(expected_a, expected_b, "test identities must differ");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("agent-server.crt");
+        let key_path = dir.path().join("agent-server.key");
+        let client_ca_path = dir.path().join("cp-client-ca.crt");
+        std::fs::write(&cert_path, &leaf_a).expect("write initial certificate");
+        std::fs::write(&key_path, &key_a).expect("write initial key");
+        std::fs::write(&client_ca_path, &pki.client_ca.cert_pem).expect("write client CA");
+
+        let initial = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await
+        .expect("initial listener material");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(initial.clone());
+        let handle = tokio::spawn(async move {
+            test_server()
+                .with_agent_auth(tcp_test_auth())
+                .serve_tcp_with_reload(listener, initial, reload_rx)
+                .await
+        });
+
+        let presented = presented_server_certificate(addr, &pki)
+            .await
+            .expect("first handshake");
+        assert_eq!(leaf_serial(&presented), expected_a);
+
+        // A malformed replacement is rejected before it can be signalled.
+        // The listener must keep serving A: a bad rotation file is an
+        // operator error, never an agent crash.
+        std::fs::write(&cert_path, b"not a certificate").expect("write malformed certificate");
+        let malformed = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await;
+        assert!(
+            malformed.is_err(),
+            "an unparseable rotated certificate must fail before reload"
+        );
+        let presented = presented_server_certificate(addr, &pki)
+            .await
+            .expect("handshake after the rejected reload");
+        assert_eq!(
+            leaf_serial(&presented),
+            expected_a,
+            "a rejected reload must not change the served identity"
+        );
+
+        // A validated replacement on the same socket is signalled and must
+        // be presented on the next handshake, with no process restart.
+        std::fs::write(&cert_path, &leaf_b).expect("write rotated certificate");
+        std::fs::write(&key_path, &key_b).expect("write rotated key");
+        let rotated = TcpListenerConfig::from_files(
+            &cert_path,
+            &key_path,
+            &client_ca_path,
+            "chv-controlplane-client",
+        )
+        .await
+        .expect("rotated listener material");
+        reload_tx
+            .send(rotated)
+            .expect("listener reload receiver alive");
+
+        let mut observed = String::new();
+        for _ in 0..100 {
+            // The previous serve iteration is torn down mid-handshake, so a
+            // failed attempt is retried until the reload has taken effect.
+            if let Ok(cert) = presented_server_certificate(addr, &pki).await {
+                observed = leaf_serial(&cert);
+                if observed == expected_b {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            observed, expected_b,
+            "the live listener must present the rotated node-server serial without a restart"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_client_without_a_certificate() {
+        let pki = TcpTestPki::new();
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        // Same server CA, but no client identity: rustls must reject the
+        // handshake because `client_ca_root` makes client auth mandatory.
+        let no_identity = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(pki.server_ca.cert_pem.clone()))
+            .domain_name("localhost");
+        assert_tcp_handshake_refused(addr, no_identity).await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_certificate_from_another_ca() {
+        let pki = TcpTestPki::new();
+        let other_ca = TcpTestCa::new("untrusted-ca");
+        let (client_cert, client_key) = other_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let tls = pki.client_tls(client_cert, client_key);
+        assert_tcp_handshake_refused(addr, tls).await;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_a_non_control_plane_cn() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-node", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let status = client
+            .apply_node_desired_state(with_token(node_desired_state_request(), TEST_AGENT_TOKEN))
+            .await
+            .expect_err("a node CN must not be accepted as the control plane");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_still_requires_the_agent_bearer_token() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+        let mut client = connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+
+        let missing = client
+            .apply_node_desired_state(node_desired_state_request())
+            .await
+            .expect_err("missing bearer token must be rejected on TCP too");
+        assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+
+        let wrong = client
+            .apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                "wrong-agent-token-0123456789abcdef",
+            ))
+            .await
+            .expect_err("wrong bearer token must be rejected on TCP too");
+        assert_eq!(wrong.code(), tonic::Code::Unauthenticated);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn unix_and_tcp_listeners_serve_concurrently() {
+        let pki = TcpTestPki::new();
+        let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+        let auth = AgentAuth::new(
+            TEST_AGENT_TOKEN,
+            false,
+            vec![nix::unistd::geteuid().as_raw()],
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let addr = listener.local_addr().expect("listener addr");
+        let tls = pki.listener_config("chv-controlplane-client");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let server = test_server().with_agent_auth(auth);
+        let tcp_server = server.clone();
+        let tcp_handle = tokio::spawn(async move {
+            let _ = tcp_server.serve_tcp_listener(listener, tls).await;
+        });
+        let unix_server = server.clone();
+        let unix_socket = socket.clone();
+        let unix_handle = tokio::spawn(async move {
+            let _ = unix_server.serve_unix(&unix_socket).await;
+        });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "Unix socket was not bound");
+
+        let mut unix_client = connect_reconcile(&socket).await;
+        let mut tcp_client =
+            connect_tcp_reconcile(addr, pki.client_tls(client_cert, client_key)).await;
+        let (unix_ack, tcp_ack) = tokio::join!(
+            unix_client.apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                TEST_AGENT_TOKEN,
+            )),
+            tcp_client.apply_node_desired_state(with_token(
+                node_desired_state_request(),
+                TEST_AGENT_TOKEN,
+            )),
+        );
+        assert!(unix_ack.is_ok(), "Unix listener must keep serving");
+        assert!(tcp_ack.is_ok(), "TCP listener must serve concurrently");
+        tcp_handle.abort();
+        unix_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_plaintext_clients() {
+        let pki = TcpTestPki::new();
+        let (addr, handle) =
+            spawn_tcp_agent(&pki, tcp_test_auth(), "chv-controlplane-client").await;
+
+        let endpoint =
+            tonic::transport::Endpoint::try_from(format!("http://127.0.0.1:{}", addr.port()))
+                .expect("plaintext endpoint");
+        let refused = match endpoint.connect().await {
+            Err(_) => true,
+            Ok(channel) => {
+                let mut client =
+                    proto::reconcile_service_client::ReconcileServiceClient::new(channel);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.apply_node_desired_state(with_token(
+                        node_desired_state_request(),
+                        TEST_AGENT_TOKEN,
+                    )),
+                )
+                .await
+                .map(|result| result.is_err())
+                .unwrap_or(true)
+            }
+        };
+        assert!(
+            refused,
+            "a plaintext client must never complete an RPC against the mTLS port"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_empty_or_unparseable_tls_material() {
+        let pki = TcpTestPki::new();
+        assert!(
+            TcpListenerConfig::from_pem(
+                pki.server_cert.clone(),
+                pki.server_key.clone(),
+                Vec::new(),
+                "chv-controlplane-client",
+            )
+            .is_err(),
+            "an empty client CA must be refused"
+        );
+        assert!(
+            TcpListenerConfig::from_pem(
+                Vec::new(),
+                pki.server_key.clone(),
+                pki.client_ca.cert_pem.clone(),
+                "chv-controlplane-client",
+            )
+            .is_err(),
+            "an empty certificate must be refused"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let bad_cert = TcpListenerConfig::from_pem(
+            b"not a certificate".to_vec(),
+            pki.server_key.clone(),
+            pki.client_ca.cert_pem.clone(),
+            "chv-controlplane-client",
+        )
+        .expect("non-empty config");
+        assert!(
+            test_server()
+                .serve_tcp_listener(listener, bad_cert)
+                .await
+                .is_err(),
+            "an unparseable server certificate must refuse to serve"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let bad_key = TcpListenerConfig::from_pem(
+            pki.server_cert.clone(),
+            b"not a key".to_vec(),
+            pki.client_ca.cert_pem.clone(),
+            "chv-controlplane-client",
+        )
+        .expect("non-empty config");
+        assert!(
+            test_server()
+                .serve_tcp_listener(listener, bad_key)
+                .await
+                .is_err(),
+            "an unparseable server key must refuse to serve"
+        );
+    }
+
+    #[tokio::test]
+    async fn unix_only_serve_refuses_when_multi_host_requires_tcp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let err = test_server()
+            .with_require_tcp(true)
+            .serve(&socket)
+            .await
+            .expect_err("multi-host without a TCP listener must refuse to start");
+        assert!(matches!(err, ChvError::TopologyMismatch { .. }));
+        assert!(
+            !socket.exists(),
+            "the refused Unix listener must not bind a socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_refuses_an_already_bound_port() {
+        let pki = TcpTestPki::new();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = occupied.local_addr().expect("listener addr");
+        let err = test_server()
+            .serve_tcp(addr, pki.listener_config("chv-controlplane-client"))
+            .await
+            .expect_err("binding an in-use port must fail, never fall back to Unix-only");
+        assert!(
+            matches!(err, ChvError::Io { .. }),
+            "unexpected error: {err}"
+        );
     }
 }

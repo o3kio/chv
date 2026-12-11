@@ -5,6 +5,7 @@ pub mod config;
 pub mod connectivity;
 pub mod console_server;
 pub mod control_plane;
+pub mod controlplane_identity;
 pub mod daemon_clients;
 pub use cellhv_core_types as domain;
 pub mod enrollment;
@@ -27,6 +28,7 @@ pub mod state_machine;
 pub mod stord_backend;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tls;
 pub mod vm_runtime;
 pub mod volume_lease_client;
 pub mod volume_lease_renewal;
@@ -54,6 +56,7 @@ pub use spec::{DiskSpec, NicSpec, VmSpec};
 pub use state_machine::{NodeState, StateMachine};
 pub use supervisor::DaemonSupervisor;
 pub use telemetry::TelemetryReporter;
+pub use tls::{control_plane_server_name, ensure_distinct_ca, first_certificate_der_from_pem};
 pub use vm_runtime::{VmRecord, VmRuntime};
 pub use volume_lease_client::{
     is_definitive_lease_loss, ControlPlaneVolumeLease, LeaseWitnessReleaser, StordLeaseWitness,

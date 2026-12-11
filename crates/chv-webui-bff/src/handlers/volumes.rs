@@ -998,11 +998,11 @@ pub async fn delete_volume(
     {
         // Contract §6.1: a replay is only a replay for the SAME request.
         // The delete payload carries the caller's observed
-        // `expected_generation` (journaled by migration 0083), so a retry
+        // `expected_generation` (journaled by migration 0084), so a retry
         // that presents a different precondition is a conflicting request,
         // not a replay: 409 without re-running the tombstone or bumping
         // the generation again. A NULL journal value means the row predates
-        // 0083, where the delete request had no generation at all; replay
+        // 0084, where the delete request had no generation at all; replay
         // it rather than block a pre-upgrade retry, and say so in the log.
         match recorded.expected_generation {
             Some(recorded_generation) => {

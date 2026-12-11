@@ -92,6 +92,8 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
     let _compatibility_metadata = (
         cache.enrollment_complete,
         cache.last_error.as_deref(),
+        cache.server_certificate_path.as_deref(),
+        cache.server_private_key_path.as_deref(),
         cache.volume_leases.len(),
     );
     if !cache.volume_handles.is_empty() {
@@ -465,6 +467,13 @@ struct NodeCacheV1 {
     private_key_path: Option<String>,
     #[serde(default)]
     ca_path: Option<String>,
+    /// Node-server identity paths added with E01.3a. Declared so a cache
+    /// written by a post-E01.3a agent still imports (`deny_unknown_fields`);
+    /// the importer carries no certificate material into Core.
+    #[serde(default)]
+    server_certificate_path: Option<String>,
+    #[serde(default)]
+    server_private_key_path: Option<String>,
     #[serde(default)]
     last_certificate_rotation_unix_ms: Option<i64>,
     vm_generations: BTreeMap<String, String>,

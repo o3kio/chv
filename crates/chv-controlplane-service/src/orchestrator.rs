@@ -1,9 +1,10 @@
 use crate::convergence_metrics::SharedConvergenceMetrics;
 use crate::fabric_planner::FabricPlanner;
-use crate::migration::resolve_agent_socket;
 use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
+use crate::node_endpoint::resolve_node_endpoint;
 use crate::overlay::OverlayManager;
+use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
     HypervisorSettingsRow, NfsMountRepository, NodeRepository, OperationCreateInput,
@@ -256,7 +257,7 @@ fn nfs_capacity_refusal(
 pub struct Orchestrator {
     pool: StorePool,
     operation_repo: OperationRepository,
-    agent_socket_pattern: String,
+    agent_transport: AgentTransportConfig,
     kernel_path: String,
     firmware_path: String,
     tick_interval: Duration,
@@ -281,7 +282,7 @@ impl Orchestrator {
     pub fn new(
         pool: StorePool,
         operation_repo: OperationRepository,
-        agent_socket_pattern: String,
+        agent_transport: impl Into<AgentTransportConfig>,
         kernel_path: String,
         firmware_path: String,
         node_client_pool: NodeClientPool,
@@ -291,7 +292,7 @@ impl Orchestrator {
         Self {
             pool,
             operation_repo,
-            agent_socket_pattern,
+            agent_transport: agent_transport.into(),
             kernel_path,
             firmware_path,
             tick_interval: Duration::from_secs(2),
@@ -1337,10 +1338,11 @@ impl Orchestrator {
             self.require_node_schedulable(node_id).await?;
         }
 
-        let socket_path = resolve_agent_socket(&self.agent_socket_pattern, node_id)?;
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved = resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
         let mut client = self
             .node_client_pool
-            .get_or_connect(node_id, &socket_path)
+            .get_or_connect(node_id, &resolved)
             .await?;
 
         let generation = match row.desired_generation {
@@ -1672,7 +1674,7 @@ impl Orchestrator {
                 // Contract §4 rule 10: the caller-supplied expected
                 // generation must reach the agent, which requires equality
                 // with the generation it last observed. An operation without
-                // it (a pre-0083 row or a producer bug) is refused rather
+                // it (a pre-0084 row or a producer bug) is refused rather
                 // than dispatched with an invented value.
                 let expected_generation = row
                     .expected_generation
@@ -1952,7 +1954,7 @@ impl Orchestrator {
                 let result = crate::migration::execute_migration(
                     &self.pool,
                     &self.node_client_pool,
-                    &self.agent_socket_pattern,
+                    &self.agent_transport,
                     &mut state,
                     self.migration_signing_secret.as_deref(),
                     self.migration_token_ttl,
@@ -2388,10 +2390,12 @@ impl Orchestrator {
         let mut all_refusals = true;
         for node_id in &target_nodes {
             let dispatch = async {
-                let socket_path = resolve_agent_socket(&self.agent_socket_pattern, node_id)?;
+                let node_repo = NodeRepository::new(self.pool.clone());
+                let resolved =
+                    resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
                 let mut client = self
                     .node_client_pool
-                    .get_or_connect(node_id, &socket_path)
+                    .get_or_connect(node_id, &resolved)
                     .await?;
                 client
                     .apply_network_policy(
@@ -3254,7 +3258,7 @@ struct VolumeDesiredStateRow {
     /// #379 PR 2 (A5): the volume's storage class (NULL = local).
     storage_class: Option<String>,
     /// E07.2b: the volume's recorded format and migratability (NOT NULL
-    /// columns since migration 0078), carried into the agent's `nfs`
+    /// columns since migration 0081), carried into the agent's `nfs`
     /// block for an `nfs` disk.
     image_type: String,
     migratable: bool,
@@ -9115,7 +9119,11 @@ mod tests {
             node_pool.clone(),
             crate::convergence_metrics::new_shared(),
         )
-        .with_overlay_manager(OverlayManager::new(node_pool, socket_pattern.to_string()))
+        .with_overlay_manager(OverlayManager::new(
+            node_pool,
+            NodeRepository::new(pool.clone()),
+            socket_pattern.to_string(),
+        ))
     }
 
     /// §7 fast-fail, the `UpdateOverlay` fan-out leg: when EVERY

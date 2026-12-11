@@ -242,7 +242,7 @@ Proved by:
 
 **Scope of this slice.** The control-plane database is now the durable
 single-writer arbiter (D-CL1). `volume_lease` (migration
-`0079_volume_lease.sql`) stores one row per committed grant; a partial unique
+`0082_volume_lease.sql`) stores one row per committed grant; a partial unique
 index on `volume_id WHERE released_unix_ms IS NULL` allows at most one live
 claim, and the single live row may carry a `handoff_prepared` destination
 ticket. The store module is `chv-controlplane-store::volume_lease`; the gRPC
@@ -924,7 +924,7 @@ idempotent replay of the same violation). `VolumeLease` gains
 closed. No existing message or field was renumbered. The comment block now
 lists `ReportVolumeLeaseViolation` as the one non-granting agent RPC.
 
-**Durable state.** Migration `0080_volume_lease_violation.sql` adds
+**Durable state.** Migration `0083_volume_lease_violation.sql` adds
 `volume_lease.violation_reason TEXT` (no backfill). A `write_unfenced` report
 reuses the existing `suspect` state instead of rebuilding the CHECK constraint:
 `suspect` already means "authority is not trustworthy; refuse everything until
@@ -975,7 +975,7 @@ Proved by:
 | Test | Proves |
 |---|---|
 | `chv-controlplane-store::volume_lease::tests::write_unfenced_report_closes_the_volume_and_refuses_every_transition` | owner report → `suspect` + reason; replay `false`; wrong node/epoch `Stale`; absent row `Fenced`; acquire/renew/release refuse `Suspect`; another volume still acquires |
-| `chv-controlplane-store::volume_lease::tests::migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it` | 0080 adds `violation_reason` to a 0079 database; acquire/report/get work after the upgrade |
+| `chv-controlplane-store::volume_lease::tests::migration_0083_applies_to_a_database_at_0082_and_reporting_works_after_it` | 0083 adds `violation_reason` to an 0082 database; acquire/report/get work after the upgrade |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_closes_the_volume_and_get_surfaces_the_reason` | service records, replay is idempotent, `Get` exposes state + reason, a new grant is refused `NFS_LEASE_SUSPECT` |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_rejects_an_empty_kind` | empty kind is `INVALID_ARGUMENT` and does not close the volume |
 | `chv-controlplane-service::volume_lease::tests::write_unfenced_report_rejects_over_long_kind_and_reason_without_writing` | `kind` > 64 bytes or `reason` > 512 bytes is `INVALID_ARGUMENT` naming field/limit; nothing is written |
@@ -1012,7 +1012,7 @@ Proved by:
   end-to-end: the BFF requires a caller-supplied generation and compares it to
   the current `volume_desired_state.desired_generation` in the tombstone
   transaction (typed 409 `NFS_DESTROY_GENERATION_MISMATCH`), journals it on the
-  operation (migration `0083_operations_expected_generation.sql`), dispatch
+  operation (migration `0084_operations_expected_generation.sql`), dispatch
   refuses a `DeleteVolume` operation with no stored `expected_generation`, and
   the agent requires equality with the generation it last observed for the
   volume (fail closed when unobserved). A pre-upgrade volume with no agent
@@ -1150,7 +1150,7 @@ them.
   `renew`; that residual window is fixed under R2-1 below.
 - **B3 — `expected_generation` end-to-end.** The BFF requires it, compares it
   to the pre-tombstone generation in the tombstone transaction (typed 409
-  `NFS_DESTROY_GENERATION_MISMATCH`), and journals it (`0083`); dispatch
+  `NFS_DESTROY_GENERATION_MISMATCH`), and journals it (`0084`); dispatch
   refuses a `DeleteVolume` without it and passes it to the agent, which
   requires equality with its last observed volume generation and fails closed
   when unobserved.
@@ -1210,7 +1210,7 @@ them.
   observation). The BFF's accept-time comparison against
   `volume_desired_state.desired_generation` remains the authoritative guard;
   the agent equality check stays defense in depth. No migration was needed;
-  `0083_operations_expected_generation.sql` remains the only new E07
+  `0084_operations_expected_generation.sql` remains the only new E07
   migration.
 
 | Test | Proves |
@@ -1283,17 +1283,17 @@ run for it.
   `expected_generation` therefore received an unqualified 200 for the original
   request, which contract §6.1 (changed payload under one idempotency key is
   `CONFLICT`) forbids. `find_recorded_operation` now also reads the journaled
-  `operations.expected_generation` (migration `0083`), and a delete retry
+  `operations.expected_generation` (migration `0084`), and a delete retry
   compares it with the request inside the same `BEGIN IMMEDIATE` transaction:
   an identical payload replays the recorded task, a different one is a typed
   409 `CONFLICT` with no second tombstone, operation, or generation bump. A
-  `NULL` journal value (a row written before `0083`, when the delete request
+  `NULL` journal value (a row written before `0084`, when the delete request
   had no generation) still replays and logs the unverifiable precondition. The
   other replay call sites (delete/resize VM) have no precondition in their
   payload and are unchanged.
-- **R3-2 — migration comment corrected.** `0079_volume_lease.sql` claimed no
+- **R3-2 — migration comment corrected.** `0082_volume_lease.sql` claimed no
   transition API can produce `fenced` or `suspect`; `suspect` is produced by
-  the violation-report path (`0080`, `ReportVolumeLeaseViolation`). `fenced`
+  the violation-report path (`0083`, `ReportVolumeLeaseViolation`). `fenced`
   still has no producer.
 
 The retry test now pins the generation explicitly instead of re-reading it

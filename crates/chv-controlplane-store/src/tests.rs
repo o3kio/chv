@@ -1,5 +1,6 @@
 use crate::*;
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState, ResourceId};
+use chv_controlplane_types::transport::NodeTransport;
 
 // NOTE: These tests run against the in-memory SQLite pool created by
 // `TestDb`; no external database or manual setup is required.
@@ -88,8 +89,13 @@ async fn test_bootstrap_result_repeatable_upsert() {
         hostname: "test-host".into(),
         display_name: "test-host".into(),
         certificate_serial: None,
+        server_certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
         enrolled_unix_ms: 0,
         last_seen_unix_ms: 0,
     })
@@ -175,8 +181,13 @@ async fn seed_node_for_serial_test(repo: &NodeRepository, node_id: &NodeId, seri
         hostname: "host".into(),
         display_name: node_id.to_string(),
         certificate_serial: serial.map(str::to_string),
+        server_certificate_serial: None,
         agent_version: None,
         control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
         enrolled_unix_ms: 1000,
         last_seen_unix_ms: 1000,
     })
@@ -222,7 +233,7 @@ async fn test_rotate_certificate_serial_is_compare_and_swap() {
 
     assert!(
         !repo
-            .rotate_certificate_serial(&node_id, "stale", "serial-b", None)
+            .rotate_certificate_serials(&node_id, "stale", "serial-b", None, None)
             .await
             .unwrap(),
         "stale expected serial must not update"
@@ -236,7 +247,7 @@ async fn test_rotate_certificate_serial_is_compare_and_swap() {
     );
 
     assert!(
-        repo.rotate_certificate_serial(&node_id, "serial-a", "serial-b", None)
+        repo.rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, None)
             .await
             .unwrap(),
         "matching expected serial must update"
@@ -286,7 +297,7 @@ async fn test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swa
 
     assert!(
         !repo
-            .rotate_certificate_serial(&node_id, "stale", "serial-b", Some(&audit))
+            .rotate_certificate_serials(&node_id, "stale", "serial-b", None, Some(&audit))
             .await
             .unwrap(),
         "a lost compare-and-swap reports false"
@@ -313,7 +324,7 @@ async fn test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swa
     );
 
     assert!(
-        repo.rotate_certificate_serial(&node_id, "serial-a", "serial-b", Some(&audit))
+        repo.rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, Some(&audit))
             .await
             .unwrap(),
         "a matching compare-and-swap commits"
@@ -433,7 +444,7 @@ async fn test_rotate_certificate_serial_refuses_revoked_serial() {
 
     assert!(
         !node_repo
-            .rotate_certificate_serial(&node_id, "serial-a", "serial-b", None)
+            .rotate_certificate_serials(&node_id, "serial-a", "serial-b", None, None)
             .await
             .unwrap(),
         "a revoked serial must never be exchangeable for fresh key material"
@@ -447,6 +458,1029 @@ async fn test_rotate_certificate_serial_refuses_revoked_serial() {
         Some("serial-a"),
         "the revoked serial remains recorded so operators can see what was burned"
     );
+}
+
+// ---------------------------------------------------------------------------
+// cluster-1.0 E01.3a: dual node certificate identities (ADR-029 §3)
+// ---------------------------------------------------------------------------
+
+fn dual_serial_upsert_input(
+    node_id: &NodeId,
+    client: Option<&str>,
+    server: Option<&str>,
+) -> NodeUpsertInput {
+    NodeUpsertInput {
+        node_id: node_id.clone(),
+        hostname: "host".into(),
+        display_name: node_id.to_string(),
+        certificate_serial: client.map(str::to_string),
+        server_certificate_serial: server.map(str::to_string),
+        agent_version: None,
+        control_plane_version: None,
+        agent_transport: None,
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
+        enrolled_unix_ms: 1_000,
+        last_seen_unix_ms: 1_000,
+    }
+}
+
+#[tokio::test]
+async fn test_pre_existing_node_has_null_server_certificate_serial() {
+    let test_db = TestDb::new().await;
+    // A row written without the additive column keeps the legacy shape.
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, certificate_serial) \
+         VALUES ('node-legacy', 'host', 'host', '0a3f7b2c')",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let serials = repo
+        .get_certificate_serials(&NodeId::new("node-legacy").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(serials.node_id, "node-legacy");
+    assert_eq!(serials.certificate_serial.as_deref(), Some("0a3f7b2c"));
+    assert_eq!(
+        serials.server_certificate_serial, None,
+        "no node-server identity is invented for a pre-existing row"
+    );
+}
+
+#[tokio::test]
+async fn test_upsert_persists_both_serials_and_none_preserves_server() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-upsert").unwrap();
+
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+
+    // An inventory/re-enrollment upsert carries no server serial; it must not
+    // wipe the identity the issuer already recorded.
+    repo.upsert_node(&dual_serial_upsert_input(&node_id, Some("client-b"), None))
+        .await
+        .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a"),
+        "None preserves the previously issued node-server serial"
+    );
+}
+
+#[tokio::test]
+async fn test_rotate_certificate_serials_updates_both_identities() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-rotate").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-b")
+    );
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a"),
+        "a successful rotation records exactly one predecessor"
+    );
+    assert_eq!(
+        serials.previous_server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+    assert!(
+        serials
+            .previous_certificate_proof_expires_at
+            .is_some_and(|expires| expires > time::OffsetDateTime::now_utc()),
+        "the predecessor must carry an open recovery window"
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_by_the_previous_serial_consumes_it_and_promotes_the_current() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-proof").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    // First rotation: the response is "lost", so the agent keeps client-a.
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-a")
+    );
+
+    // Retry proves possession with the predecessor; the CAS still runs
+    // against the current one. The predecessor is consumed and the displaced
+    // current serial becomes the single predecessor.
+    assert!(repo
+        .rotate_certificate_serials_with_proof(
+            &node_id,
+            "client-mid",
+            "client-a",
+            "client-new",
+            Some("server-new"),
+            None,
+        )
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-new"));
+    assert_eq!(
+        serials.previous_certificate_serial.as_deref(),
+        Some("client-mid"),
+        "the predecessor is consumed; the displaced current is promoted"
+    );
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-new")
+    );
+    assert_eq!(
+        serials.previous_server_certificate_serial.as_deref(),
+        Some("server-mid"),
+        "server history is also exactly one predecessor"
+    );
+    assert!(
+        serials
+            .previous_certificate_proof_expires_at
+            .is_some_and(|expires| expires > time::OffsetDateTime::now_utc()),
+        "the promoted predecessor gets its own open recovery window"
+    );
+
+    // Replaying the consumed superseded serial cannot mint again.
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-new",
+                "client-a",
+                "client-replayed",
+                Some("server-replayed"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a consumed predecessor must not be reusable authority"
+    );
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .as_deref(),
+        Some("client-new")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_previous_serial_after_the_recovery_window() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-expired").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    // Simulate a predecessor recorded long ago (or before this migration).
+    sqlx::query("UPDATE nodes SET previous_certificate_proof_expires_at = ? WHERE node_id = ?")
+        .bind("2020-01-01T00:00:00Z")
+        .bind(node_id.as_str())
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-mid",
+                "client-a",
+                "client-new",
+                Some("server-new"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "an expired predecessor must not be exchangeable for a fresh certificate"
+    );
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .certificate_serial
+            .as_deref(),
+        Some("client-mid")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_previous_serial_without_a_window() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-nowindow").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-mid", Some("server-mid"), None)
+        .await
+        .unwrap());
+    // A predecessor row written before 0079 has no recorded window.
+    sqlx::query("UPDATE nodes SET previous_certificate_proof_expires_at = NULL WHERE node_id = ?")
+        .bind(node_id.as_str())
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-mid",
+                "client-a",
+                "client-new",
+                Some("server-new"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a predecessor without a recorded window fails closed"
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_rejects_a_previous_serial_that_is_not_the_predecessor() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-stale").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(!repo
+        .rotate_certificate_serials_with_proof(
+            &node_id,
+            "client-a",
+            "client-unrelated",
+            "client-b",
+            Some("server-b"),
+            None,
+        )
+        .await
+        .unwrap());
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+}
+
+#[tokio::test]
+async fn test_rotation_refuses_a_revoked_previous_serial() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-revoked-previous").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    sqlx::query(
+        "INSERT INTO node_certificate_revocations \
+         (certificate_serial, node_id, reason, revoked_at) \
+         VALUES ('client-a', 'node-revoked-previous', 'compromised', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials_with_proof(
+                &node_id,
+                "client-b",
+                "client-a",
+                "client-c",
+                Some("server-c"),
+                None,
+            )
+            .await
+            .unwrap(),
+        "a revoked previous serial must never be exchanged for a fresh certificate"
+    );
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+}
+
+#[tokio::test]
+async fn test_re_enrollment_clears_the_previous_serial_fallback() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-reenroll-previous").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .previous_certificate_serial
+            .as_deref(),
+        Some("client-a")
+    );
+
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-reenrolled"),
+        Some("server-reenrolled"),
+    ))
+    .await
+    .unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        serials.certificate_serial.as_deref(),
+        Some("client-reenrolled")
+    );
+    assert_eq!(
+        serials.previous_certificate_serial, None,
+        "an identity from an older enrollment must never satisfy rotation proof"
+    );
+    assert_eq!(serials.previous_server_certificate_serial, None);
+    assert_eq!(
+        serials.previous_certificate_proof_expires_at, None,
+        "re-enrollment also clears the predecessor recovery window"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_rotation_leaves_both_serials_unchanged() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-stale").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+
+    assert!(
+        !repo
+            .rotate_certificate_serials(
+                &node_id,
+                "client-stale",
+                "client-b",
+                Some("server-b"),
+                None
+            )
+            .await
+            .unwrap(),
+        "a stale expected client serial must lose the compare-and-swap"
+    );
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-a"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-a")
+    );
+}
+
+#[tokio::test]
+async fn test_rotation_bumps_agent_endpoint_generation_for_pool_fencing() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-rotate-generation").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let before = repo
+        .get_node_transport(&node_id)
+        .await
+        .unwrap()
+        .agent_endpoint_generation;
+
+    assert!(repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    let after = repo.get_node_transport(&node_id).await.unwrap();
+    let serials = repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(
+        after.agent_endpoint_generation,
+        before + 1,
+        "an applied rotation must advance the endpoint generation by exactly one"
+    );
+    assert_eq!(serials.certificate_serial.as_deref(), Some("client-b"));
+    assert_eq!(
+        serials.server_certificate_serial.as_deref(),
+        Some("server-b")
+    );
+    // `resolve_node_endpoint` reads this row's `agent_endpoint_generation` as
+    // the client-pool key, so the next dispatch necessarily resolves the
+    // post-rotation key rather than reusing the old channel.
+    assert_ne!(after.agent_endpoint_generation, before);
+}
+
+#[tokio::test]
+async fn test_stale_rotation_does_not_bump_agent_endpoint_generation() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-stale-generation").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    let before = repo
+        .get_node_transport(&node_id)
+        .await
+        .unwrap()
+        .agent_endpoint_generation;
+
+    assert!(!repo
+        .rotate_certificate_serials(&node_id, "client-stale", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    let after = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        after.agent_endpoint_generation, before,
+        "a failed compare-and-swap must not consume a generation"
+    );
+}
+
+#[tokio::test]
+async fn test_tombstoned_node_cannot_rotate_serials() {
+    let test_db = TestDb::new().await;
+    let repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-tombstoned").unwrap();
+    repo.upsert_node(&dual_serial_upsert_input(
+        &node_id,
+        Some("client-a"),
+        Some("server-a"),
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-dual-tombstoned'",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    assert!(!repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    let row: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT certificate_serial, server_certificate_serial FROM nodes \
+         WHERE node_id = 'node-dual-tombstoned'",
+    )
+    .fetch_one(&test_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("client-a"));
+    assert_eq!(row.1.as_deref(), Some("server-a"));
+    assert!(
+        matches!(
+            repo.get_certificate_serials(&node_id).await,
+            Err(StoreError::NotFound { entity: "node", .. })
+        ),
+        "a tombstoned node has no live certificate identities"
+    );
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_revokes_both_and_is_idempotent() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-dual-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+
+    let first = repo
+        .revoke_node_identities(
+            node_id.as_str(),
+            "host compromise",
+            Some("admin"),
+            Some("2026-01-01T00:00:00Z"),
+            None,
+        )
+        .await
+        .expect("dual revocation");
+    assert_eq!(first.node_id, "node-dual-revoke");
+    assert_eq!(first.newly_revoked, vec!["client-a", "server-a"]);
+    assert!(first.already_revoked.is_empty());
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
+    assert_eq!(repo.list_for_node(node_id.as_str()).await.unwrap().len(), 2);
+
+    let second = repo
+        .revoke_node_identities(node_id.as_str(), "again", None, None, None)
+        .await
+        .unwrap();
+    assert!(second.newly_revoked.is_empty());
+    assert_eq!(second.already_revoked, vec!["client-a", "server-a"]);
+    let rows = repo.list_for_node(node_id.as_str()).await.unwrap();
+    assert_eq!(rows.len(), 2, "idempotent revoke inserts no duplicates");
+    assert!(rows.iter().all(|row| row.reason == "host compromise"));
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_includes_the_bounded_previous_serials() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-previous-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    // A previous serial is accepted as rotation proof, so containment must
+    // denylist it too: a stolen predecessor could otherwise rotate to a fresh,
+    // unrevoked identity.
+    let revoked = repo
+        .revoke_node_identities(node_id.as_str(), "host compromise", None, None, None)
+        .await
+        .expect("dual plus predecessor revocation");
+    assert_eq!(
+        revoked.newly_revoked,
+        vec!["client-b", "server-b", "client-a", "server-a"]
+    );
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_skips_null_server_serial() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-client-only-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(&node_id, Some("client-a"), None))
+        .await
+        .unwrap();
+
+    let outcome = repo
+        .revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.newly_revoked, vec!["client-a"]);
+    assert!(outcome.already_revoked.is_empty());
+    assert_eq!(repo.list_for_node(node_id.as_str()).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_revoke_node_identities_not_found_for_missing_node_and_remediates_a_tombstone() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+
+    assert!(matches!(
+        repo.revoke_node_identities("node-never-existed", "stolen", None, None, None)
+            .await,
+        Err(StoreError::NotFound { entity: "node", .. })
+    ));
+
+    let node_id = NodeId::new("node-tombstoned-revoke").unwrap();
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+         WHERE node_id = 'node-tombstoned-revoke'",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    // A removal recorded before whole-lineage revocation existed must still be
+    // repairable: the tombstone keeps the serials and issuance history, so
+    // comprehensive revocation applies to it too.
+    let outcome = repo
+        .revoke_node_identities(node_id.as_str(), "stolen", None, None, None)
+        .await
+        .expect("tombstoned nodes must be remediable");
+    assert_eq!(outcome.targeted_serials, vec!["client-a", "server-a"]);
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_enrollment_and_rotations_record_every_issued_serial() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-issued-history").unwrap();
+
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-b", "client-c", Some("server-c"), None)
+        .await
+        .unwrap());
+
+    let history = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap();
+    let serials: Vec<&str> = history.iter().map(|row| row.serial.as_str()).collect();
+    assert_eq!(
+        serials,
+        vec!["client-a", "server-a", "client-b", "server-b", "client-c", "server-c"],
+        "enrollment plus each successful rotation must add one row per issued serial"
+    );
+    assert!(history[..2]
+        .iter()
+        .all(|row| row.kind == "client" || row.kind == "server"));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row.kind == "client")
+            .map(|row| row.serial.as_str())
+            .collect::<Vec<_>>(),
+        vec!["client-a", "client-b", "client-c"]
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row.kind == "server")
+            .map(|row| row.serial.as_str())
+            .collect::<Vec<_>>(),
+        vec!["server-a", "server-b", "server-c"]
+    );
+}
+
+#[tokio::test]
+async fn test_default_revocation_denies_every_historical_generation_once() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-history-revoke").unwrap();
+
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    for (expected, new_client, new_server) in [
+        ("client-a", "client-b", "server-b"),
+        ("client-b", "client-c", "server-c"),
+    ] {
+        assert!(node_repo
+            .rotate_certificate_serials(&node_id, expected, new_client, Some(new_server), None)
+            .await
+            .unwrap());
+    }
+
+    let first = repo
+        .revoke_node_identities(node_id.as_str(), "host compromise", None, None, None)
+        .await
+        .expect("contain every generation");
+    let expected = vec![
+        "client-c", "server-c", "client-b", "server-b", "client-a", "server-a",
+    ];
+    assert_eq!(
+        first.targeted_serials, expected,
+        "current, predecessor, then issuance history, deduplicated"
+    );
+    assert_eq!(first.newly_revoked, expected);
+    assert!(first.already_revoked.is_empty());
+    for serial in &expected {
+        assert!(
+            repo.is_revoked(serial).await.unwrap(),
+            "{serial} must be denied"
+        );
+    }
+    assert_eq!(
+        repo.list_for_node(node_id.as_str()).await.unwrap().len(),
+        expected.len(),
+        "one denylist row per distinct issued serial"
+    );
+    assert_eq!(
+        node_repo
+            .list_issued_certificate_serials(&node_id)
+            .await
+            .unwrap()
+            .len(),
+        expected.len(),
+        "revocation must not mutate the issuance history"
+    );
+
+    let second = repo
+        .revoke_node_identities(node_id.as_str(), "again", None, None, None)
+        .await
+        .unwrap();
+    assert!(second.newly_revoked.is_empty());
+    assert_eq!(second.already_revoked, expected);
+    assert_eq!(second.targeted_serials, expected);
+    assert_eq!(
+        repo.list_for_node(node_id.as_str()).await.unwrap().len(),
+        expected.len(),
+        "a retry must not duplicate denylist rows"
+    );
+}
+
+#[tokio::test]
+async fn test_explicit_revocation_denies_only_the_named_serial() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-explicit-history").unwrap();
+
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    repo.revoke(&RevokeCertificateInput {
+        certificate_serial: "client-a",
+        node_id: node_id.as_str(),
+        reason: "retire stale leaf",
+        revoked_by: Some("admin"),
+        revoked_at: None,
+        expires_at: None,
+    })
+    .await
+    .expect("explicit revocation");
+
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    for other in ["client-b", "server-a", "server-b"] {
+        assert!(
+            !repo.is_revoked(other).await.unwrap(),
+            "explicit serial revocation must not deny {other}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_re_enrollment_preserves_the_previous_identity_history() {
+    let test_db = TestDb::new().await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let repo = CertificateRevocationRepository::new(test_db.pool.clone());
+    let node_id = NodeId::new("node-reenroll-history").unwrap();
+
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-a"),
+            Some("server-a"),
+        ))
+        .await
+        .unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "client-a", "client-b", Some("server-b"), None)
+        .await
+        .unwrap());
+
+    // Re-enrollment starts a new lineage and clears the predecessor columns,
+    // but the serials issued to the old lineage remain containment targets.
+    node_repo
+        .upsert_node(&dual_serial_upsert_input(
+            &node_id,
+            Some("client-c"),
+            Some("server-c"),
+        ))
+        .await
+        .unwrap();
+    let current = node_repo.get_certificate_serials(&node_id).await.unwrap();
+    assert_eq!(current.certificate_serial.as_deref(), Some("client-c"));
+    assert_eq!(
+        current.server_certificate_serial.as_deref(),
+        Some("server-c")
+    );
+    assert_eq!(current.previous_certificate_serial, None);
+    assert_eq!(current.previous_server_certificate_serial, None);
+
+    let history = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|row| row.serial.as_str())
+            .collect::<Vec<_>>(),
+        vec!["client-a", "server-a", "client-b", "server-b", "client-c", "server-c"],
+        "re-enrollment must not delete the old lineage's history"
+    );
+
+    let revoked = repo
+        .revoke_node_identities(node_id.as_str(), "host compromise", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked.newly_revoked,
+        vec!["client-c", "server-c", "client-a", "server-a", "client-b", "server-b"]
+    );
+    assert!(repo.is_revoked("client-a").await.unwrap());
+    assert!(repo.is_revoked("server-a").await.unwrap());
+    assert!(repo.is_revoked("client-b").await.unwrap());
+    assert!(repo.is_revoked("server-b").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_migration_backfills_current_and_previous_serials_for_containment() {
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    // Build the pre-0078 schema, insert a node that predates the history
+    // table, then apply the real migration so its backfill runs.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = crate::migrations_path(None);
+    for entry in std::fs::read_dir(source.as_ref()).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".sql") && name.as_ref() < "0078" {
+            std::fs::copy(entry.path(), dir.path().join(name.as_ref()))
+                .expect("copy pre-0078 migration");
+        }
+    }
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("in-memory pool");
+    sqlx::migrate::Migrator::new(dir.path())
+        .await
+        .expect("pre-0078 migrator")
+        .run(&pool)
+        .await
+        .expect("apply pre-0078 migrations");
+
+    sqlx::query(
+        "INSERT INTO nodes (
+             node_id, hostname, display_name,
+             certificate_serial, server_certificate_serial,
+             previous_certificate_serial, previous_server_certificate_serial
+         ) VALUES ('node-prefix', 'host', 'node-prefix',
+                   'client-new', 'server-new', 'client-old', 'server-old')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert pre-migration node");
+
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0078");
+    // Re-running migrations is a no-op and the backfill must stay idempotent.
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("repeat migration run");
+
+    let node_repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-prefix").unwrap();
+    let history = node_repo
+        .list_issued_certificate_serials(&node_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|row| (row.serial.as_str(), row.kind.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("client-new", "client"),
+            ("server-new", "server"),
+            ("client-old", "client"),
+            ("server-old", "server"),
+        ],
+        "current and previous identities must be backfilled exactly once"
+    );
+
+    let repo = CertificateRevocationRepository::new(pool);
+    let revoked = repo
+        .revoke_node_identities("node-prefix", "upgraded host compromised", None, None, None)
+        .await
+        .expect("default revocation after upgrade");
+    assert_eq!(
+        revoked.newly_revoked,
+        vec!["client-new", "server-new", "client-old", "server-old"]
+    );
+    for serial in ["client-new", "server-new", "client-old", "server-old"] {
+        assert!(repo.is_revoked(serial).await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -4006,8 +5040,13 @@ async fn tombstone_node_is_durable_idempotent_and_refuses_resurrection() {
             hostname: "host".into(),
             display_name: "host".into(),
             certificate_serial: Some("ffffffff".into()),
+            server_certificate_serial: None,
             agent_version: None,
             control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 4000,
             last_seen_unix_ms: 4000,
         })
@@ -4476,6 +5515,85 @@ async fn tombstone_node_without_certificate_serial_skips_revocation() {
 }
 
 #[tokio::test]
+async fn tombstone_node_revokes_current_previous_and_issued_history_serials() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes ( \
+             node_id, hostname, display_name, certificate_serial, server_certificate_serial, \
+             previous_certificate_serial, previous_server_certificate_serial \
+         ) VALUES ( \
+             'node-lineage', 'host', 'host', 'client-current', 'server-current', \
+             'client-previous', 'server-previous' \
+         )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (serial, kind) in [
+        ("client-current", "client"),
+        ("server-current", "server"),
+        ("client-previous", "client"),
+        ("server-previous", "server"),
+        ("older-client", "client"),
+        ("older-server", "server"),
+    ] {
+        sqlx::query(
+            "INSERT INTO node_certificate_issued_serials (node_id, serial, kind, issued_at) \
+             VALUES ('node-lineage', ?, ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(serial)
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = NodeRepository::new(pool.clone());
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-lineage").unwrap(),
+                operation_id: "op-remove-lineage".into(),
+                reason: "decommission".into(),
+                removed_by: Some("admin".into()),
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.revoked_serial.as_deref(), Some("client-current"));
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT certificate_serial, reason FROM node_certificate_revocations \
+         WHERE node_id = 'node-lineage'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut revoked: Vec<String> = rows.iter().map(|(serial, _)| serial.clone()).collect();
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        vec![
+            "client-current",
+            "client-previous",
+            "older-client",
+            "older-server",
+            "server-current",
+            "server-previous",
+        ],
+        "removal must deny the whole recorded lineage, not only the active client serial"
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, reason)| reason == "node removed: decommission"),
+        "every removal revocation must carry the removal reason"
+    );
+}
+
+#[tokio::test]
 async fn node_lifecycle_ages_use_ceiling_for_strict_d_cl3_boundaries() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -4616,4 +5734,352 @@ async fn list_node_workloads_reports_desired_and_observed_placements() {
     let desired = &workloads[0];
     assert_eq!(desired.node_id, "node-w");
     assert_eq!(desired.desired_power_state.as_deref(), Some("Running"));
+}
+
+// ---------------------------------------------------------------------------
+// cluster-1.0 E01.1: learned node transport endpoints and the generation fence
+// ---------------------------------------------------------------------------
+
+fn node_transport_upsert_input(
+    node_id: &NodeId,
+    transport: Option<NodeTransport>,
+    address: Option<&str>,
+    port: Option<u16>,
+    advertise_addr: Option<&str>,
+) -> NodeUpsertInput {
+    NodeUpsertInput {
+        node_id: node_id.clone(),
+        hostname: "node-host".into(),
+        display_name: node_id.to_string(),
+        certificate_serial: None,
+        server_certificate_serial: None,
+        agent_version: None,
+        control_plane_version: None,
+        agent_transport: transport,
+        agent_grpc_address: address.map(str::to_string),
+        agent_grpc_port: port,
+        agent_advertise_addr: advertise_addr.map(str::to_string),
+        enrolled_unix_ms: 1_000,
+        last_seen_unix_ms: 1_000,
+    }
+}
+
+fn node_transport_inventory_input(
+    node_id: &NodeId,
+    cpu_count: i32,
+    transport: Option<NodeTransport>,
+    address: Option<&str>,
+    port: Option<u16>,
+    advertise_addr: Option<&str>,
+) -> NodeInventoryInput {
+    NodeInventoryInput {
+        node_id: node_id.clone(),
+        architecture: "x86_64".into(),
+        kernel_version: None,
+        os_release: None,
+        cpu_count,
+        memory_bytes: 8 * 1024 * 1024 * 1024,
+        disk_bytes: None,
+        cloud_hypervisor_version: None,
+        chv_agent_version: None,
+        chv_stord_version: None,
+        chv_nwd_version: None,
+        host_bundle_version: None,
+        inventory_status: Some("test".into()),
+        storage_classes: None,
+        network_capabilities: None,
+        labels: None,
+        hypervisor_capabilities: None,
+        authority_mode: None,
+        agent_transport: transport,
+        agent_grpc_address: address.map(str::to_string),
+        agent_grpc_port: port,
+        agent_advertise_addr: advertise_addr.map(str::to_string),
+        reported_unix_ms: 2_000,
+    }
+}
+
+#[tokio::test]
+async fn node_transport_defaults_to_unix_and_generation_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-default").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "unix");
+    assert_eq!(record.agent_grpc_address, None);
+    assert_eq!(record.agent_grpc_port, None);
+    assert_eq!(record.agent_advertise_addr, None);
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Unix);
+}
+
+#[tokio::test]
+async fn first_tcp_advertisement_persists_endpoint_without_bumping_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-first-tcp").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "tcp");
+    assert_eq!(record.agent_grpc_address.as_deref(), Some("192.168.10.20"));
+    assert_eq!(record.agent_grpc_port, Some(9443));
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.20")
+    );
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Tcp);
+}
+
+#[tokio::test]
+async fn changing_only_the_port_bumps_generation_by_exactly_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-port-change").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9444),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_grpc_port, Some(9444));
+    assert_eq!(record.agent_endpoint_generation, 2);
+
+    // A further unrelated field change must not advance it again.
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id, 16, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        2
+    );
+}
+
+#[tokio::test]
+async fn re_reporting_the_same_endpoint_does_not_bump_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-idempotent").unwrap();
+
+    let input = node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    );
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+    repo.upsert_inventory(&input).await.unwrap();
+    let after_first = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(after_first.agent_endpoint_generation, 2);
+
+    repo.upsert_inventory(&input).await.unwrap();
+    let after_re_report = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        after_re_report.agent_endpoint_generation, after_first.agent_endpoint_generation,
+        "re-reporting the identical dial triple must not advance the generation"
+    );
+    assert_eq!(after_re_report.agent_grpc_port, Some(9443));
+}
+
+#[tokio::test]
+async fn re_enrollment_bumps_endpoint_generation() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-reenroll").unwrap();
+
+    let input = node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    );
+    repo.upsert_node(&input).await.unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        1
+    );
+
+    repo.upsert_node(&input).await.unwrap();
+    assert_eq!(
+        repo.get_node_transport(&node_id)
+            .await
+            .unwrap()
+            .agent_endpoint_generation,
+        2,
+        "re-enrollment must fence pooled clients even with an unchanged endpoint"
+    );
+}
+
+#[tokio::test]
+async fn unix_node_generation_unchanged_by_unrelated_inventory_updates() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-unix").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id, 32, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(record.agent_transport, "unix");
+    assert_eq!(record.agent_endpoint_generation, 1);
+    assert_eq!(record.resolved_transport().unwrap(), NodeTransport::Unix);
+    assert_eq!(record.agent_grpc_address, None);
+    assert_eq!(record.agent_grpc_port, None);
+}
+
+#[tokio::test]
+async fn changing_only_the_advertise_addr_bumps_generation_by_exactly_one() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-transport-advertise-change").unwrap();
+
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.20"),
+    ))
+    .await
+    .unwrap();
+
+    repo.upsert_inventory(&node_transport_inventory_input(
+        &node_id,
+        8,
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+        Some("192.168.10.21"),
+    ))
+    .await
+    .unwrap();
+
+    let record = repo.get_node_transport(&node_id).await.unwrap();
+    assert_eq!(
+        record.agent_advertise_addr.as_deref(),
+        Some("192.168.10.21")
+    );
+    assert_eq!(
+        record.agent_endpoint_generation, 2,
+        "a changed advertise address must fence the pooled client (ADR-029 §4)"
+    );
+}
+
+#[test]
+fn tcp_row_is_never_reported_as_unix() {
+    let record = NodeTransportRecord {
+        node_id: "node-partial-tcp".into(),
+        agent_transport: NodeTransport::Tcp.as_str().into(),
+        agent_grpc_address: None,
+        agent_grpc_port: None,
+        agent_advertise_addr: None,
+        agent_endpoint_generation: 1,
+    };
+
+    assert_eq!(
+        record.resolved_transport().unwrap(),
+        NodeTransport::Tcp,
+        "a persisted tcp row must never be relabelled as the local Unix transport"
+    );
+    assert_eq!(
+        record.tcp_endpoint(),
+        None,
+        "an incomplete TCP endpoint must be explicit, not a Unix fallback"
+    );
+}
+
+#[test]
+fn unknown_transport_fails_closed() {
+    let record = NodeTransportRecord {
+        node_id: "node-unknown-transport".into(),
+        agent_transport: "quic".into(),
+        agent_grpc_address: Some("192.168.10.20".into()),
+        agent_grpc_port: Some(9443),
+        agent_advertise_addr: Some("192.168.10.20".into()),
+        agent_endpoint_generation: 1,
+    };
+
+    assert!(matches!(
+        record.resolved_transport(),
+        Err(StoreError::InvalidConfiguration { .. })
+    ));
+}
+
+#[test]
+fn tcp_endpoint_requires_both_parts_and_a_valid_port() {
+    let complete = NodeTransportRecord {
+        node_id: "node-complete-tcp".into(),
+        agent_transport: NodeTransport::Tcp.as_str().into(),
+        agent_grpc_address: Some("192.168.10.20".into()),
+        agent_grpc_port: Some(9443),
+        agent_advertise_addr: Some("192.168.10.20".into()),
+        agent_endpoint_generation: 1,
+    };
+    assert_eq!(complete.tcp_endpoint(), Some(("192.168.10.20", 9443)));
+
+    for (address, port) in [
+        (None, Some(9443)),
+        (Some("192.168.10.20".to_string()), None),
+        (Some("192.168.10.20".to_string()), Some(0)),
+        (Some("   ".to_string()), Some(9443)),
+        (Some("192.168.10.20".to_string()), Some(70_000)),
+    ] {
+        let incomplete = NodeTransportRecord {
+            agent_grpc_address: address,
+            agent_grpc_port: port,
+            ..complete.clone()
+        };
+        assert_eq!(incomplete.tcp_endpoint(), None);
+    }
 }

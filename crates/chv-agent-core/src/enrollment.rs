@@ -6,17 +6,41 @@ pub struct EnrollmentClient {
     inner: proto::enrollment_service_client::EnrollmentServiceClient<Channel>,
 }
 
+/// Node identity issued for the *client* direction (agent → control plane),
+/// plus the node-server identity the control plane dials (ADR-029 §3).
+///
+/// The server fields are empty when the control plane predates E01.3a: an
+/// older control plane does not mint the second identity, and an agent must
+/// then keep whatever node-server identity it already holds.
 pub struct BootstrapResponse {
     pub node_id: String,
     pub certificate_pem: Vec<u8>,
     pub private_key_pem: Vec<u8>,
     pub ca_pem: Vec<u8>,
+    pub server_certificate_pem: Vec<u8>,
+    pub server_private_key_pem: Vec<u8>,
 }
 
+/// Both identities rotated in one commit. `server_*` is empty when the control
+/// plane predates E01.3a.
 pub struct RotatedCertificate {
     pub certificate_pem: Vec<u8>,
     pub private_key_pem: Vec<u8>,
     pub ca_pem: Vec<u8>,
+    pub server_certificate_pem: Vec<u8>,
+    pub server_private_key_pem: Vec<u8>,
+}
+
+/// Whether the enrollment dial must speak TLS. A trust anchor or a client
+/// identity is enough: the CA-only case is a real configuration (the
+/// enrollment bootstrap credential is optional, but server verification is
+/// not), and dropping to plaintext there would silently skip it.
+fn tls_requested(
+    tls_cert_path: Option<&std::path::Path>,
+    tls_key_path: Option<&std::path::Path>,
+    ca_cert_path: Option<&std::path::Path>,
+) -> bool {
+    tls_cert_path.is_some() || tls_key_path.is_some() || ca_cert_path.is_some()
 }
 
 impl EnrollmentClient {
@@ -30,27 +54,39 @@ impl EnrollmentClient {
         tls_key_path: Option<&std::path::Path>,
         ca_cert_path: Option<&std::path::Path>,
     ) -> Result<Self, ChvError> {
-        let endpoint = tonic::transport::Endpoint::try_from(endpoint.into()).map_err(|e| {
+        let endpoint_str: String = endpoint.into();
+        let server_name = crate::tls::control_plane_server_name(&endpoint_str)?;
+        let mut endpoint = tonic::transport::Endpoint::try_from(endpoint_str).map_err(|e| {
             ChvError::InvalidArgument {
                 field: "enrollment_endpoint".to_string(),
                 reason: e.to_string(),
             }
         })?;
-        let mut endpoint = endpoint;
 
-        if let (Some(cert), Some(key)) = (tls_cert_path, tls_key_path) {
-            let cert_pem = tokio::fs::read(cert).await.map_err(|e| ChvError::Io {
-                path: cert.to_string_lossy().to_string(),
-                source: e,
-            })?;
-            let key_pem = tokio::fs::read(key).await.map_err(|e| ChvError::Io {
-                path: key.to_string_lossy().to_string(),
-                source: e,
-            })?;
-            let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-            let mut tls = tonic::transport::ClientTlsConfig::new()
-                .domain_name("localhost")
-                .identity(identity);
+        // A configured trust anchor alone still has to *use* TLS: the CA is
+        // what verifies the control-plane server certificate, and a client
+        // without an identity is a valid TLS client. Only the historical
+        // no-TLS single-host call (`connect`) has neither.
+        if tls_requested(tls_cert_path, tls_key_path, ca_cert_path) {
+            let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(server_name);
+            if let (Some(cert), Some(key)) = (tls_cert_path, tls_key_path) {
+                let cert_pem = tokio::fs::read(cert).await.map_err(|e| ChvError::Io {
+                    path: cert.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+                let key_pem = tokio::fs::read(key).await.map_err(|e| ChvError::Io {
+                    path: key.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+                tls = tls.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
+            } else if tls_cert_path.is_some() || tls_key_path.is_some() {
+                // A half-configured identity would silently connect without a
+                // client certificate and turn into an unauthenticated dial.
+                return Err(ChvError::InvalidArgument {
+                    field: "enrollment_tls".to_string(),
+                    reason: "tls_cert_path and tls_key_path must be set together".to_string(),
+                });
+            }
             if let Some(ca) = ca_cert_path {
                 let ca_pem = tokio::fs::read(ca).await.map_err(|e| ChvError::Io {
                     path: ca.to_string_lossy().to_string(),
@@ -116,6 +152,8 @@ impl EnrollmentClient {
             certificate_pem: inner.certificate_pem,
             private_key_pem: inner.private_key_pem,
             ca_pem: inner.ca_pem,
+            server_certificate_pem: inner.server_certificate_pem,
+            server_private_key_pem: inner.server_private_key_pem,
         })
     }
 
@@ -146,6 +184,8 @@ impl EnrollmentClient {
             certificate_pem: inner.certificate_pem,
             private_key_pem: inner.private_key_pem,
             ca_pem: inner.ca_pem,
+            server_certificate_pem: inner.server_certificate_pem,
+            server_private_key_pem: inner.server_private_key_pem,
         })
     }
 
@@ -188,6 +228,37 @@ mod tests {
     use tokio::sync::oneshot;
     use tonic::{Request, Response, Status};
 
+    /// E01.5b regression: a CA-only enrollment dial must still configure TLS.
+    /// Before this fix only a client cert+key entered the TLS branch, so a
+    /// node with a trust anchor but no bootstrap identity connected in
+    /// plaintext and the server certificate was never verified.
+    #[test]
+    fn a_configured_ca_alone_requests_tls() {
+        let ca = std::path::Path::new("/etc/chv/pki/cp-server-ca.crt");
+        assert!(tls_requested(None, None, Some(ca)));
+        assert!(tls_requested(Some(ca), Some(ca), None));
+        assert!(!tls_requested(None, None, None));
+    }
+
+    /// A half-configured identity is refused before dialling; silently
+    /// proceeding would turn the enrollment into an unauthenticated call.
+    #[tokio::test]
+    async fn half_configured_client_identity_is_refused() {
+        let error = EnrollmentClient::connect_with_tls(
+            "https://127.0.0.1:1",
+            Some(std::path::Path::new("/nonexistent/agent.crt")),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("a cert without a key must be refused");
+        match error {
+            ChvError::InvalidArgument { field, .. } => assert_eq!(field, "enrollment_tls"),
+            other => panic!("expected InvalidArgument(enrollment_tls), got {other:?}"),
+        }
+    }
+
     struct MockEnrollmentService;
 
     #[tonic::async_trait]
@@ -208,6 +279,8 @@ mod tests {
                 certificate_pem: b"cert-pem".to_vec(),
                 private_key_pem: b"key-pem".to_vec(),
                 ca_pem: b"ca-pem".to_vec(),
+                server_certificate_pem: b"server-cert-pem".to_vec(),
+                server_private_key_pem: b"server-key-pem".to_vec(),
             }))
         }
 
@@ -226,6 +299,8 @@ mod tests {
                 certificate_pem: b"rotated-cert".to_vec(),
                 private_key_pem: b"rotated-key".to_vec(),
                 ca_pem: b"rotated-ca".to_vec(),
+                server_certificate_pem: b"rotated-server-cert".to_vec(),
+                server_private_key_pem: b"rotated-server-key".to_vec(),
             }))
         }
 
@@ -283,6 +358,9 @@ mod tests {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
             nfs_mount: None,
         };
         let versions = proto::ServiceVersions {
@@ -302,6 +380,8 @@ mod tests {
         assert_eq!(resp.certificate_pem, b"cert-pem");
         assert_eq!(resp.private_key_pem, b"key-pem");
         assert_eq!(resp.ca_pem, b"ca-pem");
+        assert_eq!(resp.server_certificate_pem, b"server-cert-pem");
+        assert_eq!(resp.server_private_key_pem, b"server-key-pem");
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
@@ -345,6 +425,8 @@ mod tests {
         assert_eq!(resp.certificate_pem, b"rotated-cert");
         assert_eq!(resp.private_key_pem, b"rotated-key");
         assert_eq!(resp.ca_pem, b"rotated-ca");
+        assert_eq!(resp.server_certificate_pem, b"rotated-server-cert");
+        assert_eq!(resp.server_private_key_pem, b"rotated-server-key");
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;

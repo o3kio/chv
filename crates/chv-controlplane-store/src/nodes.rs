@@ -2,6 +2,8 @@ use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::nfs_mounts::{NfsMountRepository, NFS_MOUNT_STALE_AFTER_MS};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
+use chv_controlplane_types::transport::NodeTransport;
+use std::collections::HashSet;
 
 /// `node_inventory.authority_mode` values (#378) — the agent config's
 /// kebab-case authority-mode spellings, persisted verbatim by inventory
@@ -9,6 +11,21 @@ use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
 pub const AUTHORITY_MODE_LEGACY: &str = "legacy";
 pub const AUTHORITY_MODE_CORE_MANAGED: &str = "core-managed";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
+
+/// How long after a rotation a superseded (previous) client serial may prove
+/// possession of the node identity.
+///
+/// The only legitimate use is a rotation whose response was lost after the
+/// control plane committed: the agent still serves the certificate it held
+/// before that rotation and retries immediately. The window must therefore be
+/// long enough for the agent's retry loop and short enough that a stolen
+/// superseded certificate quickly stops being usable authority.
+///
+/// Agents rotate every 12 h, so 24 h (two intervals) also gives the displaced
+/// live credential a full opportunity to reclaim rotation even if an attacker
+/// consumes the predecessor first. After the window the recorded predecessor
+/// is dead and only the current serial can rotate.
+pub const PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 const UPSERT_NODE_SQL: &str = r#"
 INSERT INTO nodes (
@@ -20,7 +37,12 @@ INSERT INTO nodes (
     control_plane_version,
     enrolled_at,
     last_seen_at,
-    updated_at
+    updated_at,
+    agent_transport,
+    agent_grpc_address,
+    agent_grpc_port,
+    agent_advertise_addr,
+    server_certificate_serial
 )
 VALUES (
     $1,
@@ -31,18 +53,66 @@ VALUES (
     $6,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    COALESCE($9, 'unix'),
+    $10,
+    $11,
+    $12,
+    $14
 )
 ON CONFLICT (node_id) DO UPDATE SET
     hostname = EXCLUDED.hostname,
     display_name = EXCLUDED.display_name,
     certificate_serial = EXCLUDED.certificate_serial,
+    -- A (re-)enrollment is a new identity lineage: an identity issued before
+    -- it must never satisfy rotation proof-of-possession.
+    previous_certificate_serial = NULL,
+    previous_server_certificate_serial = NULL,
+    previous_certificate_proof_expires_at = NULL,
+    -- The node-server serial is learned later than the node-client serial.
+    -- An upsert that does not carry it (inventory/re-enrollment paths) must
+    -- never wipe an already-issued server identity (ADR-029 §3).
+    server_certificate_serial = COALESCE(
+        EXCLUDED.server_certificate_serial,
+        nodes.server_certificate_serial
+    ),
     agent_version = EXCLUDED.agent_version,
     control_plane_version = EXCLUDED.control_plane_version,
     enrolled_at = COALESCE(EXCLUDED.enrolled_at, nodes.enrolled_at),
     last_seen_at = EXCLUDED.last_seen_at,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    -- Re-enrollment is the enrollment/upsert path: write a fresh advertisement
+    -- when one is present, and always advance the endpoint generation by
+    -- exactly one so pooled clients are fenced (ADR-029 §4).
+    agent_transport = CASE WHEN $13 THEN $9 ELSE nodes.agent_transport END,
+    agent_grpc_address = CASE WHEN $13 THEN $10 ELSE nodes.agent_grpc_address END,
+    agent_grpc_port = CASE WHEN $13 THEN $11 ELSE nodes.agent_grpc_port END,
+    agent_advertise_addr = CASE WHEN $13 THEN $12 ELSE nodes.agent_advertise_addr END,
+    agent_endpoint_generation = nodes.agent_endpoint_generation + 1
 WHERE nodes.removed_at IS NULL
+"#;
+
+/// Atomically persist a learned endpoint from inventory and advance the
+/// generation only when the advertised endpoint changed. `IS NOT` is SQLite's
+/// NULL-safe distinctness check, so a first advertisement still compares
+/// correctly. A changed `agent_advertise_addr` is an address change and must
+/// fence pooled clients (ADR-029 §4).
+const UPDATE_NODE_ENDPOINT_SQL: &str = r#"
+UPDATE nodes SET
+    agent_transport = $2,
+    agent_grpc_address = $3,
+    agent_grpc_port = $4,
+    agent_advertise_addr = $5,
+    agent_endpoint_generation = agent_endpoint_generation + CASE
+        WHEN agent_transport IS NOT $2
+          OR agent_grpc_address IS NOT $3
+          OR agent_grpc_port IS NOT $4
+          OR agent_advertise_addr IS NOT $5
+        THEN 1
+        ELSE 0
+    END,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
+WHERE node_id = $1 AND removed_at IS NULL
 "#;
 
 const ENSURE_NODE_RECORD_SQL: &str = r#"
@@ -186,12 +256,60 @@ UPDATE nodes SET
 WHERE node_id = $1
 "#;
 
-/// Compare-and-swap certificate rotation: only update when the caller still
-/// holds the serial that is currently recorded for the node. This is the
-/// store-level half of certificate-rotation proof-of-possession (#661): the
-/// service checks the presented peer certificate serial before minting a new
-/// cert, and this conditional write closes the remaining race between that
-/// check and the commit.
+/// Record every serial the control plane has ever issued to a node.
+///
+/// The active identity columns and the single rotation predecessor are not
+/// enough for containment: a node that rotated several times still holds
+/// older, unexpired certificates whose serials no longer appear in `nodes`.
+/// This table is the durable issuance history the default compromise
+/// revocation reads. Rows are append-only (retained indefinitely, and always
+/// longer than the 90-day certificate lifetime).
+const INSERT_ISSUED_CERTIFICATE_SERIAL_SQL: &str = r#"
+INSERT INTO node_certificate_issued_serials (
+    node_id,
+    serial,
+    kind,
+    issued_at
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    COALESCE($4, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+)
+ON CONFLICT (node_id, serial, kind) DO NOTHING
+"#;
+
+const SELECT_ISSUED_CERTIFICATE_SERIALS_SQL: &str = r#"
+SELECT node_id, serial, kind, issued_at
+FROM node_certificate_issued_serials
+WHERE node_id = ?
+ORDER BY issued_at, rowid
+"#;
+
+/// Compare-and-swap certificate rotation, atomically updating both node
+/// identities (ADR-029 §3).
+///
+/// Only update when the caller still holds the node-client serial that is
+/// currently recorded for the node. This is the store-level half of
+/// certificate-rotation proof-of-possession (#661): the service checks the
+/// presented peer certificate serial before minting a new cert, and this
+/// conditional write closes the remaining race between that check and the
+/// commit.
+///
+/// `$4` is the new node-server serial. It is nullable at this slice: the
+/// certificate issuer cannot mint a node-server identity yet (E01.3a-2), so the
+/// caller passes `None` and `COALESCE` preserves any existing server serial
+/// rather than wiping it. When `Some`, both columns change in the same
+/// statement.
+///
+/// The same successful compare-and-swap advances
+/// `agent_endpoint_generation` by exactly one. That column is the control
+/// plane's client-pool key (ADR-029 §4, contract invariant I7): without the
+/// bump the pool would keep dispatching over a channel established with the
+/// pre-rotation node-server certificate. A stale expected serial, a revoked
+/// serial, or a tombstoned node fails the `WHERE`, so no generation is
+/// consumed.
 ///
 /// A serial present in `node_certificate_revocations` never matches, even
 /// when it is still the recorded active serial: revoking a stolen certificate
@@ -201,11 +319,37 @@ WHERE node_id = $1
 const ROTATE_NODE_CERTIFICATE_SQL: &str = r#"
 UPDATE nodes SET
     certificate_serial = $3,
+    -- The displaced current credential becomes the single predecessor in both
+    -- cases. A current-proof rotation records the serial it just superseded;
+    -- a predecessor-proof rotation consumes that predecessor and promotes the
+    -- live credential it displaced, so a superseded serial is single-use and
+    -- the legitimate current holder is never locked out of rotation.
+    previous_certificate_serial = certificate_serial,
+    previous_certificate_proof_expires_at = strftime('%Y-%m-%dT%H:%M:%SZ','now', $6),
+    server_certificate_serial = COALESCE($4, server_certificate_serial),
+    previous_server_certificate_serial = CASE
+        WHEN $4 IS NOT NULL THEN server_certificate_serial
+        ELSE previous_server_certificate_serial
+    END,
+    agent_endpoint_generation = agent_endpoint_generation + 1,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE node_id = $1 AND certificate_serial = $2
+  AND removed_at IS NULL
+  -- The proof must be the current serial, or the single recorded predecessor
+  -- while its recovery window is open. An arbitrary, older, consumed, or
+  -- expired serial is refused here even if the caller's pre-check were
+  -- bypassed.
+  AND (
+      $5 = certificate_serial
+      OR (
+          $5 = previous_certificate_serial
+          AND previous_certificate_proof_expires_at IS NOT NULL
+          AND previous_certificate_proof_expires_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now')
+      )
+  )
   AND NOT EXISTS (
       SELECT 1 FROM node_certificate_revocations
-      WHERE certificate_serial = $2
+      WHERE certificate_serial IN ($2, $5)
   )
 "#;
 
@@ -381,6 +525,45 @@ FROM nodes
 WHERE node_id = ?
 "#;
 
+const SELECT_NODE_TRANSPORT_SQL: &str = r#"
+SELECT
+    node_id,
+    agent_transport,
+    agent_grpc_address,
+    agent_grpc_port,
+    agent_advertise_addr,
+    agent_endpoint_generation
+FROM nodes
+WHERE node_id = ? AND removed_at IS NULL
+"#;
+
+/// The live row's denylist state, computed in one statement.
+///
+/// Both recorded identities are checked against `node_certificate_revocations`
+/// in SQL so a dispatch/placement caller never needs a per-serial round trip
+/// (and cannot accidentally check only one of the two node identities).
+const SELECT_NODE_IDENTITY_REVOCATION_SQL: &str = r#"
+SELECT
+    n.node_id,
+    n.certificate_serial,
+    n.server_certificate_serial,
+    CASE WHEN EXISTS (
+        SELECT 1
+        FROM node_certificate_revocations r
+        WHERE (
+            n.certificate_serial IS NOT NULL
+            AND TRIM(n.certificate_serial) <> ''
+            AND r.certificate_serial = n.certificate_serial
+        ) OR (
+            n.server_certificate_serial IS NOT NULL
+            AND TRIM(n.server_certificate_serial) <> ''
+            AND r.certificate_serial = n.server_certificate_serial
+        )
+    ) THEN 1 ELSE 0 END AS identity_revoked
+FROM nodes n
+WHERE n.node_id = ? AND n.removed_at IS NULL
+"#;
+
 const TOMBSTONE_NODE_SQL: &str = r#"
 UPDATE nodes SET
     removed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
@@ -493,6 +676,35 @@ VALUES (
 ON CONFLICT (certificate_serial) DO NOTHING
 "#;
 
+/// Every serial the node row records: current and bounded-predecessor client
+/// and server identities. Removal must deny all of them, not just the active
+/// client serial.
+const SELECT_NODE_REMOVAL_SERIALS_SQL: &str = r#"
+SELECT certificate_serial, server_certificate_serial,
+       previous_certificate_serial, previous_server_certificate_serial
+FROM nodes
+WHERE node_id = ?
+"#;
+
+/// Every serial ever issued to the node. A repeatedly rotated node holds
+/// older, unexpired leaves that are neither current nor predecessor; removal
+/// must deny those too or a superseded credential survives its node.
+const SELECT_NODE_REMOVAL_ISSUED_SERIALS_SQL: &str = r#"
+SELECT serial
+FROM node_certificate_issued_serials
+WHERE node_id = ?
+ORDER BY issued_at, rowid
+"#;
+
+/// `(client, server, previous_client, previous_server)` as stored on the node
+/// row for the removal transaction.
+type RemovalSerials = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 const MARK_REMOVAL_OPERATION_SUCCEEDED_SQL: &str = r#"
 UPDATE operations SET
     status = 'Succeeded',
@@ -510,6 +722,25 @@ UPDATE nodes SET
 WHERE node_id = $1 AND removed_at IS NULL
 "#;
 
+async fn record_issued_certificate_serial_on(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &NodeId,
+    serial: Option<&str>,
+    kind: &str,
+) -> Result<(), StoreError> {
+    let Some(serial) = serial.map(str::trim).filter(|serial| !serial.is_empty()) else {
+        return Ok(());
+    };
+    sqlx::query(INSERT_ISSUED_CERTIFICATE_SERIAL_SQL)
+        .bind(node_id.as_str())
+        .bind(serial)
+        .bind(kind)
+        .bind(None::<&str>)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct NodeRepository {
     pool: StorePool,
@@ -525,6 +756,8 @@ impl NodeRepository {
     }
 
     pub async fn upsert_node(&self, input: &NodeUpsertInput) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_upsert(input)?;
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(UPSERT_NODE_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.hostname)
@@ -534,17 +767,43 @@ impl NodeRepository {
             .bind(&input.control_plane_version)
             .bind(input.enrolled_unix_ms)
             .bind(input.last_seen_unix_ms)
-            .execute(&self.pool)
+            .bind(endpoint.transport)
+            .bind(endpoint.address)
+            .bind(endpoint.port)
+            .bind(endpoint.advertise_addr)
+            .bind(endpoint.reported)
+            .bind(&input.server_certificate_serial)
+            .execute(&mut *tx)
             .await?;
         if result.rows_affected() == 0 {
             // The only reason the upsert is a no-op is the tombstone guard:
             // a removed node id must never be resurrected (ADR-030 §3).
+            tx.rollback().await?;
             return Err(StoreError::Conflict {
                 entity: "node",
                 id: input.node_id.to_string(),
                 reason: "node id is a tombstone; re-enroll with a new node_id",
             });
         }
+        // Enrollment issues both identities; record them in the same
+        // transaction as the node row so history can never lag the active
+        // serials. A re-enrollment writes a new lineage but never deletes the
+        // previous lineage's history rows (containment still covers them).
+        record_issued_certificate_serial_on(
+            &mut tx,
+            &input.node_id,
+            input.certificate_serial.as_deref(),
+            "client",
+        )
+        .await?;
+        record_issued_certificate_serial_on(
+            &mut tx,
+            &input.node_id,
+            input.server_certificate_serial.as_deref(),
+            "server",
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -619,7 +878,84 @@ impl NodeRepository {
         Ok(exists.is_some())
     }
 
+    /// Read the learned endpoint advertisement for a live node (ADR-029 §4).
+    ///
+    /// The returned transport is the persisted advertisement, not a resolved
+    /// dial target: callers use [`NodeTransportRecord::resolved_transport`] to
+    /// fall back to Unix when no complete TCP endpoint has been learned. A
+    /// missing or tombstoned row is [`StoreError::NotFound`].
+    pub async fn get_node_transport(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeTransportRecord, StoreError> {
+        sqlx::query_as::<_, NodeTransportRecord>(SELECT_NODE_TRANSPORT_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            })
+    }
+
+    /// Whether the live node row's **current** node-client or node-server
+    /// serial appears in `node_certificate_revocations` (ADR-029 §3).
+    ///
+    /// This is the durable state dispatch and placement must consult: the
+    /// denylist protects the mTLS handshake, but a contained node whose
+    /// current serial is revoked must also be refused before the control plane
+    /// tries to dial it, and must not be a placement target. Both serials are
+    /// compared in the query itself, so there is no per-serial N+1.
+    ///
+    /// A missing or tombstoned row is [`StoreError::NotFound`]; an existing row
+    /// with neither serial recorded is `identity_revoked = false` (there is
+    /// nothing to match in the denylist).
+    pub async fn get_identity_revocation_state(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeIdentityRevocationState, StoreError> {
+        sqlx::query_as::<_, NodeIdentityRevocationState>(SELECT_NODE_IDENTITY_REVOCATION_SQL)
+            .bind(node_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            })
+    }
+
     pub async fn upsert_inventory(&self, input: &NodeInventoryInput) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_inventory(input)?;
+        if !endpoint.reported {
+            // No advertisement in this report: leave the persisted endpoint and
+            // its generation untouched (the single-host Unix path is
+            // byte-identical to before this slice).
+            let mut conn = self.pool.acquire().await?;
+            return Self::upsert_inventory_on(&mut conn, input).await;
+        }
+
+        // An advertised endpoint and the inventory row it arrived with commit
+        // together, so a failed inventory write cannot leave the dial target
+        // fenced ahead of the report that justified it.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(UPDATE_NODE_ENDPOINT_SQL)
+            .bind(input.node_id.as_str())
+            .bind(endpoint.transport)
+            .bind(endpoint.address)
+            .bind(endpoint.port)
+            .bind(endpoint.advertise_addr)
+            .bind(input.reported_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+        Self::upsert_inventory_on(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn upsert_inventory_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &NodeInventoryInput,
+    ) -> Result<(), StoreError> {
         sqlx::query(UPSERT_NODE_INVENTORY_SQL)
             .bind(input.node_id.as_str())
             .bind(&input.architecture)
@@ -640,7 +976,7 @@ impl NodeRepository {
             .bind(&input.hypervisor_capabilities)
             .bind(&input.authority_mode)
             .bind(input.reported_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
@@ -1006,37 +1342,167 @@ impl NodeRepository {
         }
     }
 
-    /// Atomically rotate a node's certificate serial from `expected` to `new`.
+    /// Read both certificate serials recorded for a live node (ADR-029 §3).
+    ///
+    /// A missing or tombstoned node row is [`StoreError::NotFound`]. Either
+    /// serial may be `None` on a legacy row; the node-server serial is `None`
+    /// until E01.3a-2 issues that identity.
+    pub async fn get_certificate_serials(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<NodeCertificateSerials, StoreError> {
+        let row = sqlx::query_as::<_, NodeCertificateSerials>(
+            "SELECT node_id, certificate_serial, server_certificate_serial, \
+                    previous_certificate_serial, previous_server_certificate_serial, \
+                    previous_certificate_proof_expires_at \
+             FROM nodes WHERE node_id = ? AND removed_at IS NULL",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.ok_or_else(|| StoreError::NotFound {
+            entity: "node",
+            id: node_id.to_string(),
+        })
+    }
+
+    /// Every serial ever issued to a node, in issuance order.
+    ///
+    /// Used by the compromise-revocation containment path and by operators
+    /// auditing a node's credential lineage. Rows are never removed by
+    /// re-enrollment or rotation; retention is at least the 90-day certificate
+    /// lifetime and currently indefinite.
+    pub async fn list_issued_certificate_serials(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<IssuedNodeCertificateSerial>, StoreError> {
+        let rows =
+            sqlx::query_as::<_, IssuedNodeCertificateSerial>(SELECT_ISSUED_CERTIFICATE_SERIALS_SQL)
+                .bind(node_id.as_str())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
+    /// Atomically rotate a node's certificate serials.
     ///
     /// Returns `Ok(true)` when the conditional update matched (exactly one
-    /// row changed), `Ok(false)` when the stored serial no longer equals
-    /// `expected` (a concurrent rotation won the race) or the node row no
-    /// longer exists. Callers MUST treat `Ok(false)` as "do not hand out the
-    /// newly issued certificate" — see `EnrollmentServiceImplementation`.
+    /// row changed), `Ok(false)` when the stored node-client serial no longer
+    /// equals `expected_client_serial` (a concurrent rotation won the race) or
+    /// the node row no longer exists/is tombstoned. Callers MUST treat
+    /// `Ok(false)` as "do not hand out the newly issued certificate" — see
+    /// `EnrollmentServiceImplementation`.
+    ///
+    /// `new_server_serial` is `Some` when E01.3a-2 has issued a node-server
+    /// identity; both columns then change in one statement. `None` preserves
+    /// any existing server serial (the client-only path used before the issuer
+    /// can mint the second certificate).
     ///
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
     /// present, the rotation and the outbox enqueue share one transaction —
     /// but only when the compare-and-swap matched: a lost race commits
     /// neither the rotation nor its evidence (the adapter then records the
     /// failed request on the direct path).
-    pub async fn rotate_certificate_serial(
+    pub async fn rotate_certificate_serials(
         &self,
         node_id: &NodeId,
-        expected: &str,
-        new: &str,
+        expected_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
+        self.rotate_certificate_serials_with_proof(
+            node_id,
+            expected_client_serial,
+            expected_client_serial,
+            new_client_serial,
+            new_server_serial,
+            audit,
+        )
+        .await
+    }
+
+    /// Rotate with the serial the peer actually presented as proof.
+    ///
+    /// The compare-and-swap still runs against `expected_client_serial` (the
+    /// current invariant), but the proof may be the immediately previous
+    /// issued serial when a prior rotation committed and its response was
+    /// lost. That predecessor proof is **single-use** and only valid while
+    /// `previous_certificate_proof_expires_at` is in the future: a successful
+    /// rotation consumes it and records the displaced current serial as the
+    /// next predecessor. Replaying the same superseded serial therefore
+    /// cannot mint again, and the live credential displaced by a recovery
+    /// rotation can still rotate instead of being locked out.
+    ///
+    /// The store never keeps more than one predecessor and never makes it the
+    /// CAS target: only the current serial can commit. A revoked proof serial
+    /// is rejected by the caller and by the `NOT EXISTS` guard on the current
+    /// serial.
+    pub async fn rotate_certificate_serials_with_proof(
+        &self,
+        node_id: &NodeId,
+        expected_client_serial: &str,
+        presented_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<bool, StoreError> {
         match audit {
             None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::rotate_certificate_serial_on(&mut conn, node_id, expected, new).await
-            }
-            Some(audit) => {
                 let mut tx = self.pool.begin().await?;
-                if !Self::rotate_certificate_serial_on(&mut tx, node_id, expected, new).await? {
+                let rotated = Self::rotate_certificate_serials_on(
+                    &mut tx,
+                    node_id,
+                    expected_client_serial,
+                    presented_client_serial,
+                    new_client_serial,
+                    new_server_serial,
+                )
+                .await?;
+                if !rotated {
                     tx.rollback().await?;
                     return Ok(false);
                 }
+                record_issued_certificate_serial_on(
+                    &mut tx,
+                    node_id,
+                    Some(new_client_serial),
+                    "client",
+                )
+                .await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
+                    .await?;
+                tx.commit().await?;
+                Ok(true)
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin().await?;
+                if !Self::rotate_certificate_serials_on(
+                    &mut tx,
+                    node_id,
+                    expected_client_serial,
+                    presented_client_serial,
+                    new_client_serial,
+                    new_server_serial,
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                // The issued-serial history commits with the serial update: a
+                // failed history write rolls the rotation back instead of
+                // leaving an unrecorded credential in the wild.
+                record_issued_certificate_serial_on(
+                    &mut tx,
+                    node_id,
+                    Some(new_client_serial),
+                    "client",
+                )
+                .await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
+                    .await?;
                 enqueue_adopted_row(&mut tx, audit).await?;
                 tx.commit().await?;
                 Ok(true)
@@ -1044,16 +1510,22 @@ impl NodeRepository {
         }
     }
 
-    async fn rotate_certificate_serial_on(
+    async fn rotate_certificate_serials_on(
         conn: &mut sqlx::SqliteConnection,
         node_id: &NodeId,
-        expected: &str,
-        new: &str,
+        expected_client_serial: &str,
+        presented_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
     ) -> Result<bool, StoreError> {
+        let expires_in = format!("+{PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS} seconds");
         let result = sqlx::query(ROTATE_NODE_CERTIFICATE_SQL)
             .bind(node_id.as_str())
-            .bind(expected)
-            .bind(new)
+            .bind(expected_client_serial)
+            .bind(new_client_serial)
+            .bind(new_server_serial)
+            .bind(presented_client_serial)
+            .bind(expires_in)
             .execute(&mut *conn)
             .await?;
 
@@ -1062,7 +1534,7 @@ impl NodeRepository {
 
     /// Overwrite a node's certificate serial (insecure/dev legacy rows only).
     ///
-    /// `audit` follows [`Self::rotate_certificate_serial`]: when present the
+    /// `audit` follows [`Self::rotate_certificate_serials`]: when present the
     /// update and the outbox enqueue are one transaction, and a missing node
     /// row commits neither.
     pub async fn update_certificate_serial(
@@ -1073,12 +1545,18 @@ impl NodeRepository {
     ) -> Result<(), StoreError> {
         match audit {
             None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::update_certificate_serial_on(&mut conn, node_id, serial).await
+                let mut tx = self.pool.begin().await?;
+                Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
+                    .await?;
+                tx.commit().await?;
+                Ok(())
             }
             Some(audit) => {
                 let mut tx = self.pool.begin().await?;
                 Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
+                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
+                    .await?;
                 enqueue_adopted_row(&mut tx, audit).await?;
                 tx.commit().await?;
                 Ok(())
@@ -1193,8 +1671,9 @@ impl NodeRepository {
     ///
     /// One `BEGIN IMMEDIATE` transaction performs the whole removal record:
     /// stamp `removed_at`/`removed_by`/`removed_reason`, clear the console
-    /// endpoint, set membership to `removed`, revoke the recorded
-    /// certificate serial (skip if `NULL`), pause node scheduling, fail every
+    /// endpoint, set membership to `removed`, revoke **every** recorded
+    /// certificate serial (current and predecessor client/server plus the
+    /// complete issuance history), pause node scheduling, fail every
     /// **queued** operation owned by the node or one of its VMs with
     /// `NODE_REMOVED`, and mark the removal operation itself `Succeeded`.
     ///
@@ -1308,19 +1787,50 @@ impl NodeRepository {
         .fetch_one(&mut *tx)
         .await?;
 
-        let mut revoked_serial = None;
-        if let Some(serial) = certificate_serial {
-            let reason = format!("node removed: {}", input.reason);
+        // Removal contains the whole credential lineage atomically with the
+        // tombstone: the current and predecessor client/server serials plus
+        // every serial recorded in the issuance history. Revoking only
+        // `nodes.certificate_serial` would leave a rotated predecessor (or any
+        // older unexpired leaf) able to authenticate and rotate for a node
+        // that no longer exists.
+        let recorded: Option<RemovalSerials> = sqlx::query_as(SELECT_NODE_REMOVAL_SERIALS_SQL)
+            .bind(input.node_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let history: Vec<String> = sqlx::query_scalar(SELECT_NODE_REMOVAL_ISSUED_SERIALS_SQL)
+            .bind(input.node_id.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut seen = HashSet::new();
+        let mut serials = Vec::new();
+        let recorded_serials = recorded
+            .map(|(client, server, previous_client, previous_server)| {
+                [client, server, previous_client, previous_server]
+            })
+            .unwrap_or_default();
+        for serial in recorded_serials.into_iter().flatten().chain(history) {
+            let serial = serial.trim();
+            if serial.is_empty() || !seen.insert(serial.to_string()) {
+                continue;
+            }
+            serials.push(serial.to_string());
+        }
+
+        let reason = format!("node removed: {}", input.reason);
+        for serial in &serials {
             sqlx::query(INSERT_REMOVAL_REVOCATION_SQL)
-                .bind(&serial)
+                .bind(serial)
                 .bind(input.node_id.as_str())
                 .bind(&reason)
                 .bind(input.removed_unix_ms)
                 .bind(&input.removed_by)
                 .execute(&mut *tx)
                 .await?;
-            revoked_serial = Some(serial);
         }
+        // Preserve the existing outcome contract: this is the active client
+        // serial the removal denied (or `None` when the row never recorded
+        // one), not merely the first serial in the lineage.
+        let revoked_serial = certificate_serial;
 
         sqlx::query(PAUSE_NODE_SCHEDULING_ON_REMOVAL_SQL)
             .bind(input.node_id.as_str())
@@ -1373,14 +1883,75 @@ impl NodeRepository {
     }
 }
 
+/// Both certificate serials recorded for a node (ADR-029 §3).
+///
+/// `certificate_serial` is the node-client identity; `server_certificate_serial`
+/// is the node-server identity and is `None` until E01.3a-2 issues it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct NodeCertificateSerials {
+    pub node_id: String,
+    pub certificate_serial: Option<String>,
+    pub server_certificate_serial: Option<String>,
+    /// The immediately previous node-client serial, if a rotation recorded
+    /// one. Bounded to one predecessor; `NULL` after enrollment or when no
+    /// rotation has completed.
+    pub previous_certificate_serial: Option<String>,
+    /// The immediately previous node-server serial, if a rotation issued a
+    /// replacement server pair.
+    pub previous_server_certificate_serial: Option<String>,
+    /// End of the window in which `previous_certificate_serial` may prove
+    /// possession. `NULL` means no predecessor or an already-expired one;
+    /// rotation refuses a predecessor proof in both cases.
+    pub previous_certificate_proof_expires_at: Option<time::OffsetDateTime>,
+}
+
+/// One certificate serial the control plane issued to a node.
+///
+/// `kind` is `client` (node-client identity, agent → CP) or `server`
+/// (node-server identity, CP → agent). The table is append-only so containment
+/// still sees serials that a later rotation or re-enrollment displaced from
+/// `nodes.certificate_serial` / `previous_certificate_serial`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct IssuedNodeCertificateSerial {
+    pub node_id: String,
+    pub serial: String,
+    pub kind: String,
+    pub issued_at: String,
+}
+
+/// A live node row's current denylist state (ADR-029 §3).
+///
+/// `identity_revoked` is true when either current serial — node-client
+/// (`certificate_serial`) or node-server (`server_certificate_serial`) — has a
+/// row in `node_certificate_revocations`. The serials are carried for
+/// operator diagnostics; dispatch errors deliberately do not echo them.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct NodeIdentityRevocationState {
+    pub node_id: String,
+    pub certificate_serial: Option<String>,
+    pub server_certificate_serial: Option<String>,
+    pub identity_revoked: bool,
+}
+
 #[derive(Clone)]
 pub struct NodeUpsertInput {
     pub node_id: NodeId,
     pub hostname: String,
     pub display_name: String,
     pub certificate_serial: Option<String>,
+    /// The node-server certificate serial (ADR-029 §3). `None` means this
+    /// caller does not carry a server identity; the upsert preserves any
+    /// already-recorded value rather than wiping it.
+    pub server_certificate_serial: Option<String>,
     pub agent_version: Option<String>,
     pub control_plane_version: Option<String>,
+    /// Learned agent endpoint advertisement (ADR-029 §4). `None` means the
+    /// report carries no advertisement: an existing endpoint is preserved and
+    /// a newly inserted row keeps the Unix default.
+    pub agent_transport: Option<NodeTransport>,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<u16>,
+    pub agent_advertise_addr: Option<String>,
     pub enrolled_unix_ms: i64,
     pub last_seen_unix_ms: i64,
 }
@@ -1408,6 +1979,12 @@ pub struct NodeInventoryInput {
     /// kebab-case spellings ([`AUTHORITY_MODE_LEGACY`] and friends).
     /// `None` = not reported (fail-open).
     pub authority_mode: Option<String>,
+    /// Learned agent endpoint advertisement (ADR-029 §4). `None` leaves the
+    /// persisted endpoint and generation unchanged.
+    pub agent_transport: Option<NodeTransport>,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<u16>,
+    pub agent_advertise_addr: Option<String>,
     pub reported_unix_ms: i64,
 }
 
@@ -1484,6 +2061,50 @@ impl NodeLifecycleRow {
     }
 }
 
+/// Persisted endpoint advertisement for a live node (ADR-029 §4).
+#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
+pub struct NodeTransportRecord {
+    pub node_id: String,
+    pub agent_transport: String,
+    pub agent_grpc_address: Option<String>,
+    pub agent_grpc_port: Option<i64>,
+    pub agent_advertise_addr: Option<String>,
+    pub agent_endpoint_generation: i64,
+}
+
+impl NodeTransportRecord {
+    /// The persisted transport. An unknown value fails closed: silently
+    /// relabelling a remote node as local is the wrong-node dispatch hazard
+    /// ADR-029 §5 forbids. A `tcp` row stays `tcp` even when its endpoint is
+    /// incomplete — callers must consult [`Self::tcp_endpoint`] and refuse to
+    /// dispatch rather than fall back to a Unix path.
+    pub fn resolved_transport(&self) -> Result<NodeTransport, StoreError> {
+        self.agent_transport.parse::<NodeTransport>().map_err(|_| {
+            StoreError::InvalidConfiguration {
+                reason: format!(
+                    "node {} has unknown agent_transport {:?}",
+                    self.node_id, self.agent_transport
+                ),
+            }
+        })
+    }
+
+    /// The complete TCP dial pair, or `None` when the persisted advertisement
+    /// is partial or malformed. A `tcp` row with `None` is a misconfigured
+    /// node, never a Unix endpoint.
+    pub fn tcp_endpoint(&self) -> Option<(&str, u16)> {
+        let address = self.agent_grpc_address.as_deref()?.trim();
+        if address.is_empty() {
+            return None;
+        }
+        let port = self.agent_grpc_port?;
+        if !(1..=i64::from(u16::MAX)).contains(&port) {
+            return None;
+        }
+        Some((address, u16::try_from(port).ok()?))
+    }
+}
+
 /// One VM associated with a node, for removal safety and drain reporting.
 #[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
 pub struct NodeWorkloadRow {
@@ -1527,4 +2148,95 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
     i64::try_from(generation.get()).map_err(|source| StoreError::InvalidConfiguration {
         reason: format!("generation out of range for bigint column: {source}"),
     })
+}
+
+/// Normalized endpoint columns for one upsert/inventory write.
+///
+/// `reported == false` means the caller sent no advertisement; the persisted
+/// endpoint is left untouched. A Unix advertisement clears the TCP columns, and
+/// a TCP advertisement requires a host and a non-zero port.
+struct EndpointBinding<'a> {
+    transport: Option<&'a str>,
+    address: Option<&'a str>,
+    port: Option<i64>,
+    advertise_addr: Option<&'a str>,
+    reported: bool,
+}
+
+impl<'a> EndpointBinding<'a> {
+    fn from_upsert(input: &'a NodeUpsertInput) -> Result<Self, StoreError> {
+        Self::new(
+            input.node_id.as_str(),
+            input.agent_transport,
+            input.agent_grpc_address.as_deref(),
+            input.agent_grpc_port,
+            input.agent_advertise_addr.as_deref(),
+        )
+    }
+
+    fn from_inventory(input: &'a NodeInventoryInput) -> Result<Self, StoreError> {
+        Self::new(
+            input.node_id.as_str(),
+            input.agent_transport,
+            input.agent_grpc_address.as_deref(),
+            input.agent_grpc_port,
+            input.agent_advertise_addr.as_deref(),
+        )
+    }
+
+    fn new(
+        node_id: &str,
+        transport: Option<NodeTransport>,
+        address: Option<&'a str>,
+        port: Option<u16>,
+        advertise_addr: Option<&'a str>,
+    ) -> Result<Self, StoreError> {
+        let Some(transport) = transport else {
+            return Ok(Self {
+                transport: None,
+                address: None,
+                port: None,
+                advertise_addr: None,
+                reported: false,
+            });
+        };
+
+        match transport {
+            NodeTransport::Unix => Ok(Self {
+                transport: Some(NodeTransport::Unix.as_str()),
+                address: None,
+                port: None,
+                advertise_addr: None,
+                reported: true,
+            }),
+            NodeTransport::Tcp => {
+                let address = address
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .ok_or_else(|| StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "node {node_id}: tcp agent endpoint requires agent_grpc_address"
+                        ),
+                    })?;
+                let port = port.filter(|port| *port != 0).ok_or_else(|| {
+                    StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "node {node_id}: tcp agent endpoint requires a non-zero agent_grpc_port"
+                        ),
+                    }
+                })?;
+                let advertise_addr = advertise_addr
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .unwrap_or(address);
+                Ok(Self {
+                    transport: Some(NodeTransport::Tcp.as_str()),
+                    address: Some(address),
+                    port: Some(i64::from(port)),
+                    advertise_addr: Some(advertise_addr),
+                    reported: true,
+                })
+            }
+        }
+    }
 }

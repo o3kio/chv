@@ -29,6 +29,7 @@ This directory contains operational runbooks for backup, restore, disaster recov
 | [BFF API Errors](bff-errors.md) | `BffApiErrorRate`: BFF 5xx above 1%, login/UI errors, status/code triage and correlation-ID search | Automatic alerting + manual diagnosis | 5–30 min |
 | [Node Certificate Compromise](node-certificate-compromise.md) | Revoke a node certificate (denylist at the gRPC mTLS layer), verify rejection, recover rotation, re-enroll a compromised node | Manual revocation + verification (refresh ≤ 5 s) | 5–20 min |
 | [Agent Auth and Secret Rotation](agent-auth-and-secret-rotation.md) | Control-plane → agent authentication, per-purpose secret migration, key rotation | Manual configuration + restart | 10–20 min |
+| [Multi-host PKI and Agent Transport](multi-host-pki.md) | Three-CA credential set, `deployment.topology = multi-host` control plane and agent configuration, enrollment, rotation and refusal matrix (cluster-1.0 / E01) | Manual PKI generation + configuration; enrollment and rotation automatic | 20–40 min |
 
 ## Severity Levels
 

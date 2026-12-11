@@ -1,12 +1,16 @@
+use chv_controlplane_store::CertificateRevocationRepository;
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
 use control_plane_node_api::control_plane_node_api as proto;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing::Instrument;
@@ -216,6 +220,11 @@ pub struct NodeClient {
     /// only used by transport-health probes and tests that do not issue
     /// RPCs; a real dispatch client always carries the configured token.
     auth_token: Option<Arc<str>>,
+    /// Serial of the leaf certificate the agent presented during the TLS
+    /// handshake (`None` for Unix sockets). The pool records it and re-checks
+    /// the denylist on every cache hit, so a channel pooled before a
+    /// revocation cannot be reused (ADR-029 §3).
+    presented_server_serial: Option<String>,
 }
 
 impl NodeClient {
@@ -263,7 +272,194 @@ impl NodeClient {
                 backend: "agent".to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(Self {
+        Ok(Self::from_channel(channel, circuit_breaker, token))
+    }
+
+    /// Connect to a node agent over mTLS (ADR-029 §1/§3).
+    ///
+    /// `server_name` is the node id and is set explicitly as the TLS server
+    /// name: certificate verification is pinned to identity, so an address
+    /// change never breaks (or bypasses) verification. An IP literal is
+    /// refused — the endpoint's learned address is for dialling only.
+    ///
+    /// After the handshake the presented leaf is parsed with the same
+    /// canonicalization as [`crate::peer_identity`]. Its subject `CN` must
+    /// equal the expected node id byte-exactly (ADR-029 I3); a SAN-only match
+    /// with a different or absent CN is refused as `NODE_IDENTITY_MISMATCH`
+    /// before the denylist is consulted. The serial is then checked against
+    /// the certificate denylist. A denied, unparseable, or unreadable-identity
+    /// peer aborts the connection; an unreadable denylist also fails closed
+    /// (`NODE_IDENTITY_REVOKED:` / `Internal`). The captured serial is kept on
+    /// the returned client so the pool can re-check it on every cache reuse.
+    ///
+    /// Every TLS material problem is an error. There is no fallback to a Unix
+    /// socket: a failed TCP dial must not be hidden behind a local success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_tcp(
+        host: &str,
+        port: u16,
+        server_name: &str,
+        client_cert_path: &Path,
+        client_key_path: &Path,
+        ca_cert_path: &Path,
+        revocation: &CertificateRevocationRepository,
+        circuit_breaker: Arc<CircuitBreaker>,
+        token: Option<&str>,
+    ) -> Result<Self, ChvError> {
+        let server_name = server_name.trim();
+        if server_name.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.server_name".to_string(),
+                reason: "the agent TLS server name must be the node id, not empty".to_string(),
+            });
+        }
+        if server_name.parse::<std::net::IpAddr>().is_ok() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.server_name".to_string(),
+                reason: format!(
+                    "agent TLS server name {server_name:?} is an IP address; it must be the \
+                     node id so endpoint changes cannot break certificate verification \
+                     (ADR-029 §4)"
+                ),
+            });
+        }
+
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "agent_transport.address".to_string(),
+                reason: "the agent TCP host must not be empty".to_string(),
+            });
+        }
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+
+        let client_cert = read_tls_pem(client_cert_path, "agent_transport.tls.client_cert_path")?;
+        let client_key = read_tls_pem(client_key_path, "agent_transport.tls.client_key_path")?;
+        let ca_cert = read_tls_pem(ca_cert_path, "agent_transport.tls.ca_cert_path")?;
+        let tls_config = Arc::new(build_dispatch_client_config(
+            &client_cert,
+            &client_key,
+            &ca_cert,
+        )?);
+
+        let revocation = revocation.clone();
+        let server_name_owned = server_name.to_string();
+        let host_owned = host.to_string();
+        // `connect_with_connector` reports connector failures as a generic
+        // transport error. Keep the typed refusal (and the presented serial)
+        // out-of-band so the caller sees `NODE_IDENTITY_REVOKED:` and the
+        // pool can record exactly what the peer proved.
+        let failure: Arc<Mutex<Option<ChvError>>> = Arc::new(Mutex::new(None));
+        let presented: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let connector = {
+            let tls_config = tls_config.clone();
+            let failure = failure.clone();
+            let presented = presented.clone();
+            move |uri: Uri| {
+                let _ = uri;
+                let tls_config = tls_config.clone();
+                let failure = failure.clone();
+                let presented = presented.clone();
+                let revocation = revocation.clone();
+                let server_name = server_name_owned.clone();
+                let host = host_owned.clone();
+                async move {
+                    let outcome: Result<_, ChvError> = async {
+                        let tcp = TcpStream::connect((host.as_str(), port))
+                            .await
+                            .map_err(|e| ChvError::BackendUnavailable {
+                                backend: "agent".to_string(),
+                                reason: format!("tcp connect to {host}:{port} failed: {e}"),
+                            })?;
+                        let expected_node_id = server_name.clone();
+                        let server_name = ServerName::try_from(server_name).map_err(|e| {
+                            ChvError::InvalidArgument {
+                                field: "agent_transport.server_name".to_string(),
+                                reason: format!("invalid TLS server name: {e}"),
+                            }
+                        })?;
+                        let stream = TlsConnector::from(tls_config.clone())
+                            .connect(server_name, tcp)
+                            .await
+                            .map_err(|e| ChvError::BackendUnavailable {
+                                backend: "agent".to_string(),
+                                reason: format!("mTLS handshake with {host}:{port} failed: {e}"),
+                            })?;
+                        let leaf = presented_leaf_identity(
+                            stream.get_ref().1.peer_certificates(),
+                            &expected_node_id,
+                        )?;
+                        ensure_serial_not_revoked(&revocation, &leaf.serial).await?;
+                        *presented.lock().unwrap_or_else(|e| e.into_inner()) = Some(leaf.serial);
+                        Ok(stream)
+                    }
+                    .await;
+
+                    match outcome {
+                        Ok(stream) => Ok(hyper_util::rt::tokio::TokioIo::new(stream)),
+                        Err(err) => {
+                            *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            Err(std::io::Error::other(
+                                "agent dispatch TLS connection refused",
+                            ))
+                        }
+                    }
+                }
+            }
+        };
+
+        // The connector performs TLS itself (with the node id as the server
+        // name), so the tonic endpoint uses `http` purely to hand the URI to
+        // the connector without tonic wrapping it in another TLS layer.
+        let channel = Endpoint::try_from(format!("http://{authority}"))
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "agent_transport.address".to_string(),
+                reason: format!("invalid agent TCP endpoint {authority:?}: {e}"),
+            })?
+            .connect_with_connector(service_fn(connector))
+            .await
+            .map_err(|e| {
+                let typed = failure.lock().unwrap_or_else(|e| e.into_inner()).take();
+                typed.unwrap_or_else(|| ChvError::BackendUnavailable {
+                    backend: "agent".to_string(),
+                    reason: format!("mTLS dial to {authority} failed: {e}"),
+                })
+            })?;
+
+        let presented = presented.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(presented) = presented else {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "the agent at {authority} completed a TLS handshake without a captured \
+                     node-server serial; refusing a channel whose identity could not be checked \
+                     (ADR-029 §3)"
+                ),
+            });
+        };
+
+        let mut client = Self::from_channel(channel, circuit_breaker, token);
+        client.presented_server_serial = Some(presented);
+        Ok(client)
+    }
+
+    /// Serial of the node-server leaf the agent presented during the TLS
+    /// handshake, or `None` for a Unix socket. The pool re-checks it against
+    /// the denylist on every cache hit.
+    pub fn presented_server_serial(&self) -> Option<&str> {
+        self.presented_server_serial.as_deref()
+    }
+
+    fn from_channel(
+        channel: Channel,
+        circuit_breaker: Arc<CircuitBreaker>,
+        token: Option<&str>,
+    ) -> Self {
+        Self {
             reconcile: proto::reconcile_service_client::ReconcileServiceClient::new(
                 channel.clone(),
             ),
@@ -277,7 +473,8 @@ impl NodeClient {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(Arc::<str>::from),
-        })
+            presented_server_serial: None,
+        }
     }
 
     pub async fn apply_vm_desired_state(
@@ -1833,6 +2030,202 @@ impl NodeClient {
     }
 }
 
+fn read_tls_pem(path: &Path, field: &str) -> Result<Vec<u8>, ChvError> {
+    std::fs::read(path).map_err(|e| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason: format!("cannot read {}: {e}", path.display()),
+    })
+}
+
+/// Build the rustls client config used for TCP agent dispatch.
+///
+/// The three PEM files are the same ones tonic's `ClientTlsConfig` previously
+/// consumed: the node CA as the only trust anchor, the control-plane client
+/// identity, and exactly `h2` ALPN. `with_client_auth_cert` rejects a key that
+/// does not match the certificate, so a mismatched pair fails at connect.
+fn build_dispatch_client_config(
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    ca_cert_pem: &[u8],
+) -> Result<rustls::ClientConfig, ChvError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let mut ca_count = 0usize;
+    for cert in CertificateDer::pem_slice_iter(ca_cert_pem) {
+        let cert = cert.map_err(|e| ChvError::InvalidArgument {
+            field: "agent_transport.tls.ca_cert_path".to_string(),
+            reason: format!("cannot parse the node CA PEM: {e}"),
+        })?;
+        roots.add(cert).map_err(|e| ChvError::InvalidArgument {
+            field: "agent_transport.tls.ca_cert_path".to_string(),
+            reason: format!("cannot trust the node CA certificate: {e}"),
+        })?;
+        ca_count += 1;
+    }
+    if ca_count == 0 {
+        return Err(ChvError::InvalidArgument {
+            field: "agent_transport.tls.ca_cert_path".to_string(),
+            reason: "the node CA PEM contains no certificate".to_string(),
+        });
+    }
+
+    let client_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(client_cert_pem)
+            .collect::<Result<_, _>>()
+            .map_err(|e| ChvError::InvalidArgument {
+                field: "agent_transport.tls.client_cert_path".to_string(),
+                reason: format!("cannot parse the control-plane client certificate PEM: {e}"),
+            })?;
+    if client_certs.is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "agent_transport.tls.client_cert_path".to_string(),
+            reason: "the control-plane client certificate PEM contains no certificate".to_string(),
+        });
+    }
+    let client_key =
+        PrivateKeyDer::from_pem_slice(client_key_pem).map_err(|e| ChvError::InvalidArgument {
+            field: "agent_transport.tls.client_key_path".to_string(),
+            reason: format!("cannot parse the control-plane client private key PEM: {e}"),
+        })?;
+
+    // ring is the workspace-wide provider (root Cargo.toml; sqlx
+    // `tls-rustls-ring`). The 0.23.48 deprecation only prefers a
+    // post-quantum-capable provider; that migration is separate.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ChvError::InvalidArgument {
+            field: "agent_transport.tls".to_string(),
+            reason: format!("cannot enable the default TLS protocol versions: {e}"),
+        })?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|e| ChvError::InvalidArgument {
+            field: "agent_transport.tls.client_key_path".to_string(),
+            reason: format!(
+                "the control-plane client key does not match \
+             agent_transport.tls.client_cert_path: {e}"
+            ),
+        })?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
+}
+
+/// Serial of the leaf the peer presented, canonicalized exactly like the
+/// certificate issued to and recorded for CHV node identities.
+///
+/// A TCP peer without a certificate, without a parseable leaf, or without a
+/// serial fails closed: CHV-issued node-server identities always carry one, so
+/// a missing value cannot be an acceptable agent.
+/// The node-server leaf the agent presented, after the ADR-029 I3 checks.
+struct PresentedNodeServer {
+    serial: String,
+}
+
+/// Parse the presented node-server leaf and enforce `CN == expected_node_id`.
+///
+/// Chain and SAN verification already ran inside the rustls handshake
+/// (`server_name` is pinned to the node id). This is the independent subject
+/// enforcement ADR-029 I3 requires: a node-CA-signed `serverAuth` certificate
+/// carrying the dialled node's DNS SAN but a different subject CN must be
+/// refused, and the refusal must be distinguishable from a denylist refusal.
+/// An absent or unparseable CN fails closed for the same reason.
+fn presented_leaf_identity(
+    peer_certs: Option<&[CertificateDer<'_>]>,
+    expected_node_id: &str,
+) -> Result<PresentedNodeServer, ChvError> {
+    use x509_parser::prelude::*;
+
+    let leaf = peer_certs
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| ChvError::Internal {
+            reason: "the agent completed a TLS handshake without a node-server certificate; \
+                     refusing the channel (ADR-029 §3)"
+                .to_string(),
+        })?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|e| ChvError::Internal {
+        reason: format!("the agent's presented node-server certificate is not valid X.509: {e}"),
+    })?;
+
+    match crate::peer_identity::common_name_from_cert(&cert) {
+        Some(common_name) if common_name == expected_node_id => {}
+        other => {
+            return Err(node_identity_cn_mismatch(
+                expected_node_id,
+                other.as_deref(),
+            ))
+        }
+    }
+
+    let serial =
+        crate::peer_identity::serial_from_cert(&cert).ok_or_else(|| ChvError::Internal {
+            reason: "the agent's presented node-server certificate carries no serial; CHV-issued \
+                 identities always do, so this peer cannot be checked against the denylist \
+                 (ADR-029 §3)"
+                .to_string(),
+        })?;
+    Ok(PresentedNodeServer { serial })
+}
+
+/// Refusal for a presented node-server leaf whose subject CN is not the
+/// expected node id.
+///
+/// Deliberately a different error class from [`node_identity_revoked`]: a CN
+/// mismatch is an identity substitution refusal (`NODE_IDENTITY_MISMATCH`,
+/// unauthenticated), not a denylist hit. Telemetry and tests can therefore
+/// attribute the refusal to the subject check rather than to SAN or
+/// revocation.
+fn node_identity_cn_mismatch(expected_node_id: &str, presented: Option<&str>) -> ChvError {
+    let described = presented
+        .map(|cn| format!("CN {cn:?}"))
+        .unwrap_or_else(|| "no subject CN".to_string());
+    ChvError::Unauthorized {
+        reason: format!(
+            "NODE_IDENTITY_MISMATCH: the certificate presented while dialling node \
+             {expected_node_id} has {described}, which is not the expected node id; refusing the \
+             channel (ADR-029 §3, I3)"
+        ),
+    }
+}
+
+/// Refuse a presented node-server serial that is on the certificate denylist.
+///
+/// A store error fails closed: an unreadable denylist must not silently
+/// authorise a channel. The refusal text uses the same
+/// `NODE_IDENTITY_REVOKED:` operator class as the pre-dial dispatch check.
+async fn ensure_serial_not_revoked(
+    revocation: &CertificateRevocationRepository,
+    serial: &str,
+) -> Result<(), ChvError> {
+    match revocation.get(serial).await {
+        Ok(None) => Ok(()),
+        Ok(Some(revocation)) => Err(node_identity_revoked(&revocation.node_id)),
+        // Never bypass an unreadable denylist: treat it as a refusal to trust
+        // the peer rather than as "not revoked".
+        Err(e) => Err(ChvError::Internal {
+            reason: format!(
+                "cannot read the certificate denylist while verifying the presented \
+                 node-server serial; refusing the channel: {e}"
+            ),
+        }),
+    }
+}
+
+/// Refusal for a presented node-server leaf whose serial is denylisted.
+///
+/// Shared with the client pool's reuse check so both the connect-time and
+/// every-pooled-reuse refusal carry the same `NODE_IDENTITY_REVOKED:` operator
+/// class as the pre-dial dispatch refusal (ADR-029 §3).
+pub(crate) fn node_identity_revoked(node_id: &str) -> ChvError {
+    ChvError::AccessDenied {
+        resource: "node".to_string(),
+        reason: format!(
+            "NODE_IDENTITY_REVOKED: the node-server certificate presented by node {node_id} is \
+             denylisted; re-enrollment with a fresh bootstrap token is required (ADR-029 §3)"
+        ),
+    }
+}
+
 fn with_operation_id_metadata<T>(
     req: T,
     operation_id: &str,
@@ -2005,10 +2398,15 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        volume_attach_spec_json, volume_create_spec_json, volume_delete_spec_json,
-        with_operation_id_metadata, with_timeout, NfsSpec,
+        ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
+        volume_delete_spec_json, with_operation_id_metadata, with_timeout, NfsSpec, NodeClient,
     };
+    use chv_controlplane_store::{
+        test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
+    };
+    use chv_controlplane_types::domain::NodeId;
     use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+    use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
 
     /// #662: every dispatch request carries both the operation id and the
@@ -2264,5 +2662,493 @@ mod tests {
             b"{}".to_vec(),
             "a non-'data' kind keeps the embedded shape (the DP8 stamp is the discriminator)"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-029 §1/§3: TCP dispatch mTLS (E01.4)
+    // -----------------------------------------------------------------------
+
+    struct TcpTestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert_der: rustls::pki_types::CertificateDer<'static>,
+        cert_pem: String,
+    }
+
+    impl TcpTestCa {
+        fn new(common_name: &str) -> Self {
+            let key = rcgen::KeyPair::generate().expect("CA keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            let cert = params.self_signed(&key).expect("CA certificate");
+            let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+            let cert_pem = cert.pem();
+            Self {
+                params,
+                key,
+                cert_der,
+                cert_pem,
+            }
+        }
+
+        fn issue(&self, common_name: &str, server: bool) -> (String, String) {
+            self.issue_with_identity(Some(common_name), server.then_some(common_name), server)
+        }
+
+        /// Issue a server leaf whose subject CN and DNS SAN can differ.
+        ///
+        /// ADR-029 I3/I10 need the case the ordinary negative test cannot
+        /// reach: a certificate that satisfies SAN pinning for the dialled
+        /// node while naming a different subject.
+        fn issue_with_identity(
+            &self,
+            common_name: Option<&str>,
+            dns_san: Option<&str>,
+            server: bool,
+        ) -> (String, String) {
+            use rcgen::string::Ia5String;
+
+            let key = rcgen::KeyPair::generate().expect("leaf keypair");
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            if let Some(common_name) = common_name {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, common_name);
+            }
+            params.is_ca = rcgen::IsCa::NoCa;
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![if server {
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth
+            } else {
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth
+            }];
+            if let Some(dns_san) = dns_san {
+                // ADR-029 §3: the first DNS SAN is exactly the node id, which
+                // is also the TLS server name the control plane pins.
+                params.subject_alt_names.push(rcgen::SanType::DnsName(
+                    Ia5String::try_from(dns_san).expect("DNS SAN"),
+                ));
+            }
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).expect("leaf certificate");
+            (cert.pem(), key.serialize_pem())
+        }
+    }
+
+    struct TcpTestPki {
+        node_ca: TcpTestCa,
+        client_ca: TcpTestCa,
+        server_cert: String,
+        server_key: String,
+    }
+
+    impl TcpTestPki {
+        fn new() -> Self {
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            });
+            let node_ca = TcpTestCa::new("agent-node-ca");
+            let client_ca = TcpTestCa::new("control-plane-client-ca");
+            let (server_cert, server_key) = node_ca.issue("node-1", true);
+            Self {
+                node_ca,
+                client_ca,
+                server_cert,
+                server_key,
+            }
+        }
+
+        fn client_identity(&self) -> (String, String) {
+            self.client_ca.issue("chv-controlplane-client", false)
+        }
+
+        fn server_config(&self, server_cert: &str, server_key: &str) -> rustls::ServerConfig {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(self.client_ca.cert_der.clone())
+                .expect("trust the client CA");
+            // No `allow_unauthenticated()`: a dispatch client MUST present a
+            // certificate, exactly like the agent listener (ADR-029 §3).
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .expect("client verifier");
+            let certs = rustls::pki_types::CertificateDer::pem_slice_iter(server_cert.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("server cert PEM");
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(server_key.as_bytes())
+                .expect("server key PEM");
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .expect("server TLS config");
+            config.alpn_protocols.push(b"h2".to_vec());
+            config
+        }
+    }
+
+    /// A TLS acceptor is enough to prove the dial: `Endpoint::connect`
+    /// performs the handshake eagerly, so certificate and client-identity
+    /// failures surface before any gRPC method is called.
+    async fn spawn_tls_acceptor(pki: &TcpTestPki) -> (u16, tokio::task::JoinHandle<()>) {
+        spawn_tls_acceptor_with(pki, &pki.server_cert, &pki.server_key).await
+    }
+
+    async fn spawn_tls_acceptor_with(
+        pki: &TcpTestPki,
+        server_cert: &str,
+        server_key: &str,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral TCP port");
+        let port = listener.local_addr().expect("listener addr").port();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config(server_cert, server_key)));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        // Keep the transport open for the client's lifetime.
+                        let mut buf = [0u8; 64];
+                        while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn write_pem(dir: &std::path::Path, name: &str, contents: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("write PEM file");
+        path
+    }
+
+    async fn test_revocation_repository() -> (TestDb, CertificateRevocationRepository) {
+        let db = TestDb::new().await;
+        let repo = CertificateRevocationRepository::new(db.pool.clone());
+        (db, repo)
+    }
+
+    /// HIGH review finding: the presented node-server leaf is denylist-checked,
+    /// not pinned to `server_certificate_serial`. A node that rotated several
+    /// times therefore still has older server leaves that authenticate until
+    /// expiry unless the default compromise revocation covers the issuance
+    /// history. Prove the old leaf is accepted before and refused after.
+    #[tokio::test]
+    async fn superseded_server_leaf_is_accepted_before_default_revocation_and_denied_after() {
+        let db = TestDb::new().await;
+        let node_repo = NodeRepository::new(db.pool.clone());
+        let revocation = CertificateRevocationRepository::new(db.pool.clone());
+        let node_id = NodeId::new("node-rotated-server").unwrap();
+        node_repo
+            .upsert_node(&NodeUpsertInput {
+                node_id: node_id.clone(),
+                hostname: "host".into(),
+                display_name: "node-rotated-server".into(),
+                certificate_serial: Some("old-client".into()),
+                server_certificate_serial: Some("old-server".into()),
+                agent_version: None,
+                control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
+                enrolled_unix_ms: 1_000,
+                last_seen_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        for (expected, new_client, new_server) in [
+            ("old-client", "gen2-client", "gen2-server"),
+            ("gen2-client", "gen3-client", "gen3-server"),
+        ] {
+            assert!(node_repo
+                .rotate_certificate_serials(&node_id, expected, new_client, Some(new_server), None)
+                .await
+                .unwrap());
+        }
+        let stored = node_repo.get_certificate_serials(&node_id).await.unwrap();
+        assert_eq!(
+            stored.server_certificate_serial.as_deref(),
+            Some("gen3-server")
+        );
+        assert_ne!(
+            stored.server_certificate_serial.as_deref(),
+            Some("old-server")
+        );
+        assert_ne!(
+            stored.previous_server_certificate_serial.as_deref(),
+            Some("old-server")
+        );
+
+        ensure_serial_not_revoked(&revocation, "old-server")
+            .await
+            .expect("an older, never-denylisted server leaf is accepted before containment");
+
+        revocation
+            .revoke_node_identities(
+                node_id.as_str(),
+                "host compromise",
+                Some("admin"),
+                None,
+                None,
+            )
+            .await
+            .expect("default containment");
+
+        let err = ensure_serial_not_revoked(&revocation, "old-server")
+            .await
+            .expect_err("the same superseded server leaf must be denied after containment");
+        assert!(
+            matches!(err, ChvError::AccessDenied { .. }),
+            "expected the NODE_IDENTITY_REVOKED refusal class, got {err:?}"
+        );
+        assert!(err.to_string().contains("NODE_IDENTITY_REVOKED:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_pins_the_node_identity_and_presents_the_client_cert() {
+        let pki = TcpTestPki::new();
+        let (port, server) = spawn_tls_acceptor(&pki).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+        let (_db, revocation) = test_revocation_repository().await;
+
+        let client = NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-1",
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            Some("agent-token-0123456789abcdef"),
+        )
+        .await
+        .expect("mTLS dial with the node CA and the CP client identity");
+        assert!(
+            client.presented_server_serial().is_some(),
+            "the pool needs the presented serial to re-check the denylist on reuse"
+        );
+        drop(client);
+        server.abort();
+    }
+
+    /// ADR-029 I3/I10 and qualification gate 3: the certificate carries the
+    /// dialled node's DNS SAN (so ordinary webpki SAN verification succeeds)
+    /// but a different subject CN. The refusal must come from the CN check,
+    /// not from SAN verification or the denylist.
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_a_server_san_match_with_the_wrong_cn() {
+        let pki = TcpTestPki::new();
+        let (server_cert, server_key) = pki.node_ca.issue_with_identity(
+            Some("node-a"),
+            Some("node-1"), // SAN is the dialled node; CN names another node
+            true,
+        );
+        let (port, server) = spawn_tls_acceptor_with(&pki, &server_cert, &server_key).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+        let (_db, revocation) = test_revocation_repository().await;
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-1", // SAN matches this; CN is node-a
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a SAN-only identity match must not be accepted"),
+            Err(err) => err,
+        };
+
+        assert!(
+            matches!(err, ChvError::Unauthorized { .. }),
+            "the refusal must be the CN-mismatch class, not a TLS/denylist failure: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("NODE_IDENTITY_MISMATCH:"), "{text}");
+        assert!(
+            text.contains("node-a"),
+            "the presented CN must be named: {text}"
+        );
+        assert!(
+            !text.contains("NODE_IDENTITY_REVOKED:"),
+            "a CN mismatch must not be reported as a denylist refusal: {text}"
+        );
+        server.abort();
+    }
+
+    /// I10: absent subject CN fails closed even when the SAN and chain are
+    /// valid for the dialled node.
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_a_server_certificate_without_a_cn() {
+        let pki = TcpTestPki::new();
+        let (server_cert, server_key) = pki.node_ca.issue_with_identity(None, Some("node-1"), true);
+        let (port, server) = spawn_tls_acceptor_with(&pki, &server_cert, &server_key).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+        let (_db, revocation) = test_revocation_repository().await;
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-1",
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a certificate without a CN must fail closed"),
+            Err(err) => err,
+        };
+
+        assert!(
+            matches!(err, ChvError::Unauthorized { .. }),
+            "expected the CN-mismatch class, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("no subject CN"),
+            "the refusal must name the missing CN: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_the_wrong_server_name_without_a_unix_fallback() {
+        let pki = TcpTestPki::new();
+        let (port, server) = spawn_tls_acceptor(&pki).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client_cert_pem, client_key_pem) = pki.client_identity();
+        let client_cert = write_pem(dir.path(), "client.crt", &client_cert_pem);
+        let client_key = write_pem(dir.path(), "client.key", &client_key_pem);
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+        let (_db, revocation) = test_revocation_repository().await;
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            port,
+            "node-2", // certificate SAN is node-1
+            &client_cert,
+            &client_key,
+            &ca_cert,
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a node-1 certificate must not verify as node-2"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ChvError::BackendUnavailable { .. }),
+            "expected a TLS dial failure, got {text}"
+        );
+        assert!(!text.contains("/run/chv"), "{text}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_a_missing_client_identity_without_a_unix_fallback() {
+        let pki = TcpTestPki::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("absent-client.crt");
+        let client_key = write_pem(dir.path(), "client.key", "not used");
+        let ca_cert = write_pem(dir.path(), "node-ca.crt", &pki.node_ca.cert_pem);
+        let (_db, revocation) = test_revocation_repository().await;
+
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            1,
+            "node-1",
+            &missing,
+            &client_key,
+            &ca_cert,
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a missing client certificate must fail closed"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ChvError::InvalidArgument { .. }),
+            "expected an identity error, got {text}"
+        );
+        assert!(text.contains("client_cert_path"), "{text}");
+        assert!(!text.contains("/run/chv"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_refuses_an_ip_literal_as_the_server_name() {
+        let (_db, revocation) = test_revocation_repository().await;
+        let err = match NodeClient::connect_tcp(
+            "127.0.0.1",
+            9443,
+            "192.168.10.20",
+            std::path::Path::new("/nonexistent.crt"),
+            std::path::Path::new("/nonexistent.key"),
+            std::path::Path::new("/nonexistent-ca.crt"),
+            &revocation,
+            Arc::new(super::CircuitBreaker::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the TLS server name must be the node id, never the IP"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("IP address"), "{err}");
     }
 }

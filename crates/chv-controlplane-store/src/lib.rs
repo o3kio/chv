@@ -67,7 +67,8 @@ pub use backups::{
 pub use bootstrap_tokens::{BootstrapTokenRepository, BootstrapTokenValidation};
 pub use certificate_revocations::{
     normalize_chv_certificate_serial, CertificateRevocationRepository, NodeCertificateRevocation,
-    RevokeCertificateInput, RevokeCertificateOutcome, CHV_CERTIFICATE_SERIAL_HEX_LEN,
+    RevokeCertificateInput, RevokeCertificateOutcome, RevokedNodeIdentities,
+    CHV_CERTIFICATE_SERIAL_HEX_LEN,
 };
 pub use db::{
     connect_pool, migrations_path, migrator, run_migrations, ControlPlaneStoreConfig, StoreError,
@@ -97,10 +98,12 @@ pub use nfs_mounts::{
     NFS_MOUNT_FUTURE_SKEW_MS, NFS_MOUNT_STALE_AFTER_MS,
 };
 pub use nodes::{
-    NodeBootstrapResultInput, NodeDrainIntentInput, NodeInventoryInput, NodeLifecycleRow,
+    IssuedNodeCertificateSerial, NodeBootstrapResultInput, NodeCertificateSerials,
+    NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
     NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
-    NodeStatePatchInput, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
+    NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
     AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
+    PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,

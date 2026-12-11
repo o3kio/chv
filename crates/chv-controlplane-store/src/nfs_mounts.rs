@@ -330,8 +330,13 @@ mod tests {
                 hostname: format!("host-{node_id}"),
                 display_name: format!("node-{node_id}"),
                 certificate_serial: None,
+                server_certificate_serial: None,
                 agent_version: None,
                 control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1_000,
                 last_seen_unix_ms: 2_000,
             })

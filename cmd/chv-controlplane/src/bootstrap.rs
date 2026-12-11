@@ -1,6 +1,8 @@
 mod instance_lock;
 
-use chv_config::{ControlPlaneConfig, ControlPlaneTlsConfig};
+use chv_config::{
+    AgentTransportMode, ControlPlaneConfig, ControlPlaneTlsConfig, DeploymentTopology,
+};
 use chv_controlplane_service::{
     alert_evaluator::{AlertEvaluatorWorker, EvaluatorChannels},
     audit_outbox_dispatcher::AuditOutboxDispatcher,
@@ -42,10 +44,16 @@ const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9103";
 
 /// Validate the TLS configuration for the control plane.
 ///
-/// Returns `Ok(())` when:
-/// - Both `server_cert_path` and `server_key_path` are set, `client_ca_path` is set
-///   (production mTLS), OR
-/// - `allow_insecure` is `true` (dev / `CHV_ALLOW_INSECURE=1`).
+/// Single-host (the default):
+/// - `allow_insecure` is `true` (dev / `CHV_ALLOW_INSECURE=1`), OR
+/// - `server_cert_path`, `server_key_path`, and `client_ca_path` are all set
+///   (production mTLS).
+///
+/// Multi-host (`deployment.topology = multi-host`, ADR-029 §2–§3) tightens
+/// the gate: the insecure bypass is refused even on a `dev` build, and all
+/// three TLS paths are mandatory. Certificate *content* (SAN, EKU, CA
+/// separation) is validated later by
+/// [`chv_controlplane_service::tls_identity`], after the files are read.
 ///
 /// Returns `Err(ControlPlaneServiceError::Internal)` with a stable, operator-greppable
 /// message when the configuration is incomplete. The message strings here are part of
@@ -56,7 +64,53 @@ const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9103";
 pub fn validate_tls(
     tls: &ControlPlaneTlsConfig,
     allow_insecure: bool,
+    topology: DeploymentTopology,
 ) -> Result<(), ControlPlaneServiceError> {
+    if topology == DeploymentTopology::MultiHost {
+        // ADR-029 §1: the insecure bypass is local-development only. A
+        // multi-host control plane is a network listener, so even a `dev`
+        // build must not relax peer-identity enforcement here.
+        if allow_insecure {
+            return Err(ControlPlaneServiceError::Internal(
+                "CHV_ALLOW_INSECURE=1 is refused when deployment.topology = multi-host \
+                 (ADR-029 §1): the insecure mode relaxes TLS/mTLS enforcement and a dev build \
+                 must not relax a network listener"
+                    .into(),
+            ));
+        }
+        if tls.server_cert_path.is_some() != tls.server_key_path.is_some() {
+            return Err(ControlPlaneServiceError::Internal(
+                "both server_cert_path and server_key_path must be set to enable TLS".into(),
+            ));
+        }
+        if tls.server_cert_path.is_none() || tls.server_key_path.is_none() {
+            return Err(ControlPlaneServiceError::Internal(
+                "multi-host TLS required: set server_cert_path + server_key_path (ADR-029 §2)"
+                    .into(),
+            ));
+        }
+        if tls.client_ca_path.is_none() {
+            return Err(ControlPlaneServiceError::Internal(
+                "multi-host mTLS required: set client_ca_path for client certificate \
+                 verification (ADR-029 §2)"
+                    .into(),
+            ));
+        }
+        // The node CA is not optional on a multi-host control plane: it is the
+        // only issuer of node identities (ADR-029 §3), and the server
+        // certificate's CA-separation check is meaningless without it. A
+        // control plane that cannot issue node certificates cannot enroll a
+        // node at all, so fail at startup instead of at the first enrollment.
+        if tls.ca_cert_path.is_none() || tls.ca_key_path.is_none() {
+            return Err(ControlPlaneServiceError::Internal(
+                "multi-host node CA required: set ca_cert_path + ca_key_path so the control \
+                 plane can issue node-client and node-server identities (ADR-029 §3)"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
+
     if tls.server_cert_path.is_some() != tls.server_key_path.is_some() {
         return Err(ControlPlaneServiceError::Internal(
             "both server_cert_path and server_key_path must be set to enable TLS".into(),
@@ -305,7 +359,34 @@ pub async fn build_service(
     // feature must never start with insecure peer-identity enforcement; the
     // interceptor constructor repeats this check as defense-in-depth.
     validate_security_mode(allow_insecure)?;
-    validate_tls(&config.tls, allow_insecure)?;
+    validate_tls(&config.tls, allow_insecure, config.deployment.topology)?;
+
+    // The dispatch identity is startup state, not a per-dispatch detail: under
+    // `mode = tcp` (or any multi-host topology) a bad certificate, key pair,
+    // subject CN, EKU, or node CA would otherwise fail every CP→agent dial with
+    // an opaque mTLS error. Validate it before any manager or listener is built
+    // (ADR-029 §3).
+    let agent_transport = config.effective_agent_transport();
+    let dispatch_tls_required = agent_transport.mode == AgentTransportMode::Tcp
+        || config.deployment.topology == DeploymentTopology::MultiHost;
+    if dispatch_tls_required {
+        let tls = agent_transport.tls.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "[agent_transport.tls] is required when [agent_transport].mode = tcp or \
+                 deployment.topology = multi-host: the control plane cannot dispatch to \
+                 agents without its client identity (ADR-029 §3)"
+                    .into(),
+            )
+        })?;
+        let facts = chv_controlplane_service::dispatch_tls::validate_dispatch_tls(tls)
+            .await
+            .map_err(ControlPlaneServiceError::Internal)?;
+        tracing::info!(
+            common_name = ?facts.common_name,
+            dns_sans = ?facts.dns_sans,
+            "validated the [agent_transport.tls] dispatch client identity"
+        );
+    }
 
     // Single-instance guard (#653): take the exclusive lock before the SQLite
     // database is opened or migrated. Two control planes sharing one database
@@ -454,8 +535,18 @@ pub async fn build_service(
     // Created before the service implementations: shared by the lifecycle
     // service's operator relays (resolve-inspect-required), the overlay
     // manager, and the orchestrator.
-    let node_client_pool =
-        NodeClientPool::new().with_auth_token(config.effective_agent_auth_token());
+    //
+    // `effective_agent_transport()` was folded and validated at startup, so
+    // every dispatch path resolves the same pattern and the same validated
+    // TLS section.
+    let node_client_pool = NodeClientPool::new()
+        .with_auth_token(config.effective_agent_auth_token())
+        .with_dispatch_tls(agent_transport.tls.clone().map(Arc::new))
+        // The presented node-server leaf is denylist-checked at connect and on
+        // every pooled reuse; an unreadable denylist fails closed (ADR-029 §3).
+        .with_certificate_revocations(Some(
+            chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
+        ));
 
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
@@ -464,10 +555,7 @@ pub async fn build_service(
             event_repo.clone(),
             desired_state_repo.clone(),
         )
-        .with_node_egress(
-            node_client_pool.clone(),
-            config.agent_socket_pattern.clone(),
-        ),
+        .with_node_egress(node_client_pool.clone(), agent_transport.clone()),
     );
 
     let bff_state = chv_webui_bff::AppState {
@@ -772,6 +860,7 @@ pub async fn build_service(
         cert_issuer,
         vtep_repo.clone(),
     )
+    .with_deployment_topology(config.deployment.topology)
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     );
@@ -779,7 +868,8 @@ pub async fn build_service(
         node_repo.clone(),
         vtep_repo.clone(),
         NfsMountRepository::new(pool.clone()),
-    );
+    )
+    .with_deployment_topology(config.deployment.topology);
     let volume_lease_service =
         VolumeLeaseServiceImplementation::new(VolumeLeaseRepository::new(pool.clone()));
     let telemetry_service = TelemetryServiceImplementation::new(
@@ -814,6 +904,40 @@ pub async fn build_service(
         let key_pem = tokio::fs::read(key_path).await.map_err(|e| {
             ControlPlaneServiceError::Internal(format!("failed to read TLS key: {}", e))
         })?;
+        if config.deployment.topology == DeploymentTopology::MultiHost {
+            // ADR-029 §3.3: the single-host installer certificate
+            // (`DNS:localhost,IP:127.0.0.1`, signed by the node CA) cannot
+            // identify a control plane that agents reach across a network.
+            // `validate_tls` required `ca_cert_path` for multi-host, so the
+            // CA-separation check always runs; the node CA is read again
+            // later by the certificate issuer, which is intentional.
+            let node_ca_path = config.tls.ca_cert_path.as_ref().ok_or_else(|| {
+                ControlPlaneServiceError::Internal(
+                    "multi-host control-plane TLS: ca_cert_path (the node CA) is required to \
+                     verify that the server certificate is not node-CA-signed (ADR-029 §3)"
+                        .to_string(),
+                )
+            })?;
+            let node_ca_pem = tokio::fs::read(node_ca_path).await.map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read node CA certificate for the multi-host control-plane \
+                     TLS gate: {e}"
+                ))
+            })?;
+            let facts =
+                chv_controlplane_service::tls_identity::validate_multi_host_server_certificate(
+                    &cert_pem,
+                    config.grpc_bind,
+                    Some(&node_ca_pem),
+                )
+                .map_err(ControlPlaneServiceError::Internal)?;
+            tracing::info!(
+                grpc_bind = %config.grpc_bind,
+                accepted_sans = ?facts.accepted_sans,
+                "multi-host control-plane TLS: server certificate accepted; agents dial this \
+                 name and the certificate must be kept in sync with it"
+            );
+        }
         let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
         let mut server_tls = tonic::transport::ServerTlsConfig::new().identity(identity);
         if let Some(client_ca_path) = &config.tls.client_ca_path {
@@ -843,7 +967,8 @@ pub async fn build_service(
 
     let overlay_manager = chv_controlplane_service::OverlayManager::new(
         node_client_pool.clone(),
-        config.agent_socket_pattern.clone(),
+        node_repo.clone(),
+        agent_transport.clone(),
     );
 
     // Dedicated migration-signing secret (issue #663). Deliberately a
@@ -880,7 +1005,7 @@ pub async fn build_service(
     let orchestrator = Orchestrator::new(
         pool.clone(),
         operation_repo.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
         config.kernel_path.clone(),
         config.firmware_path.clone(),
         node_client_pool.clone(),
@@ -905,7 +1030,7 @@ pub async fn build_service(
     let backup_worker = chv_controlplane_service::BackupWorker::new(
         pool.clone(),
         backup_repo.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
         node_client_pool.clone(),
         backup_staging_dir,
     );
@@ -1161,7 +1286,7 @@ pub async fn build_service(
     let mut migration_reaper = chv_controlplane_service::MigrationReaper::new(
         pool.clone(),
         node_client_pool.clone(),
-        config.agent_socket_pattern.clone(),
+        agent_transport.clone(),
     );
     // Operator override for the no-progress (stall) timeout. This is not a
     // total-runtime cap: a migration may run for hours as long as it keeps
@@ -1367,7 +1492,7 @@ mod tests {
             ca_cert_path: None,
             ca_key_path: None,
         };
-        assert!(validate_tls(&tls, false).is_ok());
+        assert!(validate_tls(&tls, false, DeploymentTopology::SingleHost).is_ok());
     }
 
     #[test]
@@ -1379,7 +1504,7 @@ mod tests {
             ca_cert_path: None,
             ca_key_path: None,
         };
-        let msg = err_msg(validate_tls(&tls, false));
+        let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::SingleHost));
         assert!(
             msg.contains("both server_cert_path and server_key_path"),
             "expected pair-required message, got: {msg}"
@@ -1389,7 +1514,7 @@ mod tests {
     #[test]
     fn validate_tls_no_certs_rejects_with_tls_required() {
         let tls = ControlPlaneTlsConfig::default();
-        let msg = err_msg(validate_tls(&tls, false));
+        let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::SingleHost));
         assert!(
             msg.contains("TLS required"),
             "expected TLS-required message, got: {msg}"
@@ -1405,7 +1530,7 @@ mod tests {
             ca_cert_path: None,
             ca_key_path: None,
         };
-        let msg = err_msg(validate_tls(&tls, false));
+        let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::SingleHost));
         assert!(
             msg.contains("mTLS required"),
             "expected mTLS-required message, got: {msg}"
@@ -1415,7 +1540,121 @@ mod tests {
     #[test]
     fn validate_tls_no_certs_with_allow_insecure_ok() {
         let tls = ControlPlaneTlsConfig::default();
-        assert!(validate_tls(&tls, true).is_ok());
+        assert!(validate_tls(&tls, true, DeploymentTopology::SingleHost).is_ok());
+    }
+
+    // ---------------------------------------------------------------------
+    // ADR-029 §2–§3: `deployment.topology = multi-host` is a declaration
+    // that fails startup when the TLS posture is wrong. Certificate content
+    // (SAN/EKU/CA separation) is covered by the `tls_identity` unit tests;
+    // this matrix pins the configuration half of the gate.
+    // ---------------------------------------------------------------------
+
+    fn multi_host_tls() -> ControlPlaneTlsConfig {
+        ControlPlaneTlsConfig {
+            server_cert_path: p("/tls/server.crt"),
+            server_key_path: p("/tls/server.key"),
+            client_ca_path: p("/tls/ca.crt"),
+            ca_cert_path: p("/tls/ca.crt"),
+            ca_key_path: p("/tls/ca.key"),
+        }
+    }
+
+    #[test]
+    fn validate_tls_multi_host_full_mtls_ok() {
+        assert!(validate_tls(&multi_host_tls(), false, DeploymentTopology::MultiHost).is_ok());
+    }
+
+    #[test]
+    fn validate_tls_multi_host_refuses_allow_insecure() {
+        let msg = err_msg(validate_tls(
+            &multi_host_tls(),
+            true,
+            DeploymentTopology::MultiHost,
+        ));
+        assert!(msg.contains("multi-host"), "got: {msg}");
+        assert!(msg.contains("CHV_ALLOW_INSECURE"), "got: {msg}");
+        assert!(msg.contains("ADR-029"), "got: {msg}");
+        assert!(
+            msg.contains("dev build must not relax a network listener"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_tls_multi_host_requires_cert_and_key() {
+        let msg = err_msg(validate_tls(
+            &ControlPlaneTlsConfig::default(),
+            false,
+            DeploymentTopology::MultiHost,
+        ));
+        assert!(msg.contains("multi-host TLS required"), "got: {msg}");
+        assert!(msg.contains("server_cert_path"), "got: {msg}");
+        assert!(msg.contains("server_key_path"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_tls_multi_host_half_pair_is_refused() {
+        let tls = ControlPlaneTlsConfig {
+            server_cert_path: p("/tls/server.crt"),
+            server_key_path: None,
+            ..multi_host_tls()
+        };
+        let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::MultiHost));
+        assert!(
+            msg.contains("both server_cert_path and server_key_path"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_tls_multi_host_requires_client_ca() {
+        let tls = ControlPlaneTlsConfig {
+            client_ca_path: None,
+            ..multi_host_tls()
+        };
+        let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::MultiHost));
+        assert!(msg.contains("multi-host mTLS required"), "got: {msg}");
+        assert!(msg.contains("client_ca_path"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_tls_multi_host_requires_the_node_ca() {
+        // Without an issuer CA (and its key) the control plane cannot mint the
+        // node-client/node-server identities enrollment returns, and the
+        // server certificate's CA-separation check has nothing to compare
+        // against. Fail at startup, not at the first enrollment.
+        for missing in ["cert", "key"] {
+            let tls = match missing {
+                "cert" => ControlPlaneTlsConfig {
+                    ca_cert_path: None,
+                    ..multi_host_tls()
+                },
+                _ => ControlPlaneTlsConfig {
+                    ca_key_path: None,
+                    ..multi_host_tls()
+                },
+            };
+            let msg = err_msg(validate_tls(&tls, false, DeploymentTopology::MultiHost));
+            assert!(msg.contains("multi-host node CA required"), "got: {msg}");
+            assert!(msg.contains("ca_cert_path"), "got: {msg}");
+            assert!(msg.contains("ca_key_path"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn validate_tls_multi_host_refuses_allow_insecure_without_certs() {
+        // The declaration must be refused even when the operator disables
+        // TLS entirely: there is no insecure multi-host posture.
+        let msg = err_msg(validate_tls(
+            &ControlPlaneTlsConfig::default(),
+            true,
+            DeploymentTopology::MultiHost,
+        ));
+        assert!(
+            msg.contains("CHV_ALLOW_INSECURE=1 is refused"),
+            "got: {msg}"
+        );
     }
 
     // ---------------------------------------------------------------------

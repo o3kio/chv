@@ -228,7 +228,7 @@ impl TelemetryService for TelemetryServiceImplementation {
         &self,
         request: proto::VolumeStateReport,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-        let _node_id = NodeId::new(request.node_id).map_err(|e| {
+        let node_id = NodeId::new(request.node_id).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid node_id: {}", e))
         })?;
 
@@ -243,6 +243,9 @@ impl TelemetryService for TelemetryServiceImplementation {
                 ControlPlaneServiceError::InvalidArgument("invalid observed_generation".into())
             })?
         };
+
+        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+            .await?;
 
         self.observed_state_repo
             .upsert_volume(&VolumeObservedStateInput {
@@ -273,7 +276,7 @@ impl TelemetryService for TelemetryServiceImplementation {
         &self,
         request: proto::NetworkStateReport,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-        let _node_id = NodeId::new(request.node_id).map_err(|e| {
+        let node_id = NodeId::new(request.node_id).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid node_id: {}", e))
         })?;
 
@@ -288,6 +291,9 @@ impl TelemetryService for TelemetryServiceImplementation {
                 ControlPlaneServiceError::InvalidArgument("invalid observed_generation".into())
             })?
         };
+
+        self.ensure_reporting_node(&node_id, request.reported_unix_ms)
+            .await?;
 
         let upsert = self
             .observed_state_repo
