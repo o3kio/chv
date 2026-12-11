@@ -78,6 +78,13 @@ pub const REASON_RECONCILE_REPAIR: &str = "reconcile_repair";
 /// A create retry repaired the previous attempt's leftover provisioning
 /// session (closed it, then released the authority that attempt held).
 pub const REASON_CREATE_PROVISIONING_REPAIR: &str = "create_provisioning_repair";
+/// A standalone create finished provisioning and closed its session. The
+/// authority ends because the volume is now idle, not because it is deleted;
+/// using `volume_delete` here made the CP audit trail claim a destroy.
+pub const REASON_CREATE_PROVISIONING_COMPLETE: &str = "create_provisioning_complete";
+/// A standalone create failed after the CP grant, before a usable volume
+/// existed (stord unreachable or the open refused).
+pub const REASON_CREATE_PROVISIONING_FAILED: &str = "create_provisioning_failed";
 /// A strictly newer CP grant superseded an unresolved pending release.
 pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded";
 
@@ -142,11 +149,16 @@ pub trait VolumeLeaseAuthority: Send + Sync {
 /// can observe the order (CP first, then witness) without a daemon.
 #[async_trait]
 pub trait LeaseWitnessReleaser: Send + Sync {
+    // The release is addressed by the same locator contract the open used
+    // (volume, class, locator, options) plus holder/epoch/reason; bundling it
+    // into a struct would only move the argument list one level down.
+    #[allow(clippy::too_many_arguments)]
     async fn release(
         &self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: &HashMap<String, String>,
         holder_node_id: &str,
         epoch: u64,
         reason: &str,
@@ -200,32 +212,42 @@ impl ControlPlaneVolumeLease {
         }
     }
 
-    async fn ensure_connected(
-        client: &mut Option<ControlPlaneClient>,
-        connection: &Option<LeaseConnection>,
-    ) -> Result<(), ChvError> {
-        if client.is_some() {
-            return Ok(());
+    /// Clone the connected client out of the lock so independent volume-lease
+    /// RPCs can run concurrently on the same multiplexed channel.
+    ///
+    /// The lock is held only for the lazy connect and the clone, never across
+    /// an RPC. Holding it across the RPC would serialize renewals, and the
+    /// supervisor's whole-tick deadline would then starve every volume queued
+    /// behind a blackholed one (E07 review F2: D-CL1 rule 3 must be reached for
+    /// every volume, not only the first in `BTreeMap` order).
+    async fn connected_client(&self) -> Result<ControlPlaneClient, ChvError> {
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            let Some(connection) = self.connection.as_ref() else {
+                return Err(ChvError::Internal {
+                    reason: "volume lease client has no control-plane connection".to_string(),
+                });
+            };
+            let connected = ControlPlaneClient::new(
+                &connection.endpoint,
+                connection.tls_cert_path.as_deref(),
+                connection.tls_key_path.as_deref(),
+                connection.ca_cert_path.as_deref(),
+            )
+            .await?;
+            *guard = Some(connected);
         }
-        let Some(connection) = connection else {
-            return Err(ChvError::Internal {
-                reason: "volume lease client has no control-plane connection".to_string(),
-            });
-        };
-        let connected = ControlPlaneClient::new(
-            &connection.endpoint,
-            connection.tls_cert_path.as_deref(),
-            connection.tls_key_path.as_deref(),
-            connection.ca_cert_path.as_deref(),
-        )
-        .await?;
-        *client = Some(connected);
-        Ok(())
+        guard.clone().ok_or_else(|| ChvError::Internal {
+            reason: "volume lease client lost its control-plane connection".to_string(),
+        })
     }
 
-    fn drop_transport(&self, client: &mut Option<ControlPlaneClient>, error: &ChvError) {
+    /// Drop the shared channel after a transport-level failure so the next
+    /// call reconnects. A concurrent successful call may have re-established
+    /// it; clearing anyway only costs one reconnect.
+    async fn drop_transport(&self, error: &ChvError) {
         if matches!(error, ChvError::ControlPlaneUnavailable { .. }) {
-            *client = None;
+            *self.client.lock().await = None;
         }
     }
 }
@@ -242,12 +264,12 @@ fn request_meta(operation_id: &str) -> Option<proto::RequestMeta> {
 
 /// Bound one volume-lease control-plane call by [`LEASE_RPC_TIMEOUT`].
 ///
-/// In the real authority the future borrows the client mutex guard. Elapsing
-/// cancels the future and leaves no await between the timeout and the caller
-/// dropping the guard, so the next tick can retry instead of blocking on a
-/// wedged connection. A timeout is an *unknown* result (the CP may still have
-/// acted), which is exactly what `ControlPlaneUnavailable` means to the
-/// renewal worker.
+/// The deadline also covers waiting for the (brief) client lock and the lazy
+/// reconnect, so a wedged shared connection cannot consume several volumes'
+/// budgets. Elapsing cancels the future; the transport is discarded only after
+/// the timeout resolves, never while the guard is held. A timeout is an
+/// *unknown* result (the CP may still have acted), which is exactly what
+/// `ControlPlaneUnavailable` means to the renewal worker.
 async fn run_lease_rpc<F, T>(
     operation: &'static str,
     volume_id: &str,
@@ -291,12 +313,8 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             operation_id: operation_id.to_string(),
             purpose: purpose as i32,
         };
-        let mut guard = self.client.lock().await;
         let result = run_lease_rpc("acquire", volume_id, async {
-            Self::ensure_connected(&mut guard, &self.connection).await?;
-            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-                reason: "volume lease client lost its control-plane connection".to_string(),
-            })?;
+            let mut client = self.connected_client().await?;
             client.acquire_volume_lease(request).await
         })
         .await;
@@ -307,7 +325,7 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
                 ),
             }),
             Err(error) => {
-                self.drop_transport(&mut guard, &error);
+                self.drop_transport(&error).await;
                 Err(error)
             }
         }
@@ -325,12 +343,8 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             volume_id: volume_id.to_string(),
             epoch,
         };
-        let mut guard = self.client.lock().await;
         let result = run_lease_rpc("renew", volume_id, async {
-            Self::ensure_connected(&mut guard, &self.connection).await?;
-            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-                reason: "volume lease client lost its control-plane connection".to_string(),
-            })?;
+            let mut client = self.connected_client().await?;
             client.renew_volume_lease(request).await
         })
         .await;
@@ -341,7 +355,7 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
                 ),
             }),
             Err(error) => {
-                self.drop_transport(&mut guard, &error);
+                self.drop_transport(&error).await;
                 Err(error)
             }
         }
@@ -361,19 +375,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             epoch,
             reason: reason.to_string(),
         };
-        let mut guard = self.client.lock().await;
         let result = run_lease_rpc("release", volume_id, async {
-            Self::ensure_connected(&mut guard, &self.connection).await?;
-            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-                reason: "volume lease client lost its control-plane connection".to_string(),
-            })?;
+            let mut client = self.connected_client().await?;
             client.release_volume_lease(request).await
         })
         .await;
         match result {
             Ok(_) => Ok(()),
             Err(error) => {
-                self.drop_transport(&mut guard, &error);
+                self.drop_transport(&error).await;
                 Err(error)
             }
         }
@@ -384,19 +394,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             meta: request_meta(""),
             volume_id: volume_id.to_string(),
         };
-        let mut guard = self.client.lock().await;
         let result = run_lease_rpc("get", volume_id, async {
-            Self::ensure_connected(&mut guard, &self.connection).await?;
-            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-                reason: "volume lease client lost its control-plane connection".to_string(),
-            })?;
+            let mut client = self.connected_client().await?;
             client.get_volume_lease(request).await
         })
         .await;
         match result {
             Ok(response) => Ok(response.lease),
             Err(error) => {
-                self.drop_transport(&mut guard, &error);
+                self.drop_transport(&error).await;
                 Err(error)
             }
         }
@@ -418,19 +424,15 @@ impl VolumeLeaseAuthority for ControlPlaneVolumeLease {
             kind: kind.to_string(),
             reason: reason.to_string(),
         };
-        let mut guard = self.client.lock().await;
         let result = run_lease_rpc("report_violation", volume_id, async {
-            Self::ensure_connected(&mut guard, &self.connection).await?;
-            let client = guard.as_mut().ok_or_else(|| ChvError::Internal {
-                reason: "volume lease client lost its control-plane connection".to_string(),
-            })?;
+            let mut client = self.connected_client().await?;
             client.report_volume_lease_violation(request).await
         })
         .await;
         match result {
             Ok(response) => Ok(response.recorded),
             Err(error) => {
-                self.drop_transport(&mut guard, &error);
+                self.drop_transport(&error).await;
                 Err(error)
             }
         }
@@ -455,6 +457,7 @@ impl LeaseWitnessReleaser for StordLeaseWitness {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: &HashMap<String, String>,
         holder_node_id: &str,
         epoch: u64,
         reason: &str,
@@ -465,6 +468,7 @@ impl LeaseWitnessReleaser for StordLeaseWitness {
                 volume_id,
                 backend_class,
                 locator,
+                options.clone(),
                 holder_node_id,
                 epoch,
                 reason,
@@ -589,6 +593,31 @@ impl VolumeLeaseManager {
         operation_id: &str,
         read_only: bool,
     ) -> Result<Option<stord_proto::VolumeLeaseGrant>, ChvError> {
+        self.grant_for_open_with_options(
+            volume_id,
+            backend_class,
+            locator,
+            &HashMap::new(),
+            operation_id,
+            read_only,
+        )
+        .await
+    }
+
+    /// [`Self::grant_for_open`] for paths that hold the backend locator
+    /// options. The options are persisted on the lease hint so the later
+    /// witness release can present the export identity the stord witness
+    /// location is derived from (E07 review D1). A production open must use
+    /// this form whenever it has the options map.
+    pub async fn grant_for_open_with_options(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        operation_id: &str,
+        read_only: bool,
+    ) -> Result<Option<stord_proto::VolumeLeaseGrant>, ChvError> {
         if read_only && backend_class == "nfs" {
             return Err(ChvError::InvalidArgument {
                 field: "read_only".to_string(),
@@ -615,7 +644,7 @@ impl VolumeLeaseManager {
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
             let _transition = transition_lock.clone().lock_owned().await;
-            self.grant_for_open_under_lock(volume_id, backend_class, locator, operation_id)
+            self.grant_for_open_under_lock(volume_id, backend_class, locator, options, operation_id)
                 .await
         };
         drop(transition_lock);
@@ -628,6 +657,7 @@ impl VolumeLeaseManager {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: &HashMap<String, String>,
         operation_id: &str,
     ) -> Result<Option<stord_proto::VolumeLeaseGrant>, ChvError> {
         // Acquire first: only the CP can distinguish an idempotent
@@ -671,6 +701,7 @@ impl VolumeLeaseManager {
             expires_unix_ms: lease.expires_unix_ms,
             backend_class: backend_class.to_string(),
             locator: locator.to_string(),
+            options: options.clone(),
         };
 
         let previous_open = {
@@ -963,6 +994,7 @@ impl VolumeLeaseManager {
                 volume_id,
                 &hint.backend_class,
                 &hint.locator,
+                &hint.options,
                 &self.node_id,
                 hint.epoch,
                 REASON_PENDING_RELEASE_SUPERSEDED,
@@ -1247,6 +1279,7 @@ impl VolumeLeaseManager {
                     volume_id,
                     &hint.backend_class,
                     &hint.locator,
+                    &hint.options,
                     &self.node_id,
                     hint.epoch,
                     reason,
@@ -2123,6 +2156,7 @@ mod tests {
     #[derive(Default)]
     struct MockWitness {
         releases: StdMutex<Vec<WitnessRelease>>,
+        options: StdMutex<Vec<HashMap<String, String>>>,
         fail: StdMutex<Option<ChvError>>,
         trace: Arc<StdMutex<Vec<&'static str>>>,
     }
@@ -2134,6 +2168,7 @@ mod tests {
             volume_id: &str,
             backend_class: &str,
             locator: &str,
+            options: &HashMap<String, String>,
             holder_node_id: &str,
             epoch: u64,
             reason: &str,
@@ -2145,6 +2180,7 @@ mod tests {
                 epoch,
                 reason.to_string(),
             ));
+            self.options.lock().unwrap().push(options.clone());
             self.trace.lock().unwrap().push("witness");
             let _ = backend_class;
             match self.fail.lock().unwrap().take() {
@@ -2262,6 +2298,7 @@ mod tests {
                 expires_unix_ms: 1_700_000_030_000,
                 backend_class: "nfs".to_string(),
                 locator: nfs_locator().to_string(),
+                options: Default::default(),
             })
         );
         let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
@@ -2413,6 +2450,40 @@ mod tests {
             "the CP row must be released before the forensic witness"
         );
         assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    /// E07 lab D1: the witness release was sent with an empty locator options
+    /// map, so stord refused every class-`nfs` release with
+    /// `invalid argument: nfs_mount_path` and left a stale `held` witness on
+    /// the export. The identity must be persisted with the grant and presented
+    /// on release.
+    #[tokio::test]
+    async fn witness_release_carries_the_export_identity_persisted_with_the_grant() {
+        let authority = Arc::new(MockAuthority::granting(11));
+        let witness = Arc::new(MockWitness::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = manager_with(authority, witness.clone(), cache, None);
+        let mut options = HashMap::new();
+        options.insert("nfs_mount_path".to_string(), "/mnt/chv-shared".to_string());
+        options.insert("nfs_fsid".to_string(), "00000000000000ab".to_string());
+        options.insert("image_type".to_string(), "raw".to_string());
+        options.insert("migratable".to_string(), "true".to_string());
+
+        manager
+            .grant_for_open_with_options("vol-1", "nfs", nfs_locator(), &options, "op-open", false)
+            .await
+            .expect("acquire")
+            .expect("nfs grant");
+        manager
+            .release("vol-1", REASON_VOLUME_DELETE)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            witness.options.lock().unwrap().as_slice(),
+            [options],
+            "the witness release must present the export identity stord needs to find the witness file"
+        );
     }
 
     #[tokio::test]
@@ -3313,6 +3384,7 @@ mod tests {
                     + crate::volume_lease_renewal::LEASE_TTL_MS,
                 backend_class: "nfs".to_string(),
                 locator: format!("/mnt/chv-shared/{volume_id}.img"),
+                options: Default::default(),
             },
         );
     }

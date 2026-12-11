@@ -25,6 +25,14 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/chv/stord /var/lib/chv/storage
+# Sharing an NFS export (cluster-1.0 `nfs` class) needs the mount point
+# writable inside this sandbox. There is no default mount path, so the
+# operator adds a drop-in instead of editing this unit:
+#   /etc/systemd/system/chv-stord.service.d/nfs-mount.conf
+#   [Service]
+#   ReadWritePaths=/mnt/chv-shared
+# The same path must be added for chv-agent. See
+# docs/specs/cluster/nfs-shared-storage-spec.md §5.4.1.
 
 [Install]
 WantedBy=multi-user.target

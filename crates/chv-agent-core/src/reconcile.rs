@@ -1248,7 +1248,14 @@ impl Reconciler {
             let lease = match &self.volume_leases {
                 Some(manager) => {
                     manager
-                        .grant_for_open(&volume_id, backend_class, &locator, &op_id, disk.read_only)
+                        .grant_for_open_with_options(
+                            &volume_id,
+                            backend_class,
+                            &locator,
+                            &open_options,
+                            &op_id,
+                            disk.read_only,
+                        )
                         .await?
                 }
                 None if backend_class == "nfs" => {
@@ -1546,10 +1553,11 @@ async fn prepare_vm_resources(
         let granted = match volume_leases {
             Some(manager) => {
                 manager
-                    .grant_for_open(
+                    .grant_for_open_with_options(
                         &disk.volume_id,
                         backend_class,
                         &locator,
+                        &open_options,
                         &open_op_id,
                         disk.read_only,
                     )

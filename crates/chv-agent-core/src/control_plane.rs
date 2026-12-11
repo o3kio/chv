@@ -20,6 +20,7 @@ struct PemIdentity {
     ca_pem: Option<Vec<u8>>,
 }
 
+#[derive(Clone)]
 pub struct ControlPlaneClient {
     reconcile: proto::reconcile_service_client::ReconcileServiceClient<Channel>,
     telemetry: proto::telemetry_service_client::TelemetryServiceClient<Channel>,

@@ -5,8 +5,8 @@ use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
-    VolumeLeaseManager, REASON_CREATE_PROVISIONING_REPAIR, REASON_VM_DELETE, REASON_VM_STOP,
-    REASON_VOLUME_DELETE,
+    VolumeLeaseManager, REASON_CREATE_PROVISIONING_COMPLETE, REASON_CREATE_PROVISIONING_FAILED,
+    REASON_CREATE_PROVISIONING_REPAIR, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
 };
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
@@ -375,12 +375,20 @@ impl AgentServer {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: &std::collections::HashMap<String, String>,
         operation_id: &str,
         read_only: bool,
     ) -> Result<Option<chv_stord_api::chv_stord_api::VolumeLeaseGrant>, Status> {
         match &self.volume_leases {
             Some(manager) => manager
-                .grant_for_open(volume_id, backend_class, locator, operation_id, read_only)
+                .grant_for_open_with_options(
+                    volume_id,
+                    backend_class,
+                    locator,
+                    options,
+                    operation_id,
+                    read_only,
+                )
                 .await
                 .map_err(Status::from),
             None if backend_class == "nfs" => Err(Status::unavailable(
@@ -606,9 +614,26 @@ impl AgentServer {
             ),
             None => volume_id.to_string(),
         };
+        // The CP attach carrier does not yet send the `nfs` export identity
+        // (attach is owned by E09's standby-create handoff). Honour it when a
+        // caller supplies it so the lease hint records the witness location.
+        let nfs_options = spec
+            .get("nfs")
+            .and_then(|value| {
+                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).ok()
+            })
+            .and_then(|nfs| nfs.locator_options().ok())
+            .unwrap_or_default();
 
         let lease = self
-            .lease_for_open(volume_id, backend_class, &locator, operation_id, read_only)
+            .lease_for_open(
+                volume_id,
+                backend_class,
+                &locator,
+                &nfs_options,
+                operation_id,
+                read_only,
+            )
             .await?;
         let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
         {
@@ -2078,6 +2103,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         &disk.volume_id,
                         backend_class,
                         &locator,
+                        &options,
                         op_id,
                         disk.read_only,
                     )
@@ -2634,6 +2660,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 &vol.volume_id,
                 backend_class,
                 &locator,
+                &open_options,
                 &meta.operation_id,
                 disk.read_only,
             )
@@ -2642,8 +2669,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             Ok(stord) => stord,
             Err(e) => {
-                self.release_volume_lease_best_effort(&vol.volume_id, REASON_VOLUME_DELETE)
-                    .await;
+                self.release_volume_lease_best_effort(
+                    &vol.volume_id,
+                    REASON_CREATE_PROVISIONING_FAILED,
+                )
+                .await;
                 return Err(Status::unavailable(format!("stord unavailable: {}", e)));
             }
         };
@@ -2661,8 +2691,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Ok(opened) => opened,
             Err(e) => {
                 // The grant committed but the volume was never created/opened.
-                self.release_volume_lease_best_effort(&vol.volume_id, REASON_VOLUME_DELETE)
-                    .await;
+                self.release_volume_lease_best_effort(
+                    &vol.volume_id,
+                    REASON_CREATE_PROVISIONING_FAILED,
+                )
+                .await;
                 return Err(Status::internal(format!("open_volume failed: {}", e)));
             }
         };
@@ -2687,7 +2720,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                  the handle and lease are retained and the create must be retried or deleted: {e}"
             )));
         }
-        self.release_volume_lease(&vol.volume_id, REASON_VOLUME_DELETE)
+        self.release_volume_lease(&vol.volume_id, REASON_CREATE_PROVISIONING_COMPLETE)
             .await
             .map_err(|error| {
                 Status::unavailable(format!(
@@ -8319,9 +8352,10 @@ mod tests {
             [(
                 "vol-cr-grant".to_string(),
                 7,
-                REASON_VOLUME_DELETE.to_string()
+                REASON_CREATE_PROVISIONING_COMPLETE.to_string()
             )],
-            "a standalone create must release its provisioning lease after closing"
+            "a standalone create must release its provisioning lease after closing, \
+             and must not label that release as a destroy (E07 review D4)"
         );
         assert!(
             !server
@@ -8415,7 +8449,11 @@ mod tests {
         assert_eq!(
             authority.releases.lock().unwrap().as_slice(),
             [
-                (volume_id.to_string(), 7, REASON_VOLUME_DELETE.to_string()),
+                (
+                    volume_id.to_string(),
+                    7,
+                    REASON_CREATE_PROVISIONING_COMPLETE.to_string()
+                ),
                 (volume_id.to_string(), 7, REASON_VM_STOP.to_string()),
             ],
             "both the create and the detach must release the CP grant"
@@ -8925,6 +8963,7 @@ mod tests {
                     expires_unix_ms: 1_700_000_030_000,
                     backend_class: "nfs".to_string(),
                     locator: "/mnt/chv-shared/vol-del-lease.img".to_string(),
+                    options: Default::default(),
                 },
             );
         }
@@ -8986,6 +9025,7 @@ mod tests {
                     expires_unix_ms: 1_700_000_030_000,
                     backend_class: "nfs".to_string(),
                     locator: "/mnt/chv-shared/vol-del-lease-ok.img".to_string(),
+                    options: Default::default(),
                 },
             );
         }
@@ -9804,6 +9844,7 @@ mod tests {
                 expires_unix_ms: chv_common::now_unix_ms() + 30_000,
                 backend_class: "nfs".to_string(),
                 locator: format!("/mnt/chv-shared/{volume_id}.img"),
+                options: Default::default(),
             },
         );
     }

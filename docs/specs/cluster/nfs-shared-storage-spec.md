@@ -121,6 +121,38 @@ accepted.
   postures (some hosts squash, some do not) are refused.
 - `chv` MUST NOT be UID 0.
 
+### 5.4.1 Packaging: the daemons must be allowed to write the mount
+
+Both daemons run under `ProtectSystem=strict`, so systemd mounts `/` read-only
+for them and only the packaged `ReadWritePaths` set (`/run/chv`,
+`/var/lib/chv` for the agent; `/run/chv/stord`, `/var/lib/chv/storage` for
+stord) stays writable. An export mounted anywhere else is therefore refused by
+§5.3's create/delete probe even though the mount itself is healthy.
+
+There is no default mount path — the operator chooses it (§3) — so the packaged
+units cannot hard-code one. The operator adds a drop-in naming the export mount
+path for **both** `chv-stord` and `chv-agent` (stord probes and opens the files,
+the agent's lease-witness/attachment paths resolve under the same mount):
+
+```ini
+# /etc/systemd/system/chv-stord.service.d/nfs-mount.conf
+#   (same content in chv-agent.service.d/nfs-mount.conf)
+[Service]
+ReadWritePaths=/mnt/chv-shared
+```
+
+Then `systemctl daemon-reload` and restart both units. Constraints:
+
+- The path MUST be the same absolute mount path every host uses (§5.3); it is
+  whitespace-separated, so it must not contain spaces.
+- It MUST be the mountpoint itself, not a parent of `/var/lib/chv` (a broader
+  grant than the export needs is a security-review finding).
+- `RequiresMountsFor=/mnt/chv-shared` may be added in the same drop-in when the
+  mount is in `fstab`; it is mount ordering only, never a CHV-managed mount.
+- A missing entry surfaces as the §5.3 refusal (`NFS_READ_ONLY`, or
+  `NFS_NOT_A_MOUNTPOINT` when the sandbox also hides the mount), never as a
+  silent fallback to the default mount path.
+
 ### 5.5 Raw-only constraint (hard)
 
 `build_vm_create_payload` sets `image_type` from the extension (`Qcow2` for
@@ -510,6 +542,24 @@ Tokio runtime, reconnecting stord/nwd from owned socket paths. Without a
 runtime it logs and leaves the durable hint for startup/reconcile. These are
 agent-local cleanup rules; the CP row remains the sole arbiter and expiry still
 never transfers authority.
+
+### 9.8 Known v1 limitations
+
+- **Attaching an existing `nfs` volume is not wired end to end.** The CP attach
+  carrier (`volume_attach_spec_json`, the #379 PR 2 shape) still sends only
+  `{"backend_class": ...}`, so an `nfs` attach reaches the agent without the
+  export identity and is refused by the locator contract (`invalid argument:
+  nfs_mount_path`). The agent parses and honours an `nfs` block when a caller
+  supplies one, and the lease gate sits in front of the same open either way,
+  but no CP path supplies it yet. E09's standby-create handoff owns the
+  attach/detach surface; until then `nfs` lifecycle in practice is create +
+  open-at-boot + destroy, which is what the lab lane exercises.
+- **A stopped VM keeps its volume lease.** `DetachVolume` and `DeleteVolume`
+  release after a confirmed close, but a plain `StopVm` does not: the epoch
+  stays owned until something detaches or deletes the volume. That is the
+  conservative direction (the export may still hold the session) and it is
+  deliberate for v1 — cross-node handoff of a live lease is owned by E09's
+  planned-source-stop + CP `activate` cutover, not by `StopVm`.
 
 ## 10. Security
 

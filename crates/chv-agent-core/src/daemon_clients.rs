@@ -189,12 +189,19 @@ impl StordClient {
 
     /// Release the export-side lease witness for `volume_id` at `epoch`.
     /// Idempotent; stord treats a missing witness record as success.
+    ///
+    /// `options` carries the locator contract the release needs to locate the
+    /// witness (`nfs_mount_path` + `nfs_fsid` for class `nfs`). Sending an
+    /// empty map made every `nfs` release fail with
+    /// `invalid argument: nfs_mount_path`, leaving a stale `held` witness on
+    /// the export (E07 review D1).
     #[allow(clippy::too_many_arguments)]
     pub async fn release_volume_lease(
         &mut self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: std::collections::HashMap<String, String>,
         holder_node_id: &str,
         epoch: u64,
         reason: &str,
@@ -212,7 +219,7 @@ impl StordClient {
             backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
                 backend_class: backend_class.to_string(),
                 locator: locator.to_string(),
-                options: std::collections::HashMap::new(),
+                options,
             }),
             holder_node_id: holder_node_id.to_string(),
             epoch,

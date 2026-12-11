@@ -350,6 +350,14 @@ pub struct LeaseRecordHint {
     pub backend_class: String,
     #[serde(default)]
     pub locator: String,
+    /// The backend locator options that were current when the grant was
+    /// acquired (E07 review D1). The stord witness release needs the export
+    /// identity (`nfs_mount_path`, `nfs_fsid`) to find
+    /// `<mount>/.chv/leases/<volume_id>.lease`; without it the release is
+    /// refused and every close leaves a stale `held` witness on the export.
+    /// Empty for pre-fix rows and for paths whose spec carried no identity.
+    #[serde(default)]
+    pub options: std::collections::HashMap<String, String>,
 }
 
 /// What lease-loss enforcement left a VM in (E07 D-CL1 rule 3).
@@ -1125,6 +1133,7 @@ mod tests {
                 expires_unix_ms: 1_700_000_030_000,
                 backend_class: "nfs".to_string(),
                 locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                options: Default::default(),
             },
         );
         cache.save(&path).await.unwrap();

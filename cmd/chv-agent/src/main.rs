@@ -385,10 +385,14 @@ async fn start_core_native(
         // (the same stord-config source as the reported backend class).
         .with_lvm_volume_group(stord_backend.volume_group())
         // E07 round-4 (D-CL1 rule 3): same executor fence oracle as
-        // core-managed. core-native never persists `cache.json`.
+        // core-managed. core-native cannot use `cache.json` (a live NodeCache
+        // file trips the native-only activation fence), so the fence and hint
+        // state share the dedicated hint file. An admitted start's fence clear
+        // must be durable: the in-memory-only variant would resurrect the
+        // fence on the next boot and block a legitimate start.
         .with_lease_fence_oracle(Arc::new(chv_agent_core::CacheLeaseFenceOracle::new(
             cache.clone(),
-            None,
+            Some(core_native_lease_hint_path(config)),
         ))),
     );
     Ok((
@@ -1066,10 +1070,17 @@ async fn load_core_native_cache(config: &AgentConfig) -> Arc<tokio::sync::Mutex<
     match NodeCache::load(&hint_path).await {
         Ok(saved) => {
             cache.volume_leases = saved.volume_leases;
+            // E07 review F1: the enforcement fences are durable too. Restoring
+            // only the hints would let the Core journal poller dispatch an
+            // accepted start/reboot for a fenced VM on the first boot after a
+            // restart (the executor oracle would find no fence and admit it,
+            // with no CP authorization check in that path).
+            cache.lease_fenced_vms = saved.lease_fenced_vms;
             info!(
                 path = %hint_path.display(),
                 leases = cache.volume_leases.len(),
-                "restored core-native volume lease hints"
+                fences = cache.lease_fenced_vms.len(),
+                "restored core-native volume lease hints and enforcement fences"
             );
         }
         Err(ChvError::NotFound { .. }) => {}
@@ -3417,21 +3428,76 @@ mod tests {
                 expires_unix_ms: 1_700_000_000_000,
                 backend_class: "nfs".to_string(),
                 locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                options: std::collections::HashMap::new(),
+            },
+        );
+        saved.record_lease_fence(
+            "vm-1",
+            chv_agent_core::cache::LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 4,
+                action: chv_agent_core::cache::LeaseFenceAction::Paused,
+                at_unix_ms: 1_700_000_000_000,
+                authorized_operation_id: None,
             },
         );
         saved.save(&hint_path).await.unwrap();
 
         let cache = load_core_native_cache(&config).await;
+        let cache = cache.lock().await;
         assert_eq!(
-            cache
-                .lock()
-                .await
-                .volume_leases
-                .get("vol-1")
-                .map(|hint| hint.epoch),
+            cache.volume_leases.get("vol-1").map(|hint| hint.epoch),
             Some(4)
         );
+        assert!(
+            cache.lease_fence("vm-1").is_some(),
+            "a durable enforcement fence must survive a core-native restart"
+        );
         assert!(!config.cache_path.exists());
+    }
+
+    /// E07 review F1 (Blocker): a core-native restart used to copy only
+    /// `volume_leases` out of the hint file, dropping `lease_fenced_vms`. The
+    /// Core journal poller then dispatched an already-accepted start row to an
+    /// executor oracle that found no fence, booting a fence-enforced VM without
+    /// the operation-scoped CP authorization (D-CL1 rule 8). The restored fence
+    /// must refuse the accepted operation id.
+    #[tokio::test]
+    async fn core_native_restart_keeps_the_fence_the_core_executor_honours() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let hint_path = core_native_lease_hint_path(&config);
+        let mut saved = NodeCache::new("node-native");
+        saved.record_lease_fence(
+            "vm-1",
+            chv_agent_core::cache::LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 4,
+                action: chv_agent_core::cache::LeaseFenceAction::Stopped,
+                at_unix_ms: 1_700_000_000_000,
+                authorized_operation_id: None,
+            },
+        );
+        saved.save(&hint_path).await.unwrap();
+
+        let cache = load_core_native_cache(&config).await;
+        let oracle = chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            Some(core_native_lease_hint_path(&config)),
+        );
+        use chv_agent_runtime_ch::core_runtime::LeaseFenceOracle as _;
+        let refusal = oracle
+            .start_refusal("vm-1", "op-already-accepted")
+            .await
+            .expect("the poller's accepted start must be refused after a restart");
+        assert!(
+            refusal.contains(chv_agent_core::volume_lease_renewal::NFS_LEASE_FENCED_VM_MARKER),
+            "refusal must carry the stable fence marker: {refusal}"
+        );
     }
 
     #[test]

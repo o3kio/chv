@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Interim `nfs` storage class (cluster-1.0 E07).** The `nfs` class now
-  carries a validated export identity through create, attach, and destroy;
+  carries a validated export identity through create, open, and destroy;
   a control-plane lease grants a single write epoch; a stord export witness
   refuses an open without the exact committed grant; and the agent acquires
   before open and releases only after a confirmed close. The renewal worker
@@ -50,11 +50,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   renew-after-dispatch races. A standalone create closes its provisioning
   session and releases its lease instead of leaving the volume leased to the
   creation node; an identical retry repairs a leftover session — including an
-  in-band `NOT_FOUND` close — rather than opening a second one. Implemented
-  and unit/integration-tested only: no real NFS
-  export was mounted, no 3-node/5-node KVM lane ran, attach/detach still has
-  no lease gate, a stopped VM still requires an explicit detach/delete before
-  another node can take the volume, and no multi-host capability is claimed.
+  in-band `NOT_FOUND` close — rather than opening a second one. The witness
+  release presents the same locator contract the open used, so a close no
+  longer strands a `held` lease file on the export. Verified by unit and
+  integration tests plus a two-node nested-KVM lab lane over a real NFS export
+  (create with a witness-backed epoch-1 lease, cross-node byte-identical
+  visibility, generation- and lease-gated destroy, full cleanup). Not yet
+  wired: attaching an existing `nfs` volume through the CP attach carrier (it
+  still sends only the backend class), so attach/detach of `nfs` volumes is a
+  documented v1 limitation owned by E09. No 3-node/5-node or bare-metal lane
+  has run, a stopped VM keeps its lease until detach/delete, and no multi-host
+  capability is claimed.
 - **Node transport and identity (cluster-1.0 E01).** Nodes now hold paired
   node-client and node-server certificate identities, minted at enrollment and
   rotated together in process: a rotation stages a complete `current`/`previous`

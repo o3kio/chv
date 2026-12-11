@@ -1,7 +1,9 @@
 # E07 — interim `nfs` storage class
 
-**Status:** local/unit verification complete for the landed slice; the 3-node
-and 5-node NFS lanes were **not run** in this environment (see “Not run”).
+**Status:** local/unit verification complete for the landed slice, plus a
+two-node nested-KVM lab lane over a real NFS export (§“Real-export lab lane”);
+the 3-node and 5-node NFS lanes were **not run** in this environment (see
+“Not run”).
 **Program:** `cluster-1.0`
 **Epic:** [E07](../../plans/epics/cluster-1.0/E07-nfs-class.md)
 **Contract:** [`chv-cluster-storage-profile-v1`](../../specs/contracts/chv-cluster-storage-profile-v1.md)
@@ -24,7 +26,9 @@ enforcement worker, so the 5 s renewal tick only dispatches it and never blocks
 on a hung VMM call. `ReportVolumeLeaseViolation` durably closes an
 owned volume as `suspect` and refuses all new grants/renewals/releases/
 activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
-shared read-only `nfs` mode and no attach/detach lease gating. Destroy **is**
+shared read-only `nfs` mode, and the CP attach carrier still sends only the
+backend class, so attaching an existing `nfs` volume is not wired end to end
+([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)). Destroy **is**
 gated by the live CP lease at accept, at dispatch, and by the agent's
 fail-closed release confirmation (CP release accepted, no local live open
 remaining, no cached hint surviving; contract §4 rule 10; see "Destroy gate"
@@ -53,12 +57,13 @@ qualification is claimed.
 
 | Field | Value |
 |---|---|
-| Source | this worktree, branch `feat/e07-nfs`, base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind, live-open/pending-release accounting, all-disk preflight, cancellation-safe cleanup, Core vsock teardown) |
+| Source | branch `feat/e07-nfs` at `6ed3d00c`: base `0bbef063` plus the renewal/self-pause, core-native composition, and deep-review fix slices (hint persistence, concurrent-open refusal, one shared create unwind, live-open/pending-release accounting, all-disk preflight, cancellation-safe cleanup, Core vsock teardown), then E01 `7064aa42` integrated through merge `ceb712a9`, then `6ed3d00c` (create-provisioning repair reason) |
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
-| Database | SQLite in-memory through `run_migrations` |
-| NFS server | none; no real export is mounted in this environment |
-| CP + 3-node / 5-node KVM | not available in this environment |
+| Database | SQLite in-memory through `run_migrations` (unit); a file-backed lab CP for the real-export lane |
+| NFS server | none for the unit/integration suites; the lab lane mounts a real NFSv4.2 export (`192.168.122.1:/` → `/mnt/chv-shared`) |
+| KVM | unit suites on the container host; the lab lane runs two nested-KVM hypervisor VMs (`chv-a`, `chv-b`) |
+| CP + 3-node / 5-node KVM | the lab lane uses a dedicated 2-node control plane; 3-node/5-node are not available in this environment |
 
 ## 1. Mount probe and inventory advertisement (E07.1)
 
@@ -1391,26 +1396,151 @@ multi-host, KVM, real-NFS, or 3/5-node lane ran for it.
 | `./scripts/check-no-println.sh` | passed |
 | `python3 -B scripts/check-docs-links.py` | OK (16 files) |
 
+## Real-export lab lane (2026-12-11)
+
+First end-to-end run of the `nfs` class against a **real** NFS export on
+**two nested-KVM hypervisor VMs**, driven by a dedicated 2-node control plane
+(`feat/e07-nfs` at `6ed3d00c`). This is a lab lane, not multi-host
+qualification: it proves the create→lease→witness→visibility→destroy wiring
+against a real server, and it is where D1 was found.
+
+Topology: CP on the lab host (`192.168.122.1:8445` gRPC, `127.0.0.1:8099` BFF,
+SQLite file DB), nodes `chv-a` (`192.168.122.11`) and `chv-b`
+(`192.168.122.12`) enrolled over TCP mTLS generation 1 with one-time bootstrap
+tokens, and the host's `/srv/chv-shared` exported to both as NFSv4.2 at the
+identical mount path `/mnt/chv-shared`. Both agents ran the legacy-stord
+composition (the BFF refuses volume create/delete on core-managed nodes), with
+the opt-in warning `authority_mode=legacy` logged.
+
+| Step | Result |
+|---|---|
+| Dedicated CP up, 84 migrations, `/health` 200 | PASS |
+| Two distinct one-time tokens, node-local plaintext, both consumed | PASS |
+| TCP/mTLS enrollment, generation 1, managed client+server identities | PASS |
+| Both nodes advertise `nfs` (`node_nfs_mounts` `status=ok`, writable, sparse) | PASS |
+| Create 1 GiB `nfs`/`raw`/`migratable` volume on `chv-a` | PASS |
+| Lease acquired epoch 1 (`purpose=write`, owner `chv-a`), witness written, agent hint observed, then released on create close | PASS |
+| Marker at offset 4096 on `chv-a` read back on `chv-b`; both report `size=1073741824 blocks=8` (sparse preserved) | PASS |
+| Wrong `expected_generation` delete → 409 `NFS_DESTROY_GENERATION_MISMATCH` | PASS |
+| Live-lease delete → 409 `NFS_LEASE_HELD`; no tombstone journalled; delete accepted after release | PASS |
+| Correct-generation delete → file gone on host and both mounts, `sessions=0`, agent hints empty | PASS |
+| Same-key delete replay returns the recorded outcome | PASS |
+| Export witness released as part of the lane | **FAIL — D1** (fixed in this wave) |
+| Tombstoned volume still listed/get-able as `Deleting` | **FAIL — D3** (separate issue) |
+
+Findings that came out of this lane and their disposition:
+
+- **D1 (fixed here).** The agent's witness release sent
+  `BackendLocator.options = {}`, so stord refused every class-`nfs` release with
+  `invalid argument: nfs_mount_path` and the `.chv/leases/<id>.lease` file
+  stayed `held` for every create close (reproduced on the second volume too).
+  The CP lease is still the sole arbiter and a later epoch overwrites the stale
+  witness, so this was a forensic/observation defect, not an authority defect —
+  but a destroyed volume is never re-acquired, so its witness stayed `held`
+  forever. Fixed by persisting the locator options on the lease hint and
+  presenting them on release (see “Final review wave” below); the lab witness
+  was repaired with an out-of-tree `ReleaseVolumeLease` call to confirm stord's
+  side of the contract before the fix.
+- **D2 (documented).** Neither packaged unit granted the export path in
+  `ReadWritePaths`, so under `ProtectSystem=strict` the probe got `EROFS`
+  (`Read-only file system (os error 30)`), the `nfs` class was never
+  advertised, and stord could not create files. The lane used operator drop-ins
+  for both units; the packaged units are unchanged and the requirement is now
+  documented in [spec §5.4.1](../../specs/cluster/nfs-shared-storage-spec.md)
+  and as a commented example in both units.
+- **D3 (deferred, [#887](https://github.com/o3kio/chv/issues/887)).** A
+  succeeded delete leaves the `volumes` row
+  (by design) but `/v1/volumes` and `/v1/volumes/get` still return it as
+  `Deleting`, contradicting [chvctl spec](../../specs/ops/chvctl-cli-spec.md).
+  A projection/contract decision, not a lease defect; out of E07's scope.
+- **D4 (fixed here).** The create-completion release was recorded with
+  `release_reason=volume_delete`, so the CP audit trail claimed a destroy for a
+  create. Now `create_provisioning_complete` (and
+  `create_provisioning_failed` for the two create-unwind paths).
+- **D5 (expected).** A transient `derived_health=suspect` at
+  `inventory_age_seconds=46` against the 45 s freshness bound; the node
+  returned to `healthy` two minutes later. Correct stale-inventory behaviour,
+  nothing to change.
+
+Raw lab artifacts (CP DB dumps, lease polls, export polls, agent cache polls,
+journals, stord witness files, task details) live in the lab workspace outside
+the repository; the table above and the sections below are the committed
+record.
+
+## Final review wave: deep correctness review + lab findings (2026-12-11)
+
+A full correctness/security re-read of the lease implementation against D-CL1,
+contract §4, and the agent composition found two defects that the unit suites
+missed, plus the D1/D4 findings above. Both defects were reproduced by a test
+that fails on the old code before the fix.
+
+- **Blocker — a core-native restart dropped every durable fence.**
+  `load_core_native_cache` rebuilt the cache from the persisted file but did not
+  restore `lease_fenced_vms`, and the native composition's fence oracle was
+  built without the dedicated lease-hint path. After an agent restart on a
+  core-native box, an enforcement pause was still marked in the CP but the
+  local fence was gone, so the desired-state poller could start a VM whose
+  writer had been fenced by D-CL1 rule 3. Fixed by restoring the persisted
+  fences on load and pointing the native oracle at the same hint file the
+  manager uses.
+- **High — sequential renewal under a whole-tick deadline starved later
+  volumes.** `tick` renewed volumes one at a time inside a single 5 s
+  supervisor deadline; the lease client also held its `Mutex<Option<Client>>`
+  across each RPC. One blackholed volume consumed the whole budget, so the
+  volumes after it never reached their `t_first_failure` writeback and never
+  ran the pause → stop → `write_unfenced` ladder while the first volume did.
+  Fixed by cloning the tonic client out of the lock (RPCs run concurrently on
+  the multiplexed channel), renewing every volume as an independent future
+  under a per-volume `LEASE_VOLUME_STEP_TIMEOUT` (6 s, itself over the 4 s
+  `LEASE_RPC_TIMEOUT`), and keeping the 8 s batch deadline as a hang guard that
+  no longer decides any volume's outcome. A step that does hit its deadline
+  commits the failure episode instead of dropping it.
+- **Medium/D1 — the witness release had no export identity.** `LeaseRecordHint`
+  now persists the locator `options`, `grant_for_open_with_options` records
+  them at every production open (create, attach, reconcile re-attach, Core
+  resource seam), and `LeaseWitnessReleaser::release` /
+  `StordClient::release_volume_lease` forward them, so stord can locate
+  `<mount>/.chv/leases/<id>.lease`. `grant_for_open` remains as the empty-options
+  form for tests.
+- **D4 — create release reasons.** `REASON_CREATE_PROVISIONING_COMPLETE` /
+  `REASON_CREATE_PROVISIONING_FAILED` replace the borrowed
+  `volume_delete` reason on the create close and its two unwind paths.
+
+| Test | Proves |
+|---|---|
+| `chv-agent::tests::core_native_restart_keeps_the_fence_the_core_executor_honours` | the fence survives a core-native reload and the native oracle refuses the poller's start (fails on the pre-fix load) |
+| `chv-agent::tests::core_native_loads_persisted_lease_hints_from_the_dedicated_file` | the native composition reads hints from the same file the manager writes |
+| `chv-agent-core::volume_lease_renewal::tests::a_hung_renewal_does_not_starve_a_later_volume_of_its_failure_episode` | one hanging volume does not prevent a second volume's failure episode and enforcement dispatch (fails on the sequential tick) |
+| `chv-agent-core::volume_lease_renewal::tests::supervisor_commits_a_hung_volume_step_then_pauses_on_a_later_tick` | a step cut by its own deadline still commits `t_first_failure` and pauses at `t_self_pause` |
+| `chv-agent-core::volume_lease_client::tests::witness_release_carries_the_export_identity_persisted_with_the_grant` | the release presents the exact `nfs_mount_path`/`nfs_fsid`/`image_type`/`migratable` options recorded with the grant |
+| `chv-agent-core::agent_server::tests::create_volume_nfs_open_carries_the_exact_committed_grant`, `standalone_nfs_create_attach_detach_returns_authority_to_the_cluster` | create completion releases with the create reason, not `volume_delete` |
+
+| Command | Result |
+|---|---|
+| `cargo nextest run -p chv-agent-core --lib --no-fail-fast` | 603 passed, 1 skipped |
+| `cargo nextest run -p chv-agent --bin chv-agent core_native --no-fail-fast` | 9 passed |
+| `cargo clippy -p chv-agent-core -p chv-agent --all-targets -- -D warnings` | clean |
+
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
 witness**, the agent **acquire/release wiring**, the **renewal + self-pause
 loop**, the **agent stop-after-unconfirmed-pause ladder including its
 `write_unfenced` invocation**, and the **CP fail-closed `write_unfenced`
-report** are implemented and unit/integration-tested. Attach/detach lease
-gating is not implemented. No test here exercises a real NFS export (the
-witness is tested against a temp directory as `nfs_mount_path`), and no
-3/5-node KVM lane ran. The lanes below remain open.
+report** are implemented and unit/integration-tested. A real NFS export was
+exercised on two nested-KVM nodes (above); attaching an existing `nfs` volume is
+still not wired through the CP attach carrier, and no 3/5-node KVM lane ran.
+The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
-| Two-host acquire race over a real NFS export | only the SQLite/database race is proven here; no multi-host lane | E07 / E13 |
-| Attach/detach lease enforcement | acquire/release is wired, but no attach lease gate exists; the destroy lease checks and the `expected_generation` equality are unit/integration-tested only | E07 / E09 |
+| Multi-host acquire race over a real NFS export | the lab lane is two nodes and did not race; the SQLite/database race is what the suites prove | E07 / E13 |
+| `nfs` attach through the CP carrier | the agent lease gate is in front of the same open, but `volume_attach_spec_json` sends only the backend class, so attach is refused for lack of export identity ([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)) | E07 / E09 |
 | Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | implemented and unit-tested (pause → stop → report, including the restored-hint startup path); not exercised against a real VMM lane | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
-| 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | no multi-host KVM + NFS server here | E07 / E13 |
-| 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no multi-host KVM + NFS server here | E07 / E13 |
-| Real-mount probe and real `ENOSPC` fill | no export/root-gated harness here; the mapping is unit-tested directly | E13 |
+| 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | the lab has two hypervisor VMs; a third would need the E03 VLAN lane | E07 / E13 |
+| 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no 5-node KVM + NFS lane here | E07 / E13 |
+| Real `ENOSPC` fill and a real `ESTALE`/server-restart cycle | the mapping is unit-tested; the lab export is not sized to force it | E13 |
 | Live migration on shared storage | E09 | E09 |
 
 A single-kernel container run is not `MULTI-HOST-VERIFIED`; these lanes remain

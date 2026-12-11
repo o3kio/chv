@@ -68,6 +68,7 @@ use chv_hypervisor_api::HypervisorAdapter;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
+use crate::cache::LeaseRecordHint;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{
     is_definitive_lease_loss, VolumeLeaseManager, REASON_PENDING_RELEASE_RETRY,
@@ -85,7 +86,7 @@ pub const LEASE_PAUSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// D-CL1 rule 3: a stop must be confirmed within this window before the agent
 /// reports `write_unfenced`. The ladder (10 s pause + 10 s stop) runs in the
-/// dedicated enforcement worker, never inside this 5 s renewal tick budget.
+/// dedicated enforcement worker, never inside the renewal tick budget.
 pub const LEASE_STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Stable, greppable marker for every local self-pause enforcement action.
@@ -98,10 +99,18 @@ pub const NFS_WRITE_UNFENCED_MARKER: &str = "NFS_WRITE_UNFENCED:";
 /// re-create a VM that lease-loss enforcement fenced.
 pub const NFS_LEASE_FENCED_VM_MARKER: &str = "NFS_LEASE_FENCED_VM:";
 
-/// A single renewal tick must finish well inside the cadence; a hung CP RPC is
-/// abandoned so the supervisor can keep ticking. Enforcement does **not** run
-/// under this budget.
-const LEASE_TICK_TIMEOUT: Duration = Duration::from_secs(5);
+/// A single renewal tick must finish well inside the cadence. Volumes are
+/// renewed concurrently and each step has its own [`LEASE_VOLUME_STEP_TIMEOUT`],
+/// so this whole-batch deadline is a hang guard: it must exceed one step so a
+/// slow volume still commits its failure episode before the batch is abandoned.
+const LEASE_TICK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Per-volume deadline for one renewal step (an orphan-release retry or one
+/// renewal RPC). Each step performs at most one CP RPC, itself bounded by the
+/// client's 4 s `LEASE_RPC_TIMEOUT`; this leaves room for cache persistence and
+/// scheduling. A step that somehow exceeds it still commits a failure episode
+/// instead of losing the volume's `t_self_pause` accounting (E07 review F2).
+const LEASE_VOLUME_STEP_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Result of pausing one VM for lease enforcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +254,21 @@ pub struct RenewalTickReport {
     /// Renewal results discarded because the cached epoch changed while the
     /// RPC was in flight (a release + new grant superseded this result).
     pub stale_discarded: usize,
+}
+
+impl RenewalTickReport {
+    /// Fold one volume's independent result into the tick aggregate.
+    fn merge(&mut self, other: RenewalTickReport) {
+        self.renewed += other.renewed;
+        self.failed += other.failed;
+        self.lost.extend(other.lost);
+        self.skipped_lost += other.skipped_lost;
+        self.released_orphaned += other.released_orphaned;
+        self.release_failed += other.release_failed;
+        self.enforcement_dispatched
+            .extend(other.enforcement_dispatched);
+        self.stale_discarded += other.stale_discarded;
+    }
 }
 
 /// One enforcement request. The worker re-validates the epoch before touching
@@ -790,10 +814,16 @@ impl VolumeLeaseRenewer {
     }
 
     /// Renew every cached `nfs` lease once. `now_unix_ms` is passed in so tests
-    /// can advance time without sleeping. Enforcement is dispatched to the
-    /// dedicated worker and never awaited here, so the tick stays bounded.
+    /// can advance time without sleeping.
+    ///
+    /// Volumes renew concurrently and each one has its own deadline. A single
+    /// blackholed RPC therefore cannot consume the whole batch budget and
+    /// starve the volumes that follow it in cache order (E07 review F2): every
+    /// volume reaches its state writeback and its `t_self_pause` decision in
+    /// the same tick. Enforcement is still handed to the dedicated worker and
+    /// never awaited here.
     pub async fn tick(&mut self, now_unix_ms: i64) -> RenewalTickReport {
-        let mut report = RenewalTickReport::default();
+        let mut prepared = Vec::new();
         for (volume_id, hint) in self.manager.cached_leases().await {
             // Only class `nfs` opens ever acquire a hint. Guard anyway so a
             // corrupted/hand-written cache can never make this loop touch a
@@ -801,147 +831,221 @@ impl VolumeLeaseRenewer {
             if hint.backend_class != "nfs" {
                 continue;
             }
-
-            // A cached hint whose live opens reached zero is unresolved
-            // authority left by a confirmed close whose CP release failed.
-            // Renewing it would keep a dead lease alive and block another
-            // node, so retry the release instead. This is idempotent and
-            // epoch-checked; a failure is retried on the next tick and never
-            // falls back to renewal.
-            match self
-                .manager
-                .release_if_orphaned(&volume_id, REASON_PENDING_RELEASE_RETRY)
-                .await
-            {
-                Ok(false) => {}
-                Ok(true) => {
-                    report.released_orphaned += 1;
-                    self.state.remove(&volume_id);
-                    tracing::info!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        "released a class nfs volume lease with no live open instead of renewing it"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    report.release_failed += 1;
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        error = %error,
-                        "class nfs volume lease has no live open and its release failed; not renewing it"
-                    );
-                    continue;
-                }
-            }
-
-            // Snapshot the state instead of removing it. The supervisor aborts
-            // a tick that exceeds `LEASE_TICK_TIMEOUT`; if this future is
-            // dropped mid-await, the stored state must be exactly what it was
-            // before the tick, so an interrupted failure episode keeps its
-            // `first_failure_unix_ms`. The updated snapshot is written back
-            // only after this volume's tick finishes.
+            // Snapshot the state. A different grant (release then re-acquire)
+            // is a new enforcement episode; never carry "lost" across epochs.
             let mut state = self.state.get(&volume_id).cloned().unwrap_or_default();
             if state.lease_epoch != hint.epoch {
-                // A different grant (release then re-acquire) is a new
-                // enforcement episode; never carry "lost"/"paused" across
-                // epochs.
                 state = VolumeRenewalState {
                     lease_epoch: hint.epoch,
                     ..VolumeRenewalState::default()
                 };
             }
-            if state.lost {
-                report.skipped_lost += 1;
-                // Do not renew a definitively lost lease, but keep retrying
-                // enforcement for VMs that are not confirmed fenced (for
-                // example a failed write_unfenced report). Confirmed VMs are
-                // skipped by the worker.
-                self.dispatch_enforcement(&volume_id, hint.epoch, "authority_lost", &mut report);
-                self.state.insert(volume_id, state);
-                continue;
-            }
+            prepared.push((volume_id, hint, state));
+        }
 
-            let renewal = self.manager.renew(&volume_id, hint.epoch).await;
-            // Finding 5: the grant may have been released and a new epoch
-            // granted while the RPC was in flight. Never write lost/episode
-            // state or pause under the old epoch; the new epoch owns it.
-            let current_epoch = self.manager.cached_epoch(&volume_id).await;
-            if current_epoch != Some(hint.epoch) {
-                report.stale_discarded += 1;
-                tracing::info!(
-                    volume_id,
-                    epoch = hint.epoch,
-                    current_epoch = ?current_epoch,
-                    "discarded a stale volume lease renewal result; the volume epoch changed during the RPC"
-                );
-                continue;
-            }
-            match renewal {
-                Ok(lease) => {
-                    state.first_failure_unix_ms = None;
-                    self.enforcer.episode_succeeded(&volume_id, hint.epoch);
-                    report.renewed += 1;
-                    tracing::debug!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        expires_unix_ms = lease.expires_unix_ms,
-                        "class nfs volume lease renewed"
-                    );
-                }
-                Err(error) if is_definitive_lease_loss(&error) => {
-                    state.first_failure_unix_ms = None;
-                    state.lost = true;
-                    report.lost.push(volume_id.clone());
-                    tracing::warn!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        error = %error,
-                        "volume lease authority lost; not renewing or releasing it"
-                    );
-                    self.dispatch_enforcement(
-                        &volume_id,
-                        hint.epoch,
-                        "authority_lost",
-                        &mut report,
-                    );
-                }
-                Err(error) => {
-                    let first = *state.first_failure_unix_ms.get_or_insert(now_unix_ms);
-                    report.failed += 1;
-                    tracing::debug!(
-                        volume_id,
-                        epoch = hint.epoch,
-                        first_failure_unix_ms = first,
-                        error = %error,
-                        "volume lease renewal failed; retrying (authority not proven lost)"
-                    );
-                    if now_unix_ms.saturating_sub(first) >= LEASE_TTL_MS {
-                        self.dispatch_enforcement(
-                            &volume_id,
-                            hint.epoch,
-                            "renewal_failed",
-                            &mut report,
+        let manager = &self.manager;
+        let enforcer = &self.enforcer;
+        let results = futures_util::future::join_all(prepared.into_iter().map(
+            |(volume_id, hint, state)| async move {
+                // Cloned so the timeout arm still owns the episode snapshot.
+                let timeout_state = state.clone();
+                let step =
+                    renew_one_volume(manager, enforcer, &volume_id, &hint, state, now_unix_ms);
+                match tokio::time::timeout(LEASE_VOLUME_STEP_TIMEOUT, step).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        // The step's own RPC deadline is shorter than this, so
+                        // this is a genuine wedge. Commit the failure episode
+                        // instead of dropping it: the next tick must still see
+                        // the volume and run the D-CL1 rule 3 ladder.
+                        let current_epoch = manager.cached_epoch(&volume_id).await;
+                        if current_epoch != Some(hint.epoch) {
+                            let mut report = RenewalTickReport::default();
+                            report.stale_discarded += 1;
+                            return (volume_id, None, report);
+                        }
+                        let mut state = timeout_state;
+                        let first = *state.first_failure_unix_ms.get_or_insert(now_unix_ms);
+                        let mut report = RenewalTickReport::default();
+                        report.failed += 1;
+                        tracing::warn!(
+                            volume_id,
+                            epoch = hint.epoch,
+                            first_failure_unix_ms = first,
+                            timeout_ms = LEASE_VOLUME_STEP_TIMEOUT.as_millis() as u64,
+                            "volume lease renewal step exceeded its deadline; recording the failure episode and continuing with the other volumes"
                         );
+                        if now_unix_ms.saturating_sub(first) >= LEASE_TTL_MS {
+                            dispatch_enforcement(
+                                enforcer,
+                                &volume_id,
+                                hint.epoch,
+                                "renewal_failed",
+                                &mut report,
+                            );
+                        }
+                        (volume_id, Some(state), report)
                     }
                 }
+            },
+        ))
+        .await;
+
+        let mut report = RenewalTickReport::default();
+        for (volume_id, state, delta) in results {
+            report.merge(delta);
+            match state {
+                Some(state) => {
+                    self.state.insert(volume_id, state);
+                }
+                None => {
+                    self.state.remove(&volume_id);
+                }
             }
-            self.state.insert(volume_id, state);
         }
+        report.lost.sort();
+        report.enforcement_dispatched.sort();
         report
     }
+}
 
-    fn dispatch_enforcement(
-        &self,
-        volume_id: &str,
-        epoch: u64,
-        reason: &'static str,
-        report: &mut RenewalTickReport,
-    ) {
-        if self.enforcer.dispatch(volume_id, epoch, reason) {
-            report.enforcement_dispatched.push(volume_id.to_string());
+/// Renew one volume and return its updated state plus this volume's share of
+/// the tick report. Runs as an independent future so a slow volume cannot delay
+/// another volume's state writeback.
+async fn renew_one_volume(
+    manager: &VolumeLeaseManager,
+    enforcer: &LeaseEnforcer,
+    volume_id: &str,
+    hint: &LeaseRecordHint,
+    mut state: VolumeRenewalState,
+    now_unix_ms: i64,
+) -> (String, Option<VolumeRenewalState>, RenewalTickReport) {
+    let mut report = RenewalTickReport::default();
+
+    // A cached hint whose live opens reached zero is unresolved authority left
+    // by a confirmed close whose CP release failed. Renewing it would keep a
+    // dead lease alive and block another node, so retry the release instead.
+    // This is idempotent and epoch-checked; a failure is retried on the next
+    // tick and never falls back to renewal.
+    match manager
+        .release_if_orphaned(volume_id, REASON_PENDING_RELEASE_RETRY)
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            report.released_orphaned += 1;
+            tracing::info!(
+                volume_id,
+                epoch = hint.epoch,
+                "released a class nfs volume lease with no live open instead of renewing it"
+            );
+            return (volume_id.to_string(), None, report);
         }
+        Err(error) => {
+            report.release_failed += 1;
+            tracing::warn!(
+                volume_id,
+                epoch = hint.epoch,
+                error = %error,
+                "class nfs volume lease has no live open and its release failed; not renewing it"
+            );
+            return (volume_id.to_string(), None, report);
+        }
+    }
+
+    if state.lost {
+        report.skipped_lost += 1;
+        // Do not renew a definitively lost lease, but keep retrying enforcement
+        // for VMs that are not confirmed fenced (for example a failed
+        // write_unfenced report). Confirmed VMs are skipped by the worker.
+        dispatch_enforcement(
+            enforcer,
+            volume_id,
+            hint.epoch,
+            "authority_lost",
+            &mut report,
+        );
+        return (volume_id.to_string(), Some(state), report);
+    }
+
+    let renewal = manager.renew(volume_id, hint.epoch).await;
+    // Finding 5: the grant may have been released and a new epoch granted
+    // while the RPC was in flight. Never write lost/episode state or pause
+    // under the old epoch; the new epoch owns it.
+    let current_epoch = manager.cached_epoch(volume_id).await;
+    if current_epoch != Some(hint.epoch) {
+        report.stale_discarded += 1;
+        tracing::info!(
+            volume_id,
+            epoch = hint.epoch,
+            current_epoch = ?current_epoch,
+            "discarded a stale volume lease renewal result; the volume epoch changed during the RPC"
+        );
+        return (volume_id.to_string(), None, report);
+    }
+    match renewal {
+        Ok(lease) => {
+            state.first_failure_unix_ms = None;
+            enforcer.episode_succeeded(volume_id, hint.epoch);
+            report.renewed += 1;
+            tracing::debug!(
+                volume_id,
+                epoch = hint.epoch,
+                expires_unix_ms = lease.expires_unix_ms,
+                "class nfs volume lease renewed"
+            );
+        }
+        Err(error) if is_definitive_lease_loss(&error) => {
+            state.first_failure_unix_ms = None;
+            state.lost = true;
+            report.lost.push(volume_id.to_string());
+            tracing::warn!(
+                volume_id,
+                epoch = hint.epoch,
+                error = %error,
+                "volume lease authority lost; not renewing or releasing it"
+            );
+            dispatch_enforcement(
+                enforcer,
+                volume_id,
+                hint.epoch,
+                "authority_lost",
+                &mut report,
+            );
+        }
+        Err(error) => {
+            let first = *state.first_failure_unix_ms.get_or_insert(now_unix_ms);
+            report.failed += 1;
+            tracing::debug!(
+                volume_id,
+                epoch = hint.epoch,
+                first_failure_unix_ms = first,
+                error = %error,
+                "volume lease renewal failed; retrying (authority not proven lost)"
+            );
+            if now_unix_ms.saturating_sub(first) >= LEASE_TTL_MS {
+                dispatch_enforcement(
+                    enforcer,
+                    volume_id,
+                    hint.epoch,
+                    "renewal_failed",
+                    &mut report,
+                );
+            }
+        }
+    }
+    (volume_id.to_string(), Some(state), report)
+}
+
+fn dispatch_enforcement(
+    enforcer: &LeaseEnforcer,
+    volume_id: &str,
+    epoch: u64,
+    reason: &'static str,
+    report: &mut RenewalTickReport,
+) {
+    if enforcer.dispatch(volume_id, epoch, reason) {
+        report.enforcement_dispatched.push(volume_id.to_string());
     }
 }
 
@@ -1208,6 +1312,7 @@ mod tests {
             volume_id: &str,
             _backend_class: &str,
             _locator: &str,
+            _options: &HashMap<String, String>,
             _holder_node_id: &str,
             epoch: u64,
             reason: &str,
@@ -1439,6 +1544,7 @@ mod tests {
             expires_unix_ms: 1_700_000_000_000,
             backend_class: backend_class.to_string(),
             locator: format!("/mnt/chv-shared/{volume_id}.img"),
+            options: Default::default(),
         }
     }
 
@@ -1941,9 +2047,12 @@ mod tests {
         let report = renewer.tick(10).await;
         assert_eq!(report.lost, vec!["vol-1".to_string()]);
         assert_eq!(report.renewed, 1);
+        let mut volumes = authority.volumes();
+        volumes.sort();
         assert_eq!(
-            authority.volumes(),
-            vec!["vol-1".to_string(), "vol-2".to_string()]
+            volumes,
+            vec!["vol-1".to_string(), "vol-2".to_string()],
+            "both volumes are renewed; concurrent order is not part of the contract"
         );
         yield_until(|| pauser.calls().len() == 1).await;
         wait_enforcement_idle(&renewer, "vol-1").await;
@@ -1959,6 +2068,73 @@ mod tests {
             1_700_000_123_000,
             "the second volume still renews after the first is lost"
         );
+    }
+
+    /// E07 review F2 (High): renewals were sequential and the supervisor
+    /// aborted the whole tick after 5 s. With two blackholed renewals the
+    /// second volume never reached its state writeback, so its VM was never
+    /// paused, stopped, or reported while the first volume's VM was. Every
+    /// volume must reach its own failure episode and enforcement decision.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_renewal_does_not_starve_a_later_volume_of_its_failure_episode() {
+        let (authority, pauser, cache, renewer) = fixture(None).await;
+        for (volume_id, vm_id) in [("vol-a", "vm-a"), ("vol-b", "vm-b")] {
+            put_hint(&cache, volume_id, hint(volume_id, 7, "nfs")).await;
+            attach(&cache, vm_id, volume_id).await;
+            grant_live(&renewer, volume_id).await;
+        }
+        authority.push("vol-a", RenewOutcome::Hang);
+        authority.push("vol-b", RenewOutcome::Hang);
+
+        let renewer = Arc::new(Mutex::new(renewer));
+        let start = 1_000;
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(LEASE_TICK_TIMEOUT, async {
+                    renewer.lock().await.tick(start).await
+                })
+                .await
+            })
+        };
+        yield_until(|| authority.call_count() == 2).await;
+
+        // Let each volume's independent deadline fire; a sequential tick would
+        // still be pending here (only the first volume was renewed).
+        tokio::time::advance(LEASE_VOLUME_STEP_TIMEOUT).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tick.is_finished(),
+            "a hung volume must not keep the whole batch pending"
+        );
+        let report = tick
+            .await
+            .expect("tick task")
+            .expect("every volume step must commit inside the batch budget");
+        assert_eq!(report.failed, 2, "both volumes record the failed renewal");
+        assert!(pauser.calls().is_empty(), "the TTL has not elapsed");
+
+        // The next tick crosses t_self_pause. Both volumes must dispatch the
+        // enforcement ladder for their own VM.
+        authority.push("vol-a", RenewOutcome::Unavailable);
+        authority.push("vol-b", RenewOutcome::Unavailable);
+        let report = renewer.lock().await.tick(start + LEASE_TTL_MS + 1).await;
+        assert_eq!(
+            report.enforcement_dispatched,
+            vec!["vol-a".to_string(), "vol-b".to_string()],
+            "no volume may be starved of its enforcement dispatch"
+        );
+        yield_until(|| pauser.calls().len() == 2).await;
+        {
+            let renewer = renewer.lock().await;
+            wait_enforcement_idle(&renewer, "vol-a").await;
+            wait_enforcement_idle(&renewer, "vol-b").await;
+        }
+        let mut paused = pauser.calls();
+        paused.sort();
+        assert_eq!(paused, vec!["vm-a".to_string(), "vm-b".to_string()]);
     }
 
     #[tokio::test]
@@ -2124,10 +2300,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn supervisor_pauses_once_at_the_threshold_across_an_aborted_tick() {
-        // Tick 1 fails and records the episode. Tick 2 hangs and is aborted by
-        // the supervisor; the stored first-failure instant must survive. The
-        // next completed tick after 30 s pauses once, and a later tick does not
+    async fn supervisor_commits_a_hung_volume_step_then_pauses_on_a_later_tick() {
+        // Tick 1 fails and records the episode. Tick 2 hangs inside renewal and
+        // is cut by the per-volume step deadline; that deadline must commit the
+        // failure episode (not lose it with the discarded future). The next
+        // completed tick after 30 s pauses once, and a later tick does not
         // repeat it. The wall clock is injected because `now_unix_ms` is not
         // driven by Tokio's paused clock.
         let authority = Arc::new(MockAuthority::new());
@@ -2177,20 +2354,21 @@ mod tests {
         tokio::time::advance(LEASE_RENEW_INTERVAL).await;
         yield_until(|| authority.call_count() == 2).await;
 
-        // The supervisor's 5 s tick deadline aborts it at t=15 s.
-        tokio::time::advance(LEASE_TICK_TIMEOUT).await;
+        // The per-volume deadline commits the failure episode and the tick
+        // completes; the wall clock is still inside the TTL, so no pause.
+        tokio::time::advance(LEASE_VOLUME_STEP_TIMEOUT).await;
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
         assert!(
             pauser.calls().is_empty(),
-            "an aborted tick must not record or perform a pause"
+            "a hung step must not pause before t_self_pause"
         );
 
-        // The next completed tick is at t=20 s with a wall clock 30 s after the
-        // first failure; it must pause once.
+        // The next tick starts 10 s after the completed one (interval Delay),
+        // with a wall clock 30 s after the first failure; it must pause once.
         clock.store(31_000, Ordering::SeqCst);
-        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::time::advance(LEASE_RENEW_INTERVAL).await;
         yield_until(|| pauser.calls().len() == 1).await;
         assert_eq!(authority.call_count(), 3);
 

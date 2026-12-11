@@ -106,10 +106,11 @@ impl HostResourceController for AgentResourceController {
                 // v1 has no shared-reader authority, and acquiring here
                 // would take (and fence) the writer's write lease.
                 manager
-                    .grant_for_open(
+                    .grant_for_open_with_options(
                         volume_id,
                         backend_class,
                         locator,
+                        &options,
                         operation_id.unwrap_or(""),
                         read_only,
                     )
@@ -891,6 +892,7 @@ mod tests {
             _volume_id: &str,
             _backend_class: &str,
             _locator: &str,
+            _options: &HashMap<String, String>,
             _holder_node_id: &str,
             _epoch: u64,
             _reason: &str,
@@ -908,6 +910,7 @@ mod tests {
             _volume_id: &str,
             _backend_class: &str,
             _locator: &str,
+            _options: &HashMap<String, String>,
             _holder_node_id: &str,
             _epoch: u64,
             _reason: &str,
