@@ -13,9 +13,12 @@
 //! * **Orphaned pending releases are released, not renewed.** A hint whose
 //!   live opens reached zero is authority a confirmed close could not release.
 //!   Renewing it would keep a dead lease alive and block another node, so the
-//!   worker retries the epoch-checked release instead. Without a confirmed
-//!   close (for example a hint restored after a restart) it keeps renewing the
-//!   safe direction until reconcile acts.
+//!   worker retries the epoch-checked release instead. A hint restored after a
+//!   restart starts with no local accounting; the core-managed and core-native
+//!   startup paths reconstruct live opens from the durable hint plus the
+//!   rebuilt attachment projection (see
+//!   [`VolumeLeaseManager::restore_open_authority`]) so a surviving VM stays
+//!   enforceable, while legacy keeps renewing until reconcile re-attaches.
 //! * **Self-pause, never release.** When renewal definitively loses authority
 //!   (`NFS_LEASE_STALE`/`FENCED`/`SUSPECT`) or has not succeeded for longer
 //!   than [`LEASE_TTL_MS`] (`t_self_pause`), every VM the cache records as
@@ -1514,6 +1517,77 @@ mod tests {
             "must not pause before t_self_pause"
         );
         assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// Review B1: after an agent restart only the durable hint and the rebuilt
+    /// attachment projection exist. Without a reconstructed live open the
+    /// renewal worker renews the hint forever while every enforcement job is
+    /// discarded as epoch-stale. The full pause -> stop -> write_unfenced
+    /// ladder must run with no `grant_for_open` in this process.
+    #[tokio::test(start_paused = true)]
+    async fn restored_hint_with_attachment_enforces_without_a_local_grant() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+
+        assert_eq!(renewer.manager.restore_open_authority().await, 1);
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(7));
+
+        pauser.set_hang(true);
+        pauser.set_stop_fail(ChvError::Internal {
+            reason: "vmm gone".to_string(),
+        });
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Unavailable);
+
+        let start = 500_000;
+        assert_eq!(renewer.tick(start).await.failed, 1);
+        assert!(pauser.calls().is_empty(), "must not pause before the TTL");
+
+        let report = renewer.tick(start + LEASE_TTL_MS + 1).await;
+        assert_eq!(
+            report.enforcement_dispatched,
+            vec!["vol-1".to_string()],
+            "a restored open must not be discarded as epoch-stale"
+        );
+        yield_until(|| pauser.calls().len() == 1).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
+        assert_eq!(pauser.stop_calls(), vec!["vm-1".to_string()]);
+        assert!(enforcement_unfenced(&renewer, "vol-1", "vm-1"));
+        let reports = authority.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, "vol-1");
+        assert_eq!(reports[0].1, 7);
+        assert_eq!(
+            reports[0].2,
+            crate::volume_lease_client::VIOLATION_WRITE_UNFENCED
+        );
+    }
+
+    /// B1 scope: reconstruction requires an attachment owned by this node.
+    #[tokio::test]
+    async fn restore_open_authority_skips_foreign_or_unattached_hints() {
+        let (_authority, _pauser, cache, renewer) = fixture(None).await;
+        let mut foreign = hint("vol-foreign", 3, "nfs");
+        foreign.node_id = "node-2".to_string();
+        put_hint(&cache, "vol-foreign", foreign).await;
+        attach(&cache, "vm-foreign", "vol-foreign").await;
+        put_hint(&cache, "vol-unattached", hint("vol-unattached", 4, "nfs")).await;
+        put_hint(&cache, "vol-local", hint("vol-local", 5, "nfs")).await;
+        attach(&cache, "vm-1", "vol-local").await;
+        put_hint(&cache, "vol-iscsi", hint("vol-iscsi", 6, "iscsi")).await;
+        attach(&cache, "vm-2", "vol-iscsi").await;
+
+        assert_eq!(renewer.manager.restore_open_authority().await, 1);
+        assert_eq!(renewer.manager.current_open_epoch("vol-foreign"), None);
+        assert_eq!(renewer.manager.current_open_epoch("vol-unattached"), None);
+        assert_eq!(renewer.manager.current_open_epoch("vol-local"), Some(5));
+        assert_eq!(renewer.manager.current_open_epoch("vol-iscsi"), None);
     }
 
     #[tokio::test]

@@ -400,6 +400,17 @@ async fn start_core_native(
         cache.lock().await.rebuild_from_core(vms);
     }
     let volume_leases = core_native_volume_leases(config, &cache).await;
+    // Adoption never re-opens volumes for VMs that survived the restart.
+    // Rebuild live-open authority from the restored hints and the projection
+    // before the renewal worker starts so enforcement can act on a failed
+    // renewal (D-CL1 rule 3).
+    let restored = volume_leases.restore_open_authority().await;
+    if restored > 0 {
+        info!(
+            volumes = restored,
+            "restored class nfs volume lease authority for adopted VMs"
+        );
+    }
     chv_agent_core::spawn_volume_lease_renewal(
         volume_leases.clone(),
         Arc::new(chv_agent_core::AdapterLeasePauser::new(adapter.clone())),
@@ -1196,7 +1207,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `t_self_pause` of failed renewal or on definitive authority loss; it
     // never releases authority and never stops/deletes a VM. A renewal panic
     // or hang is logged by the supervisor and cannot take the agent down.
-    chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
+    // Core-managed starts the worker only after `start_core_managed` below has
+    // rebuilt the attachment projection; core-native does the same in its own
+    // composition. Legacy keeps the reconcile re-attach path.
 
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
@@ -1220,8 +1233,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e);
             }
         };
+        // Core-managed adoption does not re-open volumes for VMs that were
+        // already running. Rebuild live-open authority from the durable hints
+        // and the projection so a failed renewal can still enforce the
+        // D-CL1 pause -> stop -> write_unfenced ladder.
+        let restored = volume_leases.restore_open_authority().await;
+        if restored > 0 {
+            info!(
+                volumes = restored,
+                "restored class nfs volume lease authority for adopted VMs"
+            );
+        }
         core_owner = Some(owner);
     }
+    chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
 
     let mut agent_server = AgentServer::new(
         cache.clone(),

@@ -1422,6 +1422,71 @@ impl VolumeLeaseManager {
         self.cache.lock().await.vms_attached_to_volume(volume_id)
     }
 
+    /// Reconstruct process-local live-open authority from the durable lease
+    /// hints and the rebuilt VM/attachment projection after an agent restart.
+    ///
+    /// After a restart a still-running VM has no `grant_for_open` call in this
+    /// process, so only the cached hint and the projection seeded from the
+    /// authority remain. Without this reconstruction the renewal worker keeps
+    /// renewing the hint while the enforcement ladder compares against a
+    /// `current_open_epoch` that can never exist, silently discarding every
+    /// pause/stop/report job (D-CL1 rule 3). Reconstructing the authority makes
+    /// the surviving open enforceable again; it grants nothing and performs no
+    /// I/O.
+    ///
+    /// Only class-`nfs` hints owned by this node with at least one attached VM
+    /// are reconstructed. An existing `OpenGrant` is never replaced: the
+    /// legacy reconcile re-attaches through `grant_for_open`, which owns its
+    /// own accounting, so this is called only by compositions that rebuild the
+    /// projection without re-opening (core-managed and core-native).
+    ///
+    /// Returns the number of volumes whose authority was reconstructed.
+    pub async fn restore_open_authority(&self) -> usize {
+        let hints = {
+            let cache = self.cache.lock().await;
+            cache.volume_leases.clone()
+        };
+        let mut restored = 0;
+        for (volume_id, hint) in hints {
+            if hint.node_id != self.node_id || hint.backend_class != "nfs" {
+                continue;
+            }
+            if lock_unpoisoned(&self.open_epochs).contains_key(&volume_id) {
+                continue;
+            }
+            let attached = self.attached_vms(&volume_id).await;
+            if attached.is_empty() {
+                continue;
+            }
+            let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+            if open_epochs.contains_key(&volume_id) {
+                continue;
+            }
+            open_epochs.insert(
+                volume_id.clone(),
+                OpenGrant {
+                    epoch: hint.epoch,
+                    // One reference per attached VM: each surviving guest can
+                    // still write through this node's stord session. The exact
+                    // count only matters for last-close accounting; the
+                    // enforcement path only needs a non-zero live open.
+                    live_opens: attached.len(),
+                    release_pending: false,
+                    last_release_error: None,
+                },
+            );
+            restored += 1;
+            tracing::info!(
+                volume_id = %volume_id,
+                epoch = hint.epoch,
+                attached_vms = attached.len(),
+                node = %self.node_id,
+                "restored class nfs volume lease open authority after restart"
+            );
+        }
+        restored
+    }
+
     /// Whether this process currently holds a confirmed live open for
     /// `volume_id` at any epoch. Synchronous on purpose: reconcile uses it to
     /// avoid a duplicate same-epoch re-entry on every `TenantReady` pass.
