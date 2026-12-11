@@ -154,9 +154,14 @@ pub async fn execute(
         }
         VolumeCommands::Delete { volume_id } => {
             // #522 DP11: the wire contract is POST /v1/volumes/delete
-            // with the single `volume_id` field — the verb-POST
+            // with the `volume_id` field — the verb-POST
             // convention of `vms/delete`, the same body shape as
-            // `vm delete` (`{"vm_id"}`). Deliberately NO --force flag
+            // `vm delete` (`{"vm_id"}`) plus the contract §4 rule 10
+            // `expected_generation`. The CLI reads the detail surface
+            // first and sends the generation it observed; a concurrent
+            // mutation is the BFF's typed 409, so the operator reruns
+            // the command instead of silently deleting a moved target.
+            // Deliberately NO --force flag
             // (DP5: the attached guard is the operator's safety net —
             // force-on-delete is data-loss-plus-live-disk in one key)
             // and NO --kind override (DP6: the 'data'-only kind gate
@@ -164,7 +169,23 @@ pub async fn execute(
             // volume is the server's loud 400, surfaced through the
             // CLI's existing error path with the message naming the
             // detach-first / VM-lifecycle path.
-            let body = json!({ "volume_id": volume_id });
+            let view = client
+                .post("/v1/volumes/get", &json!({ "volume_id": volume_id }))
+                .await?;
+            let expected_generation = view
+                .pointer("/summary/desired_generation")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|generation| *generation > 0)
+                .ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "volume {volume_id} did not report a desired_generation; \
+                         refusing to delete without the contract rule 10 precondition"
+                    ))
+                })?;
+            let body = json!({
+                "volume_id": volume_id,
+                "expected_generation": expected_generation,
+            });
             // The output mirrors `volume create`'s accept-time shape
             // (`vm delete`'s message): the response is task-carrying —
             // `task_id` feeds `chvctl task watch`, which prints the

@@ -60,6 +60,7 @@ pub async fn list_volumes(
             v.node_id,
             COALESCE(vos.health_status, 'unknown') AS health,
             COALESCE(vds.desired_status, vos.runtime_status, 'Unknown') AS status,
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE WHEN v.capacity_bytes IS NULL THEN ''
                  WHEN v.capacity_bytes >= 1073741824 THEN printf('%.1f GiB', CAST(v.capacity_bytes AS REAL)/1073741824.0)
                  WHEN v.capacity_bytes >= 1048576 THEN printf('%.1f MiB', CAST(v.capacity_bytes AS REAL)/1048576.0)
@@ -99,6 +100,7 @@ pub async fn list_volumes(
                 "attached_vm_id": r.attached_vm_id,
                 "attached_vm_name": r.attached_vm_name,
                 "status": r.status,
+                "desired_generation": r.desired_generation,
                 "last_task": r.last_task,
             })
         })
@@ -146,6 +148,7 @@ pub async fn get_volume(
                  ELSE printf('%d B', v.capacity_bytes) END AS size,
             v.capacity_bytes,
             COALESCE(vds.desired_status, vos.runtime_status, 'Unknown') AS status,
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             COALESCE(vds.attached_vm_id, '') AS attached_vm_id,
             COALESCE(vms.display_name, '') AS attached_vm_name,
             COALESCE(vds.device_name, '') AS device_name,
@@ -222,6 +225,7 @@ pub async fn get_volume(
                     "size": r.size,
                     "capacity_bytes": r.capacity_bytes,
                     "status": r.status,
+                    "desired_generation": r.desired_generation,
                     "attached_vm_id": r.attached_vm_id,
                     "attached_vm_name": r.attached_vm_name,
                     "device_name": r.device_name,
@@ -910,6 +914,22 @@ pub async fn delete_volume(
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
 
+    // Contract §4 rule 10: the caller must state the generation it observed.
+    // The value is compared inside the tombstone transaction (below) and
+    // stored on the operation for the dispatch/agent equality check. A
+    // missing/zero value is a caller error, never an implicit "current".
+    let expected_generation = payload
+        .get("expected_generation")
+        .and_then(|v| v.as_u64())
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| {
+            BffError::BadRequest(
+                "missing expected_generation: send the volume's current desired_generation \
+                 (the value /v1/volumes/get reports as summary.desired_generation)"
+                    .into(),
+            )
+        })?;
+
     let requested_by = claims.sub.clone();
 
     // Existence + placement read (the delete_vm shape): a missing
@@ -1163,6 +1183,43 @@ pub async fn delete_volume(
         )));
     }
 
+    // cluster-1.0 E07 (D-CL1; contract §4 rule 10): a destroy requires the
+    // caller's expected generation to match the current desired generation.
+    // Read and compare inside the same `BEGIN IMMEDIATE` transaction as the
+    // tombstone so a concurrent mutation cannot invalidate the caller's
+    // observation between the check and the generation bump. A mismatch is a
+    // typed 409; refresh the volume read and retry with the new generation.
+    let current_generation: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read volume generation: {}", e)))?;
+    let current_generation =
+        current_generation.and_then(|generation| u64::try_from(generation).ok());
+    if current_generation != Some(expected_generation) {
+        tracing::warn!(
+            %volume_id,
+            expected_generation,
+            current_generation = ?current_generation,
+            "delete_volume: refusing a destroy whose expected_generation does not match"
+        );
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "NFS_DESTROY_GENERATION_MISMATCH".to_string(),
+            message: format!(
+                "volume {} generation changed: expected {}, current {} — refresh the volume \
+                 and retry the delete with the new desired_generation",
+                volume_id,
+                expected_generation,
+                current_generation
+                    .map(|generation| generation.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            ),
+        });
+    }
+
     // cluster-1.0 E07 (D-CL1; contract §4 rule 10): a destroy requires a
     // released or expired lease. The `volume_lease` live row
     // (`released_unix_ms IS NULL`) is the cluster-wide authority for "someone
@@ -1283,8 +1340,8 @@ pub async fn delete_volume(
     // the node by resource_id regardless of kind.
     let insert_operation = sqlx::query(
         r#"
-        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at, completed_at)
-        VALUES (?, ?, 'volume', ?, 'DeleteVolume', ?, ?, ?,
+        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, expected_generation, requested_at, created_at, updated_at, completed_at)
+        VALUES (?, ?, 'volume', ?, 'DeleteVolume', ?, ?, ?, ?,
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
@@ -1297,6 +1354,9 @@ pub async fn delete_volume(
     .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .bind(&requested_by)
     .bind(new_generation)
+    .bind(i64::try_from(expected_generation).map_err(|_| {
+        BffError::BadRequest("expected_generation does not fit the journal".into())
+    })?)
     .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .execute(&mut *tx)
     .await;
@@ -1401,6 +1461,7 @@ struct VolumeRow {
     attached_vm_id: String,
     attached_vm_name: String,
     status: String,
+    desired_generation: i64,
     last_task: String,
 }
 
@@ -1413,6 +1474,7 @@ struct VolumeSummaryRow {
     size: String,
     capacity_bytes: Option<i64>,
     status: String,
+    desired_generation: i64,
     attached_vm_id: String,
     attached_vm_name: String,
     device_name: String,

@@ -289,6 +289,12 @@ message DeleteVolumeRequest {
   // `{"nfs": {...}}` (the create payload's nfs block); empty bytes =
   // no block, byte-identical to the pre-E07 non-nfs delete.
   bytes volume_spec_json = 5;
+  // Contract §4 rule 10: the generation the caller observed and expects
+  // to destroy. The BFF compares it to `volume_desired_state.
+  // desired_generation` at accept and stores it on the operation; the
+  // agent requires equality with the generation it last observed before
+  // unlinking the backing store. Zero is refused (no expected value).
+  uint64 expected_generation = 6;
 }
 
 // #355 (design docs/design/issue-355-network-policy-dispatch.md, §3

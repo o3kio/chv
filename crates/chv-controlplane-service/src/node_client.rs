@@ -881,6 +881,7 @@ impl NodeClient {
         requested_by: Option<&str>,
         backend_class: Option<&str>,
         nfs: Option<&NfsSpec>,
+        expected_generation: u64,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::DeleteVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -894,6 +895,7 @@ impl NodeClient {
             volume_id: volume_id.to_string(),
             backend_class: backend_class.unwrap_or("").to_string(),
             volume_spec_json: volume_delete_spec_json(nfs),
+            expected_generation,
         };
         let method = "delete_volume";
         let span = tracing::info_span!("delete_volume", operation_id);

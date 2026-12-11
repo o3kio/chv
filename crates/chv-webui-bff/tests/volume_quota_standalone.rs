@@ -618,13 +618,15 @@ async fn usage_meters_include_standalone_volume_bytes() {
 // ─────────────────────────────────────────────────────────────────────
 
 /// POST /v1/volumes/delete as the operator `sub` (the #522 PR 2 route).
+/// The fixture volumes here all sit at generation 1, so the contract §4
+/// rule 10 precondition is the observed generation 1.
 async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode, Value) {
     let token = token_for(state, sub, "operator");
     post(
         state,
         &token,
         "/v1/volumes/delete",
-        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":1}}"#),
     )
     .await
 }

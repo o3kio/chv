@@ -1912,9 +1912,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )));
         }
         {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            // Track the committed generation so a later destroy can require
+            // equality with the caller's expected_generation (contract
+            // §4 rule 10). Every volume mutation records its acceptance
+            // generation for the same reason.
+            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
             // lock dropped here
         }
         let spec = serde_json::from_slice::<serde_json::Value>(&vol.volume_spec_json)
@@ -2105,6 +2110,39 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
             // lock dropped here
+        }
+        // Contract §4 rule 10: the caller-supplied expected generation must
+        // equal the generation this node last observed for the volume. An
+        // empty cache fails closed: this node has no proof the destroy targets
+        // the state the caller saw. The check is deliberately equality (not
+        // `is_stale`'s `<`): a newer request is not evidence that earlier
+        // observations are safe to unlink.
+        let observed = {
+            let cache = self.cache.lock().await;
+            cache
+                .get_generation("volume", &inner.volume_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let expected = inner.expected_generation;
+        let observed_matches = expected > 0
+            && observed
+                .parse::<u64>()
+                .map(|current| current == expected)
+                .unwrap_or(false);
+        if !observed_matches {
+            return Err(Status::failed_precondition(format!(
+                "NFS_DESTROY_GENERATION_MISMATCH: volume {} delete expected generation {}, \
+                 but this node last observed {:?}; refusing to destroy without a matching \
+                 expected_generation (contract rule 10)",
+                inner.volume_id,
+                expected,
+                if observed.is_empty() {
+                    "no generation".to_string()
+                } else {
+                    observed.clone()
+                }
+            )));
         }
         // The class rides the dispatch (resolved in the CP's claim
         // query like the attach arm's) so the DP4 locator can be
@@ -2811,9 +2849,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing volume"))?;
         {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
             // lock dropped here
         }
 
@@ -2861,9 +2900,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         // Extract what we need from cache, then drop the lock before I/O
         let (volume_handle, observed_generation) = {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
             let handle = cache.volume_handles.get(&inner.volume_id).cloned();
             let gen = cache.observed_generation.clone();
             (handle, gen)
@@ -2941,9 +2981,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3018,9 +3059,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3065,9 +3107,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3112,9 +3155,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3159,9 +3203,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.source_volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation(
+            "volume",
+            &inner.source_volume_id,
+            &meta.desired_state_version,
+        );
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -7377,6 +7426,16 @@ mod tests {
         );
     }
 
+    /// Seed the volume generation the delete handler requires to match the
+    /// caller's `expected_generation` (contract §4 rule 10).
+    async fn seed_volume_generation(server: &AgentServer, volume_id: &str, generation: &str) {
+        server
+            .cache
+            .lock()
+            .await
+            .observe_generation("volume", volume_id, generation);
+    }
+
     fn delete_volume_request(volume_id: &str, backend_class: &str) -> proto::DeleteVolumeRequest {
         delete_volume_request_with_spec(volume_id, backend_class, &[])
     }
@@ -7392,6 +7451,7 @@ mod tests {
             volume_id: volume_id.to_string(),
             backend_class: backend_class.to_string(),
             volume_spec_json: volume_spec_json.to_vec(),
+            expected_generation: 1,
         }
     }
 
@@ -7419,6 +7479,8 @@ mod tests {
             cache
                 .volume_handles
                 .insert("vol-del-bare".to_string(), "handle-bare".to_string());
+            cache.observe_generation("volume", "vol-del-lvm", "1");
+            cache.observe_generation("volume", "vol-del-bare", "1");
         }
         for (vid, class) in [("vol-del-lvm", "lvm"), ("vol-del-bare", "")] {
             let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
@@ -7489,6 +7551,48 @@ mod tests {
         assert!(!cache.volume_handles.contains_key("vol-del-bare"));
     }
 
+    #[tokio::test]
+    async fn delete_volume_requires_the_expected_generation_to_match() {
+        // Contract §4 rule 10: the caller states the generation it observed;
+        // the agent requires equality with the generation it last observed.
+        // A mismatch (or no observation at all) refuses before any close or
+        // destroy — this node has no proof the destroy targets the state the
+        // caller saw.
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        seed_volume_generation(&server, "vol-gen-mismatch", "1").await;
+        let mut stale = delete_volume_request("vol-gen-mismatch", "");
+        stale.expected_generation = 2;
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(stale),
+        )
+        .await
+        .expect_err("a stale expected_generation must refuse the destroy");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_DESTROY_GENERATION_MISMATCH"),
+            "the refusal must carry the typed code: {error}"
+        );
+
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request("vol-gen-unknown", "")),
+        )
+        .await
+        .expect_err("an unobserved volume must fail closed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("no generation"),
+            "the refusal must say the node has no observation: {error}"
+        );
+
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "a refused generation check must not close or destroy anything"
+        );
+    }
+
     /// E07.2c: an `nfs` delete carries the create-side export identity
     /// through the new `volume_spec_json` carrier, shapes the ABSOLUTE
     /// locator under the mount, and sends the full locator option map —
@@ -7497,6 +7601,7 @@ mod tests {
     #[tokio::test]
     async fn delete_volume_threads_the_nfs_export_identity_into_destroy() {
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-nfs", "1").await;
 
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
@@ -7546,6 +7651,7 @@ mod tests {
             message: "fenced by the test".to_string(),
         });
         let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-lease", "1").await;
         {
             let mut cache = server.cache.lock().await;
             cache.volume_leases.insert(
@@ -7606,6 +7712,7 @@ mod tests {
     async fn delete_volume_destroys_after_a_confirmed_lease_release() {
         let authority = MockLeaseAuthority::granting(1);
         let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-lease-ok", "1").await;
         {
             let mut cache = server.cache.lock().await;
             cache.volume_leases.insert(
@@ -7669,6 +7776,7 @@ mod tests {
     #[tokio::test]
     async fn delete_volume_refuses_nfs_without_the_export_identity() {
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-nfs-noblock", "1").await;
 
         let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
@@ -7697,6 +7805,7 @@ mod tests {
     #[tokio::test]
     async fn delete_volume_refuses_an_export_block_on_a_non_nfs_class() {
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-local-block", "1").await;
 
         let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
@@ -7786,6 +7895,7 @@ mod tests {
         assert!(resp.is_ok(), "detach must succeed: {:?}", resp.err());
 
         // 4. The #522 delete destroys at the carrier locator.
+        seed_volume_generation(&server, "vol-e2e", "1").await;
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
             Request::new(delete_volume_request("vol-e2e", "")),
@@ -7930,6 +8040,7 @@ mod tests {
 
         // 5. The #522 delete destroys the CLONE at its carrier
         //    locator — the clone's real data file.
+        seed_volume_generation(&server, "vol-cl-tgt", "1").await;
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
             Request::new(delete_volume_request("vol-cl-tgt", "")),
@@ -7999,6 +8110,7 @@ mod tests {
         // still runs (idempotent by contract, so a redriven delete of
         // an already-gone volume re-acks).
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-uncached", "1").await;
 
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
@@ -8024,6 +8136,7 @@ mod tests {
         // handle. stord refuses destroy while that row exists, so the
         // delete path must close it first (#711 review).
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-orphan", "1").await;
         opens
             .sessions
             .lock()
@@ -8071,6 +8184,7 @@ mod tests {
         // The safety half of the sweep: a session that still names a VM is
         // never closed here; stord's destroy refusal must stand.
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-live", "1").await;
         opens
             .sessions
             .lock()

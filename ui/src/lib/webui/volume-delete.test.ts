@@ -4,18 +4,18 @@ import { buildDeleteConfirmText, buildDeleteVolumePayload } from './volume-delet
 
 describe('volume-delete helpers (#522 DP12)', () => {
 	describe('buildDeleteVolumePayload', () => {
-		it('sends exactly the one-key contract', () => {
-			const payload = buildDeleteVolumePayload('vol-abc');
-			expect(payload).toEqual({ volume_id: 'vol-abc' });
-			expect(Object.keys(payload)).toEqual(['volume_id']);
+		it('sends the contract keys', () => {
+			const payload = buildDeleteVolumePayload('vol-abc', 7);
+			expect(payload).toEqual({ volume_id: 'vol-abc', expected_generation: 7 });
+			expect(Object.keys(payload)).toEqual(['volume_id', 'expected_generation']);
 		});
 
 		it('trims the id before sending', () => {
-			expect(buildDeleteVolumePayload('  vol-abc  ')).toEqual({ volume_id: 'vol-abc' });
+			expect(buildDeleteVolumePayload('  vol-abc  ', 7)).toEqual({ volume_id: 'vol-abc', expected_generation: 7 });
 		});
 
 		it('never expresses a force flag or kind override (DP5/DP6 — the guards are the server\'s story)', () => {
-			const payload = buildDeleteVolumePayload('vol-abc') as Record<string, unknown>;
+			const payload = buildDeleteVolumePayload('vol-abc', 7) as Record<string, unknown>;
 			expect(payload).not.toHaveProperty('force');
 			expect(payload).not.toHaveProperty('kind');
 			expect(payload).not.toHaveProperty('volume_kind');

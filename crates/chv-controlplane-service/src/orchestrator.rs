@@ -484,6 +484,7 @@ impl Orchestrator {
                 resource_kind,
                 resource_id,
                 desired_generation,
+                expected_generation,
                 correlation_id,
                 COALESCE(
                     (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -531,6 +532,7 @@ impl Orchestrator {
                 resource_kind,
                 resource_id,
                 desired_generation,
+                expected_generation,
                 correlation_id,
                 COALESCE(
                     (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -1667,6 +1669,22 @@ impl Orchestrator {
             // stays on the retry curve while an operator fixes a
             // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                // Contract §4 rule 10: the caller-supplied expected
+                // generation must reach the agent, which requires equality
+                // with the generation it last observed. An operation without
+                // it (a pre-0083 row or a producer bug) is refused rather
+                // than dispatched with an invented value.
+                let expected_generation = row
+                    .expected_generation
+                    .and_then(|generation| u64::try_from(generation).ok())
+                    .filter(|generation| *generation > 0)
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "expected_generation".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} has no expected_generation; refusing the destroy",
+                            row.operation_id
+                        ),
+                    })?;
                 // D-CL1 / contract §4 rule 10 defense in depth: the BFF
                 // accept gate read `volume_lease` in its own transaction, but
                 // a lease can be re-acquired between accept and this dispatch
@@ -1739,6 +1757,7 @@ impl Orchestrator {
                         None,
                         row.volume_storage_class.as_deref(),
                         nfs_spec.as_ref(),
+                        expected_generation,
                     )
                     .await
             }
@@ -3102,6 +3121,9 @@ struct AcceptedOperationRow {
     resource_kind: String,
     resource_id: String,
     desired_generation: Option<i64>,
+    /// E07 / contract §4 rule 10: the caller-supplied generation the
+    /// DeleteVolume caller expected at accept (NULL for other operations).
+    expected_generation: Option<i64>,
     node_id: Option<String>,
     correlation_id: Option<String>,
     /// #379 PR 2 (A8): the volume's storage class, resolved in the same
@@ -3311,6 +3333,7 @@ mod tests {
             resource_kind,
             resource_id,
             desired_generation,
+            expected_generation,
             correlation_id,
             COALESCE(
                 (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -3536,8 +3559,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO operations \
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-              desired_generation, requested_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, ?, ?)",
+              desired_generation, expected_generation, requested_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, 1, ?, ?)",
         )
         .bind(operation_id)
         .bind(format!("idem-{operation_id}"))
@@ -3592,6 +3615,7 @@ mod tests {
             resource_kind: "vm".to_string(),
             resource_id: vm_id.to_string(),
             desired_generation: Some(generation),
+            expected_generation: None,
             node_id: Some("node-a".to_string()),
             correlation_id: None,
             volume_storage_class: None,
@@ -6139,8 +6163,8 @@ mod tests {
             sqlx::query(
                 "INSERT INTO operations \
                  (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-                  desired_generation, requested_at, updated_at) \
-                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 1, \
+                  desired_generation, expected_generation, requested_at, updated_at) \
+                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 1, 1, \
                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
             )
             .bind(op_id)
@@ -6511,9 +6535,9 @@ mod tests {
         sqlx::query(
             "INSERT INTO operations \
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-              desired_generation, requested_at, updated_at) \
+              desired_generation, expected_generation, requested_at, updated_at) \
              VALUES ('op-dl-cm', 'idem-op-dl-cm', 'Volume', 'vol-dl-cm', 'DeleteVolume', \
-              'Accepted', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+              'Accepted', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .execute(&pool)
         .await

@@ -438,14 +438,33 @@ async fn post(state: &AppState, token: &str, path: &str, body: &str) -> (StatusC
     (status, body)
 }
 
-/// POST /v1/volumes/delete as the operator `sub`.
+/// POST /v1/volumes/delete as the operator `sub`, sending the generation the
+/// detail read reports (contract §4 rule 10). A missing volume falls back to
+/// generation 1 so the 404 path is still exercised.
 async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode, Value) {
     let token = token_for(state, sub, "operator");
+    let expected_generation = {
+        let (status, body) = post(
+            state,
+            &token,
+            "/v1/volumes/get",
+            &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        )
+        .await;
+        if status == StatusCode::OK {
+            body.pointer("/summary/desired_generation")
+                .and_then(Value::as_u64)
+                .filter(|generation| *generation > 0)
+                .unwrap_or(1)
+        } else {
+            1
+        }
+    };
     post(
         state,
         &token,
         "/v1/volumes/delete",
-        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":{expected_generation}}}"#),
     )
     .await
 }
@@ -652,7 +671,7 @@ async fn requires_authentication_and_operator_role() {
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-auth", Some("u-admin"), None).await;
-    let body = r#"{"volume_id":"vol-auth"}"#;
+    let body = r#"{"volume_id":"vol-auth","expected_generation":1}"#;
 
     // No bearer token → 401.
     let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
@@ -721,6 +740,56 @@ async fn rejects_missing_and_unknown_volume_ids() {
                 .unwrap();
         assert_eq!(count, 0, "a rejected delete must not journal {label}");
     }
+}
+
+#[tokio::test]
+async fn delete_requires_the_observed_generation_and_refuses_a_stale_one() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-gen", Some("u-operator"), None).await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    // Missing expected_generation is a caller error, never an implicit
+    // "delete whatever is current".
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.to_string().contains("expected_generation"),
+        "the rejection must name the field: {body}"
+    );
+
+    // A stale observation is the contract §4 rule 10 typed 409, and it
+    // journals nothing.
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen","expected_generation":99}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(
+        body.get("code").and_then(Value::as_str),
+        Some("NFS_DESTROY_GENERATION_MISMATCH"),
+        "the refusal must be the typed mismatch: {body}"
+    );
+    assert_delete_journaled_nothing(&state, "vol-gen").await;
+
+    // The generation the detail read reports is accepted exactly once.
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen","expected_generation":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 }
 
 #[tokio::test]

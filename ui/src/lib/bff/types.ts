@@ -396,6 +396,8 @@ export type MutateVolumeResponse = {
 // the detach path); DP6's kind gate is server-side only, same story.
 export type DeleteVolumeRequest = {
 	volume_id: string;
+	/** Contract §4 rule 10: the summary.desired_generation the operator observed. */
+	expected_generation: number;
 };
 
 export type DeleteVolumeResponse = {
@@ -464,6 +466,7 @@ export type VolumeSummary = {
 	size: string;
 	capacity_bytes?: number;
 	status: string;
+	desired_generation: number;
 	attached_vm_id: string;
 	attached_vm_name: string;
 	device_name: string;

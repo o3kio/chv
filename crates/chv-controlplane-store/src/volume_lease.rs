@@ -2136,12 +2136,19 @@ mod tests {
     async fn migration_0080_applies_to_a_database_at_0079_and_reporting_works_after_it() {
         use crate::ControlPlaneStoreConfig;
 
-        // Stage every migration except 0080 so the database stops at 0079.
+        // Stage only the migrations up to and including 0079 so the database
+        // stops there regardless of how many later migrations exist (0080 is
+        // the one under test; 0083+ must not be dragged in either).
         let source_dir = crate::migrations_path(None).into_owned();
         let staging = tempfile::tempdir().expect("staging dir");
         for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
             let entry = entry.expect("migration entry");
-            if entry.file_name().to_string_lossy() == "0080_volume_lease_violation.sql" {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let version: u64 = match file_name.split('_').next().and_then(|p| p.parse().ok()) {
+                Some(version) => version,
+                None => continue,
+            };
+            if version > 79 {
                 continue;
             }
             std::fs::copy(entry.path(), staging.path().join(entry.file_name()))

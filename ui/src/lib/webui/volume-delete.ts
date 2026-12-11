@@ -7,13 +7,17 @@
 // route pages — the #513 PR 4 coverage story).
 import type { DeleteVolumeRequest } from '#lib/bff/types.ts';
 
-// Builds the wire payload: exactly the one contract key. DP5's
-// no-force stance is structural — a `force` flag exists nowhere in
-// this module, so the payload cannot carry it (the BFF's attached
-// guard is the safety net and its 400 names the detach path); DP6's
-// kind gate has no override either, same story.
-export function buildDeleteVolumePayload(volumeId: string): DeleteVolumeRequest {
-	return { volume_id: volumeId.trim() };
+// Builds the wire payload: the volume id plus the generation the operator
+// observed on the detail page (contract §4 rule 10). A stale generation is
+// the BFF's typed 409, never an implicit delete. DP5's no-force stance is
+// structural — a `force` flag exists nowhere in this module, so the payload
+// cannot carry it (the BFF's attached guard is the safety net and its 400
+// names the detach path); DP6's kind gate has no override either, same story.
+export function buildDeleteVolumePayload(
+	volumeId: string,
+	expectedGeneration: number
+): DeleteVolumeRequest {
+	return { volume_id: volumeId.trim(), expected_generation: expectedGeneration };
 }
 
 // DP12's confirm copy: names the volume, its size, and the
