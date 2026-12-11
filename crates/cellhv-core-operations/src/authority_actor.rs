@@ -547,7 +547,7 @@ mod tests {
             operation_id: OperationId::new(operation).unwrap(),
             idempotency_scope: "actor-test".to_owned(),
             idempotency_key: IdempotencyKey::new(key).unwrap(),
-            expected_vm_version: version(expected),
+            expected_vm_version: Some(version(expected)),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),

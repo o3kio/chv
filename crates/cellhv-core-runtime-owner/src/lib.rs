@@ -319,10 +319,10 @@ impl CoreRuntimeOwner {
                                 // marking is best-effort (the journal is
                                 // authoritative for the operation's state).
                                 tracing::error!(
-                                    vm_id = ?failure.vm_id,
+                                    subject = ?failure.subject,
                                     operation_id = ?failure.operation_id,
                                     code = failure.code.as_str(),
-                                    "execution failure: VM failure-quarantined; operation abandonment (InspectRequired) recorded best-effort, journal is authoritative; resolve via the agent resolve RPC"
+                                    "execution failure: subject failure-quarantined; operation abandonment (InspectRequired) recorded best-effort, journal is authoritative; resolve via the agent resolve RPC"
                                 );
                             }
                             match tokio::time::timeout(scan_timeout, executor.scan_ready()).await {
@@ -856,7 +856,7 @@ mod tests {
             operation_id: OperationId::new(op).unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new(op).unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1259,7 +1259,7 @@ mod tests {
         {
             self.executed.lock().unwrap().push(format!(
                 "{}:{}",
-                operation.operation.vm_id.as_str(),
+                operation.operation.subject.as_str(),
                 operation.operation.id.as_str()
             ));
             Ok(None)
@@ -1276,7 +1276,7 @@ mod tests {
             operation_id: OperationId::new(op).unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new(op).unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),

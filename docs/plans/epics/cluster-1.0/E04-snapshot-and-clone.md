@@ -54,6 +54,26 @@ executor path exists for the same RPC.
 The source volume stays read-only-locked for the copy window; a clone of a
 running VM pauses first (crash-consistent) and resumes after.
 
+### 6.1 Core subject/journal foundation (E04 PR1)
+
+PR1 adds the volume-aware operation subject, journal rows (`volume_id`), and
+restart classification. It deliberately enables **no** snapshot or clone
+execution: the runtime still returns `Unsupported` and the existing
+`agent_server` fail-closed arms stay in place.
+
+Restart policy is fixed in code (`Operation::restart_policy`):
+
+- `accepted` → `Ready` (safe to (re)schedule);
+- running volume copy → `InspectRequired` (in doubt, never retried blindly);
+- running VM snapshot with the durable paused marker → best-effort VM resume,
+  then `InspectRequired` (the copy itself is never re-run blindly);
+- running without the durable restart-interruption marker → in flight in the
+  live process, not a restart candidate.
+
+Migration `0007` is roll-forward only. Rolling the binary back to a pre-E04
+build requires restoring the pre-E04 database backup; the feature stays
+disabled until a later E04 PR lands the executor path.
+
 ### Files and crates
 
 - `crates/cellhv-core-executor/src/lib.rs`

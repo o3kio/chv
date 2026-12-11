@@ -8,8 +8,8 @@ use cellhv_core_types::{
     canonical_json as domain_canonical_json, canonical_request_fingerprint, HostCapabilities,
     HostId, HostIdentity, IdempotencyKey, ObservedPowerState, Operation, OperationEvent,
     OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationStep,
-    OwnershipMarker, RequestedPowerState, ResourceVersion, VmDefinition, VmId,
-    LEGACY_OPERATION_ID_PREFIX,
+    OperationSubject, OwnershipMarker, RequestedPowerState, ResourceVersion, VmDefinition, VmId,
+    VolumeId, LEGACY_OPERATION_ID_PREFIX,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,8 @@ const OPERATIONS_RECOVERY_INDEX_MIGRATION_SQL: &str =
     include_str!("../migrations/0005_operations_recovery_index.sql");
 const RECOVERY_RESOLUTION_EVENT_BACKFILL_MIGRATION_SQL: &str =
     include_str!("../migrations/0006_recovery_resolution_event_backfill.sql");
+const SNAPSHOT_CLONE_OPERATIONS_MIGRATION_SQL: &str =
+    include_str!("../migrations/0007_snapshot_clone_operations.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -115,7 +117,10 @@ pub struct AcceptOperation<'a> {
     pub metadata: &'a OperationRequestMetadata,
     pub idempotency_scope: &'a str,
     pub idempotency_key: &'a IdempotencyKey,
-    pub expected_vm_version: ResourceVersion,
+    /// Expected VM version for VM-subject mutations; `None` for
+    /// volume-subject snapshot/clone operations (which never touch the VM
+    /// desired-state axis).
+    pub expected_vm_version: Option<ResourceVersion>,
 }
 
 /// #368 C1 requeue submission: re-drive the create of a VM whose latest
@@ -303,6 +308,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "recovery_resolution_event_backfill",
         sql: RECOVERY_RESOLUTION_EVENT_BACKFILL_MIGRATION_SQL,
+    },
+    Migration {
+        version: 7,
+        name: "snapshot_clone_operations",
+        sql: SNAPSHOT_CLONE_OPERATIONS_MIGRATION_SQL,
     },
 ];
 
@@ -941,32 +951,33 @@ impl CoreStore {
         // restore below the journal's high-water), new mutations for that VM
         // surface as `StaleGeneration` instead of silently reordering.
         if let Some(offered) = request.metadata.legacy_generation {
-            let journaled: Option<i64> = tx.query_row(
-                "SELECT max(legacy_generation) FROM operations WHERE vm_id=?1",
-                [operation.vm_id.as_str()],
-                |row| row.get(0),
-            )?;
-            if let Some(journaled) = journaled {
-                let journaled = u64::try_from(journaled).map_err(|_| {
-                    StoreError::Integrity(format!(
-                        "negative journaled generation {journaled} for {}",
-                        operation.vm_id
-                    ))
-                })?;
-                if offered < journaled {
-                    return Err(StoreError::StaleGeneration {
-                        kind: "vm",
-                        id: operation.vm_id.to_string(),
-                        offered,
-                        journaled,
-                    });
+            if let Some(vm_id) = operation.vm_id() {
+                let journaled: Option<i64> = tx.query_row(
+                    "SELECT max(legacy_generation) FROM operations WHERE vm_id=?1",
+                    [vm_id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if let Some(journaled) = journaled {
+                    let journaled = u64::try_from(journaled).map_err(|_| {
+                        StoreError::Integrity(format!(
+                            "negative journaled generation {journaled} for {vm_id}"
+                        ))
+                    })?;
+                    if offered < journaled {
+                        return Err(StoreError::StaleGeneration {
+                            kind: "vm",
+                            id: vm_id.to_string(),
+                            offered,
+                            journaled,
+                        });
+                    }
                 }
             }
         }
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
         tx.execute(
-            "INSERT INTO operations (operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![operation.id.as_str(), operation_kind_text(operation.kind), operation.vm_id.as_str(), operation.request_fingerprint, request_json, operation_status_text(operation.status), i64::from(operation.attempt_count), i64::from(operation.max_attempts), request.metadata.requested_by, request.metadata.external_operation_id, request.metadata.request_unix_ms, legacy_generation_i64(request.metadata.legacy_generation)?],
+            "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![operation.id.as_str(), operation_kind_text(operation.kind), operation.vm_id().map(VmId::as_str), operation.volume_id().map(VolumeId::as_str), operation.request_fingerprint, request_json, operation_status_text(operation.status), i64::from(operation.attempt_count), i64::from(operation.max_attempts), request.metadata.requested_by, request.metadata.external_operation_id, request.metadata.request_unix_ms, legacy_generation_i64(request.metadata.legacy_generation)?],
         ).map_err(|error| map_constraint(error, "operation", operation.id.as_str()))?;
         tx.execute(
             "INSERT INTO idempotency_keys (scope,idempotency_key,request_fingerprint,operation_id,accepted_resource_version) VALUES (?1,?2,?3,?4,?5)",
@@ -974,7 +985,7 @@ impl CoreStore {
         )?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.accepted','{}')",
-            params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id.as_str()],
+            params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id().map(VmId::as_str)],
         )?;
         let accepted = read_operation(&tx, operation.id.as_str())?;
         tx.commit()?;
@@ -1200,7 +1211,7 @@ impl CoreStore {
         let operation = Operation {
             id: request.operation_id.clone(),
             kind: OperationKind::CreateVm,
-            vm_id: request.vm_id.clone(),
+            subject: OperationSubject::Vm(request.vm_id.clone()),
             status: OperationStatus::Accepted,
             request_fingerprint: fingerprint,
             attempt_count: 0,
@@ -1208,8 +1219,8 @@ impl CoreStore {
         };
         validate_operation_for_acceptance(&operation)?;
         tx.execute(
-            "INSERT INTO operations (operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![operation.id.as_str(), operation_kind_text(operation.kind), operation.vm_id.as_str(), operation.request_fingerprint, request_json, operation_status_text(operation.status), i64::from(operation.attempt_count), i64::from(operation.max_attempts), request.metadata.requested_by, request.metadata.external_operation_id, request.metadata.request_unix_ms, legacy_generation_i64(request.metadata.legacy_generation)?],
+            "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![operation.id.as_str(), operation_kind_text(operation.kind), operation.vm_id().map(VmId::as_str), operation.request_fingerprint, request_json, operation_status_text(operation.status), i64::from(operation.attempt_count), i64::from(operation.max_attempts), request.metadata.requested_by, request.metadata.external_operation_id, request.metadata.request_unix_ms, legacy_generation_i64(request.metadata.legacy_generation)?],
         ).map_err(|error| map_constraint(error, "operation", operation.id.as_str()))?;
         tx.execute(
             "INSERT INTO idempotency_keys (scope,idempotency_key,request_fingerprint,operation_id,accepted_resource_version) VALUES (?1,?2,?3,?4,?5)",
@@ -1217,7 +1228,7 @@ impl CoreStore {
         )?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.accepted',?4)",
-            params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id.as_str(), canonical_json(&serde_json::json!({"requeued_from": latest_id}))?],
+            params![format!("{}:accepted", operation.id.as_str()), operation.id.as_str(), operation.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"requeued_from": latest_id}))?],
         )?;
         let accepted = read_operation(&tx, operation.id.as_str())?;
         tx.commit()?;
@@ -1369,7 +1380,7 @@ impl CoreStore {
         let operation = read_operation(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.recovery_assessed',?4)",
-            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id.as_str(), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(classification),"disposition":recovery_disposition_text(disposition),"evidence_fingerprint":evidence_fingerprint}))?],
+            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(classification),"disposition":recovery_disposition_text(disposition),"evidence_fingerprint":evidence_fingerprint}))?],
         )?;
         let record = read_latest_recovery_assessment(&tx, id.as_str())?.ok_or_else(|| {
             StoreError::Integrity("inserted recovery assessment is missing".to_owned())
@@ -1455,7 +1466,7 @@ impl CoreStore {
             let operation = read_operation(&tx, &operation_id)?;
             tx.execute(
                 "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.recovery_assessed',?4)",
-                params![format!("{}:recovery-assessed:{revision}", operation_id), operation_id, operation.vm_id.as_str(), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
+                params![format!("{}:recovery-assessed:{revision}", operation_id), operation_id, operation.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
             )?;
             classified.push(
                 OperationId::new(operation_id)
@@ -1536,7 +1547,7 @@ impl CoreStore {
         let operation = read_operation(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.recovery_assessed',?4)",
-            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id.as_str(), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
+            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
         )?;
         tx.commit()?;
         Ok(true)
@@ -1672,7 +1683,7 @@ impl CoreStore {
         // one-to-one")` 5 ms after enabling the boot watchdog).
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.recovery_assessed',?4)",
-            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id.as_str(), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
+            params![format!("{}:recovery-assessed:{revision}", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"revision":revision,"classification":recovery_classification_text(RecoveryClassification::ExitedOwned),"disposition":recovery_disposition_text(RecoveryDisposition::ExitedPendingPolicy),"evidence_fingerprint":evidence_fingerprint}))?],
         )?;
         let changed = tx.execute(
             "UPDATE operations SET status=?1,result_json=?2,error_json=?3,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),active_attempt_token=NULL,completed_attempt_token=?5 WHERE operation_id=?4 AND status='running' AND active_attempt_token=?5",
@@ -1686,7 +1697,7 @@ impl CoreStore {
         }
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id.as_str(), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
+            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
         )?;
         let entry = read_operation_entry(&tx, id.as_str())?;
         tx.commit()?;
@@ -1812,7 +1823,7 @@ impl CoreStore {
         }
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.running',?4)",
-            params![format!("{}:running:{attempt}", id.as_str()), id.as_str(), current.vm_id.as_str(), canonical_json(&serde_json::json!({"attempt":attempt}))?],
+            params![format!("{}:running:{attempt}", id.as_str()), id.as_str(), current.vm_id().map(VmId::as_str), canonical_json(&serde_json::json!({"attempt":attempt}))?],
         )?;
         // #368 C1 claim-time fence: a CreateVm operation must never execute
         // against a tombstoned (or missing) VM row. A concurrent DeleteVm
@@ -1827,7 +1838,7 @@ impl CoreStore {
             let vm_row: Option<Option<String>> = tx
                 .query_row(
                     "SELECT deleted_at FROM vms WHERE vm_id=?1",
-                    [current.vm_id.as_str()],
+                    [current.vm_id().map(VmId::as_str)],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -1853,7 +1864,7 @@ impl CoreStore {
                     }
                     tx.execute(
                         "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-                        params![format!("{}:terminal", id.as_str()), id.as_str(), current.vm_id.as_str(), "operation.failed", canonical_json(&serde_json::json!({"status":"failed"}))?],
+                        params![format!("{}:terminal", id.as_str()), id.as_str(), current.vm_id().map(VmId::as_str), "operation.failed", canonical_json(&serde_json::json!({"status":"failed"}))?],
                     )?;
                     let entry = read_operation_entry(&tx, id.as_str())?;
                     tx.commit()?;
@@ -1932,7 +1943,7 @@ impl CoreStore {
         let operation = read_operation(&tx, id.as_str())?;
         tx.execute(
             "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
-            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id.as_str(), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
+            params![format!("{}:terminal", id.as_str()), id.as_str(), operation.vm_id().map(VmId::as_str), format!("operation.{}", operation_status_text(status)), canonical_json(&serde_json::json!({"status":operation_status_text(status)}))?],
         )?;
         let entry = read_operation_entry(&tx, id.as_str())?;
         tx.commit()?;
@@ -2071,26 +2082,28 @@ fn apply_migrations_with_host(
     capabilities: &HostCapabilities,
     before_host_insert: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,checksum TEXT NOT NULL,schema_fingerprint TEXT NOT NULL,applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))) STRICT;")?;
-    for migration in MIGRATIONS {
-        tx.execute_batch(migration.sql)?;
-        tx.pragma_update(None, "user_version", migration.version)?;
-        let fingerprint = schema_fingerprint(&tx)?;
+    with_foreign_keys_disabled(conn, |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,checksum TEXT NOT NULL,schema_fingerprint TEXT NOT NULL,applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))) STRICT;")?;
+        for migration in MIGRATIONS {
+            tx.execute_batch(migration.sql)?;
+            tx.pragma_update(None, "user_version", migration.version)?;
+            let fingerprint = schema_fingerprint(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
+                params![migration.version, migration.name, checksum(migration.sql), fingerprint],
+            )?;
+        }
+        before_host_insert()?;
         tx.execute(
-            "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
-            params![migration.version, migration.name, checksum(migration.sql), fingerprint],
-        )?;
-    }
-    before_host_insert()?;
-    tx.execute(
-        "INSERT INTO host_identity (singleton_key,host_id,capabilities_json,resource_version) VALUES (1,?1,?2,?3)",
-        params![identity.id.as_str(), serde_json::to_string(capabilities)?, version_i64(identity.resource_version)?],
-    )
-    .map_err(|error| map_constraint(error, "host", identity.id.as_str()))?;
-    tx.commit()?;
-    Ok(())
+            "INSERT INTO host_identity (singleton_key,host_id,capabilities_json,resource_version) VALUES (1,?1,?2,?3)",
+            params![identity.id.as_str(), serde_json::to_string(capabilities)?, version_i64(identity.resource_version)?],
+        )
+        .map_err(|error| map_constraint(error, "host", identity.id.as_str()))?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 /// Read-only probe: is `path` a scrap left by an interrupted bootstrap?
@@ -2133,40 +2146,73 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     // that `CoreStore::create_new` detects and replaces on the next attempt
     // (see `is_bootstrap_scrap`) — instead of a half-bootstrapped ledger
     // that neither opens nor re-creates.
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(&format!("PRAGMA application_id={APPLICATION_ID};"))?;
-    tx.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,checksum TEXT NOT NULL,schema_fingerprint TEXT NOT NULL,applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))) STRICT;")?;
-    for migration in MIGRATIONS {
-        tx.execute_batch(migration.sql)?;
-        tx.pragma_update(None, "user_version", migration.version)?;
-        let fingerprint = schema_fingerprint(&tx)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
-            params![migration.version, migration.name, checksum(migration.sql), fingerprint],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
+    with_foreign_keys_disabled(conn, |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(&format!("PRAGMA application_id={APPLICATION_ID};"))?;
+        tx.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,checksum TEXT NOT NULL,schema_fingerprint TEXT NOT NULL,applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))) STRICT;")?;
+        for migration in MIGRATIONS {
+            tx.execute_batch(migration.sql)?;
+            tx.pragma_update(None, "user_version", migration.version)?;
+            let fingerprint = schema_fingerprint(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
+                params![migration.version, migration.name, checksum(migration.sql), fingerprint],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 fn apply_pending_migrations(conn: &mut Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for migration in MIGRATIONS
-        .iter()
-        .filter(|migration| migration.version > current)
-    {
-        tx.execute_batch(migration.sql)?;
-        tx.pragma_update(None, "user_version", migration.version)?;
-        let fingerprint = schema_fingerprint(&tx)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
-            params![migration.version, migration.name, checksum(migration.sql), fingerprint],
-        )?;
+    with_foreign_keys_disabled(conn, |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version > current)
+        {
+            tx.execute_batch(migration.sql)?;
+            tx.pragma_update(None, "user_version", migration.version)?;
+            let fingerprint = schema_fingerprint(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version,name,checksum,schema_fingerprint) VALUES (?1,?2,?3,?4)",
+                params![migration.version, migration.name, checksum(migration.sql), fingerprint],
+            )?;
+        }
+        // Full validation (including `PRAGMA foreign_key_check`) inside the
+        // upgrade transaction: a rebuild that broke a reference must roll
+        // back, never publish a half-upgraded authority.
+        validate(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Run a migration body with foreign-key enforcement disabled, restoring the
+/// connection setting afterwards.
+///
+/// SQLite's documented table-rebuild procedure requires enforcement off:
+/// dropping a table referenced by `ON DELETE RESTRICT` children otherwise
+/// performs an implicit delete that the migration cannot satisfy. The body
+/// must run its own `PRAGMA foreign_key_check` (or full `validate`) before
+/// committing; this helper only manages the connection mode.
+fn with_foreign_keys_disabled<T>(
+    conn: &mut Connection,
+    apply: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if enabled == 0 {
+        return apply(conn);
     }
-    validate(&tx)?;
-    tx.commit()?;
-    Ok(())
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = apply(conn);
+    let restored = conn.pragma_update(None, "foreign_keys", true);
+    match (result, restored) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(StoreError::Sqlite(error)),
+    }
 }
 
 /// Verifies that an existing database is either current or an exact,
@@ -2484,7 +2530,7 @@ fn validate_recovery_assessment_rows(conn: &Connection) -> Result<()> {
             row.get::<_, String>(7)?,
             row.get::<_, Option<String>>(8)?,
             row.get::<_, Option<String>>(9)?,
-            row.get::<_, String>(10)?,
+            row.get::<_, Option<String>>(10)?,
         ))
     })?;
     let mut previous: Option<(String, u64)> = None;
@@ -2584,7 +2630,7 @@ fn validate_recovery_assessment_rows(conn: &Connection) -> Result<()> {
         });
         let payload: serde_json::Value = serde_json::from_str(&event.3)?;
         if event.1.as_deref() != Some(operation_id.as_str())
-            || event.2.as_deref() != Some(vm_id.as_str())
+            || event.2 != vm_id
             || payload != expected_payload
         {
             return Err(StoreError::Integrity(format!(
@@ -2741,6 +2787,10 @@ fn validate_schema_objects(conn: &Connection) -> Result<()> {
         ("table", "migration_state"),
         ("table", "operation_recovery_assessments"),
         ("index", "operations_vm_id_idx"),
+        ("index", "operations_volume_id_idx"),
+        ("index", "operations_recovery_idx"),
+        ("index", "operations_listing_idx"),
+        ("index", "operations_volume_recovery_idx"),
         ("index", "events_operation_id_idx"),
         ("index", "events_vm_id_idx"),
         ("index", "operation_recovery_latest_idx"),
@@ -3233,8 +3283,9 @@ fn persist_accepted_desired_state(
     let operation = request.operation;
     match operation.kind {
         OperationKind::CreateVm => {
+            let expected = required_expected_vm_version(request)?;
             let desired = required_desired_vm(request)?;
-            if desired.resource_version != request.expected_vm_version {
+            if desired.resource_version != expected {
                 return Err(StoreError::InvalidDomain(
                     "create desired state must carry the accepted resource version".to_owned(),
                 ));
@@ -3252,27 +3303,51 @@ fn persist_accepted_desired_state(
                     "delete must not include desired VM state".to_owned(),
                 ));
             }
-            let accepted = request
-                .expected_vm_version
+            let expected = required_expected_vm_version(request)?;
+            let vm_id = required_vm_id(operation)?;
+            let accepted = expected
                 .next()
                 .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
             let changed = conn.execute(
                 "UPDATE vms SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),resource_version=?1,definition_json=json_set(definition_json,'$.resource_version',?1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?2 AND resource_version=?3 AND deleted_at IS NULL",
-                params![version_i64(accepted)?, operation.vm_id.as_str(), version_i64(request.expected_vm_version)?],
+                params![version_i64(accepted)?, vm_id.as_str(), version_i64(expected)?],
             )?;
             if changed != 1 {
-                return Err(vm_version_error(
-                    conn,
-                    &operation.vm_id,
-                    request.expected_vm_version,
-                )?);
+                return Err(vm_version_error(conn, vm_id, expected)?);
             }
             Ok(accepted)
         }
+        // E04: snapshot/clone operations are journal-only. They never write
+        // the VM desired-state row, never bump a resource version, and never
+        // require a desired VM. A volume-subject operation has no VM to
+        // advance; a VM snapshot leaves the VM definition untouched.
+        OperationKind::SnapshotVolume | OperationKind::CloneVolume | OperationKind::SnapshotVm => {
+            if request.desired_vm.is_some() {
+                return Err(StoreError::InvalidDomain(
+                    "snapshot/clone must not include desired VM state".to_owned(),
+                ));
+            }
+            match operation.subject {
+                OperationSubject::Vm(_) => request.expected_vm_version.ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "VM snapshot requires an expected VM resource version".to_owned(),
+                    )
+                }),
+                OperationSubject::Volume(_) => {
+                    // The idempotency ledger requires a positive version on
+                    // replay. Volume operations carry their generation inside
+                    // the fingerprint; 1 is a neutral journal marker that is
+                    // never applied to any VM row.
+                    ResourceVersion::new(1)
+                        .map_err(|error| StoreError::InvalidDomain(error.to_string()))
+                }
+            }
+        }
         _ => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
             let desired = required_desired_vm(request)?;
-            let accepted = request
-                .expected_vm_version
+            let accepted = expected
                 .next()
                 .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
             if desired.resource_version != accepted {
@@ -3282,14 +3357,10 @@ fn persist_accepted_desired_state(
             }
             let changed = conn.execute(
                 "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
-                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(request.expected_vm_version)?],
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
             )?;
             if changed != 1 {
-                return Err(vm_version_error(
-                    conn,
-                    &operation.vm_id,
-                    request.expected_vm_version,
-                )?);
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
             }
             require_same_attachments(conn, desired)?;
 
@@ -3298,12 +3369,28 @@ fn persist_accepted_desired_state(
     }
 }
 
+fn required_expected_vm_version(request: &AcceptOperation<'_>) -> Result<ResourceVersion> {
+    request.expected_vm_version.ok_or_else(|| {
+        StoreError::InvalidDomain("VM mutation requires an expected resource version".to_owned())
+    })
+}
+
+fn required_vm_id(operation: &Operation) -> Result<&VmId> {
+    operation.vm_id().ok_or_else(|| {
+        StoreError::InvalidDomain(format!(
+            "operation {} kind {} requires a VM subject",
+            operation.id,
+            operation_kind_text(operation.kind)
+        ))
+    })
+}
+
 fn required_desired_vm<'a>(request: &'a AcceptOperation<'_>) -> Result<&'a VmDefinition> {
     let desired = request.desired_vm.ok_or_else(|| {
         StoreError::InvalidDomain("mutation requires complete desired VM state".to_owned())
     })?;
     validate_definition(desired)?;
-    if desired.id != request.operation.vm_id {
+    if desired.id != *required_vm_id(request.operation)? {
         return Err(StoreError::InvalidDomain(
             "operation and desired VM identifiers differ".to_owned(),
         ));
@@ -3418,7 +3505,8 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
     type RawOperationRow = (
         String,
         String,
-        String,
+        Option<String>,
+        Option<String>,
         String,
         String,
         String,
@@ -3432,12 +3520,13 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
         Option<i64>,
     );
     let raw: Option<RawOperationRow> = conn
-        .query_row("SELECT operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries,result_json,error_json,requested_by,external_operation_id,request_unix_ms,legacy_generation FROM operations WHERE operation_id=?1", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?)))
+        .query_row("SELECT operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,result_json,error_json,requested_by,external_operation_id,request_unix_ms,legacy_generation FROM operations WHERE operation_id=?1", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?,row.get(14)?)))
         .optional()?;
     let (
         id,
         kind,
         vm_id,
+        volume_id,
         fingerprint,
         request,
         status,
@@ -3453,10 +3542,27 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
         kind: "operation",
         id: id.to_owned(),
     })?;
+    let subject = match (vm_id, volume_id) {
+        (Some(vm_id), None) => OperationSubject::Vm(vm_id_type(vm_id)?),
+        (None, Some(volume_id)) => OperationSubject::Volume(
+            VolumeId::new(volume_id)
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?,
+        ),
+        (Some(_), Some(_)) => {
+            return Err(StoreError::Integrity(format!(
+                "operation {id} carries both a VM and a volume subject"
+            )))
+        }
+        (None, None) => {
+            return Err(StoreError::Integrity(format!(
+                "operation {id} carries neither a VM nor a volume subject"
+            )))
+        }
+    };
     let operation = Operation {
         id: operation_id(id.clone())?,
         kind: parse_operation_kind(&kind)?,
-        vm_id: vm_id_type(vm_id)?,
+        subject,
         status: parse_operation_status(&status)?,
         request_fingerprint: fingerprint,
         attempt_count: u32_value(attempts, "attempt_count")?,
@@ -3706,6 +3812,9 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::DetachVolume => "detach_volume",
         OperationKind::AttachNetwork => "attach_network",
         OperationKind::DetachNetwork => "detach_network",
+        OperationKind::SnapshotVolume => "snapshot_volume",
+        OperationKind::CloneVolume => "clone_volume",
+        OperationKind::SnapshotVm => "snapshot_vm",
     }
 }
 fn parse_operation_kind(value: &str) -> Result<OperationKind> {
@@ -3720,6 +3829,9 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "detach_volume" => Ok(OperationKind::DetachVolume),
         "attach_network" => Ok(OperationKind::AttachNetwork),
         "detach_network" => Ok(OperationKind::DetachNetwork),
+        "snapshot_volume" => Ok(OperationKind::SnapshotVolume),
+        "clone_volume" => Ok(OperationKind::CloneVolume),
+        "snapshot_vm" => Ok(OperationKind::SnapshotVm),
         _ => Err(StoreError::Schema(format!(
             "unknown operation kind {value}"
         ))),
@@ -3809,7 +3921,7 @@ mod tests {
         Operation {
             id: OperationId::new(id).unwrap(),
             kind: OperationKind::StartVm,
-            vm_id: VmId::new("vm-1").unwrap(),
+            subject: OperationSubject::Vm(VmId::new("vm-1").unwrap()),
             status: OperationStatus::Accepted,
             request_fingerprint: fingerprint.to_owned(),
             attempt_count: 0,
@@ -3851,7 +3963,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "recovery-tests",
                 idempotency_key: &IdempotencyKey::new(operation_id).unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         store
@@ -3885,6 +3997,89 @@ mod tests {
             .unwrap();
         drop(conn);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-5
+    /// shape so the 0006/0007 upgrade path can be exercised from its real
+    /// predecessor. Migration 0007 is schema-changing, so deleting only its
+    /// ledger row would leave a v7 `sqlite_master` behind and trip the
+    /// upgrade-source fingerprint check.
+    fn rewind_to_version_five(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE operations_v5 (
+                operation_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(operation_id)) > 0),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                    'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                    'detach_network'
+                )),
+                vm_id TEXT NOT NULL REFERENCES vms(vm_id) ON DELETE RESTRICT,
+                request_fingerprint TEXT NOT NULL CHECK (length(trim(request_fingerprint)) > 0),
+                request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+                result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+                error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+                status TEXT NOT NULL CHECK (status IN ('accepted', 'running', 'succeeded', 'failed', 'unsupported')),
+                retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+                max_retries INTEGER NOT NULL DEFAULT 0 CHECK (max_retries >= 0),
+                accepted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                completed_at TEXT,
+                active_attempt_token TEXT CHECK (
+                    active_attempt_token IS NULL OR (
+                        length(active_attempt_token) BETWEEN 1 AND 128
+                        AND active_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                completed_attempt_token TEXT CHECK (
+                    completed_attempt_token IS NULL OR (
+                        length(completed_attempt_token) BETWEEN 1 AND 128
+                        AND completed_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                requested_by TEXT,
+                external_operation_id TEXT,
+                request_unix_ms INTEGER,
+                legacy_generation INTEGER,
+                CHECK (retry_count <= max_retries)
+            ) STRICT;
+            INSERT INTO operations_v5 (
+                operation_id, kind, vm_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries,
+                accepted_at, completed_at, active_attempt_token,
+                completed_attempt_token, requested_by, external_operation_id,
+                request_unix_ms, legacy_generation
+            )
+            SELECT
+                operation_id, kind, vm_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries,
+                accepted_at, completed_at, active_attempt_token,
+                completed_attempt_token, requested_by, external_operation_id,
+                request_unix_ms, legacy_generation
+            FROM operations;
+            DROP TABLE operations;
+            ALTER TABLE operations_v5 RENAME TO operations;
+            CREATE INDEX operations_vm_id_idx ON operations(vm_id);
+            CREATE INDEX operations_recovery_idx ON operations(status, accepted_at, operation_id);
+            CREATE INDEX operations_listing_idx ON operations(accepted_at, operation_id);
+            "#,
+        )
+        .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=5",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.execute_batch("DELETE FROM schema_migrations WHERE version>=6; PRAGMA user_version=5;")
+            .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
     }
 
     fn host(id: &str, resource_version: u64) -> HostIdentity {
@@ -4085,7 +4280,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "meta-test",
                 idempotency_key: &IdempotencyKey::new("meta-key").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         let (requested_by, external_operation_id, request_unix_ms, legacy_generation): (
@@ -4142,7 +4337,7 @@ mod tests {
                 metadata: &metadata,
                 idempotency_scope: "legacy-roundtrip",
                 idempotency_key: &IdempotencyKey::new("legacy-key").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         // Positive round-trip: the full metadata (including the legacy
@@ -4187,7 +4382,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "partial-test",
                 idempotency_key: &IdempotencyKey::new("partial-key").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         // Null out two of the three core columns, leaving a half-present row.
@@ -4589,7 +4784,7 @@ mod tests {
             metadata: &metadata,
             idempotency_scope: "caller-a",
             idempotency_key: &key,
-            expected_vm_version: version(1),
+            expected_vm_version: Some(version(1)),
         };
         assert_eq!(
             store.accept_operation(&request).unwrap().disposition,
@@ -4621,7 +4816,7 @@ mod tests {
         let other_scope = AcceptOperation {
             operation: &other_scope_operation,
             idempotency_scope: "caller-b",
-            expected_vm_version: version(2),
+            expected_vm_version: Some(version(2)),
             desired_vm: Some(&desired_v3),
             ..request
         };
@@ -4665,7 +4860,7 @@ mod tests {
             metadata: &stale_metadata,
             idempotency_scope: "caller",
             idempotency_key: &key,
-            expected_vm_version: version(2),
+            expected_vm_version: Some(version(2)),
         };
         assert!(matches!(
             store.accept_operation(&stale),
@@ -4685,7 +4880,7 @@ mod tests {
         failed_desired.resource_version = version(2);
         let failed = AcceptOperation {
             operation: &failed_op,
-            expected_vm_version: version(1),
+            expected_vm_version: Some(version(1)),
             desired_vm: Some(&failed_desired),
             ..stale
         };
@@ -4730,7 +4925,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &IdempotencyKey::new("key-mismatch").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap_err();
         assert!(matches!(error, StoreError::InvalidDomain(_)));
@@ -4824,7 +5019,7 @@ mod tests {
             metadata: &first_metadata,
             idempotency_scope: "caller",
             idempotency_key: &first_key,
-            expected_vm_version: version(1),
+            expected_vm_version: Some(version(1)),
         };
         let accepted = store.accept_operation(&first).unwrap();
         assert_eq!(accepted.accepted_resource_version, version(2));
@@ -4874,7 +5069,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &key,
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         store.delete_vm(&vm_id, version(2)).unwrap();
@@ -4949,7 +5144,7 @@ mod tests {
                     metadata: &test_metadata(),
                     idempotency_scope: "caller",
                     idempotency_key: &IdempotencyKey::new("key").unwrap(),
-                    expected_vm_version: version(1),
+                    expected_vm_version: Some(version(1)),
                 })
                 .unwrap();
             (directory, path, store)
@@ -4990,7 +5185,7 @@ mod tests {
         let definition = vm("vm-created", 1);
         let mut op = operation("op-create", "sha256:create");
         op.kind = OperationKind::CreateVm;
-        op.vm_id = definition.id.clone();
+        op.subject = OperationSubject::Vm(definition.id.clone());
         let key = IdempotencyKey::new("create-1").unwrap();
         let request_json = serde_json::json!({"definition": definition});
         op.request_fingerprint = canonical_request_fingerprint(&request_json).unwrap();
@@ -5002,7 +5197,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &key,
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         assert_eq!(accepted.accepted_resource_version, version(1));
@@ -5038,7 +5233,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &key,
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
@@ -5056,7 +5251,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &delete_key,
-                expected_vm_version: version(2),
+                expected_vm_version: Some(version(2)),
             })
             .unwrap();
         drop(store);
@@ -5104,7 +5299,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "caller",
                 idempotency_key: &key,
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         store.claim_operation(&op.id, "attempt-1").unwrap();
@@ -5580,12 +5775,9 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!((assessments, events), (2, 1));
-            // Rewind the schema to version 5 so migration 0006 is pending.
-            conn.execute_batch(
-                "DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5;",
-            )
-            .unwrap();
         }
+        // Rewind the schema to version 5 so migrations 0006/0007 are pending.
+        rewind_to_version_five(&path);
         let repaired = CoreStore::open_existing(&path)
             .expect("the backfill migration must repair the pre-fix store");
         // The backfilled event carries exactly the payload the writer
@@ -5635,13 +5827,7 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5;",
-            )
-            .unwrap();
-        }
+        rewind_to_version_five(&path);
         let upgraded = CoreStore::open_existing(&path).unwrap();
         let (assessments, events): (i64, i64) = upgraded
             .conn
@@ -5758,7 +5944,7 @@ mod tests {
                     metadata: &test_metadata(),
                     idempotency_scope: "recovery-corruption",
                     idempotency_key: &IdempotencyKey::new("start").unwrap(),
-                    expected_vm_version: version(1),
+                    expected_vm_version: Some(version(1)),
                 })
                 .unwrap();
             store.claim_operation(&op.id, "attempt-original").unwrap();
@@ -5845,7 +6031,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "token-test",
                 idempotency_key: &IdempotencyKey::new("token-test").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         for invalid in ["", "has space", "line\nbreak"] {
@@ -6084,7 +6270,7 @@ mod tests {
         Operation {
             id: OperationId::new(id).unwrap(),
             kind: OperationKind::CreateVm,
-            vm_id: VmId::new(vm_id).unwrap(),
+            subject: OperationSubject::Vm(VmId::new(vm_id).unwrap()),
             status: OperationStatus::Accepted,
             request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
             attempt_count: 0,
@@ -6102,7 +6288,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "requeue-tests",
                 idempotency_key: &IdempotencyKey::new(id).unwrap(),
-                expected_vm_version: definition.resource_version,
+                expected_vm_version: Some(definition.resource_version),
             })
             .unwrap();
     }
@@ -6334,7 +6520,7 @@ mod tests {
         let delete = Operation {
             id: OperationId::new("delete-1").unwrap(),
             kind: OperationKind::DeleteVm,
-            vm_id: VmId::new("vm-1").unwrap(),
+            subject: OperationSubject::Vm(VmId::new("vm-1").unwrap()),
             status: OperationStatus::Accepted,
             request_fingerprint: canonical_request_fingerprint(&delete_request).unwrap(),
             attempt_count: 0,
@@ -6348,7 +6534,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "requeue-tests",
                 idempotency_key: &IdempotencyKey::new("delete-1").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         let vm_id = VmId::new("vm-1").unwrap();
@@ -6461,7 +6647,7 @@ mod tests {
         let delete = Operation {
             id: OperationId::new("delete-1").unwrap(),
             kind: OperationKind::DeleteVm,
-            vm_id: VmId::new("vm-1").unwrap(),
+            subject: OperationSubject::Vm(VmId::new("vm-1").unwrap()),
             status: OperationStatus::Accepted,
             request_fingerprint: canonical_request_fingerprint(&delete_request).unwrap(),
             attempt_count: 0,
@@ -6475,7 +6661,7 @@ mod tests {
                 metadata: &test_metadata(),
                 idempotency_scope: "requeue-tests",
                 idempotency_key: &IdempotencyKey::new("delete-1").unwrap(),
-                expected_vm_version: version(1),
+                expected_vm_version: Some(version(1)),
             })
             .unwrap();
         // The claim is terminally REFUSED: no provider side effect can run.
@@ -6508,5 +6694,167 @@ mod tests {
             entry.error.as_ref().and_then(|error| error.get("code")),
             Some(&serde_json::json!("VM_TOMBSTONED"))
         );
+    }
+
+    fn volume_operation(
+        id: &str,
+        kind: OperationKind,
+        volume_id: &str,
+        request: &serde_json::Value,
+    ) -> Operation {
+        Operation {
+            id: OperationId::new(id).unwrap(),
+            kind,
+            subject: OperationSubject::Volume(VolumeId::new(volume_id).unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        }
+    }
+
+    #[test]
+    fn accepted_volume_operation_does_not_advance_vm_version() {
+        let (_directory, _path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+
+        let request = serde_json::json!({
+            "command": {"snapshot_volume": {"volume_id": "vol-a", "snapshot_name": "snap-1"}},
+            "expected_vm_version": null,
+        });
+        let operation = volume_operation(
+            "op-volume-snapshot",
+            OperationKind::SnapshotVolume,
+            "vol-a",
+            &request,
+        );
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-snapshot").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+
+        // A volume operation is journal-only: the neutral journal version is
+        // returned but no VM row is touched.
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.accepted_resource_version, version(1));
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-a").unwrap())
+        );
+        assert!(accepted.operation.vm_id().is_none());
+        assert_eq!(store.get_vm(&original.id).unwrap(), original);
+        let vm_rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM vms", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(vm_rows, 1);
+    }
+
+    #[test]
+    fn volume_operation_survives_reopen() {
+        let (directory, path, mut store) = new_store();
+        let request = serde_json::json!({
+            "command": {"clone_volume": {
+                "source_volume_id": "vol-source",
+                "target_volume_id": "vol-target",
+                "snapshot_name": "snap-1",
+            }},
+            "expected_vm_version": null,
+        });
+        let operation = volume_operation(
+            "op-volume-clone",
+            OperationKind::CloneVolume,
+            "vol-target",
+            &request,
+        );
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-clone").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let entry = reopened
+            .operation_entry(&OperationId::new("op-volume-clone").unwrap())
+            .unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::CloneVolume);
+        assert_eq!(
+            entry.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-target").unwrap())
+        );
+        assert_eq!(entry.request, request);
+        assert_eq!(entry.operation.status, OperationStatus::Accepted);
+        drop(directory);
+    }
+
+    #[test]
+    fn migration_0007_preserves_existing_vm_operations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("core.db");
+        create_v1_store(&path);
+        let conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        let definition = vm("vm-legacy", 1);
+        conn.execute(
+            "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,'stopped','unknown',1)",
+            params![definition.id.as_str(), serde_json::to_string(&definition).unwrap()],
+        )
+        .unwrap();
+        insert_attachments(&conn, &definition).unwrap();
+        let request = serde_json::json!({"command":"start","expected_vm_version":1});
+        conn.execute(
+            "INSERT INTO operations (operation_id,kind,vm_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-legacy','start_vm','vm-legacy',?1,?2,'accepted',0,3)",
+            params![canonical_request_fingerprint(&request).unwrap(), canonical_json(&request).unwrap()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = CoreStore::open_existing(&path).unwrap();
+        let entry = store
+            .operation_entry(&OperationId::new("op-legacy").unwrap())
+            .unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::StartVm);
+        assert_eq!(
+            entry.operation.subject,
+            OperationSubject::Vm(VmId::new("vm-legacy").unwrap())
+        );
+        assert_eq!(entry.operation.status, OperationStatus::Accepted);
+        assert_eq!(entry.request, request);
+        // The rebuilt table carries the new nullable volume column; the
+        // preserved VM row must have no volume subject.
+        let (vm_id, volume_id, kind): (Option<String>, Option<String>, String) = store
+            .conn
+            .query_row(
+                "SELECT vm_id,volume_id,kind FROM operations WHERE operation_id='op-legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(vm_id.as_deref(), Some("vm-legacy"));
+        assert_eq!(volume_id, None);
+        assert_eq!(kind, "start_vm");
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        drop(directory);
     }
 }

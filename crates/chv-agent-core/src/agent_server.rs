@@ -5963,7 +5963,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // characters, and this record must stay single-line.
         tracing::info!(
             operation_id = %resolved.entry.operation.id.as_str().escape_debug(),
-            vm_id = %resolved.entry.operation.vm_id.as_str().escape_debug(),
+            subject = %resolved.entry.operation.subject.as_str().escape_debug(),
             requested_vm_id = %vm_id,
             succeeded,
             note,

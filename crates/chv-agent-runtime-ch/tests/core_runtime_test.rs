@@ -86,7 +86,7 @@ fn entry(
         operation: Operation {
             id: OperationId::new(op_id).expect("op id"),
             kind,
-            vm_id: VmId::new(vm_id).expect("vm id"),
+            subject: cellhv_core_types::OperationSubject::Vm(VmId::new(vm_id).expect("vm id")),
             status: OperationStatus::Running,
             request_fingerprint: "fingerprint".to_string(),
             attempt_count: 1,

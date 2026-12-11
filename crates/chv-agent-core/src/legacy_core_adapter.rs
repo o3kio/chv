@@ -118,7 +118,7 @@ pub fn adapt_legacy_vm_mutation(
             meta.desired_state_version.len(),
             meta.desired_state_version
         ))?,
-        expected_vm_version: expected_core_version,
+        expected_vm_version: Some(expected_core_version),
         metadata: OperationRequestMetadata {
             requested_by: meta.requested_by.clone(),
             external_operation_id: meta.operation_id.clone(),

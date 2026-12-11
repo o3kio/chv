@@ -120,6 +120,7 @@ macro_rules! identifier {
 
 identifier!(HostId, "host_id");
 identifier!(VmId, "vm_id");
+identifier!(VolumeId, "volume_id");
 identifier!(OperationId, "operation_id");
 identifier!(EventId, "event_id");
 identifier!(IdempotencyKey, "idempotency_key");
@@ -195,6 +196,18 @@ pub enum OperationKind {
     DetachVolume,
     AttachNetwork,
     DetachNetwork,
+    SnapshotVolume,
+    CloneVolume,
+    SnapshotVm,
+}
+
+impl OperationKind {
+    /// Whether the operation is journaled against a volume subject rather
+    /// than a VM subject (E04). Volume-subject operations never touch the
+    /// VM desired-state axis and are not serialized behind unrelated VMs.
+    pub fn is_volume_subject(self) -> bool {
+        matches!(self, Self::SnapshotVolume | Self::CloneVolume)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,12 +968,114 @@ impl VmDefinition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Identity an operation is journaled against.
+///
+/// VM operations carry exactly one [`VmId`]; volume-only snapshot/clone
+/// operations carry exactly one [`VolumeId`]. The enum is serialized as the
+/// legacy single-field shape (`{"vm_id": ...}` or `{"volume_id": ...}`) so
+/// existing VM operation JSON remains byte-compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OperationSubject {
+    Vm(VmId),
+    Volume(VolumeId),
+}
+
+impl OperationSubject {
+    pub fn vm_id(&self) -> Option<&VmId> {
+        match self {
+            Self::Vm(vm_id) => Some(vm_id),
+            Self::Volume(_) => None,
+        }
+    }
+
+    pub fn volume_id(&self) -> Option<&VolumeId> {
+        match self {
+            Self::Vm(_) => None,
+            Self::Volume(volume_id) => Some(volume_id),
+        }
+    }
+
+    /// The subject's identity as a stable operator-facing string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Vm(vm_id) => vm_id.as_str(),
+            Self::Volume(volume_id) => volume_id.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for OperationSubject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for OperationSubject {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("OperationSubject", 1)?;
+        match self {
+            Self::Vm(vm_id) => state.serialize_field("vm_id", vm_id)?,
+            Self::Volume(volume_id) => state.serialize_field("volume_id", volume_id)?,
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OperationSubject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSubject {
+            vm_id: Option<VmId>,
+            volume_id: Option<VolumeId>,
+        }
+        let raw = RawSubject::deserialize(deserializer)?;
+        match (raw.vm_id, raw.volume_id) {
+            (Some(vm_id), None) => Ok(Self::Vm(vm_id)),
+            (None, Some(volume_id)) => Ok(Self::Volume(volume_id)),
+            (None, None) => Err(serde::de::Error::custom(
+                "operation subject requires vm_id or volume_id",
+            )),
+            (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                "operation subject cannot carry both vm_id and volume_id",
+            )),
+        }
+    }
+}
+
+/// Restart classification for an incomplete operation.
+///
+/// The policy is deliberately split from execution: E04 PR1 defines it but
+/// enables no snapshot/clone execution. `OPERATION_IN_DOUBT` is never retried
+/// blindly; the resume arm is best-effort and still ends in inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationRestartPolicy {
+    /// Accepted operations are safe to (re)schedule.
+    Ready,
+    /// Claimed by the live process; not a restart candidate.
+    InFlight,
+    /// Durable restart marker present: surface for inspection, never retry.
+    InspectRequired,
+    /// A VM snapshot had durably paused the VM before the crash. Best-effort
+    /// resume, then inspection — never re-run the snapshot copy.
+    ResumePausedVmSnapshotThenInspect,
+    /// Already terminal.
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawOperation")]
 pub struct Operation {
     pub id: OperationId,
     pub kind: OperationKind,
-    pub vm_id: VmId,
+    pub subject: OperationSubject,
     pub status: OperationStatus,
     pub request_fingerprint: String,
     pub attempt_count: u32,
@@ -968,6 +1083,27 @@ pub struct Operation {
 }
 
 impl Operation {
+    pub fn vm_id(&self) -> Option<&VmId> {
+        self.subject.vm_id()
+    }
+
+    pub fn volume_id(&self) -> Option<&VolumeId> {
+        self.subject.volume_id()
+    }
+
+    /// Fail closed for callers that require a VM subject.
+    pub fn require_vm_id(&self) -> Result<&VmId, ChvError> {
+        self.subject
+            .vm_id()
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "operation.subject".to_string(),
+                reason: format!(
+                    "operation {} kind {:?} requires a VM subject",
+                    self.id, self.kind
+                ),
+            })
+    }
+
     pub fn validate(&self) -> Result<(), ChvError> {
         require_non_empty("operation.request_fingerprint", &self.request_fingerprint)?;
         if self.max_attempts == 0 {
@@ -982,7 +1118,68 @@ impl Operation {
                 reason: "must not exceed max_attempts".to_string(),
             });
         }
+        let subject_matches = if self.kind.is_volume_subject() {
+            matches!(self.subject, OperationSubject::Volume(_))
+        } else {
+            matches!(self.subject, OperationSubject::Vm(_))
+        };
+        if !subject_matches {
+            return Err(ChvError::InvalidArgument {
+                field: "operation.subject".to_string(),
+                reason: format!(
+                    "subject class disagrees with operation kind {:?}",
+                    self.kind
+                ),
+            });
+        }
         Ok(())
+    }
+
+    /// Restart policy for this operation (see [`OperationRestartPolicy`]).
+    ///
+    /// `restart_interrupted` is the durable restart marker written once at
+    /// process start. `vm_snapshot_paused_marker` is the durable marker a
+    /// future Executor writes when a VM snapshot paused the guest; it is
+    /// accepted only for a `SnapshotVm` operation.
+    pub fn restart_policy(
+        &self,
+        restart_interrupted: bool,
+        vm_snapshot_paused_marker: bool,
+    ) -> OperationRestartPolicy {
+        match self.status {
+            OperationStatus::Accepted => OperationRestartPolicy::Ready,
+            OperationStatus::Running if !restart_interrupted => OperationRestartPolicy::InFlight,
+            OperationStatus::Running
+                if self.kind == OperationKind::SnapshotVm && vm_snapshot_paused_marker =>
+            {
+                OperationRestartPolicy::ResumePausedVmSnapshotThenInspect
+            }
+            OperationStatus::Running => OperationRestartPolicy::InspectRequired,
+            OperationStatus::Succeeded | OperationStatus::Failed | OperationStatus::Unsupported => {
+                OperationRestartPolicy::Terminal
+            }
+        }
+    }
+}
+
+impl serde::Serialize for Operation {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("Operation", 7)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("kind", &self.kind)?;
+        match &self.subject {
+            OperationSubject::Vm(vm_id) => state.serialize_field("vm_id", vm_id)?,
+            OperationSubject::Volume(volume_id) => state.serialize_field("volume_id", volume_id)?,
+        }
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("request_fingerprint", &self.request_fingerprint)?;
+        state.serialize_field("attempt_count", &self.attempt_count)?;
+        state.serialize_field("max_attempts", &self.max_attempts)?;
+        state.end()
     }
 }
 
@@ -991,7 +1188,10 @@ impl Operation {
 struct RawOperation {
     id: OperationId,
     kind: OperationKind,
-    vm_id: VmId,
+    #[serde(default)]
+    vm_id: Option<VmId>,
+    #[serde(default)]
+    volume_id: Option<VolumeId>,
     status: OperationStatus,
     request_fingerprint: String,
     attempt_count: u32,
@@ -1002,10 +1202,26 @@ impl TryFrom<RawOperation> for Operation {
     type Error = ChvError;
 
     fn try_from(raw: RawOperation) -> Result<Self, Self::Error> {
+        let subject = match (raw.vm_id, raw.volume_id) {
+            (Some(vm_id), None) => OperationSubject::Vm(vm_id),
+            (None, Some(volume_id)) => OperationSubject::Volume(volume_id),
+            (None, None) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "operation.subject".to_string(),
+                    reason: "must carry vm_id or volume_id".to_string(),
+                })
+            }
+            (Some(_), Some(_)) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "operation.subject".to_string(),
+                    reason: "cannot carry both vm_id and volume_id".to_string(),
+                })
+            }
+        };
         let value = Self {
             id: raw.id,
             kind: raw.kind,
-            vm_id: raw.vm_id,
+            subject,
             status: raw.status,
             request_fingerprint: raw.request_fingerprint,
             attempt_count: raw.attempt_count,
@@ -1014,6 +1230,57 @@ impl TryFrom<RawOperation> for Operation {
         value.validate()?;
         Ok(value)
     }
+}
+
+/// Canonical fingerprint for a volume snapshot request (E04).
+///
+/// Binds the source volume identity, the snapshot name, and the source
+/// generation so a retry with a superseded generation or a different name can
+/// never replay an accepted operation.
+pub fn snapshot_volume_fingerprint(
+    source_volume_id: &VolumeId,
+    snapshot_name: &str,
+    source_generation: ResourceVersion,
+) -> Result<String, serde_json::Error> {
+    canonical_request_fingerprint(&serde_json::json!({
+        "operation": "snapshot_volume",
+        "source_volume_id": source_volume_id,
+        "snapshot_name": snapshot_name,
+        "source_generation": source_generation,
+    }))
+}
+
+/// Canonical fingerprint for a volume clone request (E04).
+///
+/// Binds BOTH volume identities (source and target), the snapshot name, and
+/// the source generation.
+pub fn clone_volume_fingerprint(
+    source_volume_id: &VolumeId,
+    target_volume_id: &VolumeId,
+    snapshot_name: &str,
+    source_generation: ResourceVersion,
+) -> Result<String, serde_json::Error> {
+    canonical_request_fingerprint(&serde_json::json!({
+        "operation": "clone_volume",
+        "source_volume_id": source_volume_id,
+        "target_volume_id": target_volume_id,
+        "snapshot_name": snapshot_name,
+        "source_generation": source_generation,
+    }))
+}
+
+/// Canonical fingerprint for a VM snapshot request (E04).
+pub fn snapshot_vm_fingerprint(
+    vm_id: &VmId,
+    snapshot_name: &str,
+    source_generation: ResourceVersion,
+) -> Result<String, serde_json::Error> {
+    canonical_request_fingerprint(&serde_json::json!({
+        "operation": "snapshot_vm",
+        "vm_id": vm_id,
+        "snapshot_name": snapshot_name,
+        "source_generation": source_generation,
+    }))
 }
 
 /// Prefix of operation IDs constructed by the legacy control-plane adapter.
@@ -2142,5 +2409,176 @@ mod tests {
             "recovery": "owned_recoverable", "marker_version": 0
         });
         assert!(serde_json::from_value::<OwnershipMarker>(marker).is_err());
+    }
+
+    fn operation_json(kind: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "op-1", "kind": kind,
+            "status": "accepted", "request_fingerprint": "sha256:value",
+            "attempt_count": 0, "max_attempts": 3,
+        })
+    }
+
+    #[test]
+    fn operation_subject_roundtrip_vm_and_volume() {
+        let vm_id = VmId::new("vm-a").unwrap();
+        let volume_id = VolumeId::new("vol-a").unwrap();
+
+        // Existing VM rows keep the legacy `vm_id` wire shape exactly.
+        let vm_op = Operation {
+            id: OperationId::new("op-vm").unwrap(),
+            kind: OperationKind::StartVm,
+            subject: OperationSubject::Vm(vm_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let encoded = serde_json::to_value(&vm_op).unwrap();
+        assert_eq!(encoded.get("vm_id"), Some(&serde_json::json!("vm-a")));
+        assert!(encoded.get("volume_id").is_none());
+        assert_eq!(serde_json::from_value::<Operation>(encoded).unwrap(), vm_op);
+
+        // Volume rows carry `volume_id` and no `vm_id`.
+        let volume_op = Operation {
+            id: OperationId::new("op-volume").unwrap(),
+            kind: OperationKind::SnapshotVolume,
+            subject: OperationSubject::Volume(volume_id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let encoded = serde_json::to_value(&volume_op).unwrap();
+        assert_eq!(encoded.get("volume_id"), Some(&serde_json::json!("vol-a")));
+        assert!(encoded.get("vm_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<Operation>(encoded).unwrap(),
+            volume_op
+        );
+
+        // Both / neither / wrong-class subjects fail closed.
+        let mut with_both = operation_json("start_vm");
+        with_both["vm_id"] = serde_json::json!("vm-a");
+        with_both["volume_id"] = serde_json::json!("vol-a");
+        assert!(serde_json::from_value::<Operation>(with_both).is_err());
+        let with_neither = operation_json("start_vm");
+        assert!(serde_json::from_value::<Operation>(with_neither).is_err());
+        // A volume subject on a VM-kind operation fails subject validation.
+        let mut mismatched = operation_json("start_vm");
+        mismatched["volume_id"] = serde_json::json!("vol-a");
+        assert!(serde_json::from_value::<Operation>(mismatched).is_err());
+    }
+
+    #[test]
+    fn running_snapshot_restart_is_in_doubt() {
+        let volume_op = Operation {
+            id: OperationId::new("op-snap-running").unwrap(),
+            kind: OperationKind::SnapshotVolume,
+            subject: OperationSubject::Volume(VolumeId::new("vol-a").unwrap()),
+            status: OperationStatus::Running,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 1,
+            max_attempts: 3,
+        };
+        // A live process claim is not a restart candidate; after the durable
+        // restart marker it is in doubt and must be inspected, never retried.
+        assert_eq!(
+            volume_op.restart_policy(false, false),
+            OperationRestartPolicy::InFlight
+        );
+        assert_eq!(
+            volume_op.restart_policy(true, false),
+            OperationRestartPolicy::InspectRequired
+        );
+        // Accepted operations are always safe to (re)schedule.
+        let mut accepted = volume_op.clone();
+        accepted.status = OperationStatus::Accepted;
+        accepted.attempt_count = 0;
+        assert_eq!(
+            accepted.restart_policy(true, false),
+            OperationRestartPolicy::Ready
+        );
+    }
+
+    #[test]
+    fn paused_snapshot_restart_attempts_resume_then_requires_inspection() {
+        let snapshot = Operation {
+            id: OperationId::new("op-vm-snap").unwrap(),
+            kind: OperationKind::SnapshotVm,
+            subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+            status: OperationStatus::Running,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 1,
+            max_attempts: 3,
+        };
+        // With the durable paused marker the VM is best-effort resumed, but
+        // the operation is still surfaced for inspection: the copy is never
+        // re-run blindly.
+        assert_eq!(
+            snapshot.restart_policy(true, true),
+            OperationRestartPolicy::ResumePausedVmSnapshotThenInspect
+        );
+        // Without the marker there is no resume action to take.
+        assert_eq!(
+            snapshot.restart_policy(true, false),
+            OperationRestartPolicy::InspectRequired
+        );
+        // The paused marker is only meaningful for VM snapshots.
+        let volume = Operation {
+            kind: OperationKind::SnapshotVolume,
+            subject: OperationSubject::Volume(VolumeId::new("vol-a").unwrap()),
+            ..snapshot
+        };
+        assert_eq!(
+            volume.restart_policy(true, true),
+            OperationRestartPolicy::InspectRequired
+        );
+    }
+
+    #[test]
+    fn snapshot_clone_fingerprint_binds_source_target_generation() {
+        let source = VolumeId::new("vol-source").unwrap();
+        let other_source = VolumeId::new("vol-other").unwrap();
+        let target = VolumeId::new("vol-target").unwrap();
+        let other_target = VolumeId::new("vol-other-target").unwrap();
+        let generation = ResourceVersion::new(7).unwrap();
+        let other_generation = ResourceVersion::new(8).unwrap();
+
+        let base = snapshot_volume_fingerprint(&source, "snap-1", generation).unwrap();
+        assert_eq!(
+            base,
+            snapshot_volume_fingerprint(&source, "snap-1", generation).unwrap()
+        );
+        assert_ne!(
+            base,
+            snapshot_volume_fingerprint(&other_source, "snap-1", generation).unwrap()
+        );
+        assert_ne!(
+            base,
+            snapshot_volume_fingerprint(&source, "snap-2", generation).unwrap()
+        );
+        assert_ne!(
+            base,
+            snapshot_volume_fingerprint(&source, "snap-1", other_generation).unwrap()
+        );
+
+        let clone = clone_volume_fingerprint(&source, &target, "snap-1", generation).unwrap();
+        assert_ne!(
+            clone,
+            clone_volume_fingerprint(&other_source, &target, "snap-1", generation).unwrap()
+        );
+        assert_ne!(
+            clone,
+            clone_volume_fingerprint(&source, &other_target, "snap-1", generation).unwrap()
+        );
+        assert_ne!(
+            clone,
+            clone_volume_fingerprint(&source, &target, "snap-2", generation).unwrap()
+        );
+        assert_ne!(
+            clone,
+            clone_volume_fingerprint(&source, &target, "snap-1", other_generation).unwrap()
+        );
     }
 }
