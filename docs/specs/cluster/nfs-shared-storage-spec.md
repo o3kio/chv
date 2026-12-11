@@ -390,9 +390,13 @@ and journaled by the CP.
    generation is 409.
 3. **Reserve.** The CP acquires a `held` write lease for the copying node at the
    next epoch (D-CL1: the CP row is the sole arbiter, the export record is a
-   fence witness) and journals the temp locator
-   `{mount}/{volume_id}.migr-{op8}.img`. There is **no** `handoff_prepared`
-   ticket: nothing boots on the destination.
+   fence witness). There is **no** `handoff_prepared` ticket: nothing boots on
+   the destination. The CP does **not** build the path: it has no mount and no
+   datapath (ADR-004), so the wire request names the volume, operation, target
+   class, export id, and lease, and the agent derives
+   `{mount}/{volume_id}.migr-{op8}.img` from its own export configuration. The
+   CP journals the temp/final locators the agent reports back, for the reaper
+   and for evidence.
 4. **Copy (stord).** `CopyVolume` opens the source read-only, creates the temp
    with `O_EXCL`, sizes it to `capacity_bytes`, copies in bounded chunks, and
    **fsyncs the file and the parent directory before any digest is computed**.
