@@ -145,6 +145,9 @@ jobs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       channel: ${{ steps.version.outputs.channel }}
       should_release: ${{ steps.version.outputs.should_release }}
+      # Explicit latest-channel selector for softprops/action-gh-release:
+      # stable may become latest; an RC must never become latest.
+      make_latest: ${{ steps.version.outputs.make_latest }}
       # Stable releases fail closed on signing; RCs inherit the repository
       # variable. Computed once here so `sign`, `release`, and their status
       # records cannot disagree.
@@ -196,6 +199,14 @@ jobs:
             echo "Detected stable release"
           fi
 
+          # "Latest" is a channel decision, not a side effect of the
+          # prerelease flag: rc.16 was published with prerelease=false and
+          # became releases/latest. Stable may become latest; an RC must not.
+          MAKE_LATEST="false"
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            MAKE_LATEST="true"
+          fi
+
           # A stable tag may not publish unsigned: force the fail-closed path
           # regardless of the repository variable. RCs keep the graceful
           # default unless CHV_REQUIRE_SIGNING=1 opts in.
@@ -210,6 +221,7 @@ jobs:
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
           echo "require_signing=${REQUIRE_SIGNING}" >> "$GITHUB_OUTPUT"
 
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
@@ -819,6 +831,9 @@ jobs:
           name: CHV ${{ needs.build.outputs.version }}
           body_path: /tmp/release-notes.md
           prerelease: ${{ needs.build.outputs.is_prerelease == 'true' }}
+          # Explicit channel selection: stable becomes latest; an RC never
+          # does, even if the prerelease flag is wrong (rc.16 incident).
+          make_latest: ${{ needs.build.outputs.make_latest }}
           files: |
             dist/${{ needs.build.outputs.tarball_name }}
             dist/${{ needs.build.outputs.tarball_name }}.sha256
@@ -833,6 +848,23 @@ jobs:
             dist/sbom.cyclonedx.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify latest release channel
+        # The action receives make_latest explicitly, but a wrong prerelease
+        # flag or GitHub-side metadata drift can still leave the wrong release
+        # on /releases/latest. Assert the public contract after publication.
+        # Expressions are passed through env, never interpolated into the
+        # shell script; the token is read from the environment by the script.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.build.outputs.channel }}
+        run: |
+          ./scripts/release/verify-latest-channel.sh \
+            --repo "${RELEASE_REPOSITORY}" \
+            --tag "${RELEASE_TAG}" \
+            --channel "${RELEASE_CHANNEL}"
 
   # ---------------------------------------------------------------------------
   # Publish to package repository (optional)

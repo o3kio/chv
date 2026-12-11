@@ -252,7 +252,14 @@ Provenance:
 ### Publishing
 ```
 GitHub Release (if should_release == 'true'):
-   └── Created by softprops/action-gh-release@v3
+   └── Created by softprops/action-gh-release@v3 with explicit make_latest:
+       true for stable, false for RC (the prerelease flag alone does not
+       select the latest channel)
+   └── Post-publication assertion:
+       scripts/release/verify-latest-channel.sh
+       ├── bounded retries for GitHub API eventual consistency
+       ├── stable must be served by releases/latest
+       └── RC must not be served by releases/latest
 
 Package Repository (optional: explicit tag/dispatch input + stable/rc channel,
                     protected rc-repo/production-repo environment):

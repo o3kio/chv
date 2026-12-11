@@ -132,7 +132,7 @@ The workflow performs the following steps:
 5. Sign checksums (required for stable; optional for an RC unless
    `CHV_REQUIRE_SIGNING=1`)
 6. Generate SBOM and build provenance attestation
-7. Create a GitHub **pre-release**
+7. Create a GitHub **pre-release** with `make_latest=false`
 8. Publish to the RC package repository (if configured)
 
 ### Test the RC
@@ -273,7 +273,7 @@ The workflow performs the following steps:
 7. Sign checksums (required for stable; optional for an RC unless
    `CHV_REQUIRE_SIGNING=1`)
 8. Generate SBOM and build provenance attestation
-9. Create a GitHub **release**
+9. Create a GitHub **release** with `make_latest=true`
 10. Publish to the stable package repository (if configured)
 
 A stable tag cannot skip step 7: `build` forces `require_signing=1` for every
@@ -281,6 +281,32 @@ non-prerelease tag, and `release` additionally runs
 `scripts/release/verify-signatures.sh` and refuses to create the Release when
 the expected signature assets are missing. Without configured signing keys a
 stable tag therefore fails by design.
+
+### Latest-release channel
+
+The GitHub `prerelease` flag is not trusted to choose `releases/latest`:
+`v0.4.0-rc.16` was published with `prerelease=false` and became the release
+served by `releases/latest`. `release.yml` therefore passes `make_latest`
+explicitly to `softprops/action-gh-release`: `true` for a stable tag and
+`false` for an RC.
+
+After publication, the `release` job runs
+`scripts/release/verify-latest-channel.sh`. It polls
+`repos/<owner>/<repo>/releases/latest` with bounded retries (release metadata
+is eventually consistent) and fails the run when:
+
+- a stable tag is not the release served by `releases/latest`; or
+- an RC tag is served by `releases/latest` (a 404 is acceptable: with no
+  latest release at all, the RC is not being served as latest).
+
+If the assertion fails, do not rewrite the tag or its artifacts. Correct the
+release metadata and restore the intended latest release explicitly:
+
+```bash
+# The RC must be a prerelease; the stable release must be latest.
+gh release edit v<version>-rc.N --prerelease
+gh release edit v<version> --latest
+```
 
 ## Verifying a release
 
@@ -423,7 +449,11 @@ two of them). The conditions table in
 - Generates SBOM (`anchore/sbom-action`)
 - Generates build provenance attestation (`actions/attest-build-provenance`)
 - Extracts release notes from `CHANGELOG.md`
-- Creates GitHub Release (or pre-release for RC)
+- Creates GitHub Release (or pre-release for RC) with `make_latest` set
+  explicitly: `true` for stable, `false` for an RC
+- Runs `scripts/release/verify-latest-channel.sh` after publication so a
+  stable release that is not `releases/latest`, or an RC that is, fails the
+  job instead of passing silently
 - Attaches tarball, packages, checksums, signatures, and SBOM
 
 ### 7. Publish to package repository (optional)

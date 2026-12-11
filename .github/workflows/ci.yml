@@ -147,6 +147,20 @@ jobs:
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^Ran [1-9][0-9]* tests?'
 
+      - name: Release latest-channel contract tests
+        # Offline tests for scripts/release/verify-latest-channel.sh and the
+        # release.yml wiring that makes make_latest explicit (stable may be
+        # latest; an RC never may) and asserts releases/latest after
+        # publication. Uses a PATH stub for curl, so it needs no network.
+        # The final-line assertion stops an emptied test from passing.
+        run: |
+          if ! output="$(./tests/scripts/release-latest-channel.sh 2>&1)"; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^release latest-channel contract test passed\.$'
+
       - name: Prometheus alert/emitter label drift gate
         # Detects rules in monitoring/rules/*.yml that reference label keys
         # the emitter source code never produces (recurrence guard for the
