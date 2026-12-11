@@ -105,6 +105,17 @@ pub enum ChvError {
     #[error("control plane unavailable: {reason}")]
     ControlPlaneUnavailable { reason: String },
 
+    /// A raw gRPC status from a downstream call, preserving the status code.
+    ///
+    /// Flattening every RPC failure into [`Self::ControlPlaneUnavailable`]
+    /// erases the distinction between a deterministic refusal (e.g.
+    /// `NOT_FOUND` for a row that no longer exists) and a retryable transport
+    /// failure. Callers that must make that call — such as the agent's
+    /// pending-message queue — use this variant; the `From` impl converts it
+    /// back to the identical [`tonic::Status`] code.
+    #[error("gRPC {code:?}: {message}")]
+    GrpcStatus { code: tonic::Code, message: String },
+
     #[error("io error on {path}: {source}")]
     Io {
         path: String,
@@ -202,6 +213,20 @@ impl ChvError {
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
             ChvError::ControlPlaneUnavailable { .. } => ErrorCode::CONTROL_PLANE_UNAVAILABLE,
+            ChvError::GrpcStatus { code, .. } => match code {
+                tonic::Code::NotFound => ErrorCode::NOT_FOUND,
+                tonic::Code::AlreadyExists => ErrorCode::ALREADY_EXISTS,
+                tonic::Code::InvalidArgument => ErrorCode::INVALID_ARGUMENT,
+                tonic::Code::Unauthenticated => ErrorCode::UNAUTHORIZED,
+                tonic::Code::PermissionDenied => ErrorCode::ACCESS_DENIED,
+                tonic::Code::ResourceExhausted => ErrorCode::RESOURCE_EXHAUSTED,
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+                    ErrorCode::CONTROL_PLANE_UNAVAILABLE
+                }
+                tonic::Code::Unimplemented => ErrorCode::UNIMPLEMENTED,
+                tonic::Code::FailedPrecondition => ErrorCode::FAILED_PRECONDITION,
+                _ => ErrorCode::INTERNAL,
+            },
             ChvError::Io { .. } => ErrorCode::IO,
             ChvError::Timeout { .. } => ErrorCode::TIMEOUT,
             ChvError::OutcomeUnknown { .. } => ErrorCode::OUTCOME_UNKNOWN,
@@ -290,6 +315,7 @@ impl From<ChvError> for tonic::Status {
             ChvError::ControlPlaneUnavailable { .. } => {
                 tonic::Status::unavailable("control plane unavailable")
             }
+            ChvError::GrpcStatus { code, message } => tonic::Status::new(*code, message.clone()),
             ChvError::NetworkUnavailable { resource, .. } => {
                 tonic::Status::unavailable(format!("{resource} unavailable"))
             }

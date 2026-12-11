@@ -1528,6 +1528,49 @@ async fn test_telemetry_missing_parent_node() {
     }
 }
 
+/// Lab regression: a VM state report can still carry a `node_id` after the
+/// control plane's `vms` row was removed (e.g. a restored/rolled-back CP DB).
+/// The FK violation is the missing *vm*, not the present node — the old
+/// `node_id.is_some()` heuristic mislabeled it as `node not found`.
+#[tokio::test]
+async fn missing_vm_row_is_reported_as_vm_not_found() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let node_id = NodeId::new("node-present").unwrap();
+    let vm_id = ResourceId::new("vm-removed").unwrap();
+
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, certificate_serial) \
+         VALUES ($1, 'host', 'host', NULL)",
+    )
+    .bind(node_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let input = VmObservedStateInput {
+        vm_id: vm_id.clone(),
+        observed_generation: Generation::new(1),
+        runtime_status: "running".into(),
+        health_status: None,
+        node_id: Some(node_id.clone()), // PRESENT node, MISSING vm
+        cloud_hypervisor_pid: None,
+        api_socket_path: None,
+        last_error: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 1000,
+    };
+
+    match repo.upsert_vm(&input).await {
+        Err(StoreError::NotFound { entity, id }) => {
+            assert_eq!(entity, "vm");
+            assert_eq!(id, vm_id.to_string());
+        }
+        other => panic!("Expected NotFound(vm) error, got {:?}", other),
+    }
+}
+
 #[tokio::test]
 async fn test_telemetry_missing_attached_vm() {
     let test_db = TestDb::new().await;
