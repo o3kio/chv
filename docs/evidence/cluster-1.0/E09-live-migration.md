@@ -19,7 +19,7 @@ qualification and **no** blackout SLO.
 
 | Field | Value |
 |---|---|
-| Code under test | `feat/e09-lab` at `58a8dd63` (the lab-proven batch). The review-fix batch in this commit is covered by the unit/integration gates below; it was **not** re-run on the lab (it adds the durable source intent, atomic/migration-owned handoff tickets, the store-enforced one-active-migration invariant, the anti-affinity preflight, and the fail-closed send marker). |
+| Code under test | `feat/e09-lab` at `58a8dd63` (the lab-proven batch) plus the two review-fix batches. The final batch adds post-cutover forward recovery, the orphan-ticket sweep, the synchronous admission gate (`FAILED_PRECONDITION`/409), destination export identity, unattributed/stale Running rejection, in-flight anti-affinity reservation, deterministic-refusal retry policy, and reaper pre-send cleanup. Everything after `58a8dd63` is covered by the unit/integration gates below; it was **not** re-run on the lab (it changes no phase semantics). |
 | CP binary under test | sha256 `d0fac82e…` (built from the pre-commit working tree of `58a8dd63`) |
 | agent binary (both nodes) | sha256 `95acea45…` |
 | Cloud Hypervisor (both nodes) | stock `v53.0`, sha256 `448af3d4…` |
@@ -103,23 +103,39 @@ the first token, and the operation row records that code. Proved by:
 | `MIGRATION_IN_PROGRESS` (store-enforced, one non-terminal row per VM) | `migration_shared::tests::one_non_terminal_migration_per_vm_is_store_enforced` |
 | `MIGRATION_PAUSE_FIRST_UNSUPPORTED` | `tests::test_lifecycle_migrate_vm_rejects_shared_mode_with_pause_first`, `bff_mutations::tests::migrate_vm_with_shared_mode_refuses_pause_first_true` |
 | `MIGRATION_LEASE_CONFLICT` (ticket held / not commit-able at `E+1`) | `handoff_tickets_are_committed_once_and_released_on_abandonment`, `volume_lease::tests::prepared_tickets_name_their_operation_and_only_that_operation_releases_them` |
-| `MIGRATION_ANTI_AFFINITY` (a same-group member already runs on the destination) | `preflight_refuses_an_anti_affinity_violation_on_the_destination` |
-| code → 409 mapping | `refusal_prefixes_the_contract_code_and_is_a_409_conflict` |
+| `MIGRATION_ANTI_AFFINITY` (a same-group member already runs on the destination, or is already migrating there) | `preflight_refuses_an_anti_affinity_violation_on_the_destination`, `preflight_refuses_an_anti_affinity_member_already_migrating_here` |
+| `MIGRATION_DEST_PATH_MISMATCH` (destination absolute path, export source, or fsid differs) | `shared_preflight_refuses_a_different_destination_export` |
+| `MIGRATION_VOLUME_READ_ONLY` (a migratable volume is read-only) | `shared_preflight_refuses_local_storage_and_qcow2` |
+| `MIGRATION_VM_UNHEALTHY` with an unattributed or stale (>45 s) Running report | `shared_preflight_refuses_unattributed_or_stale_running_reports` |
+| deterministic refusal is terminal for retry (no `RestartPreSend`) | `migration_retry_disposition_separates_pre_send_from_post_send` |
+| synchronous admission: refused shared request returns 409 and journals nothing | `tests::test_lifecycle_migrate_vm_refuses_shared_preflight_synchronously` |
+| code → 409 mapping (`ChvError::Precondition` / `FAILED_PRECONDITION`) | `refusal_prefixes_the_contract_code_and_is_a_409_precondition`, `chv-errors::tests::precondition_preserves_the_contract_code_and_maps_to_failed_precondition` |
 
 Checks that are **not** implemented at preflight and are deferred to E09-qual:
-destination mount path/export identity comparison (`MIGRATION_DEST_PATH_MISMATCH`
-is only caught when the destination agent's open fails), destination vCPU/memory
-headroom (`MIGRATION_DEST_CAPACITY`), CPU baseline compatibility
-(`MIGRATION_CPU_INCOMPATIBLE`), and tap pre-creation feasibility beyond the
-CP-wide network identity check. The destination's `direct=true` intent is
-asserted on the source agent against the **applied** disk spec
-(`MIGRATION_DISK_BUFFERED_IO`), not from the CP's claim.
-`MIGRATION_SEED_LOCAL` needs no separate check in this lane: every attached disk
-must be `nfs`-class or the migration is refused
-`MIGRATION_UNSUPPORTED_LOCAL_STORAGE`, and a file-backed device that is not a
-volume row makes the destination standby create fail **before** the send, which
-rolls back. A first-class seed-device check lands with the seed/cloud-init
-device model, not here.
+destination vCPU/memory headroom (`MIGRATION_DEST_CAPACITY`), CPU baseline
+compatibility (`MIGRATION_CPU_INCOMPATIBLE`), destination `direct=true`/tap
+pre-creation feasibility beyond the CP-wide network identity check, and
+`MIGRATION_SEED_LOCAL` (needs the seed/cloud-init device model).
+
+Three of these deserve the rationale rather than a bare "deferred":
+
+- **`MIGRATION_DISK_BUFFERED_IO` is inherently agent-side.** The CP chooses
+  `direct=Some(true)` for `nfs`+migratable disks; whether the open actually
+  used `O_DIRECT` is only observable where the file is opened. The source agent
+  asserts it against the *applied* disk spec before entering the send path. A
+  refusal therefore happens after `send_invoked_at` only if the agent
+  contradicts the CP's own spec, which is a protocol fault, and it resolves to
+  `NeedsAttention` — contract-legal, never a rollback.
+- **`MIGRATION_SEED_LOCAL` has no separate device in v1.** Every attached disk
+  must be `nfs`-class or the migration is refused
+  `MIGRATION_UNSUPPORTED_LOCAL_STORAGE`; a file-backed device that is not a
+  volume row makes the destination standby create fail **before** the send,
+  which rolls back. A first-class seed-device check lands with the seed model.
+- **Capacity/CPU checks need destination inventory fields the arena lane does
+  not yet model.** The destination must report fresh inventory before
+  preflight; adding the fields without a 3/5-node lane would be unqualified
+  code, so they stay `E09-qual`.
+
 
 ## 3. Failure injection — what the lane actually exercised
 
@@ -172,6 +188,21 @@ indefinitely either way, so a source agent restart never resurrects the guest
 on its own. Operator-visible recovery is deleting the source definition (the
 disk is untouched; §4 rule 10) or migrating the guest back to this node, which
 clears the intent as a destination dispatch.
+
+### 3.2 Post-cutover recovery and cleanup
+
+D-CL2 rule 7 is implemented forward, not as an operator prompt. Startup
+reconciliation attempts activation and placement completion for a shared row
+left in `Cutover`/`Activating`, and only records `NeedsAttention` when a
+durable check refuses:
+
+| Behaviour | Test |
+|---|---|
+| forward recovery activates, waits for destination promotion, completes placement, and marks the operation `Succeeded` | `migration_shared::tests::forward_recovery_completes_a_post_cutover_shared_migration` |
+| no live ticket → refusal, row untouched, caller records `NeedsAttention` with the code | `migration_shared::tests::forward_recovery_refuses_without_a_live_ticket` |
+| restart wiring: forward attempt precedes the NeedsAttention fallback and the reason records both | `migration::tests::restart_recovery_attempts_forward_recovery_before_needs_attention` |
+| pre-send reap resolves a shared row to `RolledBack`, releases its ticket, and never queues a resume | `migration_reaper::tests::shared_pre_send_reap_rolls_back_and_releases_the_ticket` |
+| orphan sweep releases tickets of terminal/missing migrations and never a live attempt's ticket | `migration_shared::tests::orphan_sweep_releases_only_terminal_migrations_tickets` |
 
 ## 4. Deviations (lab-only, must not ship)
 
@@ -238,7 +269,7 @@ process for that guest on the source.
 
 ```bash
 cargo fmt --all                                                        # clean
-cargo nextest run --workspace --no-fail-fast                           # 4222 passed, 28 skipped
+cargo nextest run --workspace --no-fail-fast                           # 4232 passed, 28 skipped
 cargo test --workspace --doc                                           # ok
 cargo clippy --workspace --all-targets -- -D warnings                  # clean
 cargo build --workspace                                                # ok
@@ -246,5 +277,5 @@ cd ui && npm run build                                                 # ok
 ```
 
 The E09-lab proof above was obtained from the binaries built at `58a8dd63`; the
-review-fix batch changes no phase semantics, only the durability/ownership
-invariants listed in §3 and §2.
+review-fix batches change no phase semantics, only the durability/ownership/
+admission invariants listed in §2, §3.1, and §3.2.

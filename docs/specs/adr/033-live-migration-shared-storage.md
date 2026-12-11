@@ -263,6 +263,17 @@ The only outcomes are forward completion or `NeedsAttention`. This is the
 guarantee that replaces a lease-before-resume hook that the current wrappers do
 not provide.
 
+Forward completion is executed by startup reconciliation for a shared row left
+in `Cutover`/`Activating`: it re-runs the idempotent `E+1` activation, tolerates
+a ticket the destination already promoted, waits for `held`, and commits
+placement atomically (marking the operation `Succeeded`). Any refusal — a
+missing ticket, a fenced/suspect lease, a promotion timeout — records
+`NeedsAttention` with the refusal on the row; it never rolls back. A ticket
+release that failed during an earlier rollback is reclaimed by an idempotent
+orphan sweep (startup and every reaper tick) that only touches tickets whose
+owning migration is terminal or gone, so a live attempt's ticket is never
+released.
+
 ### 6. Failure model
 
 | Failure point | Source state | Destination state | Outcome |

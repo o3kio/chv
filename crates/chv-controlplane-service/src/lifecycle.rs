@@ -285,6 +285,13 @@ pub struct LifecycleServiceImplementation {
     /// How long `remove_node` waits for graceful stops before escalating to
     /// `ForceStopVm`. Defaults to half of [`Self::removal_timeout`].
     removal_graceful_timeout: Duration,
+    /// E09 §3.3/§5.2: the operator-declared exclusive migration segment, if
+    /// any. `migrate_vm` runs the read-only shared-storage preflight
+    /// synchronously so a deterministic refusal is a 409 on the request
+    /// instead of a journaled operation the caller must poll. Unset means
+    /// every shared-storage request is refused (`MIGRATION_NETWORK_UNISOLATED`),
+    /// matching the orchestrator's dispatch-time gate.
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
 }
 
 /// Control-plane → agent egress for operator relays.
@@ -311,7 +318,16 @@ impl LifecycleServiceImplementation {
             removal_timeout: Duration::from_secs(60),
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
+            migration_network_cidr: None,
         }
+    }
+
+    /// E09: wires the declared migration segment so `migrate_vm` can run the
+    /// shared-storage admission preflight before journaling. The orchestrator
+    /// still re-runs the same read-only checks at dispatch (TOCTOU recheck).
+    pub fn with_migration_network_cidr(mut self, cidr: Option<chv_config::Ipv4Cidr>) -> Self {
+        self.migration_network_cidr = cidr;
+        self
     }
 
     /// Override the bounded removal wait (tests use a short timeout and poll
@@ -3357,6 +3373,40 @@ impl LifecycleService for LifecycleServiceImplementation {
                     vm_id
                 )));
             }
+        }
+
+        // E09 (ADR-033 §4 check 14, contract §3.3/§5.2): every deterministic
+        // shared-storage admission check runs here, read-only, before the
+        // operation is journaled. A refusal is then `FAILED_PRECONDITION`/409
+        // on the request instead of a failed operation the caller has to poll
+        // — and the dispatcher must not retry it. The state machine re-runs
+        // the same checks at dispatch as the fenced TOCTOU recheck.
+        //
+        // Like the placement gate above, this also runs on a replay: an
+        // idempotent replay is accepted only while the original request is
+        // still admissible, which is the same rule the placement check
+        // already enforces.
+        if shared_storage {
+            crate::migration_shared::preflight_shared_request(
+                self.operation_repo.pool(),
+                self.migration_network_cidr,
+                vm_id.as_str(),
+                &request.source_node_id,
+                &request.destination_node_id,
+            )
+            .await
+            .map_err(|e| match e {
+                chv_errors::ChvError::Precondition { code, reason } => {
+                    ControlPlaneServiceError::ClusterApi {
+                        status: 409,
+                        code,
+                        message: reason,
+                    }
+                }
+                other => ControlPlaneServiceError::Internal(format!(
+                    "failed to preflight shared-storage migration: {other}"
+                )),
+            })?;
         }
 
         // Issue #394 Option C: the operator's stop-the-world opt-in must

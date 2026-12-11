@@ -141,6 +141,14 @@ impl MigrationReaper {
             if let Err(e) = self.reap_stuck_migrations().await {
                 warn!(error = %e, "migration reaper tick failed");
             }
+            let released =
+                crate::migration_shared::release_orphaned_handoff_tickets(&self.pool).await;
+            if released > 0 {
+                info!(
+                    released,
+                    "migration reaper: released orphaned handoff tickets"
+                );
+            }
         }
     }
 
@@ -237,6 +245,18 @@ impl MigrationReaper {
             if row.mode == "shared_storage_memory" && row.send_invoked_at.is_none() {
                 crate::migration_shared::release_stale_handoff_tickets(
                     &self.pool,
+                    &row.vm_id,
+                    &row.destination_node_id,
+                    &row.operation_id,
+                )
+                .await;
+                // The destination standby was created before the transfer
+                // started and was never booted. Leaving it would own the VM id
+                // on the destination and collide with the next attempt.
+                crate::migration_shared::delete_pre_send_standby(
+                    &self.pool,
+                    &self.node_client_pool,
+                    &self.agent_transport,
                     &row.vm_id,
                     &row.destination_node_id,
                     &row.operation_id,
@@ -878,8 +898,15 @@ impl MigrationReaper {
         // aborting a live receiver is exactly the destructive action §9.2
         // forbids.
         let post_send = row.send_invoked_at.is_some();
+        // E09 §9.1: a shared row reaped before the send marker is a pre-send
+        // failure — the failure table's outcome is `RolledBack` (the source
+        // still owns the guest), not the legacy `Failed`. The legacy
+        // pause-first lane keeps `Failed` so its resume path is unchanged.
+        let shared_pre_send = !post_send && row.mode == "shared_storage_memory";
         let terminal_phase = if post_send {
             "NeedsAttention"
+        } else if shared_pre_send {
+            "RolledBack"
         } else {
             "Failed"
         };
@@ -891,6 +918,7 @@ impl MigrationReaper {
         // mode phase and to anything past the send dispatch: those rows cannot
         // prove the source still owns VM state.
         let resume_state = if post_send
+            || row.mode == "shared_storage_memory"
             || matches!(
                 row.phase.as_str(),
                 "Prepared" | "Transferring" | "Cutover" | "Activating"
@@ -898,6 +926,9 @@ impl MigrationReaper {
             || (row.interrupted_at.is_some()
                 && matches!(row.phase.as_str(), "MemoryMigration" | "Paused"))
         {
+            // Shared-storage mode never pauses the source before the send, so
+            // there is nothing for the reaper to resume; a resume could only
+            // race a handoff ticket on another node.
             "blocked"
         } else {
             "pending"
@@ -911,7 +942,7 @@ impl MigrationReaper {
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    reaper_resume_state = ?,
                    reaper_stalled_secs = ?,
-                   agent_cancel_pending = CASE WHEN ? = 'Failed' THEN 1 ELSE 0 END
+                   agent_cancel_pending = CASE WHEN ? = 'NeedsAttention' THEN 0 ELSE 1 END
                WHERE migration_id = ?
                  AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
                  AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')"#,
@@ -1580,6 +1611,108 @@ mod tests {
         assert!(
             attempts_after > attempts,
             "an unresolved resume must be retried on the next tick ({attempts} -> {attempts_after}, state={state_after:?})"
+        );
+    }
+
+    /// E09 §9.1: a shared migration reaped before the send marker is a
+    /// pre-send failure. The reaper must resolve it as `RolledBack` (the
+    /// source still owns the guest), release the destination's prepared
+    /// tickets, and never queue an automatic source resume.
+    #[tokio::test]
+    async fn shared_pre_send_reap_rolls_back_and_releases_the_ticket() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_migration(&pool, "shared-stalled", "Transferring", -10_800, -3_600).await;
+        sqlx::query(
+            "UPDATE migrations SET mode = 'shared_storage_memory' \
+             WHERE migration_id = 'shared-stalled'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark the row as shared storage");
+        for node in ["source-node", "dest-node"] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("insert node");
+        }
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-shared', 'vol-shared', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) \
+             VALUES ('vol-shared', 1, 'vm-shared-stalled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach volume");
+
+        let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        let source = chv_controlplane_types::domain::NodeId::new("source-node").unwrap();
+        let dest = chv_controlplane_types::domain::NodeId::new("dest-node").unwrap();
+        let volume = chv_controlplane_types::domain::ResourceId::new("vol-shared").unwrap();
+        repo.acquire(
+            &volume,
+            &source,
+            "op-shared-stalled",
+            chv_controlplane_store::LeasePurpose::Write,
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("source lease");
+        repo.prepare_handoff_batch(
+            std::slice::from_ref(&volume),
+            &dest,
+            "op-shared-stalled",
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("prepare destination ticket");
+
+        let reaper = test_reaper(pool.clone(), 60);
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("reaper tick should succeed");
+
+        assert_eq!(
+            migration_phase(&pool, "shared-stalled").await,
+            "RolledBack",
+            "a pre-send shared failure must not be recorded as Failed"
+        );
+        let lease = repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::Held,
+            "the source keeps write authority"
+        );
+        assert!(
+            lease.handoff_destination_node_id.is_none(),
+            "the abandoned destination ticket must be released"
+        );
+        assert_eq!(lease.owner_node_id, source);
+
+        let resume: Option<String> = sqlx::query_scalar(
+            "SELECT reaper_resume_state FROM migrations WHERE migration_id = 'shared-stalled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read resume state");
+        assert_eq!(
+            resume.as_deref(),
+            Some("blocked"),
+            "shared storage must never be auto-resumed"
         );
     }
 

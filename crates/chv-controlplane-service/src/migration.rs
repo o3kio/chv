@@ -435,6 +435,19 @@ impl MigrationRegistry {
             }
         }
 
+        // Review follow-up: a release that failed during a rollback leaves a
+        // prepared ticket no owner will ever reclaim (the row is terminal and
+        // is never rescanned). Sweep every ticket named by a terminal or
+        // missing migration now, before any new attempt can collide with it.
+        let released =
+            crate::migration_shared::release_orphaned_handoff_tickets(self.repository.pool()).await;
+        if released > 0 {
+            tracing::info!(
+                released,
+                "released handoff tickets left behind by terminal migrations"
+            );
+        }
+
         Ok(report)
     }
 
@@ -442,9 +455,65 @@ impl MigrationRegistry {
         &self,
         mut row: MigrationRecord,
     ) -> Result<ReconcileRowOutcome, ChvError> {
+        // D-CL2 hard rule 7: a shared migration interrupted after cutover may
+        // already have moved the only writer to the destination. Recovery must
+        // finish activation and placement forward before any terminal mapping;
+        // only a definitive refusal falls through to the guarded
+        // `NeedsAttention` transition below.
+        let mut forward_refusal = None;
+        if row.mode == "shared_storage_memory"
+            && matches!(row.phase.as_str(), "Cutover" | "Activating")
+        {
+            match crate::migration_shared::forward_recover_post_cutover(
+                self.repository.pool(),
+                &row,
+            )
+            .await
+            {
+                Ok(crate::migration_shared::ForwardRecovery::Completed) => {
+                    warn!(
+                        migration_id = %row.migration_id,
+                        operation_id = %row.operation_id,
+                        vm_id = %row.vm_id,
+                        interrupted_phase = %row.phase,
+                        "recovered a post-cutover shared migration forward to Completed"
+                    );
+                    return Ok(ReconcileRowOutcome::Reconciled(RecoveredMigration {
+                        migration_id: row.migration_id,
+                        operation_id: row.operation_id,
+                        vm_id: row.vm_id,
+                        interrupted_phase: row.phase,
+                        recovered_phase: MigrationPhase::Completed,
+                    }));
+                }
+                Ok(crate::migration_shared::ForwardRecovery::Refused(reason)) => {
+                    warn!(
+                        migration_id = %row.migration_id,
+                        reason = %reason,
+                        "post-cutover forward recovery was refused; falling back to NeedsAttention"
+                    );
+                    forward_refusal = Some(reason);
+                }
+                Err(e) => {
+                    warn!(
+                        migration_id = %row.migration_id,
+                        error = %e,
+                        "post-cutover forward recovery failed; falling back to NeedsAttention"
+                    );
+                    forward_refusal = Some(format!("forward recovery error: {e}"));
+                }
+            }
+        }
+
         for _ in 0..RESTART_RECOVERY_MAX_ATTEMPTS {
             let recovered_phase = recovery_phase(&row.phase, row.send_invoked_at.is_some());
-            let error_message = migration_interrupted_reason(&row.phase, recovered_phase);
+            let base_reason = migration_interrupted_reason(&row.phase, recovered_phase);
+            let error_message = match (&forward_refusal, recovered_phase) {
+                (Some(reason), MigrationPhase::NeedsAttention) => format!(
+                    "{base_reason} Forward recovery was attempted first and refused: {reason}"
+                ),
+                _ => base_reason,
+            };
             let update = InterruptedMigrationUpdate {
                 migration_id: row.migration_id.clone(),
                 operation_id: row.operation_id.clone(),
@@ -812,16 +881,39 @@ pub(crate) async fn validate_preconditions(
     // §4 rule 9) and `commit_placement_on` only fences the generation, so a
     // group violation discovered there would be a post-cutover incident. This
     // is the last point where it can be refused before the guest moves.
+    //
+    // The membership test uses `live_vms` (a succeeded delete leaves a
+    // tombstone row whose `node_id` no longer describes a running VM) and also
+    // counts a same-group member with a non-terminal migration *to* this
+    // destination: two admissions racing each other would otherwise both see
+    // the other member at its source and both cut over. The journal row for
+    // each attempt is inserted before this check runs (`create_migration_record`
+    // precedes the state machine), so the first attempt's non-terminal row is
+    // visible to every later admission; there is no check-then-act window
+    // between two different VMs.
     let anti_affinity_conflict: Option<String> = sqlx::query_scalar(
         r#"SELECT other.vm_id
              FROM anti_affinity_members me
              JOIN anti_affinity_members other
                ON other.group_id = me.group_id AND other.vm_id != me.vm_id
-             JOIN vms v ON v.vm_id = other.vm_id
-            WHERE me.vm_id = ? AND v.node_id = ?
+            WHERE me.vm_id = ?
+              AND (
+                    EXISTS (
+                        SELECT 1 FROM live_vms v
+                         WHERE v.vm_id = other.vm_id AND v.node_id = ?
+                    )
+                 OR EXISTS (
+                        SELECT 1 FROM migrations m
+                         WHERE m.vm_id = other.vm_id
+                           AND m.destination_node_id = ?
+                           AND m.phase NOT IN
+                               ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                    )
+              )
             LIMIT 1"#,
     )
     .bind(&state.vm_id)
+    .bind(&state.dest_node_id)
     .bind(&state.dest_node_id)
     .fetch_optional(pool)
     .await
@@ -829,14 +921,14 @@ pub(crate) async fn validate_preconditions(
         reason: format!("failed to query anti-affinity membership for vm: {e}"),
     })?;
     if let Some(other) = anti_affinity_conflict {
-        return Err(ChvError::Conflict {
-            resource: "migration".to_string(),
-            id: format!(
-                "MIGRATION_ANTI_AFFINITY: destination '{}' already hosts '{}', a member of the \
-                 same anti-affinity group as '{}'",
+        return Err(crate::migration_shared::refusal(
+            "MIGRATION_ANTI_AFFINITY",
+            format!(
+                "destination '{}' already hosts (or is receiving) '{}', a member of the same \
+                 anti-affinity group as '{}'",
                 state.dest_node_id, other, state.vm_id
             ),
-        });
+        ));
     }
 
     Ok(())
@@ -2251,21 +2343,50 @@ pub(crate) fn migration_error_code(err: &ChvError) -> String {
         .to_string()
 }
 
+/// Deterministic admission refusals (`chv-live-migration-v1` §5.1/§5.2).
+///
+/// Re-running the same request cannot change the answer, so the dispatcher
+/// must not spend its retry budget on it: the operator changes the
+/// configuration and sends a new request. Every other pre-send failure stays
+/// retryable, because those are transport/timing failures.
+const TERMINAL_MIGRATION_REFUSALS: &[&str] = &[
+    "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+    "MIGRATION_UNSUPPORTED_QCOW2",
+    "MIGRATION_DISK_BUFFERED_IO",
+    "MIGRATION_UNSUPPORTED_NETWORK",
+    "MIGRATION_UNSUPPORTED_NAT",
+    "MIGRATION_CPU_INCOMPATIBLE",
+    "MIGRATION_MEMORY_NOT_SHARED",
+    "MIGRATION_DEST_PATH_MISMATCH",
+    "MIGRATION_DEST_CAPACITY",
+    "MIGRATION_IN_PROGRESS",
+    "MIGRATION_NETWORK_UNISOLATED",
+    "MIGRATION_LEASE_CONFLICT",
+    "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
+    "MIGRATION_VM_UNHEALTHY",
+    "MIGRATION_SEED_LOCAL",
+    "MIGRATION_VOLUME_READ_ONLY",
+    "MIGRATION_ANTI_AFFINITY",
+    "MIGRATION_DEST_CONFLICT",
+    "MIGRATION_PRECONDITION_FAILED",
+];
+
 /// Read the durable row for a `MigrateVm` retry and classify it.
 pub(crate) async fn migration_retry_disposition(
     pool: &StorePool,
     migration_id: &str,
 ) -> Result<MigrationRetryDisposition, ChvError> {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT phase, send_invoked_at FROM migrations WHERE migration_id = ?")
-            .bind(migration_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to read migration row for retry: {e}"),
-            })?;
+    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT phase, send_invoked_at, operation_id FROM migrations WHERE migration_id = ?",
+    )
+    .bind(migration_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read migration row for retry: {e}"),
+    })?;
 
-    let Some((phase, send_invoked_at)) = row else {
+    let Some((phase, send_invoked_at, operation_id)) = row else {
         return Ok(MigrationRetryDisposition::RestartPreSend);
     };
 
@@ -2274,6 +2395,24 @@ pub(crate) async fn migration_retry_disposition(
     }
 
     if matches!(phase.as_str(), "Failed" | "RolledBack") {
+        // The operation row carries the contract code the refusal was recorded
+        // under (`migration_error_code`). A deterministic admission refusal is
+        // terminal; anything else (dispatch timeout, agent unreachable) is a
+        // retryable pre-send failure.
+        let error_code: Option<String> =
+            sqlx::query_scalar("SELECT error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to read the migration retry cause: {e}"),
+                })?;
+        if error_code
+            .as_deref()
+            .is_some_and(|code| TERMINAL_MIGRATION_REFUSALS.contains(&code))
+        {
+            return Ok(MigrationRetryDisposition::Terminal);
+        }
         return Ok(MigrationRetryDisposition::RestartPreSend);
     }
 
@@ -3735,6 +3874,53 @@ mod tests {
             );
             assert_eq!(error_code.as_deref(), Some("MIGRATION_INTERRUPTED"));
         }
+    }
+
+    /// D-CL2 hard rule 7 wiring: a shared row interrupted after cutover is run
+    /// through forward recovery first; when recovery cannot prove the
+    /// destination owns every disk it terminalises as `NeedsAttention` (never
+    /// `Failed`/`RolledBack`) and records why.
+    #[tokio::test]
+    async fn restart_recovery_attempts_forward_recovery_before_needs_attention() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        seed_migration_row(&test_db.pool, "shared-cutover", "Cutover", -10).await;
+        sqlx::query(
+            "UPDATE migrations SET mode = 'shared_storage_memory', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = 'mig-shared-cutover'",
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("mark the row as post-cutover shared storage");
+
+        let report = MigrationRegistry::new(test_db.pool.clone())
+            .recover_after_restart()
+            .await
+            .expect("restart recovery should succeed");
+        assert_eq!(report.reconciled.len(), 1);
+
+        let row = recovered_row(&test_db.pool, "mig-shared-cutover").await;
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.interrupted_from_phase.as_deref(), Some("Cutover"));
+        let message = row.error_message.expect("interruption reason");
+        assert!(
+            message.contains("Forward recovery was attempted first and refused"),
+            "the reason must record the forward-recovery attempt: {message}"
+        );
+        assert!(
+            message.contains("MIGRATION_ACTIVATION_FAILED"),
+            "the refusal must carry the contract code: {message}"
+        );
+        assert_eq!(row.reaper_resume_state, None);
+
+        let (status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind("op-shared-cutover")
+                .fetch_one(&test_db.pool)
+                .await
+                .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_INTERRUPTED"));
     }
 
     /// Terminal rows are evidence, not work: a restart must not rewrite their

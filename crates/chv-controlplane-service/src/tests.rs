@@ -4630,6 +4630,95 @@ async fn seed_migration_fixture(pool: &StorePool, vm_node_id: &str) {
         .unwrap();
 }
 
+/// E09: the extra durable state the synchronous shared-storage admission
+/// preflight needs on top of `seed_migration_fixture` — fresh node heartbeat
+/// and inventory, matching NFS export facts, a migration endpoint inside the
+/// declared segment, and a running VM with one migratable raw `nfs` disk.
+async fn seed_e09_shared_admission_fixture(pool: &StorePool) {
+    for (node_id, migration_address, management_address) in [
+        ("node-656-a", "10.44.0.11", "192.0.2.11"),
+        ("node-656-b", "10.44.0.12", "192.0.2.12"),
+    ] {
+        sqlx::query(
+            "UPDATE nodes SET agent_advertise_addr = ?, agent_grpc_address = ? \
+             WHERE node_id = ?",
+        )
+        .bind(management_address)
+        .bind(management_address)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes, \
+              last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, '[\"nfs\"]', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        seed_fresh_nfs_facts(pool, node_id).await;
+        chv_controlplane_store::MigrationEndpointRepository::new(pool.clone())
+            .upsert(&chv_controlplane_store::MigrationEndpointInput {
+                node_id: NodeId::new(node_id).unwrap(),
+                advertise_address: migration_address.parse().unwrap(),
+                validated_unix_ms: chv_common::now_unix_ms(),
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE vms SET hv_memory_shared = 1, placement_generation = 1 \
+         WHERE vm_id = 'vm-656'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, target_node_id, cpu_count, memory_bytes, \
+          desired_power_state) VALUES ('vm-656', 1, 'node-656-a', 1, 1073741824, 'Running')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id) \
+         VALUES ('vm-656', 1, 'Running', 'node-656-a')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+         VALUES ('vol-656', 'vol-656', 1073741824, 'nfs', 'raw', 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, attached_vm_id) VALUES ('vol-656', 1, 'vm-656')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 fn migrate_vm_request(
     node_id: &str,
     config: Option<proto::MigrationConfig>,
@@ -4750,7 +4839,9 @@ async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
     seed_migration_fixture(&pool, "node-656-a").await;
-    let service = lifecycle_service_for_migration_test(&pool);
+    seed_e09_shared_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
 
     service
         .migrate_vm(migrate_vm_request(
@@ -4779,6 +4870,54 @@ async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
         crate::migration::MigrationMode::SharedStorageMemory
     );
     assert!(!config.pause_first);
+}
+
+/// E09 (contract §3.3/§5.2): a deterministic shared-storage admission refusal
+/// is a typed 409 on the request, not a journaled operation the caller must
+/// poll. The dispatch-time preflight stays as the fenced TOCTOU recheck.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_refuses_shared_preflight_synchronously() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    // No `[migration] network_cidr`: every shared migration is refused.
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    let err = service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect_err("an unisolated shared migration must be refused");
+    match err {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(
+                status, 409,
+                "preflight refusals are FAILED_PRECONDITION/409"
+            );
+            assert_eq!(code, "MIGRATION_NETWORK_UNISOLATED");
+            assert!(message.contains("network_cidr"), "{message}");
+        }
+        other => panic!("expected the typed contract refusal, got {other:?}"),
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a refused shared-storage request must not journal an operation"
+    );
 }
 
 /// E09 (ADR-033 §3): `pause_first=true` + shared mode is refused with

@@ -184,6 +184,7 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 |---|---|
 | `MIGRATION_UNSUPPORTED_LOCAL_STORAGE` | Any disk is on `local`, `lvm`, `iscsi`, `ceph`, or a Volvisor `native-local` class. |
 | `MIGRATION_UNSUPPORTED_QCOW2` | Any migratable volume is qcow2 (Cloud Hypervisor image locking). |
+| `MIGRATION_VOLUME_READ_ONLY` | A migratable volume is `read_only`; v1 has no shared read-only `nfs` mode. |
 | `MIGRATION_DISK_BUFFERED_IO` | A migratable disk is not opened with `direct=true` (O_DIRECT); shared-export page caches would be incoherent. |
 | `MIGRATION_UNSUPPORTED_NETWORK` | Any NIC is NAT, overlay/VXLAN, SR-IOV, passthrough, or otherwise not access-mode/bridged. |
 | `MIGRATION_UNSUPPORTED_NAT` | Explicit NAT refusal, kept distinct for operator clarity. |
@@ -204,7 +205,7 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 
 | Contract code | Condition | `ChvError` | Retry |
 |---|---|---|---|
-| `MIGRATION_PRECONDITION_FAILED` | Post-preflight state changed (node went unreachable, placement moved) | `Conflict` | No; re-preflight |
+| `MIGRATION_PRECONDITION_FAILED` | Post-preflight state changed (node went unreachable, placement moved) | `Precondition { code, .. }` (`FAILED_PRECONDITION`, HTTP 409) | No; re-preflight |
 | `MIGRATION_SOURCE_UNREACHABLE` | Source agent dial fails | `BackendUnavailable` | Bounded |
 | `MIGRATION_DEST_UNREACHABLE` | Destination agent dial fails | `BackendUnavailable` | Bounded |
 | `MIGRATION_ACTIVATION_FAILED` | `E+1` was not activated within 60 s of cutover | `Internal` | No; `NeedsAttention`, no rollback |
@@ -212,7 +213,10 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 | `MIGRATION_DID_NOT_CONVERGE` | Pre-copy exceeded `max_precopy_rounds`/`max_precopy_seconds` and forcing stop-and-copy was not permitted | `DeadlineExceeded` | No; operator may retry with a higher cap |
 
 Rules: a preflight refusal maps to `FAILED_PRECONDITION` (HTTP 409) and is
-never retried by the reaper. `MIGRATION_CUTOVER_UNKNOWN` MUST NOT be mapped to
+never retried by the reaper. The implementation carries every §5.1 refusal as
+`ChvError::Precondition { code, reason }`, so the contract code survives into
+the HTTP/gRPC surface, the operation row, and the retry policy without
+string-matching the message. `MIGRATION_CUTOVER_UNKNOWN` MUST NOT be mapped to
 success or to `BackendUnavailable`.
 
 ## 6. Idempotency and retries
@@ -225,7 +229,10 @@ success or to `BackendUnavailable`.
 3. Preflight is free of side effects and MAY be retried freely.
 4. The migration itself MUST NOT be retried automatically. A failed
    migration requires operator review; the reaper terminalises stale rows and
-   queues agent cancellation, it does not re-dispatch.
+   queues agent cancellation, it does not re-dispatch. A deterministic
+   pre-send refusal (every §5.1 code) is terminal even though
+   `send_invoked_at` is unset: re-sending the same request cannot change the
+   answer, so the dispatcher must not spend its retry budget on it.
 5. `expected_placement_generation` mismatch aborts before journaling. A retry
    must re-read placement and carry the fresh generation with a **new**
    `operation_id`.

@@ -548,6 +548,13 @@ pub async fn build_service(
             chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
         ));
 
+    // E09 §5.7: parsed once at startup; unset stays valid and refuses every
+    // shared-storage migration at preflight (fail closed). Shared by the
+    // lifecycle admission gate and the orchestrator's dispatch-time recheck.
+    let migrations_network_cidr = config.migration.parsed_network_cidr().map_err(|e| {
+        ControlPlaneServiceError::InvalidArgument(format!("invalid [migration] network_cidr: {e}"))
+    })?;
+
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
             node_repo.clone(),
@@ -555,7 +562,12 @@ pub async fn build_service(
             event_repo.clone(),
             desired_state_repo.clone(),
         )
-        .with_node_egress(node_client_pool.clone(), agent_transport.clone()),
+        .with_node_egress(node_client_pool.clone(), agent_transport.clone())
+        // E09 §5.7: parsed once at startup; unset stays valid and refuses every
+        // shared-storage migration at preflight (fail closed). The lifecycle
+        // service runs the same read-only gate before journaling so a
+        // deterministic refusal is a 409 on the request.
+        .with_migration_network_cidr(migrations_network_cidr),
     );
 
     let bff_state = chv_webui_bff::AppState {
@@ -1001,12 +1013,6 @@ pub async fn build_service(
              until [migration].signing_secret_file (or CHV_MIGRATION_SIGNING_SECRET) is set"
         );
     }
-
-    // E09 §5.7: parsed once at startup; unset stays valid and refuses every
-    // shared-storage migration at preflight (fail closed).
-    let migrations_network_cidr = config.migration.parsed_network_cidr().map_err(|e| {
-        ControlPlaneServiceError::InvalidArgument(format!("invalid [migration] network_cidr: {e}"))
-    })?;
 
     let orchestrator = Orchestrator::new(
         pool.clone(),
