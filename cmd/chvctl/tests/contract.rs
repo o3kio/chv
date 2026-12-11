@@ -2673,6 +2673,23 @@ async fn volume_delete_row() {
     .unwrap();
     assert_eq!(delete_ops, 1, "an idempotent retry must not re-journal");
 
+    // #887: once the DeleteVolume operation reaches terminal Succeeded the
+    // retained row is an internal tombstone, not an operator-visible volume:
+    // `chvctl volume list` (POST /v1/volumes) no longer serves it. The
+    // physical row and the replay above are unaffected (DP1).
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&operation_id)
+        .execute(&h.pool)
+        .await
+        .expect("complete the DeleteVolume operation");
+    let items = list_items(&client, "/v1/volumes").await;
+    assert!(
+        items
+            .iter()
+            .all(|item| item.get("volume_id").and_then(Value::as_str) != Some("vol-del")),
+        "a succeeded-delete tombstone must not appear in `chvctl volume list`: {items:?}"
+    );
+
     // The failed-task story (#530, the DP11 taskwatch ergonomics): the
     // accepted task flipped to a terminal failure with a journaled
     // cause — the shape the orchestrator writes on a refused dispatch

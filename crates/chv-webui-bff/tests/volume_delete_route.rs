@@ -469,6 +469,40 @@ async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode,
     .await
 }
 
+/// List volumes as `sub` and return the response body.
+async fn list_volumes_as(state: &AppState, sub: &str) -> Value {
+    let token = token_for(state, sub, "operator");
+    let (status, body) = post(state, &token, "/v1/volumes", r#"{"page":1,"page_size":50}"#).await;
+    assert_eq!(status, StatusCode::OK, "volume list body: {body}");
+    body
+}
+
+/// The `volume_id`s in a list response, in the order served.
+fn listed_volume_ids(body: &Value) -> Vec<String> {
+    body.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.get("volume_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// GET a volume as `sub`.
+async fn get_volume_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode, Value) {
+    let token = token_for(state, sub, "operator");
+    post(
+        state,
+        &token,
+        "/v1/volumes/get",
+        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+    )
+    .await
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Happy path — the design's row shapes
 // ─────────────────────────────────────────────────────────────────────
@@ -636,6 +670,184 @@ async fn happy_path_journals_the_design_row_shapes() {
         body.pointer("/summary/status").and_then(|v| v.as_str()),
         Some("Deleting"),
         "the detail surface must render the tombstone: {body}"
+    );
+}
+
+/// #887: once the DeleteVolume operation reaches terminal Succeeded the
+/// retained `volumes` row is an internal idempotency/audit tombstone. The
+/// operator projections must treat it as gone — list omits it and get is
+/// 404 — while the physical row and the recorded operation stay available
+/// for idempotent replay.
+#[tokio::test]
+async fn succeeded_delete_disappears_from_volume_list_and_get() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-gone", Some("u-operator"), None).await;
+    seed_data_volume(&state, "vol-live", Some("u-operator"), None).await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-gone").await;
+    assert_eq!(status, StatusCode::OK, "volume delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+
+    // In flight (Accepted): the tombstone is still an operator-visible
+    // volume, rendered as Deleting — the pre-#887 behavior for a delete
+    // that has not completed.
+    let list = list_volumes_as(&state, "u-operator").await;
+    assert_eq!(
+        listed_volume_ids(&list),
+        vec!["vol-gone".to_string(), "vol-live".to_string()],
+        "an in-flight delete stays listed: {list}"
+    );
+    let (status, body) = get_volume_as(&state, "u-operator", "vol-gone").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body.pointer("/summary/status").and_then(Value::as_str),
+        Some("Deleting"),
+        "an in-flight delete still renders as Deleting: {body}"
+    );
+
+    // The dispatch succeeded: the row is now a succeeded-delete tombstone.
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+    )
+    .bind(&task_id)
+    .execute(&state.pool)
+    .await
+    .expect("complete the DeleteVolume operation");
+    // The completion is written by the control-plane orchestrator, not a BFF
+    // mutation, so it does not invalidate the BFF list cache. Model the next
+    // read after the short cache TTL (or an explicit refresh).
+    state.cache.invalidate("volumes:").await;
+
+    let list = list_volumes_as(&state, "u-operator").await;
+    assert_eq!(
+        listed_volume_ids(&list),
+        vec!["vol-live".to_string()],
+        "a succeeded-delete tombstone must be absent from the list: {list}"
+    );
+    assert_eq!(
+        list.pointer("/page/total_items").and_then(Value::as_u64),
+        Some(1),
+        "the pagination count must use the same live projection: {list}"
+    );
+
+    let (status, body) = get_volume_as(&state, "u-operator", "vol-gone").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a succeeded-delete tombstone must 404 on get: {body}"
+    );
+
+    // The physical row and its recorded operation are retained (DP1): a
+    // retried delete still replays the recorded outcome rather than 404ing.
+    let (status, replay) = post(
+        &state,
+        &token_for(&state, "u-operator", "operator"),
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gone","expected_generation":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "replay body: {replay}");
+    assert_eq!(replay["accepted"], true, "replay body: {replay}");
+    assert_eq!(
+        replay["task_id"].as_str(),
+        Some(task_id.as_str()),
+        "the replay must return the recorded operation: {replay}"
+    );
+    assert_eq!(
+        replay["recorded_status"].as_str(),
+        Some("Succeeded"),
+        "the replay must return the recorded terminal outcome: {replay}"
+    );
+    let physical_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-gone'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(physical_rows, 1, "the tombstone row is retained (DP1)");
+}
+
+/// #887: the filter is keyed on a *succeeded* DeleteVolume, not on the
+/// 'Deleting' desired state itself. A terminally failed delete must remain
+/// visible so the operator can inspect it and retry.
+#[tokio::test]
+async fn failed_delete_stays_visible_in_list_and_get() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-failed-delete", Some("u-operator"), None).await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-failed-delete").await;
+    assert_eq!(status, StatusCode::OK, "volume delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    sqlx::query("UPDATE operations SET status = 'Failed' WHERE operation_id = ?")
+        .bind(&task_id)
+        .execute(&state.pool)
+        .await
+        .expect("fail the DeleteVolume operation");
+    state.cache.invalidate("volumes:").await;
+
+    let list = list_volumes_as(&state, "u-operator").await;
+    assert_eq!(
+        listed_volume_ids(&list),
+        vec!["vol-failed-delete".to_string()],
+        "a failed delete must remain visible for inspection/retry: {list}"
+    );
+    let (status, body) = get_volume_as(&state, "u-operator", "vol-failed-delete").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a failed delete must remain get-able: {body}"
+    );
+}
+
+/// #887 cross-tenant isolation: a succeeded tombstone is hidden from every
+/// operator projection (not just its owner's), and it never hides or alters
+/// another tenant's live volume.
+#[tokio::test]
+async fn succeeded_tombstone_is_hidden_across_tenants_without_hiding_live_volumes() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-alice", Some("u-alice"), None).await;
+    seed_data_volume(&state, "vol-bob", Some("u-bob"), None).await;
+
+    let (status, body) = delete_as(&state, "u-alice", "vol-alice").await;
+    assert_eq!(status, StatusCode::OK, "volume delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&task_id)
+        .execute(&state.pool)
+        .await
+        .expect("complete the DeleteVolume operation");
+    state.cache.invalidate("volumes:").await;
+
+    // Bob's projection does not expose Alice's tombstone.
+    let list = list_volumes_as(&state, "u-bob").await;
+    assert_eq!(
+        listed_volume_ids(&list),
+        vec!["vol-bob".to_string()],
+        "another tenant's succeeded tombstone must not appear: {list}"
+    );
+    let (status, body) = get_volume_as(&state, "u-bob", "vol-alice").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another tenant must not read the tombstone: {body}"
+    );
+
+    // Alice's projection loses only her deleted volume; Bob's live volume is
+    // untouched by the tombstone predicate.
+    let list = list_volumes_as(&state, "u-alice").await;
+    assert_eq!(
+        listed_volume_ids(&list),
+        vec!["vol-bob".to_string()],
+        "the tombstone must not hide another tenant's live volume: {list}"
+    );
+    let (status, body) = get_volume_as(&state, "u-alice", "vol-bob").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "another tenant's live volume must stay readable: {body}"
     );
 }
 

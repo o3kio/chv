@@ -24,6 +24,19 @@ inspect and retry. Deleting a VM detaches but does not delete its volumes: the
 volume rows and backing files remain, and an explicit `volume delete` is still
 the destructive action.
 
+### Volume Delete Semantics (#887)
+
+A volume delete is two-phase, like a VM delete. While the `DeleteVolume` task
+is in flight the volume is still listed and shows `Deleting`. Once the task
+reaches terminal `Succeeded`, the BFF hides the volume from
+`POST /v1/volumes` and `POST /v1/volumes/get` returns 404, even though the
+physical `volumes` row is retained as an internal idempotency/audit tombstone
+(a retried delete still replays its recorded outcome, and task history stays
+anchored). A delete that is still in flight or that terminally `Failed` stays
+visible so the operator can inspect it and retry. `live_volumes` is the shared
+view that owns this predicate; the quota projection already stops counting a
+`'Deleting'` volume at accept time.
+
 ## State Architecture
 
 ### Single Source of Truth

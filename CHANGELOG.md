@@ -128,6 +128,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **Succeeded volume deletes no longer linger as `Deleting` in volume
+  list/get (#887).** Once a `DeleteVolume` operation reaches terminal
+  `Succeeded`, `POST /v1/volumes` and `/v1/volumes/get` treat the retained
+  `volumes` row as an internal tombstone: the list omits it (the pagination
+  count uses the same live projection) and get returns 404. A delete that is
+  still in flight or that terminally `Failed` stays visible for inspection
+  and retry. The predicate lives in the new `live_volumes` view (migration
+  `0088_volume_delete_tombstone_live_view.sql`), mirroring `live_vms`; the
+  delete route still reads the physical row so an idempotent retry replays
+  its recorded outcome and task history stays anchored. Regression tests
+  cover list/get, in-flight/failed visibility, replay, and cross-tenant
+  isolation.
 - **Succeeded `DeleteVm` no longer leaves permanent VM drift (#855).** The
   delete completion transaction now stamps the retained tombstone's
   `vm_observed_state` row (`runtime_status = 'Deleted'`, observed generation
