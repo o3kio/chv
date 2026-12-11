@@ -215,12 +215,24 @@ ON CONFLICT (volume_id) DO UPDATE SET
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
 "#;
 
+// E03 (ADR-032): identity/L2 columns live on `networks`. A `NULL`
+// `vlan_id` means untagged; the remaining fields carry COALESCE defaults so
+// an older fragment writer (which omits them) preserves what a newer writer
+// already recorded instead of silently resetting MTU/DHCP/role.
 const UPSERT_NETWORK_SQL: &str = r#"
 INSERT INTO networks (
     network_id,
     node_id,
     display_name,
     network_class,
+    vlan_id,
+    uplink_iface,
+    l2_segment_id,
+    mtu,
+    dhcp_mode,
+    migratable,
+    untagged,
+    role,
     updated_at
 )
 VALUES (
@@ -228,12 +240,28 @@ VALUES (
     $2,
     $3,
     $4,
-    strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch')
+    $5,
+    $6,
+    $7,
+    COALESCE($8, 1500),
+    COALESCE($9, 'chv'),
+    COALESCE($10, 0),
+    COALESCE($11, 0),
+    COALESCE($12, 'tenant'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (network_id) DO UPDATE SET
     node_id = EXCLUDED.node_id,
     display_name = EXCLUDED.display_name,
     network_class = EXCLUDED.network_class,
+    vlan_id = COALESCE($5, networks.vlan_id),
+    uplink_iface = COALESCE($6, networks.uplink_iface),
+    l2_segment_id = COALESCE($7, networks.l2_segment_id),
+    mtu = COALESCE($8, networks.mtu),
+    dhcp_mode = COALESCE($9, networks.dhcp_mode),
+    migratable = COALESCE($10, networks.migratable),
+    untagged = COALESCE($11, networks.untagged),
+    role = COALESCE($12, networks.role),
     updated_at = EXCLUDED.updated_at
 "#;
 
@@ -1252,6 +1280,14 @@ impl DesiredStateRepository {
             .bind(input.node_id.as_ref().map(NodeId::as_str))
             .bind(&input.display_name)
             .bind(&input.network_class)
+            .bind(input.l2.vlan_id)
+            .bind(input.l2.uplink_iface.as_deref())
+            .bind(input.l2.l2_segment_id.as_deref())
+            .bind(input.l2.mtu)
+            .bind(input.l2.dhcp_mode.as_deref())
+            .bind(input.l2.migratable.map(|v| if v { 1i64 } else { 0i64 }))
+            .bind(input.l2.untagged.map(|v| if v { 1i64 } else { 0i64 }))
+            .bind(input.l2.role.as_deref())
             .bind(input.requested_unix_ms)
             .execute(&mut *tx)
             .await?;
@@ -1309,6 +1345,14 @@ impl DesiredStateRepository {
             .bind(input.node_id.as_ref().map(NodeId::as_str))
             .bind(&input.display_name)
             .bind(&input.network_class)
+            .bind(input.l2.vlan_id)
+            .bind(input.l2.uplink_iface.as_deref())
+            .bind(input.l2.l2_segment_id.as_deref())
+            .bind(input.l2.mtu)
+            .bind(input.l2.dhcp_mode.as_deref())
+            .bind(input.l2.migratable.map(|v| if v { 1i64 } else { 0i64 }))
+            .bind(input.l2.untagged.map(|v| if v { 1i64 } else { 0i64 }))
+            .bind(input.l2.role.as_deref())
             .bind(input.requested_unix_ms)
             .execute(&mut *tx)
             .await?;
@@ -1534,6 +1578,10 @@ pub struct NetworkDesiredStateInput {
     pub node_id: Option<NodeId>,
     pub display_name: String,
     pub network_class: Option<String>,
+    /// E03 access-mode L2 identity (ADR-032). Defaults preserve the historical
+    /// untagged, MTU-1500, CHV-DHCP, tenant-role behavior for every
+    /// pre-E03 caller.
+    pub l2: NetworkL2Input,
     pub desired_generation: Generation,
     pub desired_status: Option<String>,
     pub requested_by: Option<String>,
@@ -1544,6 +1592,23 @@ pub struct NetworkDesiredStateInput {
     pub dns_enabled: Option<bool>,
     pub dns_scope_json: Option<String>,
     pub requested_unix_ms: i64,
+}
+
+/// The additive access-mode VLAN columns on `networks` (ADR-032 §6).
+///
+/// Every field is optional so an absent value means "leave the stored/default
+/// value alone"; the API layer fills the complete set when it creates a
+/// network. `vlan_id = None` is the untagged (historical) path.
+#[derive(Clone, Default)]
+pub struct NetworkL2Input {
+    pub vlan_id: Option<u32>,
+    pub uplink_iface: Option<String>,
+    pub l2_segment_id: Option<String>,
+    pub mtu: Option<u32>,
+    pub dhcp_mode: Option<String>,
+    pub migratable: Option<bool>,
+    pub untagged: Option<bool>,
+    pub role: Option<String>,
 }
 
 #[derive(Clone)]

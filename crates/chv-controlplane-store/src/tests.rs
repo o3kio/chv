@@ -4903,6 +4903,7 @@ fn fragment_input(network_id: &str, generation: i64) -> NetworkDesiredStateInput
         node_id: None,
         display_name: format!("resurrected-{network_id}"),
         network_class: Some("bridge".into()),
+        l2: Default::default(),
         desired_generation: Generation::new(generation as u64),
         desired_status: None,
         requested_by: Some("agent".into()),

@@ -78,6 +78,25 @@ pub struct NetworkSpec {
     pub dns_enabled: Option<bool>,
     #[serde(default)]
     pub dns_scope: Option<DnsScopeSpec>,
+    // E03 (ADR-032): additive access-mode VLAN identity. Absent fields keep
+    // the historical untagged behavior, so older fragment writers are
+    // wire-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_iface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migratable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untagged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
