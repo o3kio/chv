@@ -89,6 +89,13 @@ jobs:
           python3 -B scripts/check-cellhv-core-architecture.py
           python3 -B -m unittest tests/test_cellhv_core_architecture.py
 
+      - name: Generated-API build-script cache guards
+        # prost-build emits no rerun directives, so a build script with a
+        # cached target/ can keep serving code from an older .proto after a
+        # proto-only change. The self-hosted KVM runner reuses its target
+        # dir across runs and hit this on E03 (run 48893657116).
+        run: python3 -B -m unittest tests/test_proto_build_rerun.py
+
       - name: CellHV Core packaging security-parity guards
         # Standalone-install vs .deb unit hardening parity and destructive
         # Core-path guards. Not gated before #439: the module predated PR
