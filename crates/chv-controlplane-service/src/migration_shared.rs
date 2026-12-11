@@ -2893,7 +2893,7 @@ mod tests {
             .await
             .expect("mark migratable");
 
-        // The 0088 triggers make the remaining states unwritable, which is
+        // The 0089 triggers make the remaining states unwritable, which is
         // the point: preflight must still refuse them independently. Drop the
         // specific trigger to simulate a legacy/pre-trigger row (or a writer
         // that bypassed the API) and prove defense in depth.
