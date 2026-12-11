@@ -136,18 +136,23 @@ If `dnf` cannot resolve dependencies or rejects the local files, install the
 missing dependencies first and retry with `rpm -i`:
 
 ```bash
-# Example: openssl-libs is a hard dependency of chv-controlplane and chvctl.
-sudo dnf install -y openssl-libs
+# Example: openssl-libs is a hard dependency of chv-controlplane and chvctl;
+# chv-node hard-depends on dnsmasq and qemu-img.
+sudo dnf install -y openssl-libs dnsmasq qemu-img
 
-sudo rpm -i chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-            chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-            chvctl-${ASSET_VERSION}-1.x86_64.rpm
+# Prefer `dnf install ./<file>.rpm`: unlike `rpm -i`, it resolves
+# dependencies (genisoimage/wireguard-tools are EPEL-only recommends).
+sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
+                   ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
 ```
 
-`wireguard-tools` is a hard dependency of `chv-node` on `.deb` and only a
-recommendation on `.rpm`, because it is EPEL-only on EL distributions. Install
-it before enabling the network fabric, which is disabled by default in
-`chv-nwd`.
+`chv-node` hard-depends on `dnsmasq` and `qemu-img` on `.rpm`.
+`wireguard-tools` and `genisoimage` are only recommendations because they are
+EPEL-only on EL distributions. Install `wireguard-tools` before enabling the
+network fabric, which is disabled by default in `chv-nwd`, and `genisoimage`
+before creating VMs with NICs or user-data (the seed builder warns and skips
+the ISO without it).
 
 ## Verify binaries
 

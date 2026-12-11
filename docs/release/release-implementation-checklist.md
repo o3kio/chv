@@ -84,7 +84,7 @@ This document is the ordered implementation checklist for `release-engineering-p
   - Config files remain on `remove`, removed on `purge`.
   - `/var/lib/chv/` and `/var/log/chv/` are intentionally retained (documented behavior).
 - [ ] **Remove test (`.rpm`)** — install then `rpm -e`. Same retention assertions.
-- [ ] **Dependency resolution test** — verify `chv-node` depends on `chv-controlplane` and that installing `chv-node` alone pulls in `chv-controlplane` (or fails gracefully with a clear message if repo is not configured).
+- [ ] **Dependency resolution test** — verify `chv-node` installs standalone (no `chv-controlplane` dependency) and that its declared runtime tools (`dnsmasq`/`qemu-img` hard, `genisoimage`/`wireguard-tools` recommends on rpm; `dnsmasq-base`/`genisoimage`/`qemu-utils`/`wireguard-tools` on deb) resolve or fail with a clear message.
 - [ ] **Install-from-tarball test** — run `scripts/install.sh` inside a clean container with `INSTALL_CHV_TARBALL_PATH` set to the built tarball and verify the all-in-one install path still works.
 - [ ] **Package test GitHub Actions job** — add a `package-test` job to `.github/workflows/ci.yml` (or a new `package-test.yml`) that runs the container-based install/upgrade/remove tests on every PR that touches `packaging/` or `scripts/build-packages.sh`.
 

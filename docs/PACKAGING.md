@@ -17,9 +17,12 @@ a local Unix-socket path and cannot reach a remote node. Multi-node operation is
 code-supported and unqualified; do not read the package split as a support
 claim for a distributed deployment.
 
-`chvctl` is a separate package; it is not part of `chv-node`. The `chv-node`
-package depends on `chv-controlplane`. On `.deb` it also depends on
-`wireguard-tools`; on `.rpm` that dependency is a recommendation.
+`chvctl` is a separate package; it is not part of `chv-node`. `chv-node` has
+no dependency on `chv-controlplane`: a node-only host installs `chv-node`
+alone, while a single-host install gets both packages. On `.deb` it depends on
+`wireguard-tools`, `dnsmasq-base`, `genisoimage`, and `qemu-utils`; on `.rpm`
+`dnsmasq` and `qemu-img` are hard, and `wireguard-tools`/`genisoimage` are
+recommendations (EPEL-only).
 
 `chv-monitor-agent` is a **guest** package: it installs inside VMs, shares
 nothing with the three host packages, and is never pulled in by them
@@ -192,11 +195,11 @@ Full guide: [Debian / Ubuntu](install/debian-ubuntu.md).
 ### RHEL / Rocky / AlmaLinux (.rpm)
 
 ```bash
-# Control plane + node on the same host
-sudo rpm -i chv-controlplane-<version>-1.x86_64.rpm chv-node-<version>-1.x86_64.rpm
+# Control plane + node on the same host (dnf resolves the runtime deps)
+sudo dnf install -y ./chv-controlplane-<version>-1.x86_64.rpm ./chv-node-<version>-1.x86_64.rpm
 
 # CLI on any management machine
-sudo rpm -i chvctl-<version>-1.x86_64.rpm
+sudo dnf install -y ./chvctl-<version>-1.x86_64.rpm
 ```
 
 Full guide: [RHEL / Rocky / AlmaLinux](install/rhel-rocky-alma.md).

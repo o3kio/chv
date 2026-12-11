@@ -278,7 +278,11 @@ if [ -x /usr/bin/chv-agent ]; then
     fi
     for _chv_tool in dnsmasq genisoimage qemu-img; do
         if ! command -v "$_chv_tool" >/dev/null 2>&1; then
-            echo "chv-node: WARNING: '${_chv_tool}' not found; install the chv-node package dependencies." >&2
+            if [ "$_chv_tool" = "genisoimage" ]; then
+                echo "chv-node: WARNING: 'genisoimage' not found; it is an rpm 'recommends' (EPEL) and a deb dependency. Install epel-release + genisoimage, or VMs with NICs/user-data will skip their cloud-init seed ISO." >&2
+            else
+                echo "chv-node: WARNING: '${_chv_tool}' not found; install the chv-node package dependencies." >&2
+            fi
         fi
     done
 fi

@@ -631,7 +631,7 @@ install_dependencies() {
     apt-get update -qq
     apt-get install -y -qq \
         nginx \
-        qemu-kvm bridge-utils iproute2 iptables curl openssl \
+        qemu-kvm qemu-utils bridge-utils iproute2 iptables curl openssl \
         dnsmasq coreutils tar gzip sqlite3 genisoimage apache2-utils gnupg
 }
 

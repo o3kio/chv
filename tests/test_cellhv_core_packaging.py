@@ -1514,17 +1514,45 @@ class CellHvCorePackagingTests(unittest.TestCase):
 
         # stord's API-boundary allowlist must expose only the directory it
         # materializes VM disks in, not the agent root that also holds
-        # identity private keys and the core DB.
-        for relative in (
-            "docs/examples/stord.toml",
-            "docs/examples/agent.toml",
-            "scripts/install.sh",
-            "scripts/quick-install.sh",
-            "packaging/container/webui-smoke-entrypoint.sh",
-            "scripts/integration/qual/deploy.sh",
-        ):
-            text = (ROOT / relative).read_text()
-            self.assertIn("agent/vms", text, f"{relative}: must allowlist agent/vms")
+        # identity private keys and the core DB. Check the exact field
+        # lines (not a bare substring): install surfaces carry two
+        # allowlists (agent pass-through + stord config), and a regression
+        # in either one must fail.
+        surfaces = {
+            "docs/examples/agent.toml": ("stord_path_allowlist",),
+            "docs/examples/stord.toml": ("path_allowlist",),
+            "scripts/install.sh": ("stord_path_allowlist", "path_allowlist"),
+            "scripts/quick-install.sh": ("stord_path_allowlist", "path_allowlist"),
+            "packaging/container/webui-smoke-entrypoint.sh": (
+                "stord_path_allowlist",
+                "path_allowlist",
+            ),
+            "scripts/integration/qual/deploy.sh": (
+                "stord_path_allowlist",
+                "path_allowlist",
+            ),
+        }
+        for relative, fields in surfaces.items():
+            lines = (ROOT / relative).read_text().splitlines()
+            for field in fields:
+                starts = [
+                    index for index, line in enumerate(lines) if line.startswith(field + " =")
+                ]
+                self.assertEqual(
+                    len(starts), 1, f"{relative}: expected exactly one {field} field"
+                )
+                index = starts[0]
+                block = lines[index]
+                if block.rstrip().endswith("["):
+                    cursor = index + 1
+                    while cursor < len(lines) and not lines[cursor].strip().startswith("]"):
+                        block += "\n" + lines[cursor]
+                        cursor += 1
+                self.assertTrue(
+                    "agent/vms" in block or "${agent_dir}/vms" in block,
+                    f"{relative}: {field} must include the agent vms dir",
+                )
+            text = "\n".join(lines)
             for pattern in (
                 '"/var/lib/chv/agent"]',
                 '"${CHV_DATA_DIR}/agent"]',
@@ -1535,8 +1563,8 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 )
 
         # The postinstall must check the VMM where the agent config points,
-        # and the rpm smoke must install hard deps before `rpm -ivh` (which
-        # cannot fetch them).
+        # and the rpm smoke/lifecycle lanes must install hard deps before
+        # `rpm -i`/`rpm -ivh` (which cannot fetch them).
         postinstall = (ROOT / "packaging/scripts/postinstall.sh").read_text()
         self.assertIn("[ ! -x /usr/bin/cloud-hypervisor ]", postinstall)
         smoke = (ROOT / "scripts/package/smoke-rpm.sh").read_text()
@@ -1545,6 +1573,26 @@ class CellHvCorePackagingTests(unittest.TestCase):
             smoke.index("rpm -ivh /packages/"),
             "the rpm smoke must preinstall the hard dependencies",
         )
+        lifecycle = (ROOT / "scripts/package/lifecycle-rpm.sh").read_text()
+        self.assertLess(
+            lifecycle.index("dnf install -y dnsmasq qemu-img"),
+            lifecycle.index("rpm -i /packages/new/"),
+            "the rpm lifecycle lane must preinstall the hard dependencies",
+        )
+
+        # The packaged agent.toml is generated verbatim from this example,
+        # and `load_agent_config` (Rust) has a matching drift test: these
+        # keys must be top-level, not silently nested under [security].
+        import tomllib
+
+        agent = tomllib.loads((ROOT / "docs/examples/agent.toml").read_text())
+        self.assertEqual(
+            agent.get("stord_path_allowlist"),
+            ["/var/lib/chv/storage", "/var/lib/chv/agent/vms"],
+        )
+        self.assertEqual(agent.get("stord_config_path"), "/etc/chv/stord.toml")
+        self.assertEqual(agent.get("nwd_config_path"), "/etc/chv/nwd.toml")
+        self.assertNotIn("stord_path_allowlist", agent.get("security", {}))
 
 
 if __name__ == "__main__":

@@ -154,7 +154,7 @@ recorded below.
 | Package | Contents | Dependencies | Notes |
 |---|---|---|---|
 | `chv-controlplane` | Binary; UI tree at `/usr/share/chv/ui`; example reverse-proxy conf at `/usr/share/chv/examples/` (D3 interim, documentation only); migrations; `chv-controlplane.service`; `/etc/chv/controlplane.toml` (`config\|noreplace`) | `libssl3` (deb) / `openssl-libs` (rpm) | — |
-| `chv-node` | `chv-agent`, `chv-stord`, `chv-nwd` binaries; 3 units; tmpfiles.d entry; 4 configs (`agent.toml`, `stord.toml`, `nwd.toml`, plus the reference-only `chv.yaml`) | **hard-depends on `chv-controlplane`**; deb additionally hard-depends `wireguard-tools` (rpm: `recommends`) | The hard dependency installs a control plane on every node host — flagged as decision D2. `chvctl` is **not** included (nfpm is truth; `package-contract.md` states both "pulled in by `chv-node`" and "not included" — a self-contradiction resolved in favor of nfpm). |
+| `chv-node` | `chv-agent`, `chv-stord`, `chv-nwd` binaries; 3 units; tmpfiles.d entry; 4 configs (`agent.toml`, `stord.toml`, `nwd.toml`, plus the reference-only `chv.yaml`) | **no dependency on `chv-controlplane`**; deb hard-depends `wireguard-tools`, `dnsmasq-base`, `genisoimage`, `qemu-utils`; rpm hard-depends `dnsmasq`, `qemu-img` and recommends `wireguard-tools`/`genisoimage` | A node-only host installs `chv-node` alone; a single host installs both packages. `chvctl` is **not** included (nfpm is truth). |
 | `chvctl` | Binary only | `libssl3` / `openssl-libs` | Install separately on any management machine. |
 | `chv-monitor-agent` | **Guest package** (installs inside a VM, not on a host): `chv-monitor-agent` binary; `chv-monitor-agent.service`; tmpfiles.d entry; `/etc/chv-monitor/agent.toml` (`config\|noreplace`); README at `/usr/share/chv-monitor-agent/README.md` | `libc6` (deb) / `glibc` (rpm) only — deliberately **no** dependency on `chv-controlplane` or `chv-node` | Opt-in per-VM install; disabled by default (the unit is installed but not enabled) and never pulled in by a host package. ADR-026 is **Proposed**; see §2.1 for the capability tier. |
 
@@ -404,7 +404,7 @@ implemented, so it does not change this status.**
 | Aspect | Statement |
 |---|---|
 | The blocker | The CP→agent dispatch resolves to a Unix-socket filesystem path (§3.3). The agent has no TCP gRPC listener. A remote node cannot be reached, by construction. |
-| The packaging blocker | `chv-node` hard-depends on `chv-controlplane`, so a "node-only" host installs a control plane it does not need (decision D2). |
+| The packaging blocker | Resolved: `chv-node` no longer depends on `chv-controlplane`, so a node-only host does not install a control plane (decision D2). |
 | What IS code-supported | The enrollment protocol (cert issue, `CN = <node_id>`, bootstrap token, node rows) works over the mTLS gRPC surface; nothing in the protocol is single-host-specific. |
 | What IS documented | Multi-node serial-console routing via nginx (`agent_ws_address` direct mode, or the proxied `/ws/vms/{node_id}` map) — [DEPLOYMENT.md](DEPLOYMENT.md) "Multi-Node WebSocket Console Routing". |
 | Declaration | MULTI-HOST-VERIFIED is **unprovable** on this infrastructure (declaration §5); multi-host migration and multi-node network semantics are not claimed. |
