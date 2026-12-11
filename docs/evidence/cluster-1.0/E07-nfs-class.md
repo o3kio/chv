@@ -812,8 +812,9 @@ with the stable `NFS_LEASE_FENCED_VM:` marker naming `vm`, `volume_id`, `epoch`,
 and `action`. Clearing rules: only a successful explicit `StartVm` or
 `RebootVm` (after verifying the current epoch against the CP row) clears the
 entry (and persists the clear), and every delete path removes it with the VM
-through `NodeCache::remove_vm_state`. A failed explicit start keeps it;
-reconcile, renewal, recovery, and attach never clear it. The Core-managed and
+through `NodeCache::remove_vm_state`. A failed explicit start keeps it; an
+explicit legacy `ResumeVm` is epoch-gated but never clears it; reconcile,
+renewal, recovery, and attach never clear it. The Core-managed and
 core-native executor consults the map through
 `chv_agent_core::CacheLeaseFenceOracle` and admits only the operation-scoped
 authorization the verified handler persisted (`NFS_LEASE_FENCED_VM` refusal
@@ -1354,6 +1355,16 @@ multi-host, KVM, real-NFS, or 3/5-node lane ran for it.
   now removes the lease fence, so the explicit `DeleteVm` handler, legacy
   reconcile's delete pass, and the Core projection all clear it. No automatic
   start/recovery path calls it.
+- **F7 — legacy `ResumeVm` is epoch-gated.** A confirmed enforcement pause
+  leaves a `paused` fence and the ladder does not advance to a stop, so a
+  legacy resume was the remaining path back to a stale writer. `resume_vm`
+  now applies the same current-epoch verification as `StartVm`/`RebootVm`
+  before `vm_runtime.resume_vm`; a refusal is `FAILED_PRECONDITION` with
+  `NFS_LEASE_FENCED` and never reaches the runtime. The fence is **not**
+  cleared by a successful resume (contract §4 rule 8 names only
+  start/reboot/delete), and the admitted decision is logged with the stable
+  marker. The Core branch stays `unimplemented` because Core M1 does not model
+  resume.
 
 | Test | Proves |
 |---|---|
@@ -1361,6 +1372,8 @@ multi-host, KVM, real-NFS, or 3/5-node lane ran for it.
 | `chv-agent-core::volume_lease_client::tests::verify_start_authority_refuses_*`, `verify_start_authority_checks_the_fenced_volume_without_attachment_state` | foreign owner, newer epoch, `handoff_prepared`, expiry, missing row, and missing hint refuse; a lost attachment projection still checks the fenced volume; a CP error fails closed; non-`nfs` volumes are untouched |
 | `chv-agent-core::agent_server::tests::fenced_start_refuses_*`, `fenced_reboot_refuses_without_current_authority` | `StartVm`/`RebootVm` refuse before the runtime and keep the fence in memory and on disk |
 | `chv-agent-core::agent_server::tests::successful_start_vm_clears_and_persists_the_lease_fence`, `failed_start_vm_keeps_the_lease_fence` | only a successful explicit start lifts the fence |
+| `chv-agent-core::agent_server::tests::fenced_resume_refuses_*`, `fenced_resume_fails_closed_when_the_cp_is_unavailable` | a fenced paused VM's resume refuses before the runtime (foreign owner, moved epoch, expiry, missing hint, CP unavailable) and keeps the fence |
+| `chv-agent-core::agent_server::tests::fenced_resume_admits_the_current_held_epoch_and_keeps_the_fence`, `unfenced_resume_skips_the_volume_lease_authority` | a current-epoch resume reaches the runtime but retains the fence; an unfenced resume makes no CP call |
 | `chv-agent-core::agent_server::tests::retried_create_repairs_the_leftover_provisioning_session_without_a_second_open`, `..._treats_a_not_found_close_as_already_gone` | F5 repair with exactly one open and one release |
 | `chv-agent-core::cache::tests::lease_fence_authorization_is_operation_scoped_and_round_trips`, `cache_tracks_and_removes_vm_attachment_state` | operation-scoped authorization, enforcement rewrite invalidation, legacy deserialization, and delete clearing |
 | `chv-agent-core::lease_fence_oracle::tests::*` | the NodeCache oracle admits only the authorized operation and persists the clear once |
@@ -1370,8 +1383,8 @@ multi-host, KVM, real-NFS, or 3/5-node lane ran for it.
 
 | Command | Result |
 |---|---|
-| `cargo nextest run -p chv-agent-core -p chv-agent -p chv-agent-runtime-ch --no-fail-fast` | 765 passed, 1 skipped |
-| `cargo clippy -p chv-agent-core -p chv-agent -p chv-agent-runtime-ch --all-targets -- -D warnings` | clean |
+| `cargo nextest run -p chv-agent-core -p chv-agent-runtime-ch --no-fail-fast` | 744 passed, 1 skipped |
+| `cargo clippy -p chv-agent-core -p chv-agent-runtime-ch --all-targets -- -D warnings` | clean |
 | `cargo check --workspace --all-targets` | clean |
 | `./scripts/check-no-println.sh` | passed |
 | `python3 -B scripts/check-docs-links.py` | OK (16 files) |

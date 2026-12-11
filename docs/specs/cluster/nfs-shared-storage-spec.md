@@ -278,17 +278,19 @@ consults that fence — legacy reconcile's desired-Running start branch, its
 Failed-state re-create branch, and the CREATE pass for a desired VM absent from
 the runtime — so a restart, a cache reload, or a desired-state replay cannot
 start or create a fenced VM; the refusal logs the stable
-`NFS_LEASE_FENCED_VM:` marker. Booting a fenced VM requires an explicit
-`StartVm`/`RebootVm`, which first verifies for every attached `nfs` volume that
-the live CP `volume_lease` row is owned by this node at the cached epoch, is
-`held`, and is unexpired; a CP error fails closed. Legacy `agent_server` and the
-Core executor both gate the start: the Core executor reads the durable fence
-itself and admits only the operation-scoped authorization the verified handler
-persisted before submission, so an enforcement rewrite of the fence
-invalidates a stale authorization. The fence is lifted only by a successful
-explicit `StartVm`/`RebootVm` or by a delete (every delete path clears it).
-Reconcile, renewal, recovery, and attach never clear it, and a failed explicit
-start keeps it. `O_DIRECT` is cache coherence, not write authority.
+`NFS_LEASE_FENCED_VM:` marker. Returning guest vCPUs to execution requires an
+explicit `StartVm`/`RebootVm`, or (legacy-only; Core M1 does not model resume)
+`ResumeVm`, which first verifies for every attached `nfs` volume that the live
+CP `volume_lease` row is owned by this node at the cached epoch, is `held`, and
+is unexpired; a CP error fails closed. Legacy `agent_server` and the Core
+executor both gate the start: the Core executor reads the durable fence itself
+and admits only the operation-scoped authorization the verified handler
+persisted before submission, so an enforcement rewrite of the fence invalidates
+a stale authorization. The fence is lifted only by a successful explicit
+`StartVm`/`RebootVm` or by a delete (every delete path clears it); a gated
+`ResumeVm` does not lift it. Reconcile, renewal, recovery, and attach never
+clear it, and a failed explicit start keeps it. `O_DIRECT` is cache coherence,
+not write authority.
 
 **Fail-closed `write_unfenced` report (CP half):** the holder calls
 `ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind

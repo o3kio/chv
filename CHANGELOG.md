@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-VM fence; every automatic start, re-create, and create path honours it,
   and an explicit `StartVm`/`RebootVm` boots a fenced VM only after re-reading
   the CP row for every attached `nfs` volume (current epoch owned by this node,
-  `held`, unexpired, fail-closed) in both authority modes; the Core executor
+  `held`, unexpired, fail-closed) in both authority modes; legacy `ResumeVm`
+  applies the same gate but never lifts the fence. The Core executor
   itself consults the fence and admits only the operation-scoped authorization
   persisted before submission. Delete clears the fence on every path. Destroy
   requires a

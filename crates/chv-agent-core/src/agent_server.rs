@@ -3744,6 +3744,29 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // D-CL1 rule 8: resuming a guest whose vCPUs were paused under a lost
+        // epoch puts them back on a stale writer, exactly like StartVm. A
+        // confirmed pause fences the VM and the ladder does not advance to a
+        // stop, so this explicit gate is the only thing between a `paused`
+        // fence and a resuming guest. A successful resume does NOT lift the
+        // fence: contract §4 rule 8 names only a successful explicit
+        // StartVm/RebootVm or a delete.
+        let fence = {
+            let cache = self.cache.lock().await;
+            cache.lease_fence(&inner.vm_id).cloned()
+        };
+        self.require_current_start_authority(&inner.vm_id, "resume")
+            .await?;
+        if let Some(fence) = fence {
+            tracing::info!(
+                marker = "NFS_LEASE_FENCED",
+                vm_id = %inner.vm_id,
+                volume_id = %fence.volume_id,
+                epoch = fence.epoch,
+                operation_id = %meta.operation_id,
+                "explicit resume admitted under the current nfs write epoch; the lease fence is retained"
+            );
+        }
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -9585,6 +9608,261 @@ mod tests {
         );
         let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
         assert!(reloaded.lease_fence("vm-1").is_some());
+    }
+
+    fn resume_request() -> proto::ResumeVmRequest {
+        proto::ResumeVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        }
+    }
+
+    fn set_vm_paused(adapter: &MockCloudHypervisorAdapter) {
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert("vm-1".to_string(), "Paused".to_string());
+    }
+
+    async fn assert_resume_refused(
+        server: &AgentServer,
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        adapter: &Arc<MockCloudHypervisorAdapter>,
+        cache_path: &std::path::Path,
+        needle: &str,
+    ) {
+        set_vm_paused(adapter);
+        let error = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect_err("the resume must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_LEASE_FENCED"),
+            "the refusal must carry the contract marker: {error}"
+        );
+        assert!(
+            error.message().contains(needle),
+            "the refusal must name {needle:?}: {error}"
+        );
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Paused"),
+            "a refused resume must not call the runtime"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a refused resume keeps the fence"
+        );
+        assert!(
+            cache
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.authorized_operation_id.is_none()),
+            "a resume never mints a Core start authorization"
+        );
+        drop(cache);
+        let reloaded = NodeCache::load(cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a refused resume must not persist a fence clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_authority_owned_by_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "another node").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_a_newer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(8);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 8)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "epoch moved").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_an_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "expired").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_a_missing_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                // No lease hint; the desired-state disk spec proves class nfs.
+                let spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+                cache.store_fragment(
+                    "vm",
+                    "vm-1",
+                    crate::cache::DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json,
+                        policy_json: vec![],
+                        updated_at: String::new(),
+                        updated_by: String::new(),
+                    },
+                );
+            })
+            .await;
+
+        assert_resume_refused(
+            &server,
+            &cache,
+            &adapter,
+            &cache_path,
+            "no cached lease hint",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_fails_closed_when_the_cp_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "dial tcp: connection refused".to_string(),
+            });
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "unavailable").await;
+    }
+
+    /// A resume is epoch-gated but is not a fence-lifting operation: contract
+    /// §4 rule 8 names only a successful explicit StartVm/RebootVm or a delete.
+    #[tokio::test]
+    async fn fenced_resume_admits_the_current_held_epoch_and_keeps_the_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        set_vm_paused(&adapter);
+
+        proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect("the current epoch held by this node admits the resume");
+
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Running"),
+            "the admitted resume reaches the runtime"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a successful resume does not lift the fence"
+        );
+        assert!(cache
+            .lease_fence("vm-1")
+            .is_some_and(|fence| fence.authorized_operation_id.is_none()));
+        drop(cache);
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "the retained fence stays durable"
+        );
+    }
+
+    #[tokio::test]
+    async fn unfenced_resume_skips_the_volume_lease_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        // If the unfenced path touched the CP at all, this error would surface.
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "must not be called".to_string(),
+            });
+        let (server, cache, adapter, _cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        set_vm_paused(&adapter);
+        {
+            let mut cache = cache.lock().await;
+            assert!(cache.clear_lease_fence("vm-1"), "seed an unfenced VM");
+        }
+
+        proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect("an unfenced VM resumes exactly as before");
+
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Running")
+        );
     }
 
     /// A *failed* explicit start must not lift the fence: the VM may still be
