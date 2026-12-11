@@ -809,7 +809,7 @@ impl NodeCache {
     }
 
     /// Record a VM's attached volumes/NICs and freeze `generation` only for
-    /// volumes that were not already in the persisted attachment set.
+    /// volumes that were not already known to this node.
     ///
     /// Reconcile create can re-open a disk a pre-fix cache already attached
     /// but never gave a per-disk generation (#876 review). That disk's
@@ -817,6 +817,13 @@ impl NodeCache {
     /// monotonic CP upsert would make a wrong value permanent, so it must
     /// stay unknown (visible drift). Only an id genuinely attached for the
     /// first time in this call may freeze `generation`.
+    ///
+    /// "Already known" includes the known-volume registry
+    /// (`volume_generations`), even when its value is empty. A failed create
+    /// unwinds the attachment row but deliberately keeps that marker (see
+    /// [`Self::remember_volume_without_generation`]), so a retry still
+    /// treats the disk as pre-existing instead of adopting the VM's newer
+    /// power-op generation.
     pub fn observe_vm_attachment_first_attach_generation(
         &mut self,
         vm_id: &str,
@@ -831,12 +838,31 @@ impl NodeCache {
             .unwrap_or_default();
         let newly_attached: Vec<String> = volume_ids
             .iter()
-            .filter(|volume_id| !pre_existing.contains(*volume_id))
+            .filter(|volume_id| {
+                !pre_existing.contains(*volume_id)
+                    && !self.volume_generations.contains_key(*volume_id)
+            })
             .cloned()
             .collect();
         self.observe_vm_attachment_inner(vm_id, volume_ids, nics, None);
         if !newly_attached.is_empty() {
             self.observe_volume_attachment_generations(vm_id, &newly_attached, generation);
+        }
+    }
+
+    /// Record an explicit "known volume, generation unknown" marker.
+    ///
+    /// A volume that was already attached before a reconcile create attempt
+    /// must remain identifiable as pre-existing even if that attempt fails
+    /// and its unwind removes the `vm_attachments` row. The marker lives in
+    /// the known-volume registry (survives detachment and restart), reports
+    /// an empty generation — visible drift, never the VM's power-op
+    /// generation — and never overwrites a real generation.
+    pub fn remember_volume_without_generation(&mut self, volume_ids: &[String]) {
+        for volume_id in volume_ids {
+            self.volume_generations
+                .entry(volume_id.clone())
+                .or_default();
         }
     }
 

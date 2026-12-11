@@ -168,6 +168,20 @@ impl VmRuntime {
         );
     }
 
+    /// Numeric-generation ordering used by every runtime write.
+    ///
+    /// #876 review: operations on one VM are dispatched concurrently, so a
+    /// newer generation can complete before an older one. Legacy telemetry
+    /// reads this record, so an older completion must not regress it below
+    /// the (now monotonic) cache. A non-numeric pair is not ordered and keeps
+    /// the previous replace behaviour.
+    fn is_lower_generation(incoming: &str, current: &str) -> bool {
+        match (incoming.parse::<u64>(), current.parse::<u64>()) {
+            (Ok(incoming), Ok(current)) => incoming < current,
+            _ => false,
+        }
+    }
+
     /// Advance the observed generation of an existing runtime record.
     ///
     /// #860: the control plane's lifecycle generation is the authority for
@@ -175,10 +189,13 @@ impl VmRuntime {
     /// the record past the generation it was created with. Returns `false`
     /// when no record exists (nothing to report).
     pub async fn observe_generation(&self, vm_id: &str, generation: impl Into<String>) -> bool {
+        let generation = generation.into();
         let mut map = self.vms.write().await;
         match map.get_mut(vm_id) {
             Some(record) => {
-                record.observed_generation = generation.into();
+                if !Self::is_lower_generation(&generation, &record.observed_generation) {
+                    record.observed_generation = generation;
+                }
                 true
             }
             None => false,
@@ -400,7 +417,9 @@ impl VmRuntime {
         // that were never successfully created. A phantom record causes the
         // reconciler to skip creation and try start/stop on a non-existent VM.
         if let Some(entry) = map.get_mut(&vm_id) {
-            entry.observed_generation = generation.clone();
+            if !Self::is_lower_generation(&generation, &entry.observed_generation) {
+                entry.observed_generation = generation.clone();
+            }
             entry.runtime_status = "Failed".to_string();
             entry.last_error = Some(error);
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -571,6 +590,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vm_runtime_record_failure_does_not_regress_generation() {
+        // #876 review: a stale failure completion must not move the runtime
+        // generation backwards; it still records the failure for backoff.
+        let (rt, _mock) = test_runtime();
+        rt.record_adopted("vm-gen", "9".to_string(), 2, 1024, "Running")
+            .await;
+        rt.record_failure("vm-gen", "8", "stale completion").await;
+        let rec = rt.get("vm-gen").await.unwrap();
+        assert_eq!(rec.observed_generation, "9");
+        assert_eq!(rec.runtime_status, "Failed");
+        assert_eq!(rec.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
     async fn vm_runtime_record_failure_does_not_create_phantom() {
         let (rt, _mock) = test_runtime();
         rt.record_failure("vm-phantom", "1", "prepare failed").await;
@@ -608,6 +641,28 @@ mod tests {
         // An unknown VM has nothing to report, so the caller's telemetry
         // stays honest instead of inventing a record.
         assert!(!rt.observe_generation("vm-absent", "42").await);
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_observe_generation_does_not_regress() {
+        // #876 review: concurrent completions can arrive out of order; the
+        // legacy telemetry record must keep the newest generation, matching
+        // the cache's monotonic write.
+        let (rt, _mock) = test_runtime();
+        rt.record_adopted("vm-gen", "9".to_string(), 2, 1024, "Running")
+            .await;
+        assert!(rt.observe_generation("vm-gen", "8").await);
+        assert_eq!(
+            rt.get("vm-gen").await.unwrap().observed_generation,
+            "9",
+            "an older completion must not regress the runtime record"
+        );
+        assert!(rt.observe_generation("vm-gen", "10").await);
+        assert_eq!(
+            rt.get("vm-gen").await.unwrap().observed_generation,
+            "10",
+            "a newer generation still advances"
+        );
     }
 
     #[test]

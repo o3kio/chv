@@ -333,6 +333,10 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a failed explicit operator start does not clear a durable
     /// lease fence. Per-instance state; never a shared static.
     pub fail_start: Arc<Mutex<bool>>,
+    /// One-shot `start_vm` failure with `ChvError::NotFound`, modelling a
+    /// dead VMM process whose runtime state was lost. The reconciler treats
+    /// the "not found" text as a re-create trigger; consumed on use.
+    pub start_not_found: Arc<Mutex<bool>>,
     /// When true, the next `create_vm` parks forever WITHOUT creating the
     /// VM: a deterministic mid-effect crash window for the create lifecycle
     /// (the controller has already opened+attached volumes; the
@@ -431,6 +435,12 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if std::mem::take(&mut *self.start_not_found.lock().unwrap()) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
         if *self.fail_start.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced start failure (fail_start knob)".to_string(),

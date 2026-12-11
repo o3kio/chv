@@ -1627,6 +1627,20 @@ async fn prepare_vm_resources(
         operation_id,
         REASON_VM_DELETE,
     );
+    // #876 review: a failed create unwinds the attachment row, which would
+    // erase the evidence that these disks predated the attempt. Record an
+    // explicit unknown-generation marker in the known-volume registry first;
+    // it survives the unwind (and a restart), so the retry's first-attach
+    // heuristic still treats the disks as pre-existing and never freezes the
+    // VM's newer power-op generation. A real generation is never overwritten.
+    {
+        let mut cache_guard = cache.lock().await;
+        let pre_existing = cache_guard
+            .vm_attachment_state(vm_id)
+            .map(|state| state.volume_ids.clone())
+            .unwrap_or_default();
+        cache_guard.remember_volume_without_generation(&pre_existing);
+    }
     for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
         let open_op_id = format!("{}-open-volume-{}", operation_id, disk.volume_id);
         let mut open_options = std::collections::HashMap::new();
@@ -3347,6 +3361,47 @@ mod tests {
         }
     }
 
+    /// #876 review: a pre-fix cache shape used by the attach-generation
+    /// tests — disks recorded in `vm_attachments` with no per-disk
+    /// generation, and a later power op advancing the VM intent.
+    fn pre_fix_attachment_cache_with_power_op(generation: &str) -> NodeCache {
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm fragment")
+            .generation = generation.to_string();
+        cache
+            .vm_generations
+            .insert("vm-1".to_string(), generation.to_string());
+        cache.vm_attachments.insert(
+            "vm-1".to_string(),
+            crate::cache::VmAttachmentState {
+                volume_ids: vec!["vol-1".to_string(), "vol-2".to_string()],
+                volume_generations: HashMap::new(),
+                nics: Vec::new(),
+            },
+        );
+        cache
+    }
+
+    fn assert_pre_existing_disks_report_empty(cache: &NodeCache) {
+        let reports = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        for volume_id in ["vol-1", "vol-2"] {
+            assert_eq!(
+                reports
+                    .get(volume_id)
+                    .map(|s| s.observed_generation.as_str()),
+                Some(""),
+                "the tick must report empty (visible drift) for {volume_id}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn reconciler_skips_when_not_tenant_ready() {
         let dir = tempfile::tempdir().unwrap();
@@ -4651,26 +4706,9 @@ mod tests {
         start_mock_stord(&stord_socket).await;
         start_mock_nwd(&nwd_socket).await;
 
-        let mut cache = class_test_cache();
-        // The power op advanced the VM fragment/intent.
-        cache
-            .vm_fragments
-            .get_mut("vm-1")
-            .expect("vm fragment")
-            .generation = "43".to_string();
-        cache
-            .vm_generations
-            .insert("vm-1".to_string(), "43".to_string());
-        // Pre-fix attachment: disks recorded, generations missing.
-        cache.vm_attachments.insert(
-            "vm-1".to_string(),
-            crate::cache::VmAttachmentState {
-                volume_ids: vec!["vol-1".to_string(), "vol-2".to_string()],
-                volume_generations: HashMap::new(),
-                nics: Vec::new(),
-            },
-        );
-        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            pre_fix_attachment_cache_with_power_op("43"),
+        ));
 
         let mock =
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
@@ -4695,20 +4733,165 @@ mod tests {
             state.volume_generations.is_empty(),
             "reconcile create must not adopt the VM's current generation for a pre-existing disk"
         );
-        let reports = crate::telemetry::volume_states_for_tick(
-            &cache.volume_handles,
-            &cache.volume_generations,
-            &cache.vm_attachments,
+        assert_pre_existing_disks_report_empty(&cache);
+    }
+
+    /// #876 review: a failed create unwinds the attachment row. The next
+    /// tick takes CREATE again; without a surviving "pre-existing, unknown
+    /// generation" marker it would mistake the boot disks for a first attach
+    /// and freeze the power-op generation 43 (permanent false drift). The
+    /// retry must still report an empty generation.
+    #[tokio::test]
+    async fn failed_create_retry_does_not_freeze_the_vm_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            pre_fix_attachment_cache_with_power_op("43"),
+        ));
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        *mock.fail_create.lock().unwrap() = true;
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            !mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the injected create failure must not record a VM"
         );
-        for volume_id in ["vol-1", "vol-2"] {
-            assert_eq!(
-                reports
-                    .get(volume_id)
-                    .map(|s| s.observed_generation.as_str()),
-                Some(""),
-                "the tick must report empty (visible drift) for {volume_id}"
+        {
+            let cache = cache.lock().await;
+            assert!(
+                cache.vm_attachment_state("vm-1").is_none(),
+                "the failed create unwinds the attachment row"
             );
+            for volume_id in ["vol-1", "vol-2"] {
+                assert_eq!(
+                    cache.volume_generations.get(volume_id),
+                    Some(&String::new()),
+                    "the pre-existing/unknown marker must survive the unwind"
+                );
+            }
+            assert_pre_existing_disks_report_empty(&cache);
         }
+
+        // The retry succeeds; the disks are still pre-existing, not new.
+        *mock.fail_create.lock().unwrap() = false;
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the retry must create the VM"
+        );
+
+        let cache = cache.lock().await;
+        let state = cache.vm_attachment_state("vm-1").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "the retry must not freeze the power-op generation for pre-existing disks"
+        );
+        assert_pre_existing_disks_report_empty(&cache);
+    }
+
+    /// #876 review: the recovery branch (`None` attach generation) re-opens
+    /// disks that were already attached; it must never adopt the VM's
+    /// current generation for them.
+    #[tokio::test]
+    async fn reconcile_recover_does_not_freeze_the_vm_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            pre_fix_attachment_cache_with_power_op("43"),
+        ));
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.vm_runtime
+            .record_adopted("vm-1", "43".to_string(), 1, 1024, "Failed")
+            .await;
+
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the recovery branch must re-create the failed VM"
+        );
+
+        let cache = cache.lock().await;
+        let state = cache.vm_attachment_state("vm-1").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "recovery must not freeze the VM's current generation for a pre-existing disk"
+        );
+        assert_pre_existing_disks_report_empty(&cache);
+    }
+
+    /// #876 review: the CH-death re-create branch (`None` attach generation)
+    /// re-opens disks that were already attached; it must never adopt the
+    /// VM's current generation for them.
+    #[tokio::test]
+    async fn reconcile_recreate_does_not_freeze_the_vm_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            pre_fix_attachment_cache_with_power_op("43"),
+        ));
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        // The runtime believes the VM exists but the VMM process is gone:
+        // `start_vm` reports NotFound and reconciliation re-creates it.
+        rec.vm_runtime
+            .record_adopted("vm-1", "43".to_string(), 1, 1024, "Created")
+            .await;
+        *mock.start_not_found.lock().unwrap() = true;
+
+        rec.reconcile_vms().await.unwrap();
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the re-create branch must replace the dead VM"
+        );
+
+        let cache = cache.lock().await;
+        let state = cache.vm_attachment_state("vm-1").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "re-creation must not freeze the VM's current generation for a pre-existing disk"
+        );
+        assert_pre_existing_disks_report_empty(&cache);
     }
 
     #[tokio::test]

@@ -6127,6 +6127,43 @@ mod tests {
         assert_eq!(server.migration_tasks.len(), 0);
     }
 
+    /// #876 review: legacy telemetry reads the `VmRuntime` record while the
+    /// drift check reads the cache. Under out-of-order completion (gen 9
+    /// then 8) both must stay at 9, or the CP would accept an older
+    /// generation from one of them.
+    #[tokio::test]
+    async fn applied_generation_does_not_regress_runtime_or_cache() {
+        let server = test_server();
+        server
+            .vm_runtime
+            .record_adopted("vm-a", "9".to_string(), 1, 1024, "Running")
+            .await;
+
+        server.record_applied_vm_generation("vm-a", "9").await;
+        server.record_applied_vm_generation("vm-a", "8").await;
+
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("vm", "vm-a")
+                .cloned(),
+            Some("9".to_string()),
+            "the cache must keep the newer generation"
+        );
+        assert_eq!(
+            server
+                .vm_runtime
+                .get("vm-a")
+                .await
+                .unwrap()
+                .observed_generation,
+            "9",
+            "the runtime record telemetry reads must agree with the cache"
+        );
+    }
+
     fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
         proto::RequestMeta {
             operation_id: "op-1".to_string(),
