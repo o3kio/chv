@@ -2585,19 +2585,42 @@ mod tests {
     async fn migration_0083_applies_to_a_database_at_0082_and_reporting_works_after_it() {
         use crate::ControlPlaneStoreConfig;
 
-        // Stage only the migrations up to and including 0082 so the database
-        // stops there regardless of how many later migrations exist (0083 is
-        // the one under test; 0084+ must not be dragged in either).
+        // E07's migrations were renumbered behind E01's last migration (0079):
+        // 0080_node_nfs_mounts, 0081_volume_image_type, 0082_volume_lease,
+        // 0083_volume_lease_violation, 0084_operations_expected_generation.
+        // Stage only through 0079 so the database stops at the real pre-E07
+        // schema, then let the full migrator apply E07's renumbered migrations
+        // (0080-0084) **and** E09's later ones (0085-0087): never assume 0084
+        // is the last migration on `main`.
+        const PRE_E07_CEILING: u64 = 79;
+        const E07_MIGRATIONS: [u64; 5] = [80, 81, 82, 83, 84];
+
+        fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .split('_')
+                .next()
+                .and_then(|prefix| prefix.parse().ok())
+        }
+
+        fn latest_migration_version(dir: &std::path::Path) -> u64 {
+            std::fs::read_dir(dir)
+                .expect("read migrations")
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| migration_version(&entry))
+                .max()
+                .expect("at least one migration")
+        }
+
         let source_dir = crate::migrations_path(None).into_owned();
         let staging = tempfile::tempdir().expect("staging dir");
         for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
             let entry = entry.expect("migration entry");
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let version: u64 = match file_name.split('_').next().and_then(|p| p.parse().ok()) {
-                Some(version) => version,
-                None => continue,
+            let Some(version) = migration_version(&entry) else {
+                continue;
             };
-            if version > 82 {
+            if version > PRE_E07_CEILING {
                 continue;
             }
             std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
@@ -2627,23 +2650,48 @@ mod tests {
         };
         crate::migrator(Some(&old_config))
             .await
-            .expect("build 0082 migrator")
+            .expect("build pre-E07 migrator")
             .run(&pool)
             .await
-            .expect("apply migrations through 0082");
+            .expect("apply migrations through 0079");
 
         let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .expect("max applied version");
-        assert_eq!(applied, 82, "the fixture must stop at 0082");
+        assert_eq!(
+            applied, PRE_E07_CEILING as i64,
+            "the fixture must stop at the pre-E07 ceiling (0079)"
+        );
 
         crate::migrator(None)
             .await
             .expect("build full migrator")
             .run(&pool)
             .await
-            .expect("apply 0083 to an 0082 database");
+            .expect("apply E07 and later migrations to a 0079 database");
+
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("applied versions");
+        for version in E07_MIGRATIONS {
+            assert!(
+                versions.contains(&(version as i64)),
+                "renumbered E07 migration {version:03} must apply on top of 0079; applied: {versions:?}"
+            );
+        }
+        let latest_on_disk = latest_migration_version(&source_dir) as i64;
+        assert!(
+            latest_on_disk > 84,
+            "main carries migrations after E07 (0085-0087 E09); the test must not assume 0084 is last"
+        );
+        assert_eq!(
+            versions.last().copied(),
+            Some(latest_on_disk),
+            "the full migrator must apply every migration on disk, not stop at 0084; applied: {versions:?}"
+        );
 
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('volume_lease')")
