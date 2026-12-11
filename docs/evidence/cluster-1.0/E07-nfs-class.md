@@ -909,14 +909,16 @@ Proved by:
 
 - **Release on confirmed VM stop**: `stop_vm` stops the VMM but intentionally
   does not close stord sessions, so the volume stays `held` on the stopping
-  node and a later start on another node is refused `NFS_LEASE_HELD` until the
-  lease expires or an explicit detach/delete releases it. This is deferred
-  deliberately: the source must keep write authority until the E09 cutover
-  confirms that both the VMM and the stord session are closed; releasing on
-  the stop request alone would drop authority while a stopped VM can still be
-  resumed locally. Operator consequence: cross-node restart of a *stopped*
-  (not deleted) VM waits for lease expiry or an explicit detach until the
-  stop-release slice lands.
+  node and a later start on another node is refused `NFS_LEASE_HELD` until an
+  explicit detach/delete releases it. The renewal worker keeps extending the
+  live open, so the lease will **not** expire while the stop-release slice is
+  missing; waiting for expiry is not a cross-node restart path. This is
+  deferred deliberately: the source must keep write authority until the E09
+  cutover confirms that both the VMM and the stord session are closed;
+  releasing on the stop request alone would drop authority while a stopped VM
+  can still be resumed locally. Operator consequence: cross-node restart of a
+  *stopped* (not deleted) VM requires an explicit detach (or delete), not a
+  wait for lease expiry.
 - **Standby create under a `handoff_prepared` ticket**: `OpenVolume` requires a
   write grant, and the witness has no non-writable ticket state, so a
   migration-receiver standby open is refused today (fail closed). The E09/agent
