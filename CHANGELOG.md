@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client certificate through `agent-cache.json` under
   `identity/<generation>/` instead of the removed flat `agent.crt` layout.
   The peer/node binding check and its negative test are unchanged.
+- **Bootstrap-cert reuse now proves the identity it keeps (#895).** Reinstalls
+  derive the effective peer identity (first DNS SAN, else CN) and reuse an
+  existing pair only when the key matches, the certificate is valid, and it
+  chains to the installed CA; node ids are validated before minting. The
+  qualification harness refuses a non-empty `--test-dir` without
+  `--reuse-test-dir` and rejects stale enrollment generations from a prior run.
 - **Audit-outbox adoption now covers the rest of the VM power family
   (#706).** `PauseVm`, `ResumeVm`, and `DeleteVm` on gRPC and the `pause`,
   `resume`, and `delete` actions of `POST /v1/vms/mutate` enqueue the

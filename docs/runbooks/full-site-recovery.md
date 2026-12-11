@@ -110,19 +110,40 @@ sudo sed -i \
 Enrollment itself is an mTLS RPC, so before the first start the node needs the
 control-plane CA **and** a client certificate/key: the agent presents that
 identity for the EnrollNode handshake (`EnrollmentClient::connect_with_tls`
-reads `tls_cert_path`/`tls_key_path` when both are set). Restore the enrollment
-identity from the certificate backup:
+reads `tls_cert_path`/`tls_key_path` when both are set). Restore the
+control-plane CA, then verify the recovered client pair authenticates as the
+recovered node id before installing it. The control plane derives the peer
+identity from the first DNS SAN, falling back to CN, so compare that value
+literally. Do not rely on `openssl x509 -checkhost` alone: some OpenSSL 3.0
+builds print "does NOT match certificate" but still exit 0.
 
 ```bash
+NODE_ID="<recovered node id>"
+CERT=/path/to/recovered/agent-client.crt
 sudo install -d -m 0755 /etc/chv/certs /run/chv/agent
 sudo install -m 0644 /path/to/recovered/ca.crt /etc/chv/certs/ca.crt
-sudo install -m 0644 /path/to/recovered/agent-client.crt /run/chv/agent/agent.crt
-sudo install -m 0640 /path/to/recovered/agent-client.key /run/chv/agent/agent.key
-sudo chown chv:chv /run/chv/agent/agent.crt /run/chv/agent/agent.key
+
+# Same effective identity as node_id_from_cert(): first DNS SAN, else CN.
+CERT_NODE_ID="$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null \
+  | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS:[[:space:]]*//p' | head -n1)"
+if [ -z "$CERT_NODE_ID" ]; then
+  CERT_NODE_ID="$(openssl x509 -in "$CERT" -noout -subject -nameopt RFC2253 2>/dev/null \
+    | sed 's/^subject=//' | tr ',' '\n' | sed -n 's/^CN=//p' | head -n1)"
+fi
+
+if [ "$CERT_NODE_ID" = "$NODE_ID" ]; then
+  sudo install -m 0644 "$CERT" /run/chv/agent/agent.crt
+  sudo install -m 0640 /path/to/recovered/agent-client.key /run/chv/agent/agent.key
+  sudo chown chv:chv /run/chv/agent/agent.crt /run/chv/agent/agent.key
+else
+  echo "WARNING: recovered enrollment cert authenticates as '${CERT_NODE_ID:-<none>}', not '${NODE_ID}'; reissuing below." >&2
+fi
 ```
 
-If the backup has no `agent-client.{crt,key}`, issue a new enrollment client
-certificate from the recovered CA (the same identity `install.sh` creates):
+If the backup has no `agent-client.{crt,key}`, or the restored pair is a
+legacy `CN=chv-agent`/mismatched identity (the check above warns instead of
+installing it), issue a new enrollment client certificate from the recovered
+CA (the same identity `install.sh` creates):
 
 ```bash
 cd /etc/chv/certs

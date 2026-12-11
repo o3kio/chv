@@ -945,6 +945,12 @@ for script in "$INSTALL" "$QUICK"; do
     grep -q '^resolve_node_id()' "$script" \
         && pass "${name} provides resolve_node_id" \
         || fail "${name} lost resolve_node_id"
+    grep -q '^valid_node_id()' "$script" \
+        && pass "${name} validates the node id before embedding it in a cert" \
+        || fail "${name} lost node-id validation"
+    grep -qF 'if ! agent_client_cert_pair_reusable' "$script" \
+        && pass "${name} reuses a bootstrap pair only through the pair predicate" \
+        || fail "${name} still reuses a bootstrap pair from the key/subject alone"
     resolve_line="$(awk '/^main\(\) \{/{in_main=1} in_main && /^[[:space:]]*resolve_node_id$/{print NR; exit}' "$script")"
     generate_line="$(awk '/^main\(\) \{/{in_main=1} in_main && /^[[:space:]]*generate_certs$/{print NR; exit}' "$script")"
     if [ -n "$resolve_line" ] && [ -n "$generate_line" ] && [ "$resolve_line" -lt "$generate_line" ]; then
@@ -953,5 +959,35 @@ for script in "$INSTALL" "$QUICK"; do
         fail "${name} does not resolve the node id before generate_certs"
     fi
 done
+
+# --test-dir reuse must not satisfy the enrollment wait with a previous run's
+# certificate. The generation name embeds the mint time, so the harness can
+# bind evidence to this run without weakening the hard wait.
+grep -qF -- '--reuse-test-dir' "$deploy" \
+    && pass "deploy.sh exposes an explicit --reuse-test-dir opt-in" \
+    || fail "deploy.sh cannot reuse a test dir explicitly"
+grep -qF 'test directory ${TEST_DIR} is not empty' "$deploy" \
+    && pass "deploy.sh refuses a non-empty --test-dir by default" \
+    || fail "deploy.sh can reuse stale state without an explicit opt-in"
+grep -qF 'RUN_START_MS' "$deploy" \
+    && grep -qF '[ "$generation_ms" -ge "$RUN_START_MS" ]' "$deploy" \
+    && pass "deploy.sh rejects enrollment generations older than this run" \
+    || fail "deploy.sh can accept a previous run's enrollment generation"
+grep -qF 'enrollment_complete' "$deploy" \
+    && grep -qF 'cached_node_id' "$deploy" \
+    && pass "deploy.sh checks enrollment_complete and the cached node id" \
+    || fail "deploy.sh accepts a partial or foreign enrollment cache"
+
+# Execute the real reuse predicates from both installers against generated
+# certificates (CN-only, wrong first SAN, multi-SAN, key/CA/validity).
+bootstrap_cert_test="${REPO_ROOT}/tests/scripts/bootstrap-cert-identity.sh"
+if [ ! -x "$bootstrap_cert_test" ]; then
+    fail "bootstrap certificate identity test is missing or not executable"
+elif bootstrap_out="$("$bootstrap_cert_test" 2>&1)"; then
+    pass "installer bootstrap-cert identity/reuse predicates reject impostors"
+else
+    fail "installer bootstrap-cert identity/reuse predicates are unsafe"
+    printf '%s\n' "$bootstrap_out" >&2
+fi
 
 exit "$rc"
