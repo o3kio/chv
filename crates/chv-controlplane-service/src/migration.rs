@@ -2235,10 +2235,19 @@ pub async fn update_migration_progress(
     // phase set. The agent's `Completed` is *not* a terminal report there —
     // it means the memory stream finished (`Cutover`); only the control plane
     // may write `Completed`, and only after destination activation. A
-    // post-send `Failed`/`RolledBack` is `NeedsAttention`: the source may
-    // already be stopped, so the row must never become resume-eligible.
-    let shared_row: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
-        r#"SELECT mode, phase, send_invoked_at
+    // destination post-send `Failed`/`RolledBack` is `NeedsAttention`: the
+    // destination may be the only surviving side, so the row must never
+    // become resume-eligible.
+    //
+    // A *source* post-send failure is not terminal evidence. Cloud Hypervisor
+    // exits the source VMM after a successful send, so a source that loses
+    // the API channel before it can observe the exit status reports
+    // `Failed`/`RolledBack` for a transfer the destination already completed.
+    // The destination's own report is the authority: hold the row and let
+    // `wait_for_cutover` apply its bounded deadline, so a destination
+    // `Completed` still advances the row.
+    let shared_row: Option<SharedMigrationRow> = sqlx::query_as(
+        r#"SELECT mode, phase, send_invoked_at, source_node_id, destination_node_id
            FROM migrations
            WHERE vm_id = ? AND operation_id = ?
            ORDER BY started_at DESC
@@ -2254,10 +2263,33 @@ pub async fn update_migration_progress(
 
     let mut effective_phase = phase_str;
     let mut shared_terminal = SharedTerminal::None;
-    if let Some((Some(mode), stored_phase, send_invoked_at)) = shared_row.as_ref() {
+    if let Some((Some(mode), stored_phase, send_invoked_at, source_node_id, _destination_node_id)) =
+        shared_row.as_ref()
+    {
         if mode == "shared_storage_memory"
             && !chv_controlplane_store::is_terminal_phase(stored_phase)
         {
+            let source_post_send_failure = send_invoked_at.is_some()
+                && node_id == source_node_id
+                && matches!(phase_str, "Failed" | "RolledBack");
+            if source_post_send_failure {
+                metrics::counter!(
+                    chv_observability::CHV_MIGRATION_PROGRESS_DROPPED_TOTAL,
+                    "stored_phase" => stored_phase.clone(),
+                    "reported_phase" => phase_str,
+                )
+                .increment(1);
+                warn!(
+                    vm_id = %vm_id,
+                    operation_id = %operation_id,
+                    reported_phase = %phase_str,
+                    stored_phase = %stored_phase,
+                    node_id = %node_id,
+                    "source could not verify its send result after the cutover; \
+                     waiting for the destination's outcome report"
+                );
+                return Ok(());
+            }
             match shared_progress_decision(phase_str, stored_phase, send_invoked_at.is_some()) {
                 SharedProgressDecision::Apply { phase, terminal } => {
                     effective_phase = phase;
@@ -2294,6 +2326,38 @@ pub async fn update_migration_progress(
             // Post-send ambiguity: the destination receiver may be live. Never
             // queue an agent cancel (it could abort the only surviving side),
             // and never clear the marker a pre-send path may have set.
+            //
+            // A `NeedsAttention` row is terminal and only an operator can
+            // resolve it, so it must explain itself: run 8 reached this state
+            // with an empty `error_message`, leaving the operator with no
+            // hint about which side reported what. The reason is recorded
+            // first and never overwrites a more specific one.
+            let role = if shared_row
+                .as_ref()
+                .is_some_and(|(_, _, _, source, _)| source == node_id)
+            {
+                "source"
+            } else {
+                "destination"
+            };
+            let reason = format!(
+                "MIGRATION_OUTCOME_UNVERIFIED: the {role} reported {phase_str} after the \
+                 migration send was invoked; the VM state is ambiguous and both nodes must be \
+                 inspected before any further action (source resume is forbidden)"
+            );
+            sqlx::query(
+                "UPDATE migrations SET error_message = COALESCE(error_message, ?) \
+                 WHERE vm_id = ? AND operation_id = ? \
+                   AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')",
+            )
+            .bind(reason)
+            .bind(vm_id)
+            .bind(operation_id)
+            .execute(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to record the needs-attention reason: {e}"),
+            })?;
             ", completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"
         }
         SharedTerminal::AgentCancel => {
@@ -2768,6 +2832,10 @@ pub(crate) async fn complete_migration_atomically(
     state.phase = MigrationPhase::Completed;
     Ok(())
 }
+
+/// E09: the stored shape a shared-mode progress report is classified against:
+/// `(mode, phase, send_invoked_at, source_node_id, destination_node_id)`.
+type SharedMigrationRow = (Option<String>, String, Option<String>, String, String);
 
 /// E09: the durable phase outcome of one shared-mode progress report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4872,10 +4940,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_post_send_failure_becomes_needs_attention_without_cancel() {
+    async fn shared_source_post_send_failure_waits_for_the_destination_verdict() {
         let test_db = chv_controlplane_store::test_util::TestDb::new().await;
         let (migration_id, operation_id, vm_id) =
             seed_shared_migration(&test_db.pool, "shared-post-fail", "Transferring", true).await;
+
+        // Cloud Hypervisor exits the source VMM after a successful send, so
+        // the source probe can lose the API channel and report `Failed` for a
+        // transfer the destination completed (E09-lab run 8). The destination
+        // is the authority; hold the row instead of terminalising it.
+        update_migration_progress(
+            &test_db.pool,
+            "node-a",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Failed as i32,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .expect("an unverified source failure is acknowledged");
+
+        let (phase, completed_at, cancel, error): (String, Option<String>, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT phase, completed_at, agent_cancel_pending, error_message \
+                 FROM migrations WHERE migration_id = ?",
+            )
+            .bind(&migration_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .expect("read migration");
+        assert_eq!(
+            phase, "Transferring",
+            "the destination's report still decides the outcome"
+        );
+        assert!(
+            completed_at.is_none(),
+            "the row is not terminal before the destination answers"
+        );
+        assert_eq!(
+            cancel, 0,
+            "the possibly-live receiver must never be cancelled"
+        );
+        assert!(
+            error.is_none(),
+            "an unverified source failure is not a recorded reason yet"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_source_failure_then_destination_completed_reaches_cutover() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-fail-then-done", "Transferring", true)
+                .await;
 
         update_migration_progress(
             &test_db.pool,
@@ -4889,15 +5009,61 @@ mod tests {
             0,
         )
         .await
-        .expect("post-send failure is acknowledged");
+        .expect("source failure is held");
 
-        let (phase, completed_at, cancel): (String, Option<String>, i64) = sqlx::query_as(
-            "SELECT phase, completed_at, agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        update_migration_progress(
+            &test_db.pool,
+            "node-b",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Completed as i32,
+            4096,
+            8192,
+            0,
+            0,
         )
-        .bind(&migration_id)
-        .fetch_one(&test_db.pool)
         .await
-        .expect("read migration");
+        .expect("the destination's completion is authoritative");
+
+        let (phase, error): (String, Option<String>) =
+            sqlx::query_as("SELECT phase, error_message FROM migrations WHERE migration_id = ?")
+                .bind(&migration_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .expect("read migration");
+        assert_eq!(phase, "Cutover");
+        assert!(error.is_none(), "a completed handoff records no failure");
+    }
+
+    #[tokio::test]
+    async fn shared_destination_post_send_failure_becomes_needs_attention_without_cancel() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let (migration_id, operation_id, vm_id) =
+            seed_shared_migration(&test_db.pool, "shared-dest-fail", "Transferring", true).await;
+
+        update_migration_progress(
+            &test_db.pool,
+            "node-b",
+            &vm_id,
+            &operation_id,
+            proto::MigrationPhase::Failed as i32,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .expect("post-send destination failure is acknowledged");
+
+        let (phase, completed_at, cancel, error): (String, Option<String>, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT phase, completed_at, agent_cancel_pending, error_message \
+                 FROM migrations WHERE migration_id = ?",
+            )
+            .bind(&migration_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .expect("read migration");
         assert_eq!(phase, "NeedsAttention");
         assert!(
             completed_at.is_some(),
@@ -4906,6 +5072,11 @@ mod tests {
         assert_eq!(
             cancel, 0,
             "the possibly-live receiver must never be agent-cancelled"
+        );
+        let error = error.expect("NeedsAttention must explain itself");
+        assert!(
+            error.starts_with("MIGRATION_OUTCOME_UNVERIFIED") && error.contains("destination"),
+            "unexpected reason: {error}"
         );
     }
 

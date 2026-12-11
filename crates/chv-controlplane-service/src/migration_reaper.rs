@@ -1544,7 +1544,13 @@ mod tests {
         .await
         .expect("read resume bookkeeping");
         assert_eq!(state.as_deref(), Some("pending"));
-        assert_eq!(stalled_secs, Some(3_600));
+        // The stall is computed from whole-second timestamps, so the elapsed
+        // value may cross the next second boundary between seeding and the
+        // reap tick.
+        assert!(
+            matches!(stalled_secs, Some(s) if (3_600..3_602).contains(&s)),
+            "unexpected stalled_secs: {stalled_secs:?}"
+        );
         assert!(attempts >= 1, "the reap tick must attempt the resume");
 
         // The reap ends control-plane ownership, so both detached agent tasks

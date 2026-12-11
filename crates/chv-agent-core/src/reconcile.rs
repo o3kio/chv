@@ -1163,6 +1163,15 @@ impl Reconciler {
         )
     }
 
+    /// Whether this node holds a prepared migration-standby ticket for exactly
+    /// this VM and volume (E09). While it does, the source still owns the
+    /// lease row and a re-attach acquire must be refused; that refusal is the
+    /// expected standby state, not provider drift.
+    async fn prepared_standby_volume(&self, vm_id: &str, volume_id: &str) -> bool {
+        let cache = self.cache.lock().await;
+        cache.vm_has_prepared_hint(vm_id).as_deref() == Some(volume_id)
+    }
+
     async fn reconcile_volumes(&mut self) -> Result<(), ChvError> {
         // M2.3 fail-closed: never run on an observe-only (core-managed)
         // Reconciler — the Core runtime is the sole provider effector.
@@ -1287,18 +1296,40 @@ impl Reconciler {
             // E07.3: a class-`nfs` re-attach acquires the CP grant before
             // stord is contacted. A refusal leaves the volume closed here.
             let lease = match &self.volume_leases {
-                Some(manager) => {
-                    manager
-                        .grant_for_open_with_options(
-                            &volume_id,
-                            backend_class,
-                            &locator,
-                            &open_options,
-                            &op_id,
-                            disk.read_only,
-                        )
-                        .await?
-                }
+                Some(manager) => match manager
+                    .grant_for_open_with_options(
+                        &volume_id,
+                        backend_class,
+                        &locator,
+                        &open_options,
+                        &op_id,
+                        disk.read_only,
+                    )
+                    .await
+                {
+                    Ok(lease) => lease,
+                    // E09: while the destination holds a prepared ticket the
+                    // source still owns the row, so the re-attach acquire is
+                    // refused `NFS_LEASE_HELD` on every tick until the control
+                    // plane activates `E+1`. That is the expected standby
+                    // state, not provider drift: reporting it fails
+                    // `reconcile_volumes` and drags the destination node to
+                    // `Degraded` before the migration can finish. The next
+                    // tick after activation acquires and promotes the ticket.
+                    Err(ChvError::LeaseRefused { ref code, .. })
+                        if code == "NFS_LEASE_HELD"
+                            && self.prepared_standby_volume(&vm_id, &volume_id).await =>
+                    {
+                        debug!(
+                            volume_id = %volume_id,
+                            vm_id = %vm_id,
+                            "prepared migration standby: the source still owns the volume \
+                             lease; skipping the re-attach until the control plane activates E+1"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
                 None if backend_class == "nfs" => {
                     return Err(ChvError::ControlPlaneUnavailable {
                         reason: format!(

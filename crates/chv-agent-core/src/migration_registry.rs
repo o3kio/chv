@@ -172,9 +172,20 @@ impl RegistryState {
         self.cancelled.insert(op_id.to_string(), now);
     }
 
-    fn take_fresh_cancelled(&mut self, op_id: &str) -> bool {
+    /// Consume a tombstone recorded for `op_id`, honouring it only if it can
+    /// belong to the dispatch that is registering now.
+    ///
+    /// The tombstone exists for one race: the control plane cancels an
+    /// operation whose `MigrateVm` RPC has not reached [`Self::insert`] yet.
+    /// A cancel for an *earlier* attempt must never abort a later retry that
+    /// reuses the same (stable) `operation_id`. The control plane cannot
+    /// cancel an attempt before dispatching it, so a tombstone older than the
+    /// current dispatch is necessarily stale: drop it and let the new task
+    /// run. Honouring every tombstone within the TTL would let a single
+    /// cancel from a failed attempt poison all retries for ten minutes.
+    fn take_fresh_cancelled(&mut self, op_id: &str, dispatch_started: Instant) -> bool {
         match self.cancelled.remove(op_id) {
-            Some(at) => at.elapsed() < CANCELLED_OP_TOMBSTONE_TTL,
+            Some(at) => at >= dispatch_started,
             None => false,
         }
     }
@@ -224,17 +235,23 @@ impl MigrationTaskRegistry {
             abort,
             cancel_token,
             Arc::new(TransferWindow::default()),
+            Instant::now(),
         );
     }
 
     /// Insert a tracked task together with the window its future uses to mark
     /// an in-flight, non-cancellable VMM transfer.
+    ///
+    /// `dispatch_started` is the instant the `MigrateVm` RPC that owns this
+    /// task began. It scopes cancel tombstones to the attempt they can
+    /// actually target (see [`RegistryState::take_fresh_cancelled`]).
     pub fn insert_with_transfer_window(
         &self,
         op_id: String,
         abort: AbortHandle,
         cancel_token: CancellationToken,
         transfer: Arc<TransferWindow>,
+        dispatch_started: Instant,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = guard.tasks.insert(
@@ -259,7 +276,7 @@ impl MigrationTaskRegistry {
         // migration. Arming the cancel first guarantees the task cannot enter
         // the transfer window after this point, so the abort is safe unless it
         // has already begun.
-        if guard.take_fresh_cancelled(&op_id) {
+        if guard.take_fresh_cancelled(&op_id, dispatch_started) {
             if let Some(task) = guard.tasks.get(&op_id) {
                 task.cancel_token.cancel();
                 if !task.transfer.arm_cancel() {
@@ -693,6 +710,7 @@ mod tests {
             handle.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            Instant::now(),
         );
         assert!(registry.transfer_in_progress("op-transfer"));
 
@@ -739,6 +757,7 @@ mod tests {
             handle.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            Instant::now(),
         );
         transfer.seal_unknown();
         let _ = handle.await;
@@ -768,6 +787,7 @@ mod tests {
     #[tokio::test]
     async fn tombstone_respects_late_registration_transfer_window() {
         let registry = Arc::new(MigrationTaskRegistry::new());
+        let dispatch_started = Instant::now();
         assert!(!registry.cancel("op-late-transfer"), "no task exists yet");
 
         let transfer = Arc::new(TransferWindow::default());
@@ -782,6 +802,7 @@ mod tests {
             task.abort_handle(),
             token.clone(),
             transfer.clone(),
+            dispatch_started,
         );
         assert!(
             token.is_cancelled(),
@@ -819,6 +840,7 @@ mod tests {
             task.abort_handle(),
             token.clone(),
             transfer.clone(),
+            Instant::now(),
         );
         let replacement = tokio::spawn(std::future::pending::<()>());
         registry.insert(
@@ -897,6 +919,7 @@ mod tests {
             task.abort_handle(),
             token.clone(),
             transfer.clone(),
+            Instant::now(),
         );
         assert!(registry.cancel("op-sync-transfer"));
         assert!(token.is_cancelled());
@@ -933,14 +956,15 @@ mod tests {
             .checked_sub(CANCELLED_OP_TOMBSTONE_TTL + Duration::from_secs(1))
             .expect("platform clock supports the test TTL");
         state.cancelled.insert("op-stale".to_string(), stale);
+        let dispatch_started = Instant::now();
         assert!(
-            !state.take_fresh_cancelled("op-stale"),
+            !state.take_fresh_cancelled("op-stale", dispatch_started),
             "an expired tombstone must not abort a late registration"
         );
 
         state.remember_cancelled("op-fresh");
-        assert!(state.take_fresh_cancelled("op-fresh"));
-        assert!(!state.take_fresh_cancelled("op-fresh"));
+        assert!(state.take_fresh_cancelled("op-fresh", dispatch_started));
+        assert!(!state.take_fresh_cancelled("op-fresh", dispatch_started));
     }
 
     /// A cancel that arrives before a delayed `MigrateVm` registers its task
@@ -948,11 +972,18 @@ mod tests {
     #[tokio::test]
     async fn cancel_before_registration_aborts_late_task() {
         let registry = Arc::new(MigrationTaskRegistry::new());
+        let dispatch_started = Instant::now();
         assert!(!registry.cancel("op-late"), "no task exists yet");
 
         let token = CancellationToken::new();
         let handle = tokio::spawn(std::future::pending::<()>());
-        registry.insert("op-late".to_string(), handle.abort_handle(), token.clone());
+        registry.insert_with_transfer_window(
+            "op-late".to_string(),
+            handle.abort_handle(),
+            token.clone(),
+            Arc::new(TransferWindow::default()),
+            dispatch_started,
+        );
 
         assert!(token.is_cancelled(), "tombstone must cancel the late task");
         let joined = tokio::time::timeout(Duration::from_secs(2), handle)
@@ -977,6 +1008,47 @@ mod tests {
         registry.insert("op-late".to_string(), handle.abort_handle(), token.clone());
         assert!(!token.is_cancelled());
         registry.remove("op-late");
+        handle.abort();
+    }
+
+    /// A cancel aimed at an earlier attempt must not poison a retry.
+    ///
+    /// `CancelMigration` carries the stable operation id, so a tombstone left
+    /// by attempt N also matches attempt N+1. The retry's dispatch necessarily
+    /// starts after the cancel was recorded, so the tombstone cannot belong to
+    /// it and must be dropped. This is the E09-lab failure where the reaper's
+    /// cleanup cancel aborted every later `MigrateVm` until the tombstone TTL
+    /// expired.
+    #[tokio::test]
+    async fn stale_tombstone_does_not_abort_a_later_attempt() {
+        let registry = Arc::new(MigrationTaskRegistry::new());
+        let operation_id = "op-retry";
+        assert!(!registry.cancel(operation_id), "no task exists yet");
+
+        // The retry's dispatch starts after the cancel was recorded.
+        let dispatch_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let token = CancellationToken::new();
+        let handle = tokio::spawn(std::future::pending::<()>());
+        registry.insert_with_transfer_window(
+            operation_id.to_string(),
+            handle.abort_handle(),
+            token.clone(),
+            Arc::new(TransferWindow::default()),
+            dispatch_started,
+        );
+
+        assert!(
+            !token.is_cancelled(),
+            "a tombstone older than the dispatch must not cancel the retry"
+        );
+        assert!(
+            registry.contains(operation_id),
+            "the retry must stay tracked and running"
+        );
+
+        registry.remove(operation_id);
         handle.abort();
     }
 

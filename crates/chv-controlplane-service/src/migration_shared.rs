@@ -313,18 +313,26 @@ async fn run_shared_state_machine(
         }
     };
 
-    // Check 15: no stale VM definition with this id already exists on the
-    // destination. A standby create over a live VM would hand the receiver a
-    // second writer.
-    if dest_client
-        .ping_vmm(
-            &state.dest_node_id,
-            &state.vm_id,
-            &format!("{}-dest-conflict", state.operation_id),
-        )
-        .await
-        .is_ok()
-    {
+    // Check 15: no *live* VM with this id already exists on the destination.
+    // A standby create over a live VM would hand the receiver a second writer.
+    //
+    // `alive` is the answer, not the RPC status: an agent that adopted a
+    // dead definition still answers `ping_vmm` successfully with
+    // `alive = false`. Treating transport success as a conflict wedged the
+    // lab (the destination refused every retry until the stale directory
+    // was removed by hand) and `create_vm` legitimately replaces dead
+    // definitions after cleaning their stale sockets.
+    let destination_has_live_vm = matches!(
+        dest_client
+            .ping_vmm(
+                &state.dest_node_id,
+                &state.vm_id,
+                &format!("{}-dest-conflict", state.operation_id),
+            )
+            .await,
+        Ok(response) if response.alive
+    );
+    if destination_has_live_vm {
         // Never delete the conflicting definition: this migration did not
         // create it, and it may be a live VM.
         rollback_before_send(

@@ -1662,6 +1662,33 @@ impl ProcessCloudHypervisorAdapter {
         Ok(proc.api_socket.clone())
     }
 
+    /// VM ids that currently have a tracked VMM process on this node.
+    pub async fn tracked_vm_ids(&self) -> Vec<String> {
+        self.vms.read().await.keys().cloned().collect()
+    }
+
+    /// Cloud Hypervisor's own view of a tracked VM's state.
+    ///
+    /// `vm.info` reports `Created`, `Running`, `Paused`, `Shutdown`, or
+    /// `BreakPoint`. Startup adoption rebuilds only the process map, so this
+    /// is the evidence used to restore the runtime bookkeeping after an agent
+    /// restart instead of guessing from the desired state.
+    pub async fn observed_vm_state(&self, vm_id: &str) -> Option<String> {
+        let api_socket = self.get_vm_socket(vm_id).await.ok()?;
+        let (status, body) =
+            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None)
+                .await
+                .ok()?;
+        if status != 200 {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()?
+            .get("state")?
+            .as_str()
+            .map(str::to_string)
+    }
+
     fn expect_status(status: u16, endpoint: &str) -> Result<(), ChvError> {
         if status != 200 && status != 204 {
             return Err(ChvError::Internal {
@@ -4416,7 +4443,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // opens the pty slave cloud-hypervisor allocated and reported in
         // vm.info. Both helpers fail closed: on error they kill the
         // spawned child so a console-less VM is never left running.
-        let console_io: OwnedFd = if serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE {
+        //
+        // `Off`/`Null` deliberately have no host-side endpoint: Cloud
+        // Hypervisor creates no console device. E09's destination standby
+        // uses `Off` because one VMM process cannot hold two listeners on
+        // one path, and the *incoming* migration config binds the serial
+        // socket during the receive `Config` step. The placeholder fd is
+        // the same honest "no console" endpoint re-adoption uses for a
+        // dead VMM, and no broadcaster runs, so nothing claims capture.
+        let serial_off = matches!(serial_mode, "Off" | "Null");
+        let serial_transport = if serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE {
+            SerialTransport::Socket(serial_socket_path.clone())
+        } else {
+            SerialTransport::Pty
+        };
+        let console_io: OwnedFd = if serial_off {
+            Self::eof_placeholder_fd()
+        } else if serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE {
             Self::connect_serial_socket(
                 &serial_socket_path,
                 &mut child,
@@ -4435,15 +4478,15 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         };
 
         let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
-        let serial_transport = if serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE {
-            SerialTransport::Socket(serial_socket_path.clone())
-        } else {
-            SerialTransport::Pty
-        };
 
         // Duplicate the descriptor for the broadcaster while retaining the
-        // owned console descriptor for the VM process map.
-        let broadcaster_fd = Self::dup_cloexec(&console_io).ok();
+        // owned console descriptor for the VM process map. A serial-off VM
+        // has no endpoint to read, so it starts no broadcaster.
+        let broadcaster_fd = if serial_off {
+            None
+        } else {
+            Self::dup_cloexec(&console_io).ok()
+        };
         // Claim capture alive only when a broadcaster will actually run.
         let broadcaster_alive = Arc::new(AtomicBool::new(broadcaster_fd.is_some()));
 
@@ -5643,6 +5686,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ),
             });
         }
+
+        // E09: the destination standby runs with the serial device off, so
+        // that Cloud Hypervisor can bind the serial socket carried by the
+        // incoming migration config. Now that the VMM owns the migrated VM,
+        // adopt its live device set: persist the received config (a later
+        // respawn or re-adoption must not regress to the serial-off standby
+        // payload) and re-acquire the console endpoint so guest output keeps
+        // flowing to the UI and console.log. Best-effort: a migration that
+        // committed is not failed by a console bookkeeping error.
+        self.adopt_received_vm(vm_id, &api_socket).await;
         Ok(())
     }
 
@@ -5837,6 +5890,122 @@ impl AdoptedVmHandle {
 }
 
 impl ProcessCloudHypervisorAdapter {
+    /// Post-receive bookkeeping for a migrated destination VM (E09).
+    ///
+    /// Two things change out from under the standby definition during a
+    /// receive: the VMM replaces its config with the source's (so the
+    /// persisted payload must follow), and it binds the serial listener the
+    /// source's config names (so the agent can attach a console reader).
+    /// Both are best-effort and logged; neither can un-commit the migration.
+    async fn adopt_received_vm(&self, vm_id: &str, api_socket: &Path) {
+        // Persist the live config so `respawn_vmm` and re-adoption use the
+        // migrated devices instead of the standby's serial-off payload.
+        match Self::ch_api_request_with_body(api_socket, "GET", "/api/v1/vm.info", None).await {
+            Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|info| info.get("config").cloned())
+            {
+                Some(config) => {
+                    if let Some(vm_dir) = api_socket.parent() {
+                        if let Err(e) =
+                            tokio::fs::write(vm_config_file(vm_dir), config.to_string()).await
+                        {
+                            warn!(
+                                vm_id = %vm_id,
+                                error = %e,
+                                "failed to persist the received vm config; a later respawn will use the standby payload"
+                            );
+                        }
+                    }
+                }
+                None => warn!(
+                    vm_id = %vm_id,
+                    "vm.info carried no config after migration; keeping the standby payload"
+                ),
+            },
+            Ok((status, _)) => warn!(
+                vm_id = %vm_id,
+                status = status,
+                "vm.info failed after migration; keeping the standby payload"
+            ),
+            Err(e) => warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "vm.info failed after migration; keeping the standby payload"
+            ),
+        }
+
+        let Some(vm_dir) = api_socket.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let socket_path = vm_dir.join("serial.sock");
+        let fresh = match Self::connect_serial_socket_once(&socket_path).await {
+            Ok(fd) => fd,
+            Err(e) => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %socket_path.display(),
+                    error = %e,
+                    "post-migration serial re-attach failed; console capture stays down until re-adoption"
+                );
+                return;
+            }
+        };
+        let dup = match Self::dup_cloexec(&fresh) {
+            Ok(fd) => fd,
+            Err(e) => {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %e,
+                    "post-migration serial dup failed; abandoning the fresh connection"
+                );
+                Self::abandon_serial_connection(vm_id, fresh, None).await;
+                return;
+            }
+        };
+        let (fanout, broadcaster_alive) = {
+            let map = self.vms.read().await;
+            match map.get(vm_id) {
+                Some(proc) => (proc.console_fanout.clone(), proc.broadcaster_alive.clone()),
+                None => return,
+            }
+        };
+        // Install the fresh endpoint under the map lock. If the VM left the
+        // map in the meantime (a delete won), hand both descriptors back so
+        // they are abandoned cleanly rather than dropped with a full receive
+        // queue.
+        let detached = {
+            let mut map = self.vms.write().await;
+            match map.get_mut(vm_id) {
+                Some(proc) => {
+                    proc.console_io = fresh;
+                    proc.serial_transport = SerialTransport::Socket(socket_path.clone());
+                    None
+                }
+                None => Some(fresh),
+            }
+        };
+        if let Some(fresh) = detached {
+            Self::abandon_serial_connection(vm_id, fresh, None).await;
+            Self::abandon_serial_connection(vm_id, dup, None).await;
+            return;
+        }
+        broadcaster_alive.store(true, Ordering::SeqCst);
+        Self::spawn_pty_broadcaster(
+            self.vms.clone(),
+            vm_id.to_string(),
+            dup,
+            SerialTransport::Socket(socket_path),
+            fanout,
+            broadcaster_alive,
+            self.console_draining.clone(),
+        );
+        info!(
+            vm_id = %vm_id,
+            "post-migration serial console re-attached"
+        );
+    }
+
     /// Re-derives a runtime map entry from the shared on-disk layout for
     /// a VM whose in-memory entry is gone — the force-stop residual (the
     /// force paths' only lasting effect is removing the entry; the

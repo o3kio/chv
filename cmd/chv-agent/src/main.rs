@@ -1799,6 +1799,54 @@ fn parsed_migration_advertise_addr(config: &AgentConfig) -> Option<std::net::Ipv
     }
 }
 
+/// Seed the runtime bookkeeping for VM VMMs adopted at startup.
+///
+/// This is the missing half of `adopt_running_vms`: the adapter rebuilds the
+/// process map, this restores the runtime records telemetry and reconciliation
+/// read. Only VMs with a desired-state fragment are recovered (the fragment
+/// supplies the generation and sizing); the state comes from Cloud Hypervisor,
+/// and a VMM that cannot answer is skipped rather than guessed at.
+async fn recover_adopted_vm_records(
+    adapter: &ProcessCloudHypervisorAdapter,
+    vm_runtime: &VmRuntime,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) {
+    for vm_id in adapter.tracked_vm_ids().await {
+        let Some(state) = adapter.observed_vm_state(&vm_id).await else {
+            warn!(
+                vm_id = %vm_id,
+                "adopted vm did not answer vm.info; leaving its runtime record unset"
+            );
+            continue;
+        };
+        let recovered = {
+            let cache = cache.lock().await;
+            cache.vm_fragments.get(&vm_id).and_then(|fragment| {
+                let raw = std::str::from_utf8(&fragment.spec_json).ok()?;
+                let spec = chv_agent_core::spec::VmSpec::from_json(raw).ok()?;
+                Some((fragment.generation.clone(), spec.cpus, spec.memory_bytes))
+            })
+        };
+        let Some((generation, cpus, memory_bytes)) = recovered else {
+            warn!(
+                vm_id = %vm_id,
+                "adopted vm has no decodable desired-state fragment; leaving its runtime record unset"
+            );
+            continue;
+        };
+        let runtime_status = VmRuntime::runtime_status_from_ch_state(&state);
+        vm_runtime
+            .record_adopted(&vm_id, generation, cpus, memory_bytes, runtime_status)
+            .await;
+        info!(
+            vm_id = %vm_id,
+            state = %state,
+            runtime_status = %runtime_status,
+            "recovered adopted vm runtime record"
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
@@ -2019,6 +2067,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm_runtime = VmRuntime::new(adapter.clone());
 
     let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+    // E09 lab finding: startup adoption rebuilds the adapter's process map but
+    // not the runtime bookkeeping. Without this, an agent restart makes
+    // reconciliation treat a live VM as missing (and try to re-create it over
+    // its own VMM), `start_vm` fail with NotFound, and telemetry stop
+    // refreshing the control plane's observed state. Seed the record from the
+    // state Cloud Hypervisor itself reports plus the desired-state fragment.
+    recover_adopted_vm_records(&process_adapter, &vm_runtime, &cache).await;
 
     // E01.3a §5 (upgrade window): a control plane upgraded before its agents
     // already minted a `server_certificate_serial` for a keypair this node

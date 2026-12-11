@@ -29,29 +29,25 @@ use tracing::{info, warn};
 
 use crate::controlplane_identity::ControlPlaneIdentity;
 
-/// Report a terminal source/destination migration failure to the control
-/// plane. Without this the CP only learned about a failed transfer when its
-/// cutover wait timed out; the E09-lab run showed how that delay lets a
-/// failed receive look like a successful send. Best-effort: the CP's
-/// post-send timeout path remains the backstop if the queue cannot be
-/// touched here.
-fn enqueue_migration_failure(
+/// Report a terminal source/destination migration outcome to the control
+/// plane.
+///
+/// The destination's `Completed` report is the only authoritative evidence
+/// that the handoff finished: Cloud Hypervisor exits the source VMM after a
+/// successful send, so the source's own probe can lose the API channel and
+/// report an unknown outcome for a transfer that actually completed. The CP
+/// holds an unverified source failure and waits for this report (bounded by
+/// its cutover deadline). Best-effort: if the queue cannot be touched here
+/// the CP's post-send timeout path remains the backstop.
+fn enqueue_migration_phase(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     node_id: &str,
     vm_id: &str,
     operation_id: &str,
+    phase: proto::MigrationPhase,
 ) {
-    let progress = crate::migration::build_progress(
-        node_id,
-        vm_id,
-        operation_id,
-        proto::MigrationPhase::Failed,
-        0,
-        0,
-        0,
-        0,
-        0.0,
-    );
+    let progress =
+        crate::migration::build_progress(node_id, vm_id, operation_id, phase, 0, 0, 0, 0, 0.0);
     if let Ok(mut cache) = cache.try_lock() {
         cache.enqueue_pending_message(
             crate::cache::PendingControlPlaneMessage::migration_progress(progress),
@@ -60,9 +56,40 @@ fn enqueue_migration_failure(
         tracing::warn!(
             vm_id = %vm_id,
             operation_id = %operation_id,
-            "cache locked, dropping the migration failure report"
+            phase = ?phase,
+            "cache locked, dropping the migration outcome report"
         );
     }
+}
+
+fn enqueue_migration_failure(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    enqueue_migration_phase(
+        cache,
+        node_id,
+        vm_id,
+        operation_id,
+        proto::MigrationPhase::Failed,
+    );
+}
+
+fn enqueue_migration_completed(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    enqueue_migration_phase(
+        cache,
+        node_id,
+        vm_id,
+        operation_id,
+        proto::MigrationPhase::Completed,
+    );
 }
 
 /// Interval between agent-auth rejection warnings. Prevents a broken or
@@ -5134,6 +5161,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::MigrateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        // E09: the dispatch instant scopes cancel tombstones to the attempt
+        // they can target. A `CancelMigration` left over from a failed attempt
+        // reuses the same stable operation id and must not abort a retry's
+        // freshly-registered task.
+        let dispatch_started = Instant::now();
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_vm")
             .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
@@ -5301,6 +5333,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     abort_handle,
                     cancel_token,
                     transfer,
+                    dispatch_started,
                 );
 
                 // Reaper: await the task, log terminal status, remove from registry.
@@ -5426,6 +5459,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     abort_handle,
                     cancel_token,
                     transfer,
+                    dispatch_started,
                 );
 
                 // H1: do not ACK the control plane until Cloud Hypervisor
@@ -5457,10 +5491,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let reap_op = operation_id.clone();
                 tokio::spawn(async move {
                     match handle.await {
-                        Ok(Ok(())) => tracing::info!(
-                            operation_id = %op_id_for_log,
-                            "destination migration task completed"
-                        ),
+                        // E09 §5.5: the receiver completing *is* the cutover.
+                        // Tell the control plane, or a source probe that lost
+                        // the exited VMM's API channel leaves a completed
+                        // handoff indistinguishable from a failed send.
+                        Ok(Ok(())) => {
+                            enqueue_migration_completed(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::info!(
+                                operation_id = %op_id_for_log,
+                                "destination migration task completed"
+                            );
+                        }
                         Ok(Err(e)) => {
                             enqueue_migration_failure(
                                 &cache_for_failure,
@@ -6075,6 +6121,7 @@ mod tests {
             task.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            Instant::now(),
         );
 
         let err =

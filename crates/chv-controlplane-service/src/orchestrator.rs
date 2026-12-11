@@ -3259,11 +3259,23 @@ impl Orchestrator {
             rng_src: Some(vm_row.hv_rng_src.unwrap_or_else(|| global.rng_src.clone())),
             watchdog: Some(vm_row.hv_watchdog.unwrap_or(global.watchdog)),
             landlock_enable: Some(vm_row.hv_landlock_enable.unwrap_or(global.landlock_enable)),
-            serial_mode: Some(
+            // E09 standby: the destination's pre-created VMM must not bind
+            // the serial unix socket. Cloud Hypervisor's receive path
+            // creates the console devices for the *incoming* config before
+            // dropping the ones it already holds, so a standby listener on
+            // the same path makes `UnixListener::bind` fail with
+            // EADDRINUSE and aborts the migration at the Config step
+            // (observed in the lab: "Failed to receive migratable
+            // component snapshot"). The source config carried by the
+            // migration recreates the Socket serial device on the
+            // destination.
+            serial_mode: Some(if standby {
+                "Off".to_string()
+            } else {
                 vm_row
                     .hv_serial_mode
-                    .unwrap_or_else(|| global.serial_mode.clone()),
-            ),
+                    .unwrap_or_else(|| global.serial_mode.clone())
+            }),
             console_mode: Some(
                 vm_row
                     .hv_console_mode

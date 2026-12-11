@@ -192,6 +192,24 @@ pub fn spawn_destination_migration(
                     error = %e,
                     "destination agent: receive-migration failed"
                 );
+                // A *definitive* receive failure means Cloud Hypervisor
+                // aborted the migration and the source resumed, so this
+                // standby VMM holds no guest. Leaving it behind keeps a live
+                // VMM on the destination: the retry's standby create is
+                // refused (`ensure_no_live_vmm`), and the control plane reads
+                // that as `MIGRATION_DEST_CONFLICT` forever. `is_outcome_unknown`
+                // is excluded deliberately — the receive worker may still be
+                // running and committing, so its VMM must survive.
+                if !is_outcome_unknown(&e) {
+                    if let Err(cleanup) = vm_runtime.delete_vm(&vm_id, Some(&operation_id)).await {
+                        warn!(
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            error = %cleanup,
+                            "destination agent: failed to remove the aborted standby VMM"
+                        );
+                    }
+                }
                 Err(e.to_string())
             }
         }
@@ -1675,6 +1693,7 @@ mod tests {
             task.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            std::time::Instant::now(),
         );
         assert!(registry.cancel("op-timeout"));
         assert!(

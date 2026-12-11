@@ -118,6 +118,56 @@ impl VmRuntime {
         self.failure_counts.write().await.remove(vm_id);
     }
 
+    /// Map Cloud Hypervisor's `vm.info` state to the runtime vocabulary.
+    ///
+    /// `--no-shutdown` keeps the VMM process alive after the guest powers
+    /// off, so `Shutdown` is a *stopped* VM (the VMM is only the shell), not
+    /// a missing one.
+    pub fn runtime_status_from_ch_state(state: &str) -> &'static str {
+        match state {
+            "Running" => "Running",
+            "Paused" => "Paused",
+            "Shutdown" => "Stopped",
+            _ => "Created",
+        }
+    }
+
+    /// Restore the observation/reconcile record for a VM whose VMM was
+    /// adopted at agent startup.
+    ///
+    /// Adoption rebuilds the adapter's *process* map, but the runtime map is
+    /// in-memory bookkeeping that is lost with the process. Without this,
+    /// reconciliation sees a `Running` VM as missing (and tries to re-create
+    /// it over its own live VMM), `start_vm` returns `NotFound`, and telemetry
+    /// never updates the control plane's observed state. The caller supplies
+    /// the state Cloud Hypervisor itself reports; an existing record is never
+    /// overwritten.
+    pub async fn record_adopted(
+        &self,
+        vm_id: &str,
+        generation: String,
+        cpus: u32,
+        memory_bytes: u64,
+        runtime_status: &str,
+    ) {
+        let mut map = self.vms.write().await;
+        if map.contains_key(vm_id) {
+            return;
+        }
+        map.insert(
+            vm_id.to_string(),
+            VmRecord {
+                vm_id: vm_id.to_string(),
+                observed_generation: generation,
+                runtime_status: runtime_status.to_string(),
+                last_error: None,
+                consecutive_failures: 0,
+                cpus,
+                memory_bytes,
+            },
+        );
+    }
+
     pub async fn stop_vm(
         &self,
         vm_id: &str,
@@ -509,5 +559,43 @@ mod tests {
         rt.record_failure("vm-phantom", "1", "prepare failed").await;
         assert!(rt.get("vm-phantom").await.is_none());
         assert_eq!(rt.consecutive_failures("vm-phantom").await, 1);
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_record_adopted_seeds_record_and_never_overwrites() {
+        let (rt, _mock) = test_runtime();
+        rt.record_adopted("vm-adopted", "9".to_string(), 4, 2048, "Running")
+            .await;
+        let rec = rt.get("vm-adopted").await.unwrap();
+        assert_eq!(rec.observed_generation, "9");
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.cpus, 4);
+        assert_eq!(rec.memory_bytes, 2048);
+        assert_eq!(rec.consecutive_failures, 0);
+
+        // A second recovery pass must not clobber live bookkeeping (e.g. a
+        // failure recorded between adoption and the recovery call).
+        rt.record_failure("vm-adopted", "9", "later failure").await;
+        rt.record_adopted("vm-adopted", "9".to_string(), 4, 2048, "Created")
+            .await;
+        assert_eq!(rt.get("vm-adopted").await.unwrap().runtime_status, "Failed");
+    }
+
+    #[test]
+    fn vm_runtime_maps_cloud_hypervisor_states() {
+        assert_eq!(
+            VmRuntime::runtime_status_from_ch_state("Running"),
+            "Running"
+        );
+        assert_eq!(VmRuntime::runtime_status_from_ch_state("Paused"), "Paused");
+        // `--no-shutdown`: a live VMM with a powered-off guest is Stopped.
+        assert_eq!(
+            VmRuntime::runtime_status_from_ch_state("Shutdown"),
+            "Stopped"
+        );
+        assert_eq!(
+            VmRuntime::runtime_status_from_ch_state("Created"),
+            "Created"
+        );
     }
 }
