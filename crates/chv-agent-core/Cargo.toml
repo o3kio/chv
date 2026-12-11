@@ -13,6 +13,9 @@ chv-config = { path = "../chv-config" }
 x509-parser = "0.18"
 chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 chv-monitoring-core = { path = "../chv-monitoring-core" }
+# The Core executor's `LeaseFenceOracle` trait is defined beside the runtime
+# that consults it; this crate implements the NodeCache-backed half.
+chv-agent-runtime-ch = { path = "../chv-agent-runtime-ch" }
 cellhv-core-types = { path = "../cellhv-core-types" }
 cellhv-core-operations = { path = "../cellhv-core-operations" }
 cellhv-core-executor = { path = "../cellhv-core-executor" }
@@ -45,8 +48,9 @@ sysinfo = "0.40"
 
 [dev-dependencies]
 metrics = { workspace = true }
+# `start_paused`/`advance` for the supervisor's aborted-tick timing tests.
+tokio = { workspace = true, features = ["test-util"] }
 cellhv-nodecache-migration = { path = "../cellhv-nodecache-migration" }
-chv-agent-runtime-ch = { path = "../chv-agent-runtime-ch" }
 cellhv-core-api = { path = "../cellhv-core-api" }
 http-body-util = "0.1"
 tempfile = { workspace = true }

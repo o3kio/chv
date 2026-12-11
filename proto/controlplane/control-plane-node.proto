@@ -58,6 +58,11 @@ message NodeInventory {
   string agent_advertise_addr = 15;
   // Advertised agent gRPC port. 0 for the Unix transport.
   uint32 agent_grpc_port = 16;
+  // Operator-provided NFS mount facts for the interim `nfs` class
+  // (ADR-031 §1.1, E07). Absent means "not reported / class not offered";
+  // the control plane deletes any previously persisted row so stale facts
+  // never outlive the report that withdrew them.
+  NfsMountFacts nfs_mount = 17;
 }
 
 // Agent gRPC transport advertised in inventory (ADR-029 §1/§4).
@@ -65,6 +70,44 @@ enum AgentTransport {
   AGENT_TRANSPORT_UNSPECIFIED = 0; // pre-E01 agent: no advertisement
   AGENT_TRANSPORT_UNIX = 1;
   AGENT_TRANSPORT_TCP = 2; // implies mTLS (ADR-029 §1)
+}
+
+// Validation status of an operator-provided NFS mount (E07 §8). The probe
+// reports one of these; UNSPECIFIED means an old/unknown reporter and is
+// never eligible for placement.
+enum NfsMountStatus {
+  NFS_MOUNT_STATUS_UNSPECIFIED = 0;
+  NFS_MOUNT_STATUS_OK = 1;
+  NFS_MOUNT_STATUS_UNMOUNTED = 2;
+  NFS_MOUNT_STATUS_WRONG_FSTYPE = 3;
+  NFS_MOUNT_STATUS_VERSION_UNSUPPORTED = 4;
+  NFS_MOUNT_STATUS_SOFT_MOUNT = 5;
+  NFS_MOUNT_STATUS_READ_ONLY = 6;
+  NFS_MOUNT_STATUS_SPARSE_UNSUPPORTED = 7;
+  NFS_MOUNT_STATUS_PROBE_HUNG = 8;
+  NFS_MOUNT_STATUS_PROBE_IO = 9;
+}
+
+// Facts from the agent's NFS mount probe. Every field is best-effort; on
+// failure the fields gathered before the error are still reported and
+// `status` carries the typed error.
+message NfsMountFacts {
+  string mount_path = 1;
+  // Normalized `server:/export` exactly as the kernel reports it.
+  string export_source = 2;
+  string fsid = 3;
+  string fstype = 4;
+  string version = 5;
+  string options = 6;
+  bool writable = 7;
+  bool sparse_capable = 8;
+  optional uint32 uid = 9;
+  optional uint32 gid = 10;
+  uint64 capacity_bytes = 11;
+  uint64 available_bytes = 12;
+  int64 validated_unix_ms = 13;
+  NfsMountStatus status = 14;
+  string detail = 15;
 }
 
 // Who owns lifecycle mutation authority on a node. Mirrors the agent
@@ -170,6 +213,22 @@ message ApplyVolumeDesiredStateRequest {
   DesiredStateFragment fragment = 4;
 }
 
+// Side-effect-free backfill of the generation this node observed for a
+// volume. Destroy dispatch calls it with the caller's pre-delete
+// `expected_generation` so a volume created or attached before the agent
+// recorded volume generations can still satisfy the delete equality
+// precondition. The control plane's accept-time comparison against
+// `volume_desired_state.desired_generation` remains the authoritative
+// guard; this only records the journaled caller generation on the node.
+// It is idempotent and monotonic (an older value never replaces a newer
+// observation), and it does not mount, open, attach, or destroy anything.
+message ObserveVolumeGenerationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 generation = 4;
+}
+
 message ApplyNetworkDesiredStateRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -260,6 +319,21 @@ message DeleteVolumeRequest {
   string node_id = 2;
   string volume_id = 3;
   string backend_class = 4;
+  // E07.2c: the destroy needs the SAME export identity the create
+  // carries (mount path, fsid, image format, migratability). A delete
+  // has no `VolumeMutationSpec` to reuse, and `backend_class` alone
+  // cannot shape a safe absolute locator: an `nfs` destroy without
+  // this block must be refused rather than guessed as a relative
+  // `{volume_id}.img` under stord's runtime dir. The payload is
+  // `{"nfs": {...}}` (the create payload's nfs block); empty bytes =
+  // no block, byte-identical to the pre-E07 non-nfs delete.
+  bytes volume_spec_json = 5;
+  // Contract §4 rule 10: the generation the caller observed and expects
+  // to destroy. The BFF compares it to `volume_desired_state.
+  // desired_generation` at accept and stores it on the operation; the
+  // agent requires equality with the generation it last observed before
+  // unlinking the backing store. Zero is refused (no expected value).
+  uint64 expected_generation = 6;
 }
 
 // #355 (design docs/design/issue-355-network-policy-dispatch.md, §3
@@ -575,6 +649,10 @@ service ReconcileService {
   rpc ApplyVolumeDesiredState(ApplyVolumeDesiredStateRequest) returns (AckResponse);
   rpc ApplyNetworkDesiredState(ApplyNetworkDesiredStateRequest) returns (AckResponse);
   rpc AcknowledgeDesiredStateVersion(AcknowledgeDesiredStateVersionRequest) returns (AckResponse);
+  // Backfill-only recovery for pre-upgrade volumes (see
+  // ObserveVolumeGenerationRequest): the node records a generation without
+  // any storage side effect.
+  rpc ObserveVolumeGeneration(ObserveVolumeGenerationRequest) returns (AckResponse);
 }
 
 service LifecycleService {
@@ -899,4 +977,145 @@ message ResolveInspectRequiredOperationRequest {
   string disposition = 4;
   // Required operator inspection evidence recorded in the journal.
   string note = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Volume lease authority (D-CL1, E07.3/E07.4)
+// ---------------------------------------------------------------------------
+//
+// The control-plane database is the only arbiter. The agent asks the CP for a
+// grant, writes the export-side witness only after the commit, and compares
+// epochs. `GetVolumeLease` returns the live claim; an absent claim is reported
+// as an absent message (the volume is `free`), never invented as healthy.
+//
+// Activating a prepared handoff is deliberately NOT an agent-facing RPC. A
+// destination self-declaring that the source stopped would be a split-brain
+// grant, so activation stays a control-plane-internal store operation for the
+// E09 orchestrator after it verifies the source paused/stopped (or records a
+// BMC/PDU fence). Agents may only Acquire (write / handoff_prepare), Renew,
+// Release, Get, and ReportVolumeLeaseViolation.
+//
+// `ReportVolumeLeaseViolation` is the fail-closed arm of D-CL1 rule 3: when
+// the holder can neither pause nor stop its VMs after a failed renewal it
+// reports `write_unfenced`, and the control plane durably closes the volume
+// as `suspect` (`violation_reason` records the kind and reason). A `suspect`
+// volume refuses every new grant, renewal, release, and handoff activation
+// until an operator reconciles it. There is no v1 operator reconciliation
+// tool; refusing is the safe direction.
+//
+// All RPCs are additive to `chv.controlplane.node.v1`; no existing message or
+// field changes.
+
+enum VolumeLeaseState {
+  VOLUME_LEASE_STATE_UNSPECIFIED = 0;
+  // Defined by the contract but never stored: absence of a live row is free.
+  VOLUME_LEASE_STATE_FREE = 1;
+  VOLUME_LEASE_STATE_HELD = 2;
+  VOLUME_LEASE_STATE_HANDOFF_PREPARED = 3;
+  VOLUME_LEASE_STATE_HANDOFF_ACTIVE = 4;
+  VOLUME_LEASE_STATE_FENCED = 5;
+  VOLUME_LEASE_STATE_SUSPECT = 6;
+}
+
+enum VolumeLeasePurpose {
+  VOLUME_LEASE_PURPOSE_UNSPECIFIED = 0;
+  VOLUME_LEASE_PURPOSE_WRITE = 1;
+  VOLUME_LEASE_PURPOSE_HANDOFF_PREPARE = 2;
+}
+
+message VolumeLease {
+  string volume_id = 1;
+  string owner_node_id = 2;
+  uint64 epoch = 3;
+  VolumeLeaseState state = 4;
+  string operation_id = 5;
+  VolumeLeasePurpose purpose = 6;
+  int64 acquired_unix_ms = 7;
+  int64 renewed_unix_ms = 8;
+  int64 expires_unix_ms = 9;
+  // Set only while state == HANDOFF_PREPARED. The destination has no write
+  // and no guest-execution authority until the CP-internal activation step
+  // (E09 orchestrator) succeeds.
+  optional string handoff_destination_node_id = 10;
+  optional uint64 handoff_epoch = 11;
+  // Set only when the volume was closed by a reported violation (for example
+  // `write_unfenced`). The row is `suspect`; this is the durable operator
+  // explanation, never a grant.
+  optional string violation_reason = 12;
+}
+
+message AcquireVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string operation_id = 4;
+  VolumeLeasePurpose purpose = 5;
+}
+
+message AcquireVolumeLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message RenewVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  // The epoch the caller believes it holds. A mismatch is NFS_LEASE_STALE.
+  uint64 epoch = 4;
+}
+
+message RenewVolumeLeaseResponse {
+  VolumeLease lease = 1;
+}
+
+message ReleaseVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 epoch = 4;
+  // Operator/agent reason recorded on the released row.
+  string reason = 5;
+}
+
+message ReleaseVolumeLeaseResponse {
+  // Release is idempotent: a missing claim is success.
+  bool released = 1;
+}
+
+message GetVolumeLeaseRequest {
+  RequestMeta meta = 1;
+  string volume_id = 2;
+}
+
+message GetVolumeLeaseResponse {
+  // Absent when the volume has no live claim (free).
+  VolumeLease lease = 1;
+}
+
+// Fail-closed report from the current holder (D-CL1 rule 3). Only the node
+// that owns the live row at `epoch` may report; a wrong node/epoch is
+// `NFS_LEASE_STALE`, and no live row is `NFS_LEASE_FENCED`. Reporting
+// `write_unfenced` closes the volume as `suspect` without releasing it.
+message ReportVolumeLeaseViolationRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  uint64 epoch = 4;
+  // e.g. "write_unfenced"
+  string kind = 5;
+  string reason = 6;
+}
+
+message ReportVolumeLeaseViolationResponse {
+  // True when this call durably closed the volume; false when the same
+  // violation was already recorded (idempotent replay).
+  bool recorded = 1;
+}
+
+service VolumeLeaseService {
+  rpc AcquireVolumeLease(AcquireVolumeLeaseRequest) returns (AcquireVolumeLeaseResponse);
+  rpc RenewVolumeLease(RenewVolumeLeaseRequest) returns (RenewVolumeLeaseResponse);
+  rpc ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (ReleaseVolumeLeaseResponse);
+  rpc GetVolumeLease(GetVolumeLeaseRequest) returns (GetVolumeLeaseResponse);
+  rpc ReportVolumeLeaseViolation(ReportVolumeLeaseViolationRequest) returns (ReportVolumeLeaseViolationResponse);
 }

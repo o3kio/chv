@@ -618,13 +618,15 @@ async fn usage_meters_include_standalone_volume_bytes() {
 // ─────────────────────────────────────────────────────────────────────
 
 /// POST /v1/volumes/delete as the operator `sub` (the #522 PR 2 route).
+/// The fixture volumes here all sit at generation 1, so the contract §4
+/// rule 10 precondition is the observed generation 1.
 async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode, Value) {
     let token = token_for(state, sub, "operator");
     post(
         state,
         &token,
         "/v1/volumes/delete",
-        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":1}}"#),
     )
     .await
 }
@@ -639,14 +641,23 @@ async fn a_deleting_volume_stops_accruing_for_owner_and_attacher() {
     // both usage meters, and the quota-check meter.
     let state = build_state().await;
     seed_node(&state, "n-1").await;
-    // Bob's VM is 'Deleting' — the DP5 refinement that makes a volume
-    // attached to a deleted VM deletable (its attachment still accrues
+    // Bob's VM is 'Deleting' AND observed stopped — the DP5 refinement
+    // that makes a volume attached to a deleted VM deletable, now gated
+    // on the observed runtime state (a delete intent alone can be
+    // journaled while the guest still runs; its attachment still accrues
     // to Bob until the volume's own tombstone lands).
     seed_vm(&state, "vm-bob", "u-bob").await;
     sqlx::query("UPDATE vm_desired_state SET desired_status = 'Deleting' WHERE vm_id = 'vm-bob'")
         .execute(&state.pool)
         .await
         .expect("tombstone bob's vm");
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES ('vm-bob', 1, 'Stopped')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("observe bob's vm stopped");
     // 1 GiB owned by u-alice, attached to u-bob's VM, kind 'data' (the
     // DP6 gate) — the cross-user shape of test (c).
     seed_volume(&state, "vol-cross", "u-alice", GIB, Some("vm-bob")).await;

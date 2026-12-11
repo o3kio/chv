@@ -32,7 +32,7 @@ A container leg or several processes on one kernel never counts as
 | E04 | `E04-snapshot-clone.md` | stopped/running snapshot, clone, agent restart mid-copy, no second writer | 3-node and 5-node KVM |
 | E05 | `E05-inventory-placement.md` | tie-break determinism, unsatisfiable refusal, stale generation, anti-affinity | 3-node and 5-node KVM |
 | E06 | `E06-observability.md` | scrape output, canonical metric/label sets, stale evidence → `Unknown`, alert firing | CP + 3-node and 5-node KVM |
-| E07 | `E07-nfs-class.md` | mount validation, raw lifecycle, lease acquire/renew/release/steal, witness crash recovery | 3-node KVM + NFS server |
+| E07 | [`E07-nfs-class.md`](E07-nfs-class.md) | mount validation, raw lifecycle, lease acquire/renew/release/steal, witness crash recovery | 3-node KVM + NFS server |
 | E08 | `E08-volume-migration.md` | offline local→NFS copy, checksum, rollback, lease handoff | 3-node KVM + NFS server |
 | E09 | `E09-live-migration.md` | preflight refusal matrix, cutover, measured blackout, activation failure, split-VM prevention, no source resume | 3-node and 5-node KVM + NFS |
 | E10 | `E10-rolling-upgrade.md` | N-1 lane with real binaries, drain/evacuate, abort, stop-based bootstrap | 3-node and 5-node KVM |

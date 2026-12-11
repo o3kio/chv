@@ -119,10 +119,41 @@ impl InventoryReporter {
         &self,
         fabric: FabricIdentity,
     ) -> proto::NodeInventory {
+        self.build_inventory_inner(fabric, None)
+    }
+
+    /// Build inventory carrying the cycle's NFS report (E07.1c).
+    ///
+    /// The report's facts are always attached when present; `nfs` is
+    /// appended to `storage_classes` only when the report says the mount
+    /// qualifies *and* this node's stord backend is the file backend that
+    /// can serve it. A `None` report (feature disabled) reports no facts,
+    /// so the control plane deletes any persisted row.
+    pub fn build_inventory_with_nfs_and_fabric_identity(
+        &self,
+        fabric: FabricIdentity,
+        nfs_report: Option<&crate::nfs_advertisement::NfsInventoryReport>,
+    ) -> proto::NodeInventory {
+        self.build_inventory_inner(fabric, nfs_report)
+    }
+
+    fn build_inventory_inner(
+        &self,
+        fabric: FabricIdentity,
+        nfs_report: Option<&crate::nfs_advertisement::NfsInventoryReport>,
+    ) -> proto::NodeInventory {
         let mut hypervisor_capabilities = Vec::new();
         if Self::probe_kvm_available() {
             hypervisor_capabilities.push("kvm".to_string());
         }
+
+        let mut storage_classes = self.stord_backend.offered_storage_classes();
+        let nfs_mount = nfs_report.map(|report| {
+            if report.advertise_class && !storage_classes.iter().any(|class| class == "nfs") {
+                storage_classes.push("nfs".to_string());
+            }
+            crate::nfs_advertisement::to_proto_facts(&report.facts)
+        });
 
         // ADR-029 §4: advertise the parsed listener declaration verbatim. The
         // endpoint is never derived from the node id or socket path.
@@ -148,7 +179,7 @@ impl InventoryReporter {
             // from the parsed stord config. The pre-#379 directory probe
             // is gone: it reported "localdisk" on LVM nodes and invented
             // an "nfs" class no stord backend serves.
-            storage_classes: self.stord_backend.offered_storage_classes(),
+            storage_classes,
             network_capabilities: vec![],
             labels: std::collections::HashMap::new(),
             hypervisor_capabilities,
@@ -159,6 +190,7 @@ impl InventoryReporter {
             agent_transport: agent_transport as i32,
             agent_advertise_addr,
             agent_grpc_port,
+            nfs_mount,
         }
     }
 
@@ -429,5 +461,59 @@ mod tests {
         let inventory = reporter.build_inventory_with_fabric_identity(identity);
         assert_eq!(inventory.wireguard_public_key, "wg-pub-key-1");
         assert_eq!(inventory.underlay_mtu, 1500);
+    }
+
+    fn nfs_report(advertise_class: bool) -> crate::nfs_advertisement::NfsInventoryReport {
+        crate::nfs_advertisement::NfsInventoryReport {
+            facts: crate::nfs_mount::NfsMountFacts {
+                mount_path: "/mnt/chv-shared".to_string(),
+                validated_unix_ms: 1_700_000_000_000,
+                ..crate::nfs_mount::NfsMountFacts::default()
+            },
+            advertise_class,
+        }
+    }
+
+    #[test]
+    fn inventory_without_report_reports_no_nfs_facts_or_class() {
+        let reporter = InventoryReporter::new("n", "h");
+        let inventory =
+            reporter.build_inventory_with_nfs_and_fabric_identity(FabricIdentity::default(), None);
+        assert_eq!(inventory.storage_classes, vec!["local"]);
+        assert!(inventory.nfs_mount.is_none());
+    }
+
+    #[test]
+    fn inventory_with_eligible_report_advertises_local_and_nfs() {
+        let reporter = InventoryReporter::new("n", "h");
+        let report = nfs_report(true);
+        let inventory = reporter
+            .build_inventory_with_nfs_and_fabric_identity(FabricIdentity::default(), Some(&report));
+        assert_eq!(inventory.storage_classes, vec!["local", "nfs"]);
+        let facts = inventory.nfs_mount.expect("facts must be reported");
+        assert_eq!(facts.mount_path, "/mnt/chv-shared");
+        assert_eq!(facts.validated_unix_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn inventory_with_ineligible_report_reports_facts_without_class() {
+        let reporter = InventoryReporter::new("n", "h");
+        let report = nfs_report(false);
+        let inventory = reporter
+            .build_inventory_with_nfs_and_fabric_identity(FabricIdentity::default(), Some(&report));
+        assert_eq!(inventory.storage_classes, vec!["local"]);
+        assert!(inventory.nfs_mount.is_some(), "facts are still reported");
+    }
+
+    #[test]
+    fn inventory_never_duplicates_nfs_class() {
+        let reporter = InventoryReporter::new("n", "h").with_stord_backend(StordBackendInfo {
+            backend_class: "nfs".to_string(),
+            lvm_volume_group: None,
+        });
+        let report = nfs_report(true);
+        let inventory = reporter
+            .build_inventory_with_nfs_and_fabric_identity(FabricIdentity::default(), Some(&report));
+        assert_eq!(inventory.storage_classes, vec!["nfs"]);
     }
 }

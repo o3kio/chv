@@ -532,6 +532,11 @@ mod tests {
                         size_bytes: None,
                         seed_from: None,
                         backend_class: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        direct: None,
                     }];
                     def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
                         attachment_id: "nic-0".to_string(),
@@ -608,6 +613,11 @@ mod tests {
                         size_bytes: None,
                         seed_from: None,
                         backend_class: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        direct: None,
                     },
                 },
             ),

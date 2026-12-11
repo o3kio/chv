@@ -24,6 +24,7 @@
 
 use crate::cache::NodeCache;
 use crate::daemon_clients::{NwdClient, StordClient};
+use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
@@ -40,6 +41,10 @@ use std::sync::Arc;
 pub struct AgentResourceController {
     stord_socket: PathBuf,
     nwd_socket: PathBuf,
+    /// E07.3: class-`nfs` opens acquire a CP grant before stord is contacted
+    /// and releases it after the session closes. `None` fails closed for
+    /// `nfs` (no grant can be obtained); every other class is unaffected.
+    volume_leases: Option<VolumeLeaseManager>,
 }
 
 impl AgentResourceController {
@@ -47,7 +52,21 @@ impl AgentResourceController {
         Self {
             stord_socket,
             nwd_socket,
+            volume_leases: None,
         }
+    }
+
+    /// Install the agent's class-`nfs` lease coordinator (E07.3). Builder
+    /// shape, mirroring the other optional authorities on this controller.
+    pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
+        self.volume_leases = Some(volume_leases);
+        self
+    }
+
+    /// Whether this controller can authorize class-`nfs` opens. Diagnostic
+    /// for composition tests: an `nfs` open without it fails closed.
+    pub fn has_volume_leases(&self) -> bool {
+        self.volume_leases.is_some()
     }
 
     /// Network ids nwd currently owns in its in-memory topology table.
@@ -76,13 +95,71 @@ impl HostResourceController for AgentResourceController {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        read_only: bool,
         options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
-        let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
-            .open_volume_with_options(volume_id, backend_class, locator, options, operation_id)
+        let lease = match &self.volume_leases {
+            Some(manager) => {
+                // The `read_only` intent rides the trait so this seam can
+                // refuse a read-only `nfs` disk before the CP is contacted:
+                // v1 has no shared-reader authority, and acquiring here
+                // would take (and fence) the writer's write lease.
+                manager
+                    .grant_for_open_with_options(
+                        volume_id,
+                        backend_class,
+                        locator,
+                        &options,
+                        operation_id.unwrap_or(""),
+                        read_only,
+                    )
+                    .await?
+            }
+            None if backend_class == "nfs" => {
+                return Err(chv_errors::ChvError::ControlPlaneUnavailable {
+                    reason:
+                        "class nfs open requires a volume lease authority, and none is configured"
+                            .to_string(),
+                });
+            }
+            None => None,
+        };
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    let _ = manager.release(volume_id, REASON_VM_DELETE).await;
+                }
+                return Err(error);
+            }
+        };
+        match client
+            .open_volume_with_options(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                lease,
+                operation_id,
+            )
             .await
+        {
+            Ok(opened) => Ok(opened),
+            Err(error) => {
+                // The grant committed but the handle never existed.
+                if let Some(manager) = &self.volume_leases {
+                    if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                        tracing::warn!(
+                            volume_id,
+                            error = %release_error,
+                            "volume lease release after a failed open also failed"
+                        );
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn attach_volume_to_vm(
@@ -93,9 +170,13 @@ impl HostResourceController for AgentResourceController {
         operation_id: Option<&str>,
     ) -> Result<(String, String), ChvError> {
         let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
+        let attached = client
             .attach_volume_to_vm(volume_id, vm_id, attachment_handle, operation_id)
-            .await
+            .await?;
+        if let Some(manager) = &self.volume_leases {
+            manager.mark_attached(volume_id, vm_id);
+        }
+        Ok(attached)
     }
 
     async fn detach_volume_from_vm(
@@ -108,7 +189,11 @@ impl HostResourceController for AgentResourceController {
         let mut client = StordClient::connect(&self.stord_socket).await?;
         client
             .detach_volume_from_vm(volume_id, vm_id, force, operation_id)
-            .await
+            .await?;
+        if let Some(manager) = &self.volume_leases {
+            manager.mark_detached(volume_id, vm_id);
+        }
+        Ok(())
     }
 
     async fn close_volume(
@@ -120,7 +205,21 @@ impl HostResourceController for AgentResourceController {
         let mut client = StordClient::connect(&self.stord_socket).await?;
         client
             .close_volume(volume_id, attachment_handle, operation_id)
-            .await
+            .await?;
+        // E07.3: the session is closed, so this node's write authority ends.
+        // Release the CP row first and the witness second; a release failure
+        // says so but never makes the close fail (the safe direction is a
+        // still-leased volume, not a resurrected writer).
+        if let Some(manager) = &self.volume_leases {
+            if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                tracing::warn!(
+                    volume_id,
+                    error = %error,
+                    "volume lease release after close failed; the volume may stay leased"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn close_detached_volume_sessions(
@@ -129,9 +228,25 @@ impl HostResourceController for AgentResourceController {
         operation_id: Option<&str>,
     ) -> Result<usize, ChvError> {
         let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
+        let closed = client
             .close_detached_volume_sessions(volume_id, operation_id)
-            .await
+            .await?;
+        // E07.3: the delete path closes detached sessions here instead of
+        // the single-handle `close_volume`. Only release when a session was
+        // actually closed: zero closed rows can mean a live attachment is
+        // still using the volume, whose authority must survive.
+        if closed > 0 {
+            if let Some(manager) = &self.volume_leases {
+                if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %error,
+                        "volume lease release after detached-session close failed; the volume may stay leased"
+                    );
+                }
+            }
+        }
+        Ok(closed)
     }
 
     async fn ensure_network_topology(
@@ -344,6 +459,10 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
 mod tests {
     use super::*;
     use crate::cache::{DesiredStateFragment, VmNicAttachment};
+    use chv_stord_api::chv_stord_api as stord_proto;
+    use chv_stord_api::chv_stord_api::storage_service_server::StorageService;
+    use std::sync::Mutex as StdMutex;
+    use tonic::{Request, Response, Status};
 
     fn fragment(vm_id: &str, spec_json: &str) -> DesiredStateFragment {
         DesiredStateFragment {
@@ -453,5 +572,480 @@ mod tests {
             .observed_attachments("vm-unknown")
             .await;
         assert!(attachments.is_empty());
+    }
+
+    // ---- E07.3 class-`nfs` lease seam ------------------------------------
+
+    #[tokio::test]
+    async fn nfs_open_without_a_lease_manager_is_refused_before_any_stord_call() {
+        let dir = tempfile::tempdir().unwrap();
+        // The socket is deliberately absent: reaching stord would produce a
+        // different (I/O) error, so the exact lease refusal proves no call.
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        );
+
+        let error = controller
+            .open_volume(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                false,
+                HashMap::new(),
+                Some("op-open"),
+            )
+            .await
+            .expect_err("an nfs open without a lease manager must fail closed");
+        match error {
+            ChvError::ControlPlaneUnavailable { reason } => {
+                assert!(
+                    reason.contains("requires a volume lease authority"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected ControlPlaneUnavailable, got {other:?}"),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingStord {
+        leases: Arc<StdMutex<Vec<Option<stord_proto::VolumeLeaseGrant>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl StorageService for RecordingStord {
+        async fn open_volume(
+            &self,
+            req: Request<stord_proto::OpenVolumeRequest>,
+        ) -> Result<Response<stord_proto::OpenVolumeResponse>, Status> {
+            let inner = req.into_inner();
+            self.leases.lock().unwrap().push(inner.lease.clone());
+            Ok(Response::new(stord_proto::OpenVolumeResponse {
+                result: Some(stord_proto::Result {
+                    status: "ok".to_string(),
+                    error_code: String::new(),
+                    human_summary: String::new(),
+                }),
+                volume_id: inner.volume_id,
+                attachment_handle: "handle-1".to_string(),
+                export_kind: String::new(),
+                export_path: String::new(),
+            }))
+        }
+
+        async fn list_volume_sessions(
+            &self,
+            _req: Request<stord_proto::ListVolumeSessionsRequest>,
+        ) -> Result<Response<stord_proto::ListVolumeSessionsResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn close_volume(
+            &self,
+            _req: Request<stord_proto::CloseVolumeRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn release_volume_lease(
+            &self,
+            _req: Request<stord_proto::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Ok(Response::new(stord_proto::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
+        }
+        async fn destroy_volume(
+            &self,
+            _req: Request<stord_proto::DestroyVolumeRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn get_volume_health(
+            &self,
+            _req: Request<stord_proto::VolumeHealthRequest>,
+        ) -> Result<Response<stord_proto::VolumeHealthResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn attach_volume_to_vm(
+            &self,
+            _req: Request<stord_proto::AttachVolumeToVmRequest>,
+        ) -> Result<Response<stord_proto::AttachVolumeToVmResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn detach_volume_from_vm(
+            &self,
+            _req: Request<stord_proto::DetachVolumeFromVmRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn resize_volume(
+            &self,
+            _req: Request<stord_proto::ResizeVolumeRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn prepare_snapshot(
+            &self,
+            _req: Request<stord_proto::PrepareSnapshotRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn prepare_clone(
+            &self,
+            _req: Request<stord_proto::PrepareCloneRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn restore_snapshot(
+            &self,
+            _req: Request<stord_proto::RestoreSnapshotRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn delete_snapshot(
+            &self,
+            _req: Request<stord_proto::DeleteSnapshotRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn set_device_policy(
+            &self,
+            _req: Request<stord_proto::SetDevicePolicyRequest>,
+        ) -> Result<Response<stord_proto::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn trigger_disk_migration(
+            &self,
+            _req: Request<stord_proto::TriggerDiskMigrationRequest>,
+        ) -> Result<Response<stord_proto::TriggerDiskMigrationResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn get_disk_migration_status(
+            &self,
+            _req: Request<stord_proto::GetDiskMigrationStatusRequest>,
+        ) -> Result<Response<stord_proto::GetDiskMigrationStatusResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn resume_disk_migration(
+            &self,
+            _req: Request<stord_proto::ResumeDiskMigrationRequest>,
+        ) -> Result<Response<stord_proto::ResumeDiskMigrationResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+    }
+
+    struct GrantingAuthority;
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for GrantingAuthority {
+        async fn acquire(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            operation_id: &str,
+            _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Ok(
+                control_plane_node_api::control_plane_node_api::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: node_id.to_string(),
+                    epoch: 7,
+                    state: control_plane_node_api::control_plane_node_api::VolumeLeaseState::Held
+                        as i32,
+                    operation_id: operation_id.to_string(),
+                    purpose:
+                        control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
+                            as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: 1_700_000_030_000,
+                    handoff_destination_node_id: None,
+                    handoff_epoch: None,
+                    violation_reason: None,
+                },
+            )
+        }
+
+        async fn renew(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: format!("unexpected renew for {volume_id} on {node_id} at {epoch}"),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(None)
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            Ok(true)
+        }
+    }
+
+    /// Authority that counts acquisition attempts and refuses them. A
+    /// read-only `nfs` Core open must be refused before this is reached.
+    #[derive(Clone, Default)]
+    struct CountingAuthority {
+        acquires: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for CountingAuthority {
+        async fn acquire(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _operation_id: &str,
+            _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            self.acquires
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ChvError::Internal {
+                reason: format!(
+                    "read-only nfs volume {volume_id} must be refused before acquisition"
+                ),
+            })
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected renew in a read-only refusal test".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(None)
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected violation report in a read-only refusal test".to_string(),
+            })
+        }
+    }
+
+    struct NoopWitness;
+
+    /// Witness releaser that counts calls, so a refusal test can assert the
+    /// Core seam never reached the export witness either.
+    struct CountingWitness {
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::LeaseWitnessReleaser for CountingWitness {
+        async fn release(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: &HashMap<String, String>,
+            _holder_node_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::LeaseWitnessReleaser for NoopWitness {
+        async fn release(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: &HashMap<String, String>,
+            _holder_node_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn nfs_open_with_a_manager_acquires_and_sends_the_exact_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let sink = RecordingStord::default();
+        let recorded = sink.leases.clone();
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(stord_proto::storage_service_server::StorageServiceServer::new(sink))
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .unwrap();
+        });
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        let (opened_volume, attachment_handle, export_path) = controller
+            .open_volume(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                false,
+                HashMap::new(),
+                Some("op-open"),
+            )
+            .await
+            .expect("a manager-authorized nfs open succeeds");
+
+        assert_eq!(opened_volume, "vol-1");
+        assert_eq!(attachment_handle, "handle-1");
+        assert_eq!(export_path, "");
+        let (grant_epoch, grant_holder, grant_operation) = {
+            let leases = recorded.lock().unwrap();
+            let grant = leases[0].as_ref().expect("open carries a lease grant");
+            (
+                grant.lease_epoch,
+                grant.lease_holder_node_id.clone(),
+                grant.lease_operation_id.clone(),
+            )
+        };
+        assert_eq!(grant_epoch, 7);
+        assert_eq!(grant_holder, "node-1");
+        assert_eq!(grant_operation, "op-open");
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(7)
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_read_only_open_through_the_core_seam_is_refused_before_any_grant_or_stord_call() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both sockets are deliberately absent: reaching the CP or stord
+        // would surface a different error, so the exact typed refusal
+        // proves neither was contacted.
+        let acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let authority = CountingAuthority {
+            acquires: acquires.clone(),
+        };
+        let witness = CountingWitness {
+            releases: witness_releases.clone(),
+        };
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority),
+            Arc::new(witness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+
+        let error = controller
+            .open_volume(
+                "vol-ro",
+                "nfs",
+                "/mnt/chv-shared/vol-ro.img",
+                true,
+                HashMap::new(),
+                Some("op-ro"),
+            )
+            .await
+            .expect_err("a read-only nfs open has no v1 shared-reader mode");
+        match error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "read_only");
+                assert!(
+                    reason.contains("NFS_READ_ONLY_UNSUPPORTED:"),
+                    "the exact refusal code must survive the Core seam: {reason}"
+                );
+                assert!(reason.contains("vol-ro"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(
+            acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no CP grant may be acquired for a read-only nfs disk"
+        );
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no export-witness call may happen for a refused read-only open"
+        );
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "no lease hint may be persisted for a refused read-only open"
+        );
     }
 }

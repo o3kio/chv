@@ -13,6 +13,8 @@ export type VolumeDetailModel = {
 		size: string;
 		capacity_bytes?: number;
 		status: string;
+		/** Contract §4 rule 10: the generation this detail view observed. */
+		desired_generation: number;
 		health: string;
 		attached_vm_id: string;
 		attached_vm_name: string;
@@ -62,6 +64,7 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 				node_id: '',
 				size: '',
 				status: '',
+				desired_generation: 0,
 				health: '',
 				attached_vm_id: '',
 				attached_vm_name: '',
@@ -86,6 +89,7 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 			size: summary.size,
 			capacity_bytes: summary.capacity_bytes,
 			status: summary.status,
+			desired_generation: summary.desired_generation,
 			health: summary.health,
 			attached_vm_id: summary.attached_vm_id,
 			attached_vm_name: summary.attached_vm_name,
@@ -117,6 +121,7 @@ export const load: PageLoad = async ({ params, url }) => {
 				node_id: '',
 				size: '',
 				status: '',
+				desired_generation: 0,
 				health: '',
 				attached_vm_id: '',
 				attached_vm_name: ''

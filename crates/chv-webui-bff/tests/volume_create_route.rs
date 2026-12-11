@@ -38,8 +38,8 @@ use chv_common::SystemClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, TopologyRepository,
 };
 use chv_webui_bff::auth::Claims;
 use chv_webui_bff::mutations::MutationService;
@@ -252,6 +252,31 @@ async fn seed_node_inventory(
     .execute(&state.pool)
     .await
     .expect("seed node inventory");
+}
+
+/// Seed the fresh `nfs` mount facts an eligible node reports (E07.2b).
+async fn seed_fresh_nfs_facts(state: &AppState, node_id: &str) {
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new(node_id).unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1_099_511_627_776,
+            available_bytes: 824_633_720_832,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed nfs facts");
 }
 
 /// Count the rows a create would have journaled — every table the
@@ -836,6 +861,233 @@ async fn rejects_seed_image_ref() {
         "the rejection must name the field: {body}"
     );
     assert_create_journaled_nothing(&state).await;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// E07.2b: the nfs placement gate (fresh, eligible, advertised facts)
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rejects_nfs_volume_without_facts_with_503_and_zero_journaling() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-miss","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(
+        body["code"].as_str(),
+        Some("NFS_FACTS_STALE"),
+        "the refusal must keep its greppable code: {body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no NFS mount report")),
+        "the refusal must say the facts are missing: {body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn accepts_nfs_volume_with_fresh_facts() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-ok","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (Option<String>,) =
+        sqlx::query_as("SELECT storage_class FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0.as_deref(), Some("nfs"));
+}
+
+#[tokio::test]
+async fn rejects_nfs_volume_owned_by_volvisor_with_400_and_zero_journaling() {
+    // ADR-031 §2: nfs volumes are `legacy-stord`. A request naming
+    // `storage_owner = volvisor` must be a client error, never silently
+    // re-routed to the legacy path.
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-owned","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","storage_owner":"volvisor"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("legacy-stord")),
+        "the refusal must name the fixed owner: {body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn accepts_nfs_volume_naming_the_legacy_stord_owner() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-nfs-stord","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","storage_owner":"legacy-stord"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// E07.2b: image format and migratability (ADR-031 §3)
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn defaults_image_type_raw_and_migratable_true() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-defaults","node_id":"n-1","capacity_bytes":1024}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "raw", "absent image_type defaults to raw");
+    assert_eq!(
+        row.1, 1,
+        "absent migratable defaults to true for API-created volumes (ADR-031 §3)"
+    );
+
+    // JSON null is semantically absent for both fields.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-null","node_id":"n-1","capacity_bytes":1024,"image_type":null,"migratable":null}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "raw");
+    assert_eq!(row.1, 1);
+}
+
+#[tokio::test]
+async fn accepts_qcow2_non_migratable_and_persists_it() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-1").await;
+
+    // qcow2 + migratable=false is allowed, including on the nfs class
+    // (ADR-031 §3) — do not refuse it.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-qcow","node_id":"n-1","capacity_bytes":1024,"storage_class":"nfs","image_type":"qcow2","migratable":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let vid = body["volume_id"].as_str().unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT image_type, migratable FROM volumes WHERE volume_id = ?")
+            .bind(vid)
+            .fetch_one(&state.pool)
+            .await
+            .expect("volume row");
+    assert_eq!(row.0, "qcow2");
+    assert_eq!(row.1, 0);
+}
+
+#[tokio::test]
+async fn rejects_qcow2_that_is_migratable_with_400_and_zero_journaling() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    for body in [
+        r#"{"name":"vol-bad-rule","node_id":"n-1","capacity_bytes":1024,"image_type":"qcow2"}"#,
+        r#"{"name":"vol-bad-rule","node_id":"n-1","capacity_bytes":1024,"image_type":"qcow2","migratable":true}"#,
+    ] {
+        let (status, response) = create(&state, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "qcow2 + migratable must reject: {response}"
+        );
+        let response = response.to_string();
+        assert!(
+            response.contains("migratable") && response.contains("raw"),
+            "the rejection must state the raw-only rule: {response}"
+        );
+        assert!(
+            response.contains("qcow2"),
+            "the rejection must name the qcow2 format: {response}"
+        );
+    }
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn rejects_unknown_image_type_and_non_boolean_migratable() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-vmdk","node_id":"n-1","capacity_bytes":1024,"image_type":"vmdk"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let body = body.to_string();
+    assert!(
+        body.contains("image_type") && body.contains("raw, qcow2"),
+        "the rejection must name the field and allowed values: {body}"
+    );
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-yes","node_id":"n-1","capacity_bytes":1024,"migratable":"yes"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.to_string().contains("migratable"),
+        "the rejection must name migratable: {body}"
+    );
+
+    assert_create_journaled_nothing(&state).await;
+
+    // Blank image_type is semantically absent (raw), not an error.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-blank-img","node_id":"n-1","capacity_bytes":1024,"image_type":"  "}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 }
 
 // ─────────────────────────────────────────────────────────────────────

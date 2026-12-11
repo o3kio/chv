@@ -17,6 +17,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Interim `nfs` storage class (cluster-1.0 E07).** The `nfs` class now
+  carries a validated export identity through create, open, and destroy;
+  a control-plane lease grants a single write epoch; a stord export witness
+  refuses an open without the exact committed grant; and the agent acquires
+  before open and releases only after a confirmed close. The renewal worker
+  implements the D-CL1 pause → stop → `write_unfenced` ladder and a
+  `ReportVolumeLeaseViolation` CP surface that durably closes an owned claim
+  as `suspect`. Startup reconstructs live-open authority from persisted hints
+  and the rebuilt attachment projection in every composition (the legacy
+  composition passes the VMs its runtime lists), so a surviving VM is still
+  enforced after an agent restart. Lease-loss enforcement records a durable
+  per-VM fence; every automatic start, re-create, and create path honours it,
+  and an explicit `StartVm`/`RebootVm` boots a fenced VM only after re-reading
+  the CP row for every attached `nfs` volume (current epoch owned by this node,
+  `held`, unexpired, fail-closed) in both authority modes; legacy `ResumeVm`
+  applies the same gate but never lifts the fence. The Core executor
+  itself consults the fence and admits only the operation-scoped authorization
+  persisted before submission. Delete clears the fence on every path. Destroy
+  requires a
+  released/expired lease and a caller-supplied `expected_generation`: the BFF
+  compares it to the current volume generation inside the tombstone
+  transaction, journals it on the operation (migration
+  `0084_operations_expected_generation.sql`), and the agent requires equality
+  with its last observation; dispatch backfills that observation over the
+  side-effect-free `ObserveVolumeGeneration` RPC for volumes created or
+  attached before the agent recorded generations. A same-key delete retry
+  replays only the identical payload; a retry that presents a different
+  `expected_generation` is a typed 409 `CONFLICT`. A tombstoned (`Deleting`)
+  volume refuses new lease acquisition **and renewal** in the grant/extension
+  transaction (`NFS_VOLUME_DELETING`), closing the acquire- and
+  renew-after-dispatch races. A standalone create closes its provisioning
+  session and releases its lease instead of leaving the volume leased to the
+  creation node; an identical retry repairs a leftover session — including an
+  in-band `NOT_FOUND` close — rather than opening a second one. The witness
+  release presents the same locator contract the open used, so a close no
+  longer strands a `held` lease file on the export. Verified by unit and
+  integration tests plus a two-node nested-KVM lab lane over a real NFS export
+  (create with a witness-backed epoch-1 lease, cross-node byte-identical
+  visibility, generation- and lease-gated destroy, full cleanup). Not yet
+  wired: attaching an existing `nfs` volume through the CP attach carrier (it
+  still sends only the backend class), so attach/detach of `nfs` volumes is a
+  documented v1 limitation owned by E09. No 3-node/5-node or bare-metal lane
+  has run, a stopped VM keeps its lease until detach/delete, and no multi-host
+  capability is claimed.
 - **Node transport and identity (cluster-1.0 E01).** Nodes now hold paired
   node-client and node-server certificate identities, minted at enrollment and
   rotated together in process: a rotation stages a complete `current`/`previous`

@@ -538,6 +538,8 @@ impl ReconcileService for ReconcileServiceImplementation {
                     snapshot_op: spec.snapshot_op,
                     snapshot_name: spec.snapshot_name,
                     clone_source_volume_id,
+                    image_type: None,
+                    migratable: None,
                     requested_unix_ms: now,
                 },
                 audit.map(AdoptedAudit::insert),

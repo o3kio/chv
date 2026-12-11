@@ -4,6 +4,11 @@ use crate::migration_registry::{MigrationTaskRegistry, TransferWindow};
 use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime_dir};
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
+use crate::volume_lease_client::{
+    VolumeLeaseManager, REASON_CREATE_PROVISIONING_COMPLETE, REASON_CREATE_PROVISIONING_FAILED,
+    REASON_CREATE_PROVISIONING_REPAIR, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
+};
+use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -195,6 +200,9 @@ pub struct AgentServer {
     /// [`AgentServer::with_allow_insecure_migration_dispatch`] from the
     /// agent config.
     pub allow_insecure_migration_dispatch: bool,
+    /// E07.3: class-`nfs` lease coordinator. `None` fails closed for `nfs`
+    /// opens (no grant can be obtained); non-`nfs` paths are byte-identical.
+    pub volume_leases: Option<VolumeLeaseManager>,
     /// Defence in depth for ADR-029: when the deployment is `multi-host`, the
     /// Unix-only `serve` entry point refuses to start if no TCP listener was
     /// configured. Config validation already enforces this; the flag makes a
@@ -348,8 +356,127 @@ impl AgentServer {
             core_authority: None,
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
+            volume_leases: None,
             require_tcp: false,
         }
+    }
+
+    /// Install the agent's class-`nfs` lease coordinator (E07.3).
+    pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
+        self.volume_leases = Some(volume_leases);
+        self
+    }
+
+    /// Acquire the CP grant an `nfs` open must present. Non-`nfs` classes
+    /// return `None` without contacting the CP; an `nfs` class with no
+    /// configured authority fails closed.
+    async fn lease_for_open(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &std::collections::HashMap<String, String>,
+        operation_id: &str,
+        read_only: bool,
+    ) -> Result<Option<chv_stord_api::chv_stord_api::VolumeLeaseGrant>, Status> {
+        match &self.volume_leases {
+            Some(manager) => manager
+                .grant_for_open_with_options(
+                    volume_id,
+                    backend_class,
+                    locator,
+                    options,
+                    operation_id,
+                    read_only,
+                )
+                .await
+                .map_err(Status::from),
+            None if backend_class == "nfs" => Err(Status::unavailable(
+                "class nfs open requires a volume lease authority, and none is configured",
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Release class-`nfs` authority after a stord handle has closed.
+    ///
+    /// Most callers are unwinds where authority loss must not block the
+    /// operation (VM stop/delete, a failed create): use
+    /// [`Self::release_volume_lease_best_effort`] there. The one caller that
+    /// must fail closed is the volume-destroy path — contract §4 rule 10
+    /// requires a released or expired lease before the backing store is
+    /// unlinked, so `delete_volume` propagates this error and refuses the
+    /// destroy.
+    ///
+    /// `Ok(())` means the release was confirmed, or there was no local claim
+    /// to release (no manager / no cached hint / already absent): the manager
+    /// treats each of those as safe to proceed.
+    async fn release_volume_lease(&self, volume_id: &str, reason: &str) -> Result<(), ChvError> {
+        match &self.volume_leases {
+            Some(manager) => manager.release(volume_id, reason).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Best-effort release for unwinds: log and continue. A stop or VM delete
+    /// must never be blocked by authority loss; the safe direction is a lease
+    /// that remains.
+    async fn release_volume_lease_best_effort(&self, volume_id: &str, reason: &str) {
+        if let Err(error) = self.release_volume_lease(volume_id, reason).await {
+            tracing::warn!(
+                volume_id,
+                reason,
+                error = %error,
+                "volume lease release failed; the volume may stay leased"
+            );
+        }
+    }
+
+    /// D-CL1 rule 8: an explicit start/reboot of a lease-fenced VM may only
+    /// boot under the **current** epoch held by this node.
+    ///
+    /// The fence alone says enforcement stopped the VM under some epoch; it
+    /// does not prove authority returned. This re-reads the CP `volume_lease`
+    /// row for every attached `nfs` volume before any runtime/Core call. Both
+    /// authority modes use it (the Core executor additionally consults the
+    /// fence through its own oracle). A non-fenced VM is unchanged, and the
+    /// verifier performs no acquire/renew/release.
+    async fn require_current_start_authority(
+        &self,
+        vm_id: &str,
+        fence_action: &str,
+    ) -> Result<(), Status> {
+        let fence = {
+            let cache = self.cache.lock().await;
+            cache.lease_fence(vm_id).cloned()
+        };
+        let Some(fence) = fence else {
+            return Ok(());
+        };
+        let Some(manager) = self.volume_leases.as_ref() else {
+            return Err(Status::failed_precondition(format!(
+                "NFS_LEASE_FENCED: vm {vm_id} is lease-fenced (volume {} epoch {} action {}) \
+                 and no volume lease authority is configured, so the current epoch cannot be verified",
+                fence.volume_id,
+                fence.epoch,
+                fence.action.as_str()
+            )));
+        };
+        manager
+            .verify_start_authority(vm_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    marker = "NFS_LEASE_FENCED",
+                    vm_id,
+                    fence_action,
+                    volume_id = %fence.volume_id,
+                    epoch = fence.epoch,
+                    error = %error,
+                    "explicit lifecycle action refused: the current nfs write epoch is not held by this node"
+                );
+                Status::failed_precondition(format!("NFS_LEASE_FENCED: {error}"))
+            })
     }
 
     /// Require this process to serve the TCP listener. Set for
@@ -446,6 +573,14 @@ impl AgentServer {
         )))
     }
 
+    /// Persist whatever the shared create/unwind helper just changed. The
+    /// helper mutates the cache while holding its own guard; this re-locks
+    /// only to hand the same cache to `persist_cache`.
+    async fn persist_cache_after_unwind(&self) {
+        let cache = self.cache.lock().await;
+        self.persist_cache(&cache).await;
+    }
+
     async fn open_and_attach_volume(
         &self,
         volume_id: &str,
@@ -459,6 +594,13 @@ impl AgentServer {
             .get("backend_class")
             .and_then(|v| v.as_str())
             .unwrap_or("local");
+        // E07.3: the attach spec may carry the disk's read-only intent. It
+        // is absent from today's CP attach carrier, but parse it when
+        // present so the lease check below cannot be bypassed by one.
+        let read_only = spec
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         // #379 DP5: an LVM-class open carries a /dev/mapper/{vg}-{vid}
         // dm-path locator (VG from the same stord-config source as DP4)
         // so the standard device_allowlist admits it — the backend itself
@@ -472,14 +614,55 @@ impl AgentServer {
             ),
             None => volume_id.to_string(),
         };
+        // The CP attach carrier does not yet send the `nfs` export identity
+        // (attach is owned by E09's standby-create handoff). Honour it when a
+        // caller supplies it so the lease hint records the witness location.
+        let nfs_options = spec
+            .get("nfs")
+            .and_then(|value| {
+                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).ok()
+            })
+            .and_then(|nfs| nfs.locator_options().ok())
+            .unwrap_or_default();
 
-        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+        let lease = self
+            .lease_for_open(
+                volume_id,
+                backend_class,
+                &locator,
+                &nfs_options,
+                operation_id,
+                read_only,
+            )
+            .await?;
+        let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
+        {
+            Ok(stord) => stord,
+            Err(e) => {
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
+                return Err(Status::unavailable(format!("stord unavailable: {}", e)));
+            }
+        };
+        let (_, handle, _) = match stord
+            .open_volume(
+                volume_id,
+                backend_class,
+                &locator,
+                lease,
+                Some(operation_id),
+            )
             .await
-            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
-        let (_, handle, _) = stord
-            .open_volume(volume_id, backend_class, &locator, Some(operation_id))
-            .await
-            .map_err(|e| Status::internal(format!("open_volume failed: {}", e)))?;
+        {
+            Ok(opened) => opened,
+            Err(e) => {
+                // The CP grant committed but stord did not open: the
+                // authority ends without an attachment, so release it.
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
+                return Err(Status::internal(format!("open_volume failed: {}", e)));
+            }
+        };
         if let Err(e) = stord
             .attach_volume_to_vm(volume_id, vm_id, &handle, Some(operation_id))
             .await
@@ -487,21 +670,35 @@ impl AgentServer {
             // The attach failed after the open succeeded. Close the session
             // best-effort: a stranded `open` row is spared by the detached
             // sweep and makes destroy_volume refuse forever (#711 review).
-            if let Err(close_err) = stord
+            let closed = match stord
                 .close_volume(volume_id, &handle, Some(operation_id))
                 .await
             {
-                tracing::warn!(
-                    volume_id,
-                    vm_id,
-                    error = %close_err,
-                    "close after failed attach also failed; session may leak"
-                );
+                Ok(()) => true,
+                Err(close_err) => {
+                    tracing::warn!(
+                        volume_id,
+                        vm_id,
+                        error = %close_err,
+                        "close after failed attach also failed; session may leak"
+                    );
+                    false
+                }
+            };
+            // Only a closed handle ends this node's write authority. If the
+            // close failed the session may still hold the export, so keeping
+            // the lease is the safe direction.
+            if closed {
+                self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
+                    .await;
             }
             return Err(Status::internal(format!(
                 "attach_volume_to_vm failed: {}",
                 e
             )));
+        }
+        if let Some(manager) = self.volume_leases.as_ref() {
+            manager.mark_attached(volume_id, vm_id);
         }
         Ok(handle)
     }
@@ -1252,6 +1449,64 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         }))
     }
 
+    async fn observe_volume_generation(
+        &self,
+        req: Request<proto::ObserveVolumeGenerationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        // Review R2-2: a volume created or attached before this agent
+        // recorded volume generations has no local observation, so the
+        // destroy equality check would deterministically refuse it after the
+        // control plane has already tombstoned and journaled the delete. This
+        // RPC is the side-effect-free backfill: it records the generation the
+        // caller observed and touches no storage. It is safe in core-managed
+        // mode (unlike apply_volume_desired_state) because it never opens or
+        // attaches anything.
+        //
+        // The control plane's accept-time equality against
+        // volume_desired_state.desired_generation is the authoritative guard;
+        // this only makes the agent's defense-in-depth check applicable to
+        // pre-upgrade volumes. A caller cannot use it to bypass the CP check,
+        // because the CP seeds the journaled caller value and still refuses a
+        // stale observation before journaling the operation.
+        let inner = req.into_inner();
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument("invalid volume_id"));
+        }
+        if inner.generation == 0 {
+            return Err(Status::invalid_argument(
+                "generation must be greater than zero",
+            ));
+        }
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let mut cache = self.cache.lock().await;
+        let current = cache
+            .get_generation("volume", &inner.volume_id)
+            .and_then(|value| value.parse::<u64>().ok());
+        // Idempotent and monotonic: re-seeding the same value is a no-op and an
+        // older value never replaces a newer observation. If the node already
+        // observed a newer generation, the destroy equality still fails closed
+        // rather than accepting a stale caller value.
+        if current.is_none_or(|current| current < inner.generation) {
+            cache.observe_generation("volume", &inner.volume_id, inner.generation.to_string());
+            self.persist_cache(&cache).await;
+        }
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: "ok".to_string(),
+                node_observed_generation: cache.observed_generation.clone(),
+                error_code: "".to_string(),
+                human_summary: format!(
+                    "volume {} generation {} observed",
+                    inner.volume_id, inner.generation
+                ),
+            }),
+        }))
+    }
+
     async fn apply_network_desired_state(
         &self,
         req: Request<proto::ApplyNetworkDesiredStateRequest>,
@@ -1656,6 +1911,21 @@ fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status
     }
 }
 
+/// Whether a stord close error says the session is already gone.
+///
+/// `check_stord_result` maps an in-band `NOT_FOUND` to
+/// `BackendUnavailable { reason: "stord close_volume failed (code NOT_FOUND):
+/// ..." }`. The destroy path and reconcile's attachment repair treat that as
+/// "already gone" rather than a failure: the session this agent wanted to
+/// close does not exist, so the lease may be released. Any other error keeps
+/// the handle and the lease.
+fn stord_session_already_gone(error: &ChvError) -> bool {
+    matches!(
+        error,
+        ChvError::BackendUnavailable { reason, .. } if reason.contains("(code NOT_FOUND)")
+    )
+}
+
 /// Maps a control-plane `FabricPlan` (chv.controlplane.node.v1) to the nwd
 /// `FabricPlan` (chv.node.nwd.v1) for the update_overlay relay, field by
 /// field including every peer (ADR-021 plan carriage).
@@ -1789,77 +2059,206 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let op_id = meta.operation_id.as_str();
         let mut disks = Vec::new();
+        let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &self.cache,
+            None,
+            None,
+            self.volume_leases.as_ref(),
+            &vm.vm_id,
+            op_id,
+            REASON_VM_DELETE,
+        );
+        // Validate every disk before contacting stord or opening anything: a
+        // later disk's refusal must leave no earlier session or lease behind.
+        let open_plans = crate::spec::preflight_disk_opens(
+            &vm_spec.disks,
+            self.stord_backend.volume_group(),
+            |volume_id| format!("{}.img", volume_id),
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut stord_client: Option<crate::daemon_clients::StordClient> = None;
         if !vm_spec.disks.is_empty() {
             let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
                 .await
                 .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
-            for disk in &vm_spec.disks {
-                // #379 DP5: class-dependent locator shaping — an LVM-class
-                // disk opens against a /dev/mapper/{vg}-{vid} dm-path token
-                // (the standard device_allowlist's shape); every other
-                // class keeps the historical {volume_id}.img default.
-                let backend_class = disk.backend_class_or_local();
-                let locator = if backend_class == "lvm" {
-                    chv_hypervisor_api::resources::lvm_locator(
-                        self.stord_backend.volume_group(),
+            prepared.bind(
+                &self.cache,
+                Some(&stord),
+                None,
+                self.volume_leases.as_ref(),
+                &vm.vm_id,
+                op_id,
+                REASON_VM_DELETE,
+            );
+            for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
+                let backend_class = plan.backend_class.as_str();
+                let options = plan.options;
+                let locator = plan.locator;
+                // E07.3: acquire the CP grant BEFORE stord is contacted. A
+                // refusal or an unreachable CP returns here, so no open (and
+                // no volume create) happens for a class-`nfs` disk.
+                let lease = match self
+                    .lease_for_open(
                         &disk.volume_id,
-                    )
-                } else {
-                    format!("{}.img", disk.volume_id)
-                };
-                let (_, handle, export_path) = stord
-                    .open_volume(
-                        &disk.volume_id,
-                        // #379 PR 1 (A10): the class value from the disk
-                        // spec instead of the inline "local" literal
-                        // (absent → local).
                         backend_class,
                         &locator,
-                        Some(op_id),
+                        &options,
+                        op_id,
+                        disk.read_only,
                     )
                     .await
-                    .map_err(|e| Status::internal(format!("open_volume failed: {}", e)))?;
+                {
+                    Ok(lease) => lease,
+                    Err(status) => {
+                        // A later disk's refusal must not strand the volumes
+                        // already opened for this VM.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(status);
+                    }
+                };
+                prepared.record_grant(
+                    &disk.volume_id,
+                    lease.as_ref().map(|grant| grant.lease_epoch),
+                    backend_class,
+                    &locator,
+                );
+                let open_result = if options.is_empty() {
+                    stord
+                        .open_volume(
+                            &disk.volume_id,
+                            // #379 PR 1 (A10): the class value from the disk
+                            // spec instead of the inline "local" literal
+                            // (absent → local).
+                            backend_class,
+                            &locator,
+                            lease,
+                            Some(op_id),
+                        )
+                        .await
+                } else {
+                    stord
+                        .open_volume_with_options(
+                            &disk.volume_id,
+                            backend_class,
+                            &locator,
+                            options,
+                            lease,
+                            Some(op_id),
+                        )
+                        .await
+                };
+                let (_, handle, export_path) = match open_result {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        // The shared unwind releases the committed grant(s)
+                        // and any earlier disk's session; no session exists
+                        // for this one, so there is nothing to close.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(Status::internal(format!("open_volume failed: {}", e)));
+                    }
+                };
+                prepared.record_open(&disk.volume_id, &handle);
                 if let Err(e) = stord
                     .attach_volume_to_vm(&disk.volume_id, &vm.vm_id, &handle, Some(op_id))
                     .await
                 {
-                    // The open succeeded; close the session best-effort so a
-                    // failed attach cannot strand an `open` row that blocks
-                    // destroy and is spared by the detached sweep (#711).
-                    if let Err(close_err) = stord
-                        .close_volume(&disk.volume_id, &handle, Some(op_id))
-                        .await
-                    {
-                        warn!(
-                            volume_id = %disk.volume_id,
-                            vm_id = %vm.vm_id,
-                            error = %close_err,
-                            "close after failed attach also failed; session may leak"
-                        );
-                    }
+                    // The shared unwind closes every session this path
+                    // opened and releases authority only after a confirmed
+                    // close; a failed close keeps the lease so another node
+                    // cannot write (#711 review).
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(&mut stord),
+                            nwd: None,
+                            cache: &self.cache,
+                            leases: self.volume_leases.as_ref(),
+                            vm_id: &vm.vm_id,
+                            operation_id: op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    self.persist_cache_after_unwind().await;
                     return Err(Status::internal(format!(
                         "attach_volume_to_vm failed: {}",
                         e
                     )));
                 }
+                prepared.record_attached(&disk.volume_id);
+                if let Some(manager) = self.volume_leases.as_ref() {
+                    manager.mark_attached(&disk.volume_id, &vm.vm_id);
+                }
                 disks.push(chv_hypervisor_api::VmDiskConfig {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
                     id: Some(disk.volume_id.clone()),
+                    // E07.2d: the spec decides the open mode.
+                    direct: disk.direct_io(),
                 });
                 {
                     let mut cache = self.cache.lock().await;
                     cache.volume_handles.insert(disk.volume_id.clone(), handle);
                     self.persist_cache(&cache).await;
                 }
+                prepared.record_cache_handle(&disk.volume_id);
             }
+            stord_client = Some(stord);
         }
 
         let mut nics = Vec::new();
+        let mut nwd_client: Option<crate::daemon_clients::NwdClient> = None;
         if !vm_spec.nics.is_empty() {
-            let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
-                .await
-                .map_err(|e| Status::unavailable(format!("nwd unavailable: {}", e)))?;
+            let mut nwd = match crate::daemon_clients::NwdClient::connect(&self.nwd_socket).await {
+                Ok(nwd) => nwd,
+                Err(e) => {
+                    // The disks are already open+attached; a missing nwd is a
+                    // NIC-phase failure and must not strand them.
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: stord_client.as_mut(),
+                            nwd: None,
+                            cache: &self.cache,
+                            leases: self.volume_leases.as_ref(),
+                            vm_id: &vm.vm_id,
+                            operation_id: op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    self.persist_cache_after_unwind().await;
+                    return Err(Status::unavailable(format!("nwd unavailable: {}", e)));
+                }
+            };
+            prepared.bind(
+                &self.cache,
+                stord_client.as_ref(),
+                Some(&nwd),
+                self.volume_leases.as_ref(),
+                &vm.vm_id,
+                op_id,
+                REASON_VM_DELETE,
+            );
             for nic in &vm_spec.nics {
                 let nic_cidr = if nic.cidr.is_empty() {
                     "10.0.0.0/24".to_string()
@@ -1881,7 +2280,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     warn!(network_id = %nic.network_id, error = %e, "failed to ensure network topology in create_vm");
                 }
                 let nic_id = format!("{}-{}", vm.vm_id, nic.network_id);
-                let (_ns, tap_handle) = nwd
+                let nic_result = nwd
                     .attach_vm_nic(
                         &nic_id,
                         &vm.vm_id,
@@ -1890,8 +2289,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         &nic.ip_address,
                         Some(op_id),
                     )
-                    .await
-                    .map_err(|e| Status::internal(format!("attach_vm_nic failed: {}", e)))?;
+                    .await;
+                let (_ns, tap_handle) = match nic_result {
+                    Ok(attached) => attached,
+                    Err(e) => {
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: stord_client.as_mut(),
+                                nwd: Some(&mut nwd),
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(Status::internal(format!("attach_vm_nic failed: {}", e)));
+                    }
+                };
+                prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
                 nics.push(chv_hypervisor_api::VmNicConfig {
                     network_id: nic.network_id.clone(),
                     mac_address: nic.mac_address.clone(),
@@ -1901,6 +2318,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     gateway: nic.gateway.clone(),
                 });
             }
+            nwd_client = Some(nwd);
         }
 
         {
@@ -1922,6 +2340,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             cache.observe_vm_attachment(&vm.vm_id, &volume_ids, &nics);
             self.persist_cache(&cache).await;
         }
+        prepared.record_attachment_observed();
 
         let vm_dir = vm_runtime_dir(&self.runtime_dir, &vm.vm_id);
         // G5 vsock device (legacy direct-RPC path): same node-authority
@@ -1934,18 +2353,37 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             Some(_) => {
                 let runtime_dir = self.runtime_dir.clone();
                 let vm_dir_for_vsock = vm_dir.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
-                    })
-                    .await
-                    .map_err(|e| {
-                        Status::internal(format!("vsock device preparation task failed: {e}"))
-                    })?
-                    .map_err(|e| {
+                let prepared_device = tokio::task::spawn_blocking(move || {
+                    chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("vsock device preparation task failed: {e}")))
+                .and_then(|device| {
+                    device.map_err(|e| {
                         Status::internal(format!("vsock device preparation failed: {e}"))
-                    })?,
-                )
+                    })
+                });
+                match prepared_device {
+                    Ok(device) => Some(device),
+                    Err(status) => {
+                        // The volumes/NICs are attached but the VM never
+                        // takes them; give them back through the same
+                        // unwind the create failure uses.
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: stord_client.as_mut(),
+                                nwd: nwd_client.as_mut(),
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(status);
+                    }
+                }
             }
             None => None,
         };
@@ -1962,10 +2400,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
             vsock,
         };
-        self.vm_runtime
+        if let Err(e) = self
+            .vm_runtime
             .create_vm(&vm.vm_id, &meta.desired_state_version, &config, Some(op_id))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            // The runtime never took the VM: release the volumes/NICs and
+            // their leases instead of leaving an open session behind.
+            prepared
+                .unwind(UnwindContext {
+                    stord: stord_client.as_mut(),
+                    nwd: nwd_client.as_mut(),
+                    cache: &self.cache,
+                    leases: self.volume_leases.as_ref(),
+                    vm_id: &vm.vm_id,
+                    operation_id: op_id,
+                    reason: REASON_VM_DELETE,
+                })
+                .await;
+            self.persist_cache_after_unwind().await;
+            return Err(Status::internal(e.to_string()));
+        }
+        prepared.commit();
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -2027,9 +2483,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )));
         }
         {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            // Track the committed generation so a later destroy can require
+            // equality with the caller's expected_generation (contract
+            // §4 rule 10). Every volume mutation records its acceptance
+            // generation for the same reason.
+            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
             // lock dropped here
         }
         let spec = serde_json::from_slice::<serde_json::Value>(&vol.volume_spec_json)
@@ -2056,40 +2517,224 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .get("backend_class")
             .and_then(|v| v.as_str())
             .unwrap_or("local");
+        // E07.2b: the standalone create spec_json is a map, not a DiskSpec.
+        // Parse the same `nfs` object and run it through the same
+        // `DiskSpec::locator_options` seam so both create paths enforce one
+        // contract.
+        let nfs = match spec.get("nfs") {
+            Some(value) => Some(
+                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).map_err(
+                    |e| {
+                        Status::invalid_argument(format!("invalid volume spec_json nfs block: {e}"))
+                    },
+                )?,
+            ),
+            None => None,
+        };
+        let disk = crate::spec::DiskSpec {
+            volume_id: vol.volume_id.clone(),
+            read_only: false,
+            size_bytes: Some(size_bytes),
+            backend_class: Some(backend_class.to_string()),
+            nfs,
+            // E07.2d: a standalone volume attach carries no VM disk mode.
+            direct: None,
+        };
+        let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
         // carries a /dev/mapper/{vg}-{vid} dm-path token the standard
         // device_allowlist admits (VG from the same stord-config source
-        // as the VM path); every other class keeps the legacy CreateVm
-        // branch's `{volume_id}.img` default (relative — the local
-        // backend resolves it under its own runtime dir; a standalone
-        // volume has no VM dir).
+        // as the VM path); an `nfs` open carries an absolute path under
+        // its validated mount (E07.2a refuses a relative nfs locator);
+        // every other class keeps the legacy CreateVm branch's
+        // `{volume_id}.img` default (relative — the local backend resolves
+        // it under its own runtime dir; a standalone volume has no VM dir).
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(
                 self.stord_backend.volume_group(),
                 &vol.volume_id,
             )
+        } else if backend_class == "nfs" {
+            disk.nfs_volume_locator()
+                .map_err(Status::invalid_argument)?
+                .ok_or_else(|| {
+                    Status::invalid_argument(
+                        "class nfs requires the export identity \
+                         (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable)",
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             format!("{}.img", vol.volume_id)
         };
-        let mut open_options = std::collections::HashMap::new();
+        let mut open_options = open_options_from_spec;
         open_options.insert("size_bytes".to_string(), size_bytes.to_string());
 
-        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
-            .await
-            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
-        let (_, handle, _) = stord
+        // E07 round-4: a retried create must not open a second provisioning
+        // session. When the first attempt's close failed, the handle and the
+        // lease were kept: `live_opens == 1`, the volume is attached to no VM,
+        // and the cached handle names the stale session. Opening again would
+        // make it 2; the retry's successful close would then decrement to 1
+        // and release nothing, leaving the agent to renew the lease forever
+        // while reporting success. Repair the leftover instead: close the
+        // cached handle once, release, evict, and report the create complete.
+        if backend_class == "nfs" {
+            if let Some(manager) = self.volume_leases.as_ref() {
+                if manager.has_live_open(&vol.volume_id)
+                    && !manager.is_attached_to_any(&vol.volume_id)
+                {
+                    let cached_handle = {
+                        let cache = self.cache.lock().await;
+                        cache.volume_handles.get(&vol.volume_id).cloned()
+                    };
+                    if let Some(handle) = cached_handle {
+                        let mut stord =
+                            crate::daemon_clients::StordClient::connect(&self.stord_socket)
+                                .await
+                                .map_err(|e| {
+                                    Status::unavailable(format!("stord unavailable: {}", e))
+                                })?;
+                        match stord
+                            .close_volume(&vol.volume_id, &handle, Some(&meta.operation_id))
+                            .await
+                        {
+                            Ok(()) => {}
+                            // Already gone is success for the same reason the
+                            // destroy path and reconcile's attachment repair
+                            // treat an in-band NOT_FOUND as stale: there is no
+                            // session left to close, so the local authority is
+                            // the only thing keeping the volume leased.
+                            Err(error) if stord_session_already_gone(&error) => {
+                                tracing::warn!(
+                                    volume_id = %vol.volume_id,
+                                    handle,
+                                    error = %error,
+                                    "retried create: the leftover provisioning session was already gone"
+                                );
+                            }
+                            Err(error) => {
+                                // Keep the handle and the lease; the create
+                                // fails exactly as the first attempt did.
+                                return Err(Status::internal(format!(
+                                    "volume created but the leftover provisioning session could not \
+                                     be closed; the handle and lease are retained and the create \
+                                     must be retried or deleted: {error}"
+                                )));
+                            }
+                        }
+                        self.release_volume_lease(
+                            &vol.volume_id,
+                            REASON_CREATE_PROVISIONING_REPAIR,
+                        )
+                        .await
+                        .map_err(|error| {
+                            Status::unavailable(format!(
+                                "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed \
+                                 but its lease release was not confirmed: {}",
+                                vol.volume_id, error
+                            ))
+                        })?;
+                        let mut cache = self.cache.lock().await;
+                        cache.volume_handles.remove(&vol.volume_id);
+                        self.persist_cache(&cache).await;
+                        let observed_generation = cache.observed_generation.clone();
+                        return Ok(Response::new(proto::AckResponse {
+                            result: Some(proto::ResultMeta {
+                                operation_id: meta.operation_id.clone(),
+                                status: "ok".to_string(),
+                                node_observed_generation: observed_generation,
+                                error_code: "".to_string(),
+                                human_summary: "volume created".to_string(),
+                            }),
+                        }));
+                    }
+                }
+            }
+        }
+
+        // E07.3: a class-`nfs` standalone create needs the committed CP grant
+        // before stord creates/opens anything. A refusal leaves no volume.
+        let lease = self
+            .lease_for_open(
+                &vol.volume_id,
+                backend_class,
+                &locator,
+                &open_options,
+                &meta.operation_id,
+                disk.read_only,
+            )
+            .await?;
+        let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
+        {
+            Ok(stord) => stord,
+            Err(e) => {
+                self.release_volume_lease_best_effort(
+                    &vol.volume_id,
+                    REASON_CREATE_PROVISIONING_FAILED,
+                )
+                .await;
+                return Err(Status::unavailable(format!("stord unavailable: {}", e)));
+            }
+        };
+        let (_, handle, _) = match stord
             .open_volume_with_options(
                 &vol.volume_id,
                 backend_class,
                 &locator,
                 open_options,
+                lease,
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(format!("open_volume failed: {}", e)))?;
+        {
+            Ok(opened) => opened,
+            Err(e) => {
+                // The grant committed but the volume was never created/opened.
+                self.release_volume_lease_best_effort(
+                    &vol.volume_id,
+                    REASON_CREATE_PROVISIONING_FAILED,
+                )
+                .await;
+                return Err(Status::internal(format!("open_volume failed: {}", e)));
+            }
+        };
+
+        // The provisioning session ends here: a standalone volume must not
+        // stay open (or leased) on its creation node after a successful
+        // create. The later attach path opens it again, and an unattached
+        // volume must be acquirable by another node.
+        if let Err(e) = stord
+            .close_volume(&vol.volume_id, &handle, Some(&meta.operation_id))
+            .await
+        {
+            // Keep the handle and the lease: the session may still be open,
+            // so a later delete must be able to close it, and releasing
+            // authority now could hand a second writer the same export. The
+            // create fails, so the caller does not treat the volume as ready.
+            let mut cache = self.cache.lock().await;
+            cache.volume_handles.insert(vol.volume_id.clone(), handle);
+            self.persist_cache(&cache).await;
+            return Err(Status::internal(format!(
+                "volume created but the provisioning session could not be closed; \
+                 the handle and lease are retained and the create must be retried or deleted: {e}"
+            )));
+        }
+        self.release_volume_lease(&vol.volume_id, REASON_CREATE_PROVISIONING_COMPLETE)
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} was created and closed but its \
+                     lease release was not confirmed: {}",
+                    vol.volume_id, error
+                ))
+            })?;
 
         let mut cache = self.cache.lock().await;
-        cache.volume_handles.insert(vol.volume_id.clone(), handle);
+        // A create never leaves a cached handle: the handle it just closed is
+        // not a live session, and storing it would make a later close/destroy
+        // target a dead handle.
+        cache.volume_handles.remove(&vol.volume_id);
         self.persist_cache(&cache).await;
         let observed_generation = cache.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
@@ -2161,6 +2806,39 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
             // lock dropped here
         }
+        // Contract §4 rule 10: the caller-supplied expected generation must
+        // equal the generation this node last observed for the volume. An
+        // empty cache fails closed: this node has no proof the destroy targets
+        // the state the caller saw. The check is deliberately equality (not
+        // `is_stale`'s `<`): a newer request is not evidence that earlier
+        // observations are safe to unlink.
+        let observed = {
+            let cache = self.cache.lock().await;
+            cache
+                .get_generation("volume", &inner.volume_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let expected = inner.expected_generation;
+        let observed_matches = expected > 0
+            && observed
+                .parse::<u64>()
+                .map(|current| current == expected)
+                .unwrap_or(false);
+        if !observed_matches {
+            return Err(Status::failed_precondition(format!(
+                "NFS_DESTROY_GENERATION_MISMATCH: volume {} delete expected generation {}, \
+                 but this node last observed {:?}; refusing to destroy without a matching \
+                 expected_generation (contract rule 10)",
+                inner.volume_id,
+                expected,
+                if observed.is_empty() {
+                    "no generation".to_string()
+                } else {
+                    observed.clone()
+                }
+            )));
+        }
         // The class rides the dispatch (resolved in the CP's claim
         // query like the attach arm's) so the DP4 locator can be
         // shaped byte-identically to the create handler's; an empty
@@ -2171,11 +2849,69 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         } else {
             inner.backend_class.as_str()
         };
+        // E07.2c: an `nfs` destroy needs the same export identity the
+        // create carries. The delete carrier has no `VolumeMutationSpec`,
+        // so the CP sends the create payload's `nfs` block as
+        // `volume_spec_json` (empty bytes = no block, the pre-E07 shape).
+        // Parsing it through the same `NfsVolumeSpec` seam as create
+        // keeps one contract; a malformed block is refused here.
+        let nfs = if inner.volume_spec_json.is_empty() {
+            None
+        } else {
+            let spec = serde_json::from_slice::<serde_json::Value>(&inner.volume_spec_json)
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid volume spec_json: {}", e))
+                })?;
+            match spec.get("nfs") {
+                Some(value) => Some(
+                    serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).map_err(
+                        |e| {
+                            Status::invalid_argument(format!(
+                                "invalid volume spec_json nfs block: {e}"
+                            ))
+                        },
+                    )?,
+                ),
+                None => None,
+            }
+        };
+        // The same `DiskSpec` seam create uses: a block with a non-`nfs`
+        // class is the existing `locator_options` refusal, and `nfs`
+        // without a block is the missing-export-identity refusal. Every
+        // other class yields an empty map (byte-identical stord request).
+        let disk = crate::spec::DiskSpec {
+            volume_id: inner.volume_id.clone(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: Some(backend_class.to_string()),
+            nfs,
+            // E07.2d: a standalone volume attach carries no VM disk mode.
+            direct: None,
+        };
+        let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
+        // #379 DP5 class-dependent locator shaping, byte-identical to
+        // create_volume: an LVM-class destroy carries the dm-path token;
+        // an `nfs` destroy carries the absolute path under its validated
+        // mount (never the relative default, which would resolve under
+        // stord's runtime dir and delete the wrong file); every other
+        // class keeps the relative `{volume_id}.img`.
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(
                 self.stord_backend.volume_group(),
                 &inner.volume_id,
             )
+        } else if backend_class == "nfs" {
+            disk.nfs_volume_locator()
+                .map_err(Status::invalid_argument)?
+                .ok_or_else(|| {
+                    Status::invalid_argument(
+                        "class nfs delete requires the export identity \
+                         (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable); \
+                         refusing to fall back to a relative locator",
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             format!("{}.img", inner.volume_id)
         };
@@ -2217,11 +2953,61 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 Status::internal(format!("close_unattached_volume_sessions failed: {}", e))
             })?;
 
+        // E07.3 + contract §4 rule 10: authority ends here. Release the CP
+        // row (then the export witness) BEFORE the backing store is
+        // destroyed — the witness lives beside it. A destroy requires the
+        // full confirmation: the CP accepted this node's release, no local
+        // live open remains, and no cached lease hint survives. The first
+        // part is the `release()` result; the other two are local facts this
+        // handler must check, because `release()` is deliberately
+        // best-effort: it returns `Ok` after decrementing only one of
+        // several same-epoch opens, and it also returns `Ok` for a hint owned
+        // by another node, no hint, or a hint epoch that differs from an
+        // active open. A best-effort `Ok` is therefore not proof the export
+        // is free. "No local claim" is safe only because acquisition refuses
+        // a volume tombstoned `Deleting` in the same store transaction as the
+        // grant (review B2), so a late acquirer cannot slip in after this
+        // node's dispatch read. Any unconfirmed state means this node may
+        // still hold the export (a live open, an unreachable CP, a
+        // fenced/suspect row), so the destroy MUST NOT run: unlinking a file
+        // another writer can still reach is the data-loss direction. Fail
+        // closed with a retryable UNAVAILABLE naming the contract family and
+        // the volume. The cached session was already closed above and the
+        // manager keeps the unresolved authority as `release_pending`, so the
+        // renewal worker retries the release.
+        self.release_volume_lease(&inner.volume_id, REASON_VOLUME_DELETE)
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: the volume lease \
+                     release was not confirmed, so the backing store was not destroyed: {}",
+                    inner.volume_id, error
+                ))
+            })?;
+        if let Some(manager) = &self.volume_leases {
+            if manager.has_live_open(&inner.volume_id) {
+                return Err(Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: a local live \
+                     open remains after the release, so the backing store was not destroyed",
+                    inner.volume_id
+                )));
+            }
+            if let Some(epoch) = manager.cached_epoch(&inner.volume_id).await {
+                return Err(Status::unavailable(format!(
+                    "NFS_LEASE_RELEASE_UNCONFIRMED: volume {} delete refused: cached lease \
+                     authority for epoch {} is still present after the release, so the backing \
+                     store was not destroyed",
+                    inner.volume_id, epoch
+                )));
+            }
+        }
+
         stord
             .destroy_volume(
                 &inner.volume_id,
                 backend_class,
                 &locator,
+                destroy_options,
                 Some(&meta.operation_id),
             )
             .await
@@ -2424,12 +3210,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "start_vm")
             .await?;
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // D-CL1 rule 8, before any runtime/Core submission in BOTH authority
+        // modes: a fenced VM may boot only under the current epoch this node
+        // holds.
+        self.require_current_start_authority(&inner.vm_id, "start")
+            .await?;
         if let Some(ref authority) = self.core_authority {
-            let inner = req.into_inner();
-            let meta = inner
-                .meta
-                .as_ref()
-                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
                 operation_id: meta.operation_id.clone(),
                 requested_by: meta.requested_by.clone(),
@@ -2449,10 +3240,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 expected_version,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let accepted = authority
-                .submit(intent.submission)
-                .await
-                .map_err(map_authority_error)?;
+            // Keep the fence (the executor clears it only after the adapter
+            // start succeeds) and scope the authorization to this operation.
+            {
+                let mut cache = self.cache.lock().await;
+                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
+                    self.persist_cache(&cache).await;
+                }
+            }
+            let accepted = match authority.submit(intent.submission).await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // The spent authorization must not admit a later start;
+                    // the fence itself stays.
+                    let mut cache = self.cache.lock().await;
+                    if cache.clear_lease_fence_authorization(&inner.vm_id) {
+                        self.persist_cache(&cache).await;
+                    }
+                    return Err(map_authority_error(error));
+                }
+            };
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -2464,11 +3271,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
-        let inner = req.into_inner();
-        let meta = inner
-            .meta
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -2489,6 +3291,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        // An explicit, successful operator start is one of the only two ways
+        // to lift a lease fence (the other is a successful reboot). A failed
+        // start returns above and keeps the fence, and no automatic path
+        // (reconcile, renewal, recovery, attach) may clear it.
+        {
+            let mut cache = self.cache.lock().await;
+            if cache.clear_lease_fence(&inner.vm_id) {
+                self.persist_cache(&cache).await;
+            }
+        }
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -2581,12 +3393,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "reboot_vm")
             .await?;
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Same rule as StartVm: verify the current epoch before either mode
+        // can submit or call the runtime.
+        self.require_current_start_authority(&inner.vm_id, "reboot")
+            .await?;
         if let Some(ref authority) = self.core_authority {
-            let inner = req.into_inner();
-            let meta = inner
-                .meta
-                .as_ref()
-                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
                 operation_id: meta.operation_id.clone(),
                 requested_by: meta.requested_by.clone(),
@@ -2607,10 +3423,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 expected_version,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let accepted = authority
-                .submit(intent.submission)
-                .await
-                .map_err(map_authority_error)?;
+            {
+                let mut cache = self.cache.lock().await;
+                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
+                    self.persist_cache(&cache).await;
+                }
+            }
+            let accepted = match authority.submit(intent.submission).await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    let mut cache = self.cache.lock().await;
+                    if cache.clear_lease_fence_authorization(&inner.vm_id) {
+                        self.persist_cache(&cache).await;
+                    }
+                    return Err(map_authority_error(error));
+                }
+            };
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -2622,18 +3450,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
-        let inner = req.into_inner();
-        let meta = inner
-            .meta
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         self.vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        // As with `StartVm`: only a successful explicit reboot lifts the
+        // lease fence; a failure keeps it.
+        if cache.clear_lease_fence(&inner.vm_id) {
+            self.persist_cache(&cache).await;
+        }
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -2707,6 +3535,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             &self.cache,
             &self.stord_socket,
             &self.nwd_socket,
+            self.volume_leases.as_ref(),
             &inner.vm_id,
             Some(&meta.operation_id),
         )
@@ -2718,6 +3547,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .map_err(|e| Status::not_found(e.to_string()))?;
         {
             let mut cache = self.cache.lock().await;
+            // A delete ends the VM, so its lease fence has nothing left to
+            // protect. `remove_vm_state` clears it for every delete path (this
+            // handler, legacy reconcile's delete pass, and the Core
+            // projection); no automatic start/recovery path calls it.
             cache.remove_vm_state(&inner.vm_id);
             self.persist_cache(&cache).await;
         }
@@ -2796,9 +3629,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing volume"))?;
         {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            cache.observe_generation("volume", &vol.volume_id, &meta.desired_state_version);
             // lock dropped here
         }
 
@@ -2848,9 +3682,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         // Extract what we need from cache, then drop the lock before I/O
         let (volume_handle, observed_generation) = {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
             let handle = cache.volume_handles.get(&inner.volume_id).cloned();
             let gen = cache.observed_generation.clone();
             (handle, gen)
@@ -2869,7 +3704,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
             .await
             .map_err(|e| Status::internal(format!("detach_volume_from_vm failed: {}", e)))?;
+        // The detach is confirmed: this process no longer holds an attachment
+        // proof for the pair, even if the close below fails.
+        if let Some(manager) = self.volume_leases.as_ref() {
+            manager.mark_detached(&inner.volume_id, &inner.vm_id);
+        }
 
+        let mut closed = true;
         if let Some(handle) = volume_handle {
             if let Err(e) = stord
                 .close_volume(&inner.volume_id, &handle, Some(&meta.operation_id))
@@ -2880,7 +3721,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     error = %e,
                     "close_volume failed after detach"
                 );
+                closed = false;
             }
+        }
+        // The volume has left the VM, so its write authority ends here. Only
+        // release once the session is closed: a failed close can leave the
+        // export held open, and keeping the lease is the safe direction. The
+        // release is best-effort: a stale/fenced CP row is logged, never fatal.
+        if closed {
+            self.release_volume_lease_best_effort(&inner.volume_id, REASON_VM_STOP)
+                .await;
         }
 
         // Re-acquire lock only for cache mutation
@@ -2920,9 +3770,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -2999,9 +3850,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3048,9 +3900,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3097,9 +3950,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation("volume", &inner.volume_id, &meta.desired_state_version);
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3146,9 +4000,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.source_volume_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        cache.observe_generation(
+            "volume",
+            &inner.source_volume_id,
+            &meta.desired_state_version,
+        );
         drop(cache);
 
         let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
@@ -3382,6 +4241,29 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // D-CL1 rule 8: resuming a guest whose vCPUs were paused under a lost
+        // epoch puts them back on a stale writer, exactly like StartVm. A
+        // confirmed pause fences the VM and the ladder does not advance to a
+        // stop, so this explicit gate is the only thing between a `paused`
+        // fence and a resuming guest. A successful resume does NOT lift the
+        // fence: contract §4 rule 8 names only a successful explicit
+        // StartVm/RebootVm or a delete.
+        let fence = {
+            let cache = self.cache.lock().await;
+            cache.lease_fence(&inner.vm_id).cloned()
+        };
+        self.require_current_start_authority(&inner.vm_id, "resume")
+            .await?;
+        if let Some(fence) = fence {
+            tracing::info!(
+                marker = "NFS_LEASE_FENCED",
+                vm_id = %inner.vm_id,
+                volume_id = %fence.volume_id,
+                epoch = fence.epoch,
+                operation_id = %meta.operation_id,
+                "explicit resume admitted under the current nfs write epoch; the lease fence is retained"
+            );
+        }
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -5473,9 +6355,22 @@ mod tests {
     #[derive(Clone, Default)]
     struct StordOpenLog {
         opens: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// E07.3: the lease grant on each `open_volume` call, index-aligned
+        /// with `opens`. `None` is the historical no-lease open every
+        /// non-`nfs` class must keep sending.
+        open_leases:
+            Arc<std::sync::Mutex<Vec<Option<chv_stord_api::chv_stord_api::VolumeLeaseGrant>>>>,
+        /// E07.3: the export-witness releases the agent issued, in call order.
+        lease_releases:
+            Arc<std::sync::Mutex<Vec<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>>>,
         open_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         closes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         destroys: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// E07.2c: the options map on each `destroy_volume` call,
+        /// index-aligned with `destroys`, so the delete carrier's export
+        /// identity (and the empty map every other class sends) can be
+        /// pinned.
+        destroy_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         clones: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         events: Arc<std::sync::Mutex<Vec<String>>>,
         /// When set, `attach_volume_to_vm` answers RPC-OK with an in-band
@@ -5484,6 +6379,17 @@ mod tests {
         /// Durable session rows `list_volume_sessions` reports. Empty by
         /// default; a test seeds an orphan to pin the volume-delete sweep.
         sessions: Arc<std::sync::Mutex<Vec<chv_stord_api::chv_stord_api::VolumeSession>>>,
+        /// Unwind coverage: detaches the agent issued, as
+        /// `(volume_id, vm_id)`.
+        detaches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// When set, `open_volume` for this volume id answers RPC-OK with an
+        /// in-band error, modelling a backend open failure after the CP grant
+        /// committed.
+        fail_open: Arc<std::sync::Mutex<Option<String>>>,
+        /// When set, the next `close_volume` answers an in-band error with
+        /// this code and leaves the session row in place. Consumed on use, so
+        /// a retry sees stord's normal success.
+        fail_next_close: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     #[derive(Default)]
@@ -5515,6 +6421,33 @@ mod tests {
             // the locator for the same reason. #513 PR 1 adds the options
             // map (index-aligned with `opens`) so the create handler's
             // sized open can be pinned.
+            if self
+                .opens
+                .fail_open
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|volume_id| volume_id == inner.volume_id)
+            {
+                return Ok(Response::new(
+                    chv_stord_api::chv_stord_api::OpenVolumeResponse {
+                        result: Some(chv_stord_api::chv_stord_api::Result {
+                            status: "error".to_string(),
+                            error_code: "open_failed".to_string(),
+                            human_summary: "simulated backend open failure".to_string(),
+                        }),
+                        volume_id: inner.volume_id,
+                        attachment_handle: String::new(),
+                        export_kind: String::new(),
+                        export_path: String::new(),
+                    },
+                ));
+            }
+            self.opens
+                .open_leases
+                .lock()
+                .unwrap()
+                .push(inner.lease.clone());
             self.opens.open_options.lock().unwrap().push(
                 inner
                     .backend
@@ -5608,6 +6541,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((inner.volume_id.clone(), inner.attachment_handle.clone()));
+            if let Some(code) = self.opens.fail_next_close.lock().unwrap().take() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code: code,
+                    human_summary: "simulated close failure".to_string(),
+                }));
+            }
             self.opens.sessions.lock().unwrap().retain(|s| {
                 !(s.volume_id == inner.volume_id && s.attachment_handle == inner.attachment_handle)
             });
@@ -5623,6 +6563,23 @@ mod tests {
             }))
         }
 
+        // E07.3: record the witness release so tests can pin that the agent
+        // releases it only after the CP row and with the cached epoch.
+        async fn release_volume_lease(
+            &self,
+            req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            self.opens
+                .lease_releases
+                .lock()
+                .unwrap()
+                .push(req.into_inner());
+            Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                status: "ok".to_string(),
+                error_code: "".to_string(),
+                human_summary: "".to_string(),
+            }))
+        }
         async fn destroy_volume(
             &self,
             req: Request<chv_stord_api::chv_stord_api::DestroyVolumeRequest>,
@@ -5636,6 +6593,13 @@ mod tests {
                 .as_ref()
                 .map(|b| (b.backend_class.clone(), b.locator.clone()))
                 .unwrap_or_default();
+            self.opens.destroy_options.lock().unwrap().push(
+                inner
+                    .backend
+                    .as_ref()
+                    .map(|b| b.options.clone())
+                    .unwrap_or_default(),
+            );
             self.opens.destroys.lock().unwrap().push((
                 inner.volume_id.clone(),
                 class.clone(),
@@ -5669,6 +6633,11 @@ mod tests {
             // the destroy — recorded in the event log to pin the
             // interleaving.
             let inner = req.into_inner();
+            self.opens
+                .detaches
+                .lock()
+                .unwrap()
+                .push((inner.volume_id.clone(), inner.vm_id.clone()));
             self.opens
                 .events
                 .lock()
@@ -5818,6 +6787,16 @@ mod tests {
             }))
         }
 
+        // No cleanup test installs a volume lease manager, so the agent's
+        // explicit release path never reaches this mock. A call here would
+        // mean the VM-delete cleanup started releasing authority it never
+        // acquired.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
         // #522 PR 1: not driven by the cleanup tests (VM delete stops
         // at close, by design — the reclaim primitive is the
         // delete-volume carrier's, not the VM-delete path's).
@@ -5917,6 +6896,9 @@ mod tests {
 
     struct MockCleanupNwd {
         tracker: CleanupTracker,
+        /// When true, `attach_vm_nic` answers an in-band error; a create
+        /// test uses this to drive the shared unwind after the disk phase.
+        fail_attach: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[tonic::async_trait]
@@ -5954,9 +6936,37 @@ mod tests {
 
         async fn attach_vm_nic(
             &self,
-            _req: Request<chv_nwd_api::chv_nwd_api::AttachVmNicRequest>,
+            req: Request<chv_nwd_api::chv_nwd_api::AttachVmNicRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::AttachVmNicResponse>, Status> {
-            Err(Status::unimplemented(""))
+            if self.fail_attach.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Response::new(
+                    chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
+                        result: Some(chv_nwd_api::chv_nwd_api::Result {
+                            status: "error".to_string(),
+                            error_code: "attach_failed".to_string(),
+                            human_summary: "simulated NIC attach failure".to_string(),
+                        }),
+                        namespace_handle: String::new(),
+                        tap_handle: String::new(),
+                    },
+                ));
+            }
+            let network_id = req
+                .into_inner()
+                .nic
+                .map(|nic| nic.network_id)
+                .unwrap_or_default();
+            Ok(Response::new(
+                chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
+                    result: Some(chv_nwd_api::chv_nwd_api::Result {
+                        status: "ok".to_string(),
+                        error_code: "".to_string(),
+                        human_summary: "".to_string(),
+                    }),
+                    namespace_handle: format!("ns-{network_id}"),
+                    tap_handle: format!("tap-{network_id}"),
+                },
+            ))
         }
 
         async fn detach_vm_nic(
@@ -6088,7 +7098,10 @@ mod tests {
                 tonic::transport::Server::builder()
                     .add_service(
                         chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
-                            MockCleanupNwd { tracker },
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
                         ),
                     )
                     .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -6680,6 +7693,178 @@ mod tests {
         (server, opens, dir)
     }
 
+    /// E07.3: test CP authority for the agent-level lease wiring. The real
+    /// authority is the lazy mTLS client; these tests pin the agent's
+    /// acquire-before-open / release-after-close behavior, so the mock only
+    /// needs to return a committed lease or a contract refusal.
+    #[derive(Default)]
+    struct MockLeaseAuthority {
+        next_epoch: std::sync::atomic::AtomicU64,
+        acquire_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
+        release_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
+        releases: std::sync::Mutex<Vec<(String, u64, String)>>,
+        acquires: std::sync::atomic::AtomicUsize,
+        /// Row returned by `get` (consumed once), used by the explicit
+        /// start/reboot authority verification.
+        get_result: std::sync::Mutex<Option<Option<proto::VolumeLease>>>,
+        /// Fail-closed CP error surfaced by `get`.
+        get_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
+    }
+
+    impl MockLeaseAuthority {
+        fn granting(epoch: u64) -> Arc<Self> {
+            let authority = Arc::new(Self::default());
+            authority
+                .next_epoch
+                .store(epoch, std::sync::atomic::Ordering::SeqCst);
+            authority
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for MockLeaseAuthority {
+        async fn acquire(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            operation_id: &str,
+            _purpose: proto::VolumeLeasePurpose,
+        ) -> Result<proto::VolumeLease, chv_errors::ChvError> {
+            self.acquires
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(error) = self.acquire_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            Ok(proto::VolumeLease {
+                volume_id: volume_id.to_string(),
+                owner_node_id: node_id.to_string(),
+                epoch: self.next_epoch.load(std::sync::atomic::Ordering::SeqCst),
+                state: proto::VolumeLeaseState::Held as i32,
+                operation_id: operation_id.to_string(),
+                purpose: proto::VolumeLeasePurpose::Write as i32,
+                acquired_unix_ms: 1,
+                renewed_unix_ms: 1,
+                expires_unix_ms: 1_700_000_030_000,
+                handoff_destination_node_id: None,
+                handoff_epoch: None,
+                violation_reason: None,
+            })
+        }
+
+        async fn renew(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+        ) -> Result<proto::VolumeLease, chv_errors::ChvError> {
+            Ok(proto::VolumeLease {
+                volume_id: volume_id.to_string(),
+                owner_node_id: node_id.to_string(),
+                epoch,
+                state: proto::VolumeLeaseState::Held as i32,
+                operation_id: "op".to_string(),
+                purpose: proto::VolumeLeasePurpose::Write as i32,
+                acquired_unix_ms: 1,
+                renewed_unix_ms: 1,
+                expires_unix_ms: 1_700_000_030_000,
+                handoff_destination_node_id: None,
+                handoff_epoch: None,
+                violation_reason: None,
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+            reason: &str,
+        ) -> Result<(), chv_errors::ChvError> {
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            match self.release_error.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<proto::VolumeLease>, chv_errors::ChvError> {
+            if let Some(error) = self.get_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            Ok(self.get_result.lock().unwrap().take().flatten())
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, chv_errors::ChvError> {
+            Ok(true)
+        }
+    }
+
+    /// Like [`create_volume_test_server`], plus a class-`nfs` lease manager
+    /// backed by the mock CP authority and the same recording stord. Returns
+    /// the authority so a test can seed a refusal and inspect releases.
+    async fn create_volume_test_server_with_leases(
+        authority: Arc<MockLeaseAuthority>,
+    ) -> (AgentServer, StordOpenLog, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority,
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let server = AgentServer::new(
+            cache,
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+        (server, opens, dir)
+    }
+
     fn create_volume_request(volume_id: &str, spec_json: &[u8]) -> proto::CreateVolumeRequest {
         proto::CreateVolumeRequest {
             meta: Some(test_meta("1")),
@@ -6765,11 +7950,303 @@ mod tests {
             "the NULL-class create open carries the requested capacity — the option the attach path's open never sends"
         );
 
-        // The open's handle is cached (the A10 create_vm branch's
-        // discipline) so the volume is observable in the node cache.
+        // A standalone create closes its provisioning session and never
+        // caches the handle it just closed (B4): storing it would make a
+        // later close/destroy target a dead session.
         let cache = server.cache.lock().await;
-        assert!(cache.volume_handles.contains_key("vol-cr-lvm"));
-        assert!(cache.volume_handles.contains_key("vol-cr-bare"));
+        assert!(!cache.volume_handles.contains_key("vol-cr-lvm"));
+        assert!(!cache.volume_handles.contains_key("vol-cr-bare"));
+        drop(cache);
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [
+                ("vol-cr-lvm".to_string(), "handle-1".to_string()),
+                ("vol-cr-bare".to_string(), "handle-1".to_string()),
+            ],
+            "every successful create closes the session it opened"
+        );
+    }
+
+    /// E07 round-4: a failed provisioning-session close keeps the handle and
+    /// `live_opens == 1`. Retrying the same create must repair that leftover
+    /// session, not open a second one (stord would be idempotent and still
+    /// have one session, so the retry's close would decrement 2→1 and release
+    /// nothing — the agent would renew the lease forever while reporting
+    /// success).
+    #[tokio::test]
+    async fn retried_create_repairs_the_leftover_provisioning_session_without_a_second_open() {
+        let authority = MockLeaseAuthority::granting(3);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#;
+
+        // Attempt 1: the open succeeds, the provisioning close fails. The
+        // handler keeps the handle and the lease and returns an error.
+        *opens.fail_next_close.lock().unwrap() = Some("CLOSE_FAILED".to_string());
+        let err = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-nfs", spec)),
+        )
+        .await
+        .expect_err("the first create fails when the provisioning close fails");
+        assert!(
+            err.message().contains("could not be closed"),
+            "attempt 1 keeps the documented close failure: {err}"
+        );
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert!(manager.has_live_open("vol-retry-nfs"));
+        assert!(!manager.is_attached_to_any("vol-retry-nfs"));
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .volume_handles
+                .contains_key("vol-retry-nfs"),
+            "attempt 1 caches the handle it could not close"
+        );
+        assert_eq!(opens.opens.lock().unwrap().len(), 1);
+
+        // Attempt 2 repairs the leftover: it closes the cached handle and
+        // releases the lease without calling open_volume again.
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-nfs", spec)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "the retry must complete the create after repairing the session: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            opens.opens.lock().unwrap().len(),
+            1,
+            "the retry must never open a second provisioning session"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [
+                ("vol-retry-nfs".to_string(), "handle-1".to_string()),
+                ("vol-retry-nfs".to_string(), "handle-1".to_string()),
+            ],
+            "attempt 1 failed its close; attempt 2 closes the same cached handle"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-retry-nfs".to_string(),
+                3,
+                REASON_CREATE_PROVISIONING_REPAIR.to_string()
+            )],
+            "the repaired close releases the lease exactly once, under the repair reason"
+        );
+        assert!(
+            !manager.has_live_open("vol-retry-nfs"),
+            "the stranded live open is gone after the retry"
+        );
+        assert!(
+            !server
+                .cache
+                .lock()
+                .await
+                .volume_handles
+                .contains_key("vol-retry-nfs"),
+            "the repaired handle is evicted"
+        );
+    }
+
+    /// E07 round-4: an in-band `NOT_FOUND` close is "already gone", matching
+    /// the destroy path and reconcile's attachment repair. There is no session
+    /// left to close, so the lease is still released and the create succeeds.
+    #[tokio::test]
+    async fn retried_create_treats_a_not_found_close_as_already_gone() {
+        let authority = MockLeaseAuthority::granting(3);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#;
+
+        *opens.fail_next_close.lock().unwrap() = Some("CLOSE_FAILED".to_string());
+        proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-gone", spec)),
+        )
+        .await
+        .expect_err("attempt 1 fails");
+
+        *opens.fail_next_close.lock().unwrap() = Some("NOT_FOUND".to_string());
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request("vol-retry-gone", spec)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a NOT_FOUND close means the session is already gone: {:?}",
+            resp.err()
+        );
+        assert_eq!(opens.opens.lock().unwrap().len(), 1);
+        assert_eq!(
+            authority.releases.lock().unwrap().len(),
+            1,
+            "the lease is still released when the session is already gone"
+        );
+        assert!(!server
+            .volume_leases
+            .as_ref()
+            .expect("lease manager")
+            .has_live_open("vol-retry-gone"));
+    }
+
+    #[tokio::test]
+    async fn create_volume_threads_the_nfs_export_identity_into_locator_options() {
+        // E07.2b: the standalone create spec_json is a map, so the same
+        // `nfs` object is parsed and validated through the same seam as a
+        // DiskSpec, then merged beside `size_bytes`.
+        let (server, opens, _dir) =
+            create_volume_test_server_with_leases(MockLeaseAuthority::granting(3)).await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "create must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-cr-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-cr-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one create open");
+        assert_eq!(
+            options.get("size_bytes").map(String::as_str),
+            Some("1073741824")
+        );
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn create_volume_nfs_with_an_unpersistable_hint_never_reaches_stord() {
+        // A committed grant whose hint cannot survive a restart must be
+        // rolled back and refused before the stord open, not handed on.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(3);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await;
+        let error = resp.expect_err("an unpersistable hint must refuse the create");
+        assert!(
+            error.message().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert!(error.message().contains("vol-cr-nfs"), "{error}");
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen after the hint persistence failure"
+        );
+        assert_eq!(
+            authority
+                .releases
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(volume, epoch, reason)| (volume.as_str(), *epoch, reason.as_str()))
+                .collect::<Vec<_>>(),
+            [("vol-cr-nfs", 3, "lease_hint_persist_failed")],
+            "the committed grant is rolled back"
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_volume_refuses_nfs_identity_errors_before_opening() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        for spec_json in [
+            // nfs without the export identity.
+            br#"{"backend_class":"nfs","size_bytes":1073741824}"# as &[u8],
+            // non-nfs class carrying the identity must not be silently ignored.
+            br#"{"backend_class":"local","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":false}}"#,
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+                &server,
+                Request::new(create_volume_request("vol-cr-bad", spec_json)),
+            )
+            .await;
+            assert_eq!(
+                resp.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "spec must be refused before any stord open"
+            );
+        }
+        assert!(opens.opens.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -6811,33 +8288,370 @@ mod tests {
         // The volume id becomes a path component of the stord locator
         // (`{volume_id}.img`); a traversal id is rejected at the node
         // boundary (the prepare_vm_resources discipline) before any
-        // open.
+        // open. E07.2b also rejects it at the nfs locator seam.
         let (server, opens, _dir) = create_volume_test_server().await;
 
-        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
-            &server,
-            Request::new(create_volume_request(
-                "../../escape",
-                br#"{"size_bytes":1024}"#,
-            )),
-        )
-        .await;
-        assert_eq!(
-            resp.expect_err("traversal id must be rejected").code(),
-            tonic::Code::InvalidArgument
-        );
+        for (volume_id, spec_json) in [
+            ("../../escape", br#"{"size_bytes":1024}"# as &[u8]),
+            (
+                "../escape-nfs",
+                br#"{"backend_class":"nfs","size_bytes":1024,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            ),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+                &server,
+                Request::new(create_volume_request(volume_id, spec_json)),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("traversal id must be rejected").code(),
+                tonic::Code::InvalidArgument,
+                "unsafe volume id {volume_id:?} must be refused"
+            );
+        }
         assert!(
             opens.opens.lock().unwrap().is_empty(),
             "no stord open may happen for an unsafe volume id"
         );
     }
 
+    #[tokio::test]
+    async fn create_volume_nfs_open_carries_the_exact_committed_grant() {
+        // E07.3: the CP commit happens BEFORE stord is contacted, and the
+        // grant stord receives is exactly the committed lease (epoch, holder,
+        // operation, expiry) — not a locally invented one.
+        let authority = MockLeaseAuthority::granting(7);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-grant",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "create must succeed: {:?}", resp.err());
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a class nfs open must acquire exactly one grant"
+        );
+        assert_eq!(
+            opens.open_leases.lock().unwrap().as_slice(),
+            [Some(chv_stord_api::chv_stord_api::VolumeLeaseGrant {
+                lease_epoch: 7,
+                lease_holder_node_id: "node-1".to_string(),
+                lease_operation_id: "op-1".to_string(),
+                lease_expires_unix_ms: 1_700_000_030_000,
+            })],
+            "stord must receive the exact committed grant"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-cr-grant".to_string(),
+                7,
+                REASON_CREATE_PROVISIONING_COMPLETE.to_string()
+            )],
+            "a standalone create must release its provisioning lease after closing, \
+             and must not label that release as a destroy (E07 review D4)"
+        );
+        assert!(
+            !server
+                .cache
+                .lock()
+                .await
+                .volume_leases
+                .contains_key("vol-cr-grant"),
+            "a create must not leave a live lease hint behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_nfs_create_attach_detach_returns_authority_to_the_cluster() {
+        // B4 (contract §4 rule 10): a standalone create must not keep the
+        // provisioning session open, and it must not retain the lease. A later
+        // attach re-opens and re-acquires; a detach closes and releases again,
+        // leaving no local claim that would keep another node out.
+        let authority = MockLeaseAuthority::granting(7);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec = br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#;
+        let volume_id = "vol-nfs-cycle";
+
+        proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(volume_id, spec)),
+        )
+        .await
+        .expect("create");
+
+        assert!(
+            opens
+                .closes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(closed, _)| closed == volume_id),
+            "the create must close its provisioning session"
+        );
+        {
+            let cache = server.cache.lock().await;
+            assert!(
+                !cache.volume_handles.contains_key(volume_id),
+                "the create must not cache the handle it just closed"
+            );
+            assert!(
+                !cache.volume_leases.contains_key(volume_id),
+                "the create must not leave a lease hint behind"
+            );
+        }
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert!(
+            !manager.has_live_open(volume_id),
+            "the create must not leave a live open accounted"
+        );
+
+        proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(proto::AttachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: volume_id.to_string(),
+                    vm_id: "vm-1".to_string(),
+                    volume_spec_json: spec.to_vec(),
+                }),
+            }),
+        )
+        .await
+        .expect("attach");
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "attach must acquire again because the create released"
+        );
+        assert!(manager.has_live_open(volume_id));
+
+        proto::lifecycle_service_server::LifecycleService::detach_volume(
+            &server,
+            Request::new(proto::DetachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                volume_id: volume_id.to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .expect("detach");
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                (
+                    volume_id.to_string(),
+                    7,
+                    REASON_CREATE_PROVISIONING_COMPLETE.to_string()
+                ),
+                (volume_id.to_string(), 7, REASON_VM_STOP.to_string()),
+            ],
+            "both the create and the detach must release the CP grant"
+        );
+        assert!(!manager.has_live_open(volume_id));
+        {
+            let cache = server.cache.lock().await;
+            assert!(!cache.volume_handles.contains_key(volume_id));
+            assert!(
+                !cache.volume_leases.contains_key(volume_id),
+                "a detached volume must leave no lease hint for a later re-acquire"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_volume_nfs_refusal_never_reaches_stord() {
+        // A CP `NFS_LEASE_HELD` refusal is not a reason to open (or create)
+        // the volume: no stord RPC may happen, and the contract code must
+        // survive into the gRPC status.
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.acquire_error.lock().unwrap() = Some(chv_errors::ChvError::LeaseRefused {
+            code: "NFS_LEASE_HELD".to_string(),
+            volume_id: "vol-cr-held".to_string(),
+            message: "held by node-b at epoch 3".to_string(),
+        });
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority).await;
+
+        let error = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-held",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await
+        .expect_err("a held lease must refuse the create");
+
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+        assert!(error.message().contains("NFS_LEASE_HELD"), "{error}");
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen after a refused acquire"
+        );
+        assert!(server.cache.lock().await.volume_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_volume_nfs_with_an_unreachable_cp_never_reaches_stord() {
+        // Fail closed: an unreachable CP is not permission to open an `nfs`
+        // volume. The error is `unavailable` (retryable), never a success.
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.acquire_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "connection refused".to_string(),
+            });
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority).await;
+
+        let error = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-offline",
+                br#"{"backend_class":"nfs","size_bytes":1073741824,"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            )),
+        )
+        .await
+        .expect_err("an unreachable CP must refuse the create");
+
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen while the CP is unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_volume_non_nfs_open_carries_no_lease() {
+        // The historical bytes for every non-`nfs` class: `lease: None` and
+        // no CP contact at all.
+        let authority = MockLeaseAuthority::granting(7);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(create_volume_request(
+                "vol-cr-local",
+                br#"{"size_bytes":1073741824}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "local create must succeed: {:?}", resp.err());
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a non-nfs open must never contact the CP for a lease"
+        );
+        assert_eq!(
+            opens.open_leases.lock().unwrap().as_slice(),
+            [None],
+            "a non-nfs open must stay byte-identical to the pre-E07 shape"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_vm_with_a_stale_lease_release_keeps_the_hint_and_succeeds() {
+        // Authority loss must never block a stop/delete. A stale CP release
+        // is a warn + keep-the-hint; the delete still succeeds so the node
+        // can make progress (the next retry uses the same epoch).
+        let authority = MockLeaseAuthority::granting(11);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+
+        let spec_json = r#"{"name":"vm-nfs-del","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs-del","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let create = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs-del".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        proto::lifecycle_service_server::LifecycleService::create_vm(&server, Request::new(create))
+            .await
+            .expect("nfs vm create");
+
+        *authority.release_error.lock().unwrap() = Some(chv_errors::ChvError::LeaseRefused {
+            code: "NFS_LEASE_STALE".to_string(),
+            volume_id: "vol-nfs-del".to_string(),
+            message: "epoch 11 is behind current 12".to_string(),
+        });
+
+        let delete = proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-nfs-del".to_string(),
+            force: false,
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(delete),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a stale lease release must not block the delete: {:?}",
+            resp.err()
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs-del".to_string(),
+                11,
+                crate::volume_lease_client::REASON_VM_DELETE.to_string(),
+            )],
+            "cleanup releases the CP row with the cached epoch"
+        );
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-nfs-del")
+                .map(|hint| hint.epoch),
+            Some(11),
+            "a stale release must keep the hint for the next retry"
+        );
+        assert!(
+            opens.lease_releases.lock().unwrap().is_empty(),
+            "the witness is only released after the CP accepts the release"
+        );
+    }
+
+    /// Seed the volume generation the delete handler requires to match the
+    /// caller's `expected_generation` (contract §4 rule 10).
+    async fn seed_volume_generation(server: &AgentServer, volume_id: &str, generation: &str) {
+        server
+            .cache
+            .lock()
+            .await
+            .observe_generation("volume", volume_id, generation);
+    }
+
     fn delete_volume_request(volume_id: &str, backend_class: &str) -> proto::DeleteVolumeRequest {
+        delete_volume_request_with_spec(volume_id, backend_class, &[])
+    }
+
+    fn delete_volume_request_with_spec(
+        volume_id: &str,
+        backend_class: &str,
+        volume_spec_json: &[u8],
+    ) -> proto::DeleteVolumeRequest {
         proto::DeleteVolumeRequest {
             meta: Some(test_meta("1")),
             node_id: "node-1".to_string(),
             volume_id: volume_id.to_string(),
             backend_class: backend_class.to_string(),
+            volume_spec_json: volume_spec_json.to_vec(),
+            expected_generation: 1,
         }
     }
 
@@ -6865,6 +8679,8 @@ mod tests {
             cache
                 .volume_handles
                 .insert("vol-del-bare".to_string(), "handle-bare".to_string());
+            cache.observe_generation("volume", "vol-del-lvm", "1");
+            cache.observe_generation("volume", "vol-del-bare", "1");
         }
         for (vid, class) in [("vol-del-lvm", "lvm"), ("vol-del-bare", "")] {
             let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
@@ -6918,11 +8734,531 @@ mod tests {
             ],
             "the destroy locator must be byte-identical to the create carrier's"
         );
+        // E07.2c: every non-nfs delete sends EMPTY options — the stord
+        // request is byte-identical to the pre-E07 shape.
+        {
+            let destroy_options = opens.destroy_options.lock().unwrap();
+            assert_eq!(destroy_options.len(), 2);
+            assert!(
+                destroy_options.iter().all(|options| options.is_empty()),
+                "a non-nfs destroy must send empty options: {destroy_options:?}"
+            );
+        }
         // The cache entries are evicted (a stale handle must never
         // outlive the backing store it names).
         let cache = server.cache.lock().await;
         assert!(!cache.volume_handles.contains_key("vol-del-lvm"));
         assert!(!cache.volume_handles.contains_key("vol-del-bare"));
+    }
+
+    #[tokio::test]
+    async fn delete_volume_requires_the_expected_generation_to_match() {
+        // Contract §4 rule 10: the caller states the generation it observed;
+        // the agent requires equality with the generation it last observed.
+        // A mismatch (or no observation at all) refuses before any close or
+        // destroy — this node has no proof the destroy targets the state the
+        // caller saw.
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        seed_volume_generation(&server, "vol-gen-mismatch", "1").await;
+        let mut stale = delete_volume_request("vol-gen-mismatch", "");
+        stale.expected_generation = 2;
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(stale),
+        )
+        .await
+        .expect_err("a stale expected_generation must refuse the destroy");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_DESTROY_GENERATION_MISMATCH"),
+            "the refusal must carry the typed code: {error}"
+        );
+
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request("vol-gen-unknown", "")),
+        )
+        .await
+        .expect_err("an unobserved volume must fail closed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("no generation"),
+            "the refusal must say the node has no observation: {error}"
+        );
+
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "a refused generation check must not close or destroy anything"
+        );
+    }
+
+    /// Review R2-2: a volume created or attached before the agent recorded
+    /// volume generations has no local observation. The delete equality check
+    /// must still fail closed for it, but the control plane's backfill RPC
+    /// establishes the journaled caller generation before the destroy, so the
+    /// upgraded node can delete it. The RPC is side-effect-free, idempotent,
+    /// and monotonic.
+    #[tokio::test]
+    async fn pre_upgrade_volume_is_backfilled_before_delete() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        // Pre-fix attach behaviour: a live handle exists, but nothing ever
+        // recorded `volume_generations` for the volume.
+        server
+            .cache
+            .lock()
+            .await
+            .volume_handles
+            .insert("vol-upgrade".to_string(), "handle-upgrade".to_string());
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("volume", "vol-upgrade")
+                .is_none(),
+            "the fixture must model a pre-upgrade volume with no observation"
+        );
+
+        let request = |generation: u64| {
+            let mut request = delete_volume_request("vol-upgrade", "");
+            // The CP dispatches the post-bump desired generation in the meta;
+            // the caller's pre-bump value rides `expected_generation`.
+            request.meta = Some(test_meta("8"));
+            request.expected_generation = generation;
+            request
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request(7)),
+        )
+        .await
+        .expect_err("an unobserved volume must still fail closed before backfill");
+        assert!(error.message().contains("no generation"), "{error}");
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "the failed check must not close or destroy anything"
+        );
+
+        let seed = |generation: u64| proto::ObserveVolumeGenerationRequest {
+            meta: Some(test_meta("7")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-upgrade".to_string(),
+            generation,
+        };
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(7)),
+        )
+        .await
+        .expect("the control plane backfill must succeed");
+        // Idempotent replay and a stale (older) seed are both no-ops.
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(7)),
+        )
+        .await
+        .expect("idempotent backfill");
+        proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+            &server,
+            Request::new(seed(5)),
+        )
+        .await
+        .expect("older backfill");
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("volume", "vol-upgrade")
+                .map(String::as_str),
+            Some("7"),
+            "backfill is monotonic and idempotent"
+        );
+
+        proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request(7)),
+        )
+        .await
+        .expect("the backfilled volume must delete");
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-upgrade".to_string(),
+                "local".to_string(),
+                "vol-upgrade.img".to_string(),
+            )],
+            "the delete must reach destroy after the backfill"
+        );
+    }
+
+    /// E07.2c: an `nfs` delete carries the create-side export identity
+    /// through the new `volume_spec_json` carrier, shapes the ABSOLUTE
+    /// locator under the mount, and sends the full locator option map —
+    /// the destroy can never fall back to a relative `{volume_id}.img`
+    /// (which would resolve under stord's runtime dir).
+    #[tokio::test]
+    async fn delete_volume_threads_the_nfs_export_identity_into_destroy() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-nfs", "1").await;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-nfs",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(resp.is_ok(), "nfs delete must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-nfs.img".to_string(),
+            )],
+            "the nfs destroy must name the absolute locator under the mount"
+        );
+        let destroy_options = opens.destroy_options.lock().unwrap();
+        let options = destroy_options.first().expect("one destroy");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// E07 destroy gate (contract §4 rule 10): the agent is the last line of
+    /// defense. If its own cached lease cannot be released, the backing store
+    /// must not be unlinked — an unreleased claim means this node (or another)
+    /// may still hold the export open. The refusal is retryable UNAVAILABLE and
+    /// names the contract family plus the volume; no stord destroy is issued.
+    #[tokio::test]
+    async fn delete_volume_refuses_destroy_when_the_lease_release_is_unconfirmed() {
+        let authority = MockLeaseAuthority::granting(1);
+        *authority.release_error.lock().unwrap() = Some(chv_errors::ChvError::LeaseRefused {
+            code: "NFS_LEASE_FENCED".to_string(),
+            volume_id: "vol-del-lease".to_string(),
+            message: "fenced by the test".to_string(),
+        });
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-lease", "1").await;
+        {
+            let mut cache = server.cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-del-lease".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 1,
+                    operation_id: "op-del-lease".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-del-lease.img".to_string(),
+                    options: Default::default(),
+                },
+            );
+        }
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-lease",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("an unconfirmed lease release must refuse the destroy");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("NFS_LEASE"),
+            "the refusal must name the contract family: {err}"
+        );
+        assert!(
+            err.message().contains("vol-del-lease"),
+            "the refusal must name the volume: {err}"
+        );
+        assert!(
+            err.message().contains("NFS_LEASE_FENCED"),
+            "the underlying contract code must survive: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "destroy_volume must never run after an unconfirmed release"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )],
+            "the handler must attempt the release before refusing"
+        );
+    }
+
+    /// The positive half: a confirmed release (a cached hint exists and the CP
+    /// accepts the release) lets the destroy run, and the hint is removed.
+    #[tokio::test]
+    async fn delete_volume_destroys_after_a_confirmed_lease_release() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-lease-ok", "1").await;
+        {
+            let mut cache = server.cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-del-lease-ok".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 1,
+                    operation_id: "op-del-lease-ok".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-del-lease-ok.img".to_string(),
+                    options: Default::default(),
+                },
+            );
+        }
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-lease-ok",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a confirmed release must let the destroy run: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease-ok".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )]
+        );
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-lease-ok".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-lease-ok.img".to_string()
+            )]
+        );
+        assert!(
+            !server
+                .cache
+                .lock()
+                .await
+                .volume_leases
+                .contains_key("vol-del-lease-ok"),
+            "a confirmed release must remove the cached hint"
+        );
+    }
+
+    /// E07 destroy gate (contract §4 rule 10), review H1: `release()` is
+    /// best-effort and returns `Ok` after decrementing one of several
+    /// same-epoch live opens. The delete handler must not treat that as a
+    /// confirmed release: a local writer still holding the epoch keeps the
+    /// destroy refused.
+    #[tokio::test]
+    async fn delete_volume_refuses_destroy_while_a_same_epoch_local_live_open_remains() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-live-open", "1").await;
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        for operation in ["op-open-1", "op-open-2"] {
+            manager
+                .grant_for_open(
+                    "vol-del-live-open",
+                    "nfs",
+                    "/mnt/chv-shared/vol-del-live-open.img",
+                    operation,
+                    false,
+                )
+                .await
+                .expect("grant")
+                .expect("class nfs grant");
+        }
+        assert!(manager.has_live_open("vol-del-live-open"));
+        assert_eq!(manager.cached_epoch("vol-del-live-open").await, Some(1));
+        // The delete closes this cached stord session first; the second
+        // same-epoch open still holds the lease.
+        server.cache.lock().await.volume_handles.insert(
+            "vol-del-live-open".to_string(),
+            "handle-live-open".to_string(),
+        );
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-live-open",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("a remaining local live open must refuse the destroy");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("NFS_LEASE_RELEASE_UNCONFIRMED"),
+            "the refusal must carry the typed code: {err}"
+        );
+        assert!(
+            err.message().contains("live open"),
+            "the refusal must name the remaining live open: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "destroy_volume must never run while a local live open remains"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "the handler must not tell the CP the lease is released while another open remains"
+        );
+        assert!(
+            opens
+                .closes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(volume, handle)| volume == "vol-del-live-open"
+                    && handle == "handle-live-open"),
+            "the cached stord session is still closed before the release decision"
+        );
+        assert!(manager.has_live_open("vol-del-live-open"));
+        assert_eq!(manager.cached_epoch("vol-del-live-open").await, Some(1));
+    }
+
+    /// The positive half of review H1: when the delete handler closes the
+    /// last local live open, its release reaches the CP, the hint is removed,
+    /// and the destroy runs exactly once.
+    #[tokio::test]
+    async fn delete_volume_destroys_after_the_last_local_live_open_closes() {
+        let authority = MockLeaseAuthority::granting(1);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        seed_volume_generation(&server, "vol-del-live-last", "1").await;
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        manager
+            .grant_for_open(
+                "vol-del-live-last",
+                "nfs",
+                "/mnt/chv-shared/vol-del-live-last.img",
+                "op-open-1",
+                false,
+            )
+            .await
+            .expect("grant")
+            .expect("class nfs grant");
+        assert!(manager.has_live_open("vol-del-live-last"));
+
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-live-last",
+                "nfs",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "the last live close must let the destroy run: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-del-live-last".to_string(),
+                1,
+                REASON_VOLUME_DELETE.to_string()
+            )]
+        );
+        assert_eq!(
+            opens.destroys.lock().unwrap().as_slice(),
+            [(
+                "vol-del-live-last".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-del-live-last.img".to_string()
+            )]
+        );
+        assert!(!manager.has_live_open("vol-del-live-last"));
+        assert_eq!(manager.cached_epoch("vol-del-live-last").await, None);
+    }
+
+    /// E07.2c: an `nfs` delete with NO export-identity block is refused
+    /// before any stord call — the handler must never guess a relative
+    /// locator for the class.
+    #[tokio::test]
+    async fn delete_volume_refuses_nfs_without_the_export_identity() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-nfs-noblock", "1").await;
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request("vol-del-nfs-noblock", "nfs")),
+        )
+        .await
+        .expect_err("nfs delete without the export identity must be refused");
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("requires the export identity"),
+            "the refusal must name the missing identity: {err}"
+        );
+        assert!(
+            opens.destroys.lock().unwrap().is_empty(),
+            "no stord destroy may happen without the export identity"
+        );
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord RPC may happen at all for a refused nfs delete"
+        );
+    }
+
+    /// E07.2c: a block with a non-`nfs` class is the existing
+    /// `locator_options` refusal (the create-path rule), not a new error.
+    #[tokio::test]
+    async fn delete_volume_refuses_an_export_block_on_a_non_nfs_class() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-del-local-block", "1").await;
+
+        let err = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(delete_volume_request_with_spec(
+                "vol-del-local-block",
+                "",
+                br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":false,"mount_path":"/mnt/chv-shared"}}"#,
+            )),
+        )
+        .await
+        .expect_err("a local delete carrying an nfs block must be refused");
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("must not carry the nfs export identity"),
+            "the create-path refusal must be reused: {err}"
+        );
+        assert!(opens.destroys.lock().unwrap().is_empty());
     }
 
     /// #533 end-to-end (the #522 DP4 interaction): create → attach →
@@ -6993,6 +9329,7 @@ mod tests {
         assert!(resp.is_ok(), "detach must succeed: {:?}", resp.err());
 
         // 4. The #522 delete destroys at the carrier locator.
+        seed_volume_generation(&server, "vol-e2e", "1").await;
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
             Request::new(delete_volume_request("vol-e2e", "")),
@@ -7030,18 +9367,20 @@ mod tests {
             )],
             "the delete must destroy the carrier locator the opens used — the reclaim is clean"
         );
-        // The full interleaving: create-open, attach-open, detach,
-        // close, destroy.
+        // The full interleaving: create-open, create-close (B4 — a
+        // standalone create does not keep its provisioning session),
+        // attach-open, detach, close, destroy.
         assert_eq!(
             opens.events.lock().unwrap().as_slice(),
             [
                 "open:vol-e2e".to_string(),
+                "close:vol-e2e".to_string(),
                 "open:vol-e2e".to_string(),
                 "detach:vol-e2e".to_string(),
                 "close:vol-e2e".to_string(),
                 "destroy:vol-e2e".to_string(),
             ],
-            "the attached-then-detached lifecycle must interleave open→open→detach→close→destroy"
+            "the attached-then-detached lifecycle must interleave open→close→open→detach→close→destroy"
         );
     }
 
@@ -7137,6 +9476,7 @@ mod tests {
 
         // 5. The #522 delete destroys the CLONE at its carrier
         //    locator — the clone's real data file.
+        seed_volume_generation(&server, "vol-cl-tgt", "1").await;
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
             Request::new(delete_volume_request("vol-cl-tgt", "")),
@@ -7180,21 +9520,22 @@ mod tests {
             )],
             "the delete must destroy the clone's carrier locator — the clone's real data"
         );
-        // The full interleaving: the clone materialization happens
-        // between the source's create open and the clone's attach
-        // open, and the source is never closed or destroyed by the
-        // clone's lifecycle.
+        // The full interleaving: the source's create open is closed
+        // before the clone materialization (B4), the clone target's
+        // attach open follows, and the source is never destroyed by
+        // the clone's lifecycle.
         assert_eq!(
             opens.events.lock().unwrap().as_slice(),
             [
                 "open:vol-cl-src".to_string(),
+                "close:vol-cl-src".to_string(),
                 "prepare_clone:vol-cl-tgt".to_string(),
                 "open:vol-cl-tgt".to_string(),
                 "detach:vol-cl-tgt".to_string(),
                 "close:vol-cl-tgt".to_string(),
                 "destroy:vol-cl-tgt".to_string(),
             ],
-            "the clone lifecycle must interleave open→prepare_clone→open→detach→close→destroy"
+            "the clone lifecycle must interleave open→close→prepare_clone→open→detach→close→destroy"
         );
     }
 
@@ -7206,6 +9547,7 @@ mod tests {
         // still runs (idempotent by contract, so a redriven delete of
         // an already-gone volume re-acks).
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-uncached", "1").await;
 
         let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
             &server,
@@ -7231,6 +9573,7 @@ mod tests {
         // handle. stord refuses destroy while that row exists, so the
         // delete path must close it first (#711 review).
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-orphan", "1").await;
         opens
             .sessions
             .lock()
@@ -7278,6 +9621,7 @@ mod tests {
         // The safety half of the sweep: a session that still names a VM is
         // never closed here; stord's destroy refusal must stand.
         let (server, opens, _dir) = create_volume_test_server().await;
+        seed_volume_generation(&server, "vol-live", "1").await;
         opens
             .sessions
             .lock()
@@ -7312,18 +9656,29 @@ mod tests {
     async fn delete_volume_rejects_unsafe_volume_ids() {
         // The volume id becomes a path component of the destroy
         // locator; a traversal id is a REMOVAL traversal — rejected at
-        // the node boundary before any stord RPC.
+        // the node boundary before any stord RPC. E07.2c pins the `nfs`
+        // shape too: the absolute locator would embed the same id.
         let (server, opens, _dir) = create_volume_test_server().await;
 
-        let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
-            &server,
-            Request::new(delete_volume_request("../../escape", "")),
-        )
-        .await;
-        assert_eq!(
-            resp.expect_err("traversal id must be rejected").code(),
-            tonic::Code::InvalidArgument
-        );
+        for (volume_id, class, spec) in [
+            ("../../escape", "", &b""[..]),
+            (
+                "../../escape-nfs",
+                "nfs",
+                &br#"{"nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#[..],
+            ),
+        ] {
+            let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+                &server,
+                Request::new(delete_volume_request_with_spec(volume_id, class, spec)),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("traversal id must be rejected").code(),
+                tonic::Code::InvalidArgument,
+                "unsafe volume id {volume_id:?} must be refused"
+            );
+        }
         assert!(
             opens.events.lock().unwrap().is_empty(),
             "no stord RPC may happen for an unsafe volume id"
@@ -7450,6 +9805,1286 @@ mod tests {
             ],
             "A10 must thread the disk spec's backend_class, defaulting to local when absent"
         );
+    }
+
+    fn test_fence() -> crate::cache::LeaseFence {
+        crate::cache::LeaseFence {
+            volume_id: "vol-1".to_string(),
+            epoch: 7,
+            action: crate::cache::LeaseFenceAction::Paused,
+            at_unix_ms: 1_700_000_000_000,
+            authorized_operation_id: None,
+        }
+    }
+
+    fn current_test_lease(volume_id: &str, owner_node_id: &str, epoch: u64) -> proto::VolumeLease {
+        proto::VolumeLease {
+            volume_id: volume_id.to_string(),
+            owner_node_id: owner_node_id.to_string(),
+            epoch,
+            state: proto::VolumeLeaseState::Held as i32,
+            operation_id: "op-open".to_string(),
+            purpose: proto::VolumeLeasePurpose::Write as i32,
+            acquired_unix_ms: 1,
+            renewed_unix_ms: 1,
+            expires_unix_ms: chv_common::now_unix_ms() + 30_000,
+            handoff_destination_node_id: None,
+            handoff_epoch: None,
+            violation_reason: None,
+        }
+    }
+
+    fn insert_start_hint(cache: &mut NodeCache, volume_id: &str, epoch: u64) {
+        cache.volume_leases.insert(
+            volume_id.to_string(),
+            crate::cache::LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch,
+                operation_id: "op-open".to_string(),
+                expires_unix_ms: chv_common::now_unix_ms() + 30_000,
+                backend_class: "nfs".to_string(),
+                locator: format!("/mnt/chv-shared/{volume_id}.img"),
+                options: Default::default(),
+            },
+        );
+    }
+
+    /// A legacy-mode server whose `vm-1` is fenced and attached to `vol-1`.
+    /// `seed_cache` runs before the manager is constructed, so a test can add
+    /// (or omit) the lease hint and the disk spec.
+    async fn fenced_start_server(
+        dir: &std::path::Path,
+        authority: Arc<MockLeaseAuthority>,
+        seed_cache: impl FnOnce(&mut NodeCache),
+    ) -> (
+        AgentServer,
+        Arc<tokio::sync::Mutex<NodeCache>>,
+        Arc<MockCloudHypervisorAdapter>,
+        std::path::PathBuf,
+    ) {
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir, adapter.clone()).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache.record_lease_fence("vm-1", test_fence());
+        seed_cache(&mut cache);
+        // Persist the seeded state first: the refusal tests reload this file to
+        // prove a refused start does not persist a fence clear.
+        let cache_path = dir.join("cache.json");
+        cache.save(&cache_path).await.expect("seed cache");
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority,
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                dir.join("stord.sock"),
+            )),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.join("stord.sock"),
+            dir.join("nwd.sock"),
+            Some(cache_path.clone()),
+            dir.to_path_buf(),
+        )
+        .with_volume_leases(manager);
+        (server, cache, adapter, cache_path)
+    }
+
+    async fn assert_start_refused_and_fence_survived(
+        server: &AgentServer,
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        cache_path: &std::path::Path,
+        needle: &str,
+    ) {
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let error =
+            proto::lifecycle_service_server::LifecycleService::start_vm(server, Request::new(req))
+                .await
+                .expect_err("the start must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_LEASE_FENCED"),
+            "the refusal must carry the contract marker: {error}"
+        );
+        assert!(
+            error.message().contains(needle),
+            "the refusal must name {needle:?}: {error}"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a refused start keeps the fence"
+        );
+        assert!(
+            cache
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.authorized_operation_id.is_none()),
+            "a refused start records no Core authorization"
+        );
+        drop(cache);
+        let reloaded = NodeCache::load(cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a refused start must not persist a fence clear"
+        );
+    }
+
+    /// A `VmRuntime` that actually owns `vm-1` (so the lifecycle handlers can
+    /// find it) in the `Stopped` state.
+    async fn seeded_runtime(
+        dir: &std::path::Path,
+        adapter: Arc<MockCloudHypervisorAdapter>,
+    ) -> VmRuntime {
+        let runtime = VmRuntime::new(adapter);
+        let config = VmConfig {
+            vm_id: "vm-1".to_string(),
+            cpus: 1,
+            memory_bytes: 1024,
+            kernel_path: std::path::PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: dir.join("vms/vm-1/vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+        runtime.stop_vm("vm-1", false, None).await.unwrap();
+        runtime
+    }
+
+    /// A durable lease fence blocks automatic reconcile runs, so the only way
+    /// out is an explicit, successful operator lifecycle action. A successful
+    /// `StartVm` must clear it **and persist the clear**, otherwise a restart
+    /// would re-fence a VM the operator already resumed.
+    #[tokio::test]
+    async fn successful_start_vm_clears_and_persists_the_lease_fence() {
+        // Round-4: a fenced VM may only boot under the current epoch held by
+        // this node, so the successful path needs a real (mock) authority
+        // that returns the live held row matching the cached hint.
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, _adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        let cache_ref = cache.clone();
+
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+            .await
+            .expect("explicit operator start succeeds");
+
+        let cache = cache_ref.lock().await;
+        assert!(
+            cache.lease_fence("vm-1").is_none(),
+            "a successful StartVm lifts the fence in memory"
+        );
+        drop(cache);
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_none(),
+            "the cleared fence must be persisted before the handler returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_if_authority_is_owned_by_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "another node").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped"),
+            "the runtime start must never be called"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_a_newer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(8);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 8)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "epoch moved").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_handoff_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.state = proto::VolumeLeaseState::HandoffPrepared as i32;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "HANDOFF_PREPARED")
+            .await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_an_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "expired").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_fails_closed_when_the_cp_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "dial tcp: connection refused".to_string(),
+            });
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(&server, &cache, &cache_path, "unavailable").await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_start_refuses_a_missing_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                // No lease hint; the desired-state disk spec proves class nfs.
+                let spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+                cache.store_fragment(
+                    "vm",
+                    "vm-1",
+                    crate::cache::DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json,
+                        policy_json: vec![],
+                        updated_at: String::new(),
+                        updated_by: String::new(),
+                    },
+                );
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(
+            &server,
+            &cache,
+            &cache_path,
+            "no cached lease hint",
+        )
+        .await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_reboot_refuses_without_current_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, _adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        let req = proto::RebootVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::reboot_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("the reboot must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("NFS_LEASE_FENCED"), "{error}");
+        assert!(
+            cache.lock().await.lease_fence("vm-1").is_some(),
+            "a refused reboot keeps the fence"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(reloaded.lease_fence("vm-1").is_some());
+    }
+
+    fn resume_request() -> proto::ResumeVmRequest {
+        proto::ResumeVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        }
+    }
+
+    fn set_vm_paused(adapter: &MockCloudHypervisorAdapter) {
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert("vm-1".to_string(), "Paused".to_string());
+    }
+
+    async fn assert_resume_refused(
+        server: &AgentServer,
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        adapter: &Arc<MockCloudHypervisorAdapter>,
+        cache_path: &std::path::Path,
+        needle: &str,
+    ) {
+        set_vm_paused(adapter);
+        let error = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect_err("the resume must be refused before the runtime");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("NFS_LEASE_FENCED"),
+            "the refusal must carry the contract marker: {error}"
+        );
+        assert!(
+            error.message().contains(needle),
+            "the refusal must name {needle:?}: {error}"
+        );
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Paused"),
+            "a refused resume must not call the runtime"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a refused resume keeps the fence"
+        );
+        assert!(
+            cache
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.authorized_operation_id.is_none()),
+            "a resume never mints a Core start authorization"
+        );
+        drop(cache);
+        let reloaded = NodeCache::load(cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a refused resume must not persist a fence clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_authority_owned_by_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "another node").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_a_newer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(8);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 8)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "epoch moved").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_an_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let mut row = current_test_lease("vol-1", "node-1", 7);
+        row.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        *authority.get_result.lock().unwrap() = Some(Some(row));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "expired").await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_refuses_a_missing_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                // No lease hint; the desired-state disk spec proves class nfs.
+                let spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+                cache.store_fragment(
+                    "vm",
+                    "vm-1",
+                    crate::cache::DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json,
+                        policy_json: vec![],
+                        updated_at: String::new(),
+                        updated_by: String::new(),
+                    },
+                );
+            })
+            .await;
+
+        assert_resume_refused(
+            &server,
+            &cache,
+            &adapter,
+            &cache_path,
+            "no cached lease hint",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fenced_resume_fails_closed_when_the_cp_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "dial tcp: connection refused".to_string(),
+            });
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+
+        assert_resume_refused(&server, &cache, &adapter, &cache_path, "unavailable").await;
+    }
+
+    /// A resume is epoch-gated but is not a fence-lifting operation: contract
+    /// §4 rule 8 names only a successful explicit StartVm/RebootVm or a delete.
+    #[tokio::test]
+    async fn fenced_resume_admits_the_current_held_epoch_and_keeps_the_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        set_vm_paused(&adapter);
+
+        proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect("the current epoch held by this node admits the resume");
+
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Running"),
+            "the admitted resume reaches the runtime"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a successful resume does not lift the fence"
+        );
+        assert!(cache
+            .lease_fence("vm-1")
+            .is_some_and(|fence| fence.authorized_operation_id.is_none()));
+        drop(cache);
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "the retained fence stays durable"
+        );
+    }
+
+    #[tokio::test]
+    async fn unfenced_resume_skips_the_volume_lease_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        // If the unfenced path touched the CP at all, this error would surface.
+        *authority.get_error.lock().unwrap() =
+            Some(chv_errors::ChvError::ControlPlaneUnavailable {
+                reason: "must not be called".to_string(),
+            });
+        let (server, cache, adapter, _cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        set_vm_paused(&adapter);
+        {
+            let mut cache = cache.lock().await;
+            assert!(cache.clear_lease_fence("vm-1"), "seed an unfenced VM");
+        }
+
+        proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request()),
+        )
+        .await
+        .expect("an unfenced VM resumes exactly as before");
+
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Running")
+        );
+    }
+
+    /// A *failed* explicit start must not lift the fence: the VM may still be
+    /// executing on a volume whose authority is gone.
+    #[tokio::test]
+    async fn failed_start_vm_keeps_the_lease_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        *adapter.fail_start.lock().unwrap() = true;
+
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let result =
+            proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+                .await;
+        assert!(result.is_err(), "the injected start failure propagates");
+
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .lease_fence("vm-1")
+                .map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a failed start keeps the fence in memory"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a failed start must not persist a fence clear either"
+        );
+    }
+
+    /// A delete ends the VM, so its fence is removed with the VM state.
+    #[tokio::test]
+    async fn delete_vm_removes_the_lease_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir.path(), adapter).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.record_lease_fence("vm-1", test_fence());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        proto::lifecycle_service_server::LifecycleService::delete_vm(&server, Request::new(req))
+            .await
+            .expect("delete succeeds");
+
+        assert!(
+            cache.lock().await.lease_fence("vm-1").is_none(),
+            "a deleted VM has nothing left for its fence to protect"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vm_threads_the_nfs_export_identity_into_locator_options() {
+        // E07.2b: a class-`nfs` disk carries its operator-validated export
+        // identity into stord's locator options, and opens an absolute path
+        // under that mount (E07.2a refuses a relative nfs locator).
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            MockLeaseAuthority::granting(5),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let server = AgentServer::new(
+            cache,
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await;
+        assert!(resp.is_ok(), "create_vm must succeed: {:?}", resp.err());
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one open");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// Finding 2 (legacy create): when a later disk's open fails, the disk
+    /// already opened+attached is detached, closed and its lease released;
+    /// the failed disk's committed grant is released too (no session exists
+    /// for it).
+    #[tokio::test]
+    async fn create_vm_unwinds_the_first_disk_when_a_later_open_fails() {
+        let authority = MockLeaseAuthority::granting(5);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        opens.fail_open.lock().unwrap().replace("vol-b".to_string());
+
+        let spec_json = r#"{"name":"vm-unwind","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-a","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}},{"volume_id":"vol-b","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-unwind".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_err(), "the failed open must fail the create");
+
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-a".to_string(), "vm-unwind".to_string())],
+            "the already-attached first disk must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-a".to_string(), "handle-1".to_string())],
+            "its session must be closed before the failure propagates"
+        );
+        let mut releases = authority.releases.lock().unwrap().clone();
+        releases.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            releases,
+            [
+                ("vol-a".to_string(), 5, "vm_delete".to_string()),
+                ("vol-b".to_string(), 5, "vm_delete".to_string()),
+            ],
+            "the closed disk's lease and the failed disk's grant are both released"
+        );
+        assert!(
+            server.vm_runtime.list().await.is_empty(),
+            "no VM may be recorded from half-prepared resources"
+        );
+    }
+
+    /// Finding 2 (legacy create): a NIC attach failure unwinds the disks the
+    /// path already opened instead of leaking their sessions.
+    #[tokio::test]
+    async fn create_vm_unwinds_opened_disks_when_a_nic_attach_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            stord_socket,
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let spec_json = r#"{"name":"vm-nic","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nic"}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-nic".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_err(), "the NIC failure must fail the create");
+
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-nic".to_string(), "vm-nic".to_string())],
+            "the attached disk must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-nic".to_string(), "handle-1".to_string())],
+            "its session must be closed"
+        );
+        assert!(
+            server.vm_runtime.list().await.is_empty(),
+            "no VM may be recorded"
+        );
+    }
+
+    /// Finding 2 (legacy create): a runtime create failure after a successful
+    /// prepare detaches the NIC, closes the disk, releases its lease and
+    /// drops the cached handle.
+    #[tokio::test]
+    async fn create_vm_unwinds_prepared_resources_when_the_runtime_create_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(5);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                stord_socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        *adapter.fail_create.lock().unwrap() = true;
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(adapter),
+            stord_socket,
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-rt","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-rt","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-rt".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(
+            resp.is_err(),
+            "the runtime create failure must fail the call"
+        );
+
+        assert_eq!(
+            tracker.detached_nics.lock().unwrap().as_slice(),
+            ["vm-rt-net-1".to_string()],
+            "the attached NIC must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-rt".to_string(), "handle-1".to_string())],
+            "the disk session must be closed"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-rt".to_string(), 5, "vm_delete".to_string())],
+            "the lease is released after the confirmed close"
+        );
+        let cache = cache.lock().await;
+        assert!(cache.volume_handles.is_empty());
+        assert!(cache.vm_attachment_state("vm-rt").is_none());
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening() {
+        // E07.3 defence in depth: v1 has no shared read-only `nfs` mode, so
+        // a read-only nfs disk must be refused before the CP grant (taking
+        // one would fence the real writer) and before any stord open.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(5);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let server = AgentServer::new(
+            cache,
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-nfs-ro","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs-ro","read_only":true,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs-ro".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a read-only nfs disk must refuse the create");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error.message().contains("NFS_READ_ONLY_UNSUPPORTED:"),
+            "{error}"
+        );
+        assert!(error.message().contains("vol-nfs-ro"), "{error}");
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the CP must not be asked for a write grant"
+        );
+        assert!(
+            opens.events.lock().unwrap().is_empty(),
+            "no stord open may happen for a read-only nfs disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_an_nfs_disk_without_the_export_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let spec_json = r#"{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs"}],"nics":[]}"#;
+        let req = proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: "vm-nfs".to_string(),
+                vm_spec_json: spec_json.as_bytes().to_vec(),
+            }),
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(req),
+        )
+        .await;
+        assert_eq!(resp.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert!(opens.opens.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_vm_refuses_an_unsafe_nfs_volume_id() {
+        // E07.2b: a `..`/slash-bearing volume id must never be joined into
+        // the export mount. VmSpec::validate rejects it before any open; the
+        // nfs locator seam re-checks the same invariant.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            socket,
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        for volume_id in ["../escape", "/abs", "a/b"] {
+            let spec_json = format!(
+                r#"{{"name":"vm-nfs","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{{"volume_id":"{volume_id}","backend_class":"nfs","nfs":{{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}}}],"nics":[]}}"#
+            );
+            let req = proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-nfs".to_string(),
+                    vm_spec_json: spec_json.into_bytes(),
+                }),
+            };
+            let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+                &server,
+                Request::new(req),
+            )
+            .await;
+            assert_eq!(
+                resp.expect_err("unsafe volume id must be refused").code(),
+                tonic::Code::InvalidArgument,
+                "volume id {volume_id:?} must be refused"
+            );
+        }
+        assert!(opens.opens.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

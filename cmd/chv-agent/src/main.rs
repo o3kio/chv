@@ -137,6 +137,7 @@ async fn start_core_managed(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     cache_path: PathBuf,
     stord_backend: &StordBackendInfo,
+    volume_leases: Option<chv_agent_core::VolumeLeaseManager>,
 ) -> Result<cellhv_core_runtime_owner::CoreRuntimeOwner, Box<dyn std::error::Error>> {
     let paths = cellhv_core_startup::StartupPaths {
         node_cache: config.cache_path.clone(),
@@ -193,10 +194,14 @@ async fn start_core_managed(
             warn!(error = %e, "core startup rebuild: skipping NodeCache rebuild from Core");
         }
     }
-    let resources = Arc::new(chv_agent_core::resources::AgentResourceController::new(
+    let mut resources = chv_agent_core::resources::AgentResourceController::new(
         config.stord_socket.clone(),
         config.nwd_socket.clone(),
-    ));
+    );
+    if let Some(volume_leases) = volume_leases {
+        resources = resources.with_volume_leases(volume_leases);
+    }
+    let resources = Arc::new(resources);
     // B9 (rc.8): re-ensure every network the Core authority says a live VM
     // uses. This seeds nwd's durable journal after a cold start/upgrade from
     // a pre-journal RC, while a later nwd-only restart recovers the journal
@@ -237,7 +242,15 @@ async fn start_core_managed(
         // source for exactly those pre-restart VMs.
         .with_observed_attachments(Arc::new(
             chv_agent_core::resources::NodeCacheAttachmentSource::new(cache.clone()),
-        )),
+        ))
+        // E07 round-4 (D-CL1 rule 3): the Core executor itself consults the
+        // durable lease fence, so a fenced VM cannot be started from the Core
+        // journal without the explicit handler's operation-scoped
+        // authorization.
+        .with_lease_fence_oracle(Arc::new(chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            Some(cache_path.clone()),
+        ))),
     );
     // M2.2b: wrap the single effector with the NodeCache compatibility
     // projection — Succeeded Core outcomes are projected into NodeCache and
@@ -297,15 +310,56 @@ async fn start_core_native(
     spawn_boot_watchdog(&process_adapter, &config.watchdog);
     let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
         process_adapter.clone();
-    let resources = Arc::new(chv_agent_core::resources::AgentResourceController::new(
-        config.stord_socket.clone(),
-        config.nwd_socket.clone(),
-    ));
+    // E07.3 core-native: the deployed authority has no VmRuntime, so the lease
+    // manager is built here and the renewal worker pauses through the same
+    // adapter the Core runtime uses. The startup transaction above has already
+    // released its NodeCache authority lock; the manager is the only writer of
+    // the dedicated lease-hint file.
+    let cache = load_core_native_cache(config).await;
+    // The Core store owns host identity in core-native. When the operator did
+    // not configure a node id, activation may have generated one; the lease
+    // holder must be that identity, never the cache bootstrap default.
+    match activated.service().host() {
+        Ok(host) => {
+            cache.lock().await.node_id = host.identity.id.to_string();
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "core-native host identity unavailable; lease grants will use the configured node id"
+            );
+        }
+    }
+    // The Core store, not NodeCache, is the VM authority in core-native. Seed
+    // the compatibility VM/attachment projection from it so the renewal worker
+    // can find the VMs attached to a volume when it must self-pause. This is
+    // in-memory only; core-native never persists `cache.json`.
+    let startup_vms = activated.service().vms();
+    if let Ok(vms) = &startup_vms {
+        cache.lock().await.rebuild_from_core(vms);
+    }
+    let volume_leases = core_native_volume_leases(config, &cache).await;
+    // Adoption never re-opens volumes for VMs that survived the restart.
+    // Rebuild live-open authority from the restored hints and the projection
+    // before the renewal worker starts so enforcement can act on a failed
+    // renewal (D-CL1 rule 3).
+    let restored = volume_leases.restore_open_authority().await;
+    if restored > 0 {
+        info!(
+            volumes = restored,
+            "restored class nfs volume lease authority for adopted VMs"
+        );
+    }
+    chv_agent_core::spawn_volume_lease_renewal(
+        volume_leases.clone(),
+        Arc::new(chv_agent_core::AdapterLeasePauser::new(adapter.clone())),
+    );
+    let resources = Arc::new(core_native_resources(config, volume_leases));
     // B9 (rc.8): same replay as the core-managed path. core-native is not the
     // qualified authority, but the nwd journal seeding contract is identical.
-    match activated.service().vms() {
+    match &startup_vms {
         Ok(vms) => {
-            if let Err(e) = replay_network_topologies(resources.as_ref(), &vms).await {
+            if let Err(e) = replay_network_topologies(resources.as_ref(), vms).await {
                 warn!(
                     error = %e,
                     "startup network topology replay did not complete; nwd will journal \
@@ -329,7 +383,17 @@ async fn start_core_native(
         .with_network_usage(network_usage_lookup(config))
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
-        .with_lvm_volume_group(stord_backend.volume_group()),
+        .with_lvm_volume_group(stord_backend.volume_group())
+        // E07 round-4 (D-CL1 rule 3): same executor fence oracle as
+        // core-managed. core-native cannot use `cache.json` (a live NodeCache
+        // file trips the native-only activation fence), so the fence and hint
+        // state share the dedicated hint file. An admitted start's fence clear
+        // must be durable: the in-memory-only variant would resurrect the
+        // fence on the next boot and block a legitimate start.
+        .with_lease_fence_oracle(Arc::new(chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            Some(core_native_lease_hint_path(config)),
+        ))),
     );
     Ok((
         cellhv_core_runtime_owner::CoreRuntimeOwner::start(
@@ -980,6 +1044,90 @@ async fn ensure_client_ca_is_not_node_ca(
         &node_ders,
         Path::new(&node_ca_path),
     )
+}
+
+/// Core-native cannot persist lease hints in `config.cache_path`: a live
+/// NodeCache file trips the native-only activation fence
+/// (`StartupError::LegacyCachePresent` / `ActivationProvenance::
+/// live_cache_present`) on the next boot. The manager therefore persists its
+/// hints in a dedicated sibling file. Only the `VolumeLeaseManager` writes
+/// this file, and it does so through `NodeCache::save`'s ordered temp+rename.
+fn core_native_lease_hint_path(config: &AgentConfig) -> PathBuf {
+    config.cache_path.with_extension("lease-hints.json")
+}
+
+/// Load the core-native cache after activation and re-seed the durable lease
+/// hints from the dedicated hint file.
+///
+/// Ordering: `StartupTransaction::activate_native_only` returns the
+/// `ActivatedStore` only after `PendingActivatedStore::finish` releases the
+/// NodeCache transaction/authority lock, so this load and every later manager
+/// save happen strictly after the startup transaction has finished. Core-native
+/// writes no other NodeCache file.
+async fn load_core_native_cache(config: &AgentConfig) -> Arc<tokio::sync::Mutex<NodeCache>> {
+    let mut cache = load_or_initialize_cache(config).await;
+    let hint_path = core_native_lease_hint_path(config);
+    match NodeCache::load(&hint_path).await {
+        Ok(saved) => {
+            cache.volume_leases = saved.volume_leases;
+            // E07 review F1: the enforcement fences are durable too. Restoring
+            // only the hints would let the Core journal poller dispatch an
+            // accepted start/reboot for a fenced VM on the first boot after a
+            // restart (the executor oracle would find no fence and admit it,
+            // with no CP authorization check in that path).
+            cache.lease_fenced_vms = saved.lease_fenced_vms;
+            info!(
+                path = %hint_path.display(),
+                leases = cache.volume_leases.len(),
+                fences = cache.lease_fenced_vms.len(),
+                "restored core-native volume lease hints and enforcement fences"
+            );
+        }
+        Err(ChvError::NotFound { .. }) => {}
+        Err(error) => {
+            warn!(
+                path = %hint_path.display(),
+                error = %error,
+                "failed to load core-native volume lease hints; a restart may not know its committed epochs"
+            );
+        }
+    }
+    Arc::new(tokio::sync::Mutex::new(cache))
+}
+
+/// Build the core-native class-`nfs` lease manager with the same authority,
+/// witness, node id and cache plumbing as the legacy/core-managed composition.
+async fn core_native_volume_leases(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> chv_agent_core::VolumeLeaseManager {
+    let (tls_cert, tls_key, ca_cert) = resolve_tls_paths(cache, config).await;
+    let node_id = cache.lock().await.node_id.clone();
+    chv_agent_core::VolumeLeaseManager::new(
+        Arc::new(chv_agent_core::ControlPlaneVolumeLease::reconnecting(
+            config.control_plane_addr.clone(),
+            tls_cert,
+            tls_key,
+            ca_cert,
+        )),
+        Arc::new(chv_agent_core::StordLeaseWitness::new(
+            config.stord_socket.clone(),
+        )),
+        node_id,
+        cache.clone(),
+        Some(core_native_lease_hint_path(config)),
+    )
+}
+
+fn core_native_resources(
+    config: &AgentConfig,
+    volume_leases: chv_agent_core::VolumeLeaseManager,
+) -> chv_agent_core::resources::AgentResourceController {
+    chv_agent_core::resources::AgentResourceController::new(
+        config.stord_socket.clone(),
+        config.nwd_socket.clone(),
+    )
+    .with_volume_leases(volume_leases)
 }
 
 async fn connect_control_plane(
@@ -1719,6 +1867,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_core_native(&config, &stord_backend).await;
     }
 
+    // E07.1c: one prober per process. Its single-flight guard must be shared
+    // by enrollment and the periodic inventory loop; creating one per call
+    // would let a hung mount leak a blocking thread every cycle.
+    let nfs_prober = chv_agent_core::NfsProber::new();
+
     let mut cache = load_or_initialize_cache(&config).await;
     // Finish an interrupted enrollment first: the marker plus a committed
     // generation carrying matching enrollment metadata means the control
@@ -1748,7 +1901,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // cycle once nwd is reachable.
                     let fabric_identity =
                         chv_agent_core::inventory::fetch_fabric_identity(&config.nwd_socket).await;
-                    let inventory = reporter.build_inventory_with_fabric_identity(fabric_identity);
+                    // E07.1c: one bounded probe per inventory cycle. A failed
+                    // or hung probe reports facts with an error status and
+                    // never aborts enrollment.
+                    let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
+                        &config.storage.nfs,
+                        &stord_backend.backend_class,
+                        &nfs_prober,
+                    )
+                    .await;
+                    let inventory = reporter.build_inventory_with_nfs_and_fabric_identity(
+                        fabric_identity,
+                        nfs_report.as_ref(),
+                    );
                     let versions = reporter.build_versions();
                     let tls_cert = cache
                         .certificate_path
@@ -1852,6 +2017,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("cannot start the TCP listener: {e}"))?;
     }
 
+    // E07.3: one class-`nfs` lease coordinator for every agent surface
+    // (AgentServer lifecycle RPCs, legacy reconcile, and the Core runtime's
+    // HostResourceController). The authority connects lazily from the
+    // persisted CP address + mTLS material, so a control plane that is down at
+    // boot simply makes `nfs` opens fail closed instead of failing startup.
+    let volume_leases = {
+        let (tls_cert, tls_key, ca_cert) = resolve_tls_paths(&cache, &config).await;
+        let node_id = cache.lock().await.node_id.clone();
+        chv_agent_core::VolumeLeaseManager::new(
+            Arc::new(chv_agent_core::ControlPlaneVolumeLease::reconnecting(
+                config.control_plane_addr.clone(),
+                tls_cert,
+                tls_key,
+                ca_cert,
+            )),
+            Arc::new(chv_agent_core::StordLeaseWitness::new(
+                config.stord_socket.clone(),
+            )),
+            node_id,
+            cache.clone(),
+            Some(config.cache_path.clone()),
+        )
+    };
+
+    // E07.3: supervise renewal (TTL/3 = 10 s for the 30 s TTL) for every
+    // cached class-`nfs` lease. The worker self-pauses attached VMs after
+    // `t_self_pause` of failed renewal or on definitive authority loss and
+    // hard-stops a VM whose pause is unconfirmed; it never releases authority
+    // and never deletes a VM. Each action records a durable per-VM lease fence
+    // that every automatic start/re-create/create path refuses, until an
+    // explicit, successful StartVm/RebootVm (under the current epoch) or a
+    // delete lifts it. A renewal panic or hang
+    // is logged by the supervisor and cannot take the agent down.
+    // Core-managed and core-native restore live-open authority from the Core
+    // projection before starting the worker. Legacy restores only the volumes
+    // attached to VMs its runtime lists; a volume attached to an absent VM is
+    // left to reconcile's create/open path.
+
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
         let owner = match start_core_managed(
@@ -1860,6 +2063,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &cache,
             config.cache_path.clone(),
             &stord_backend,
+            Some(volume_leases.clone()),
         )
         .await
         {
@@ -1873,8 +2077,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e);
             }
         };
+        // Core-managed adoption does not re-open volumes for VMs that were
+        // already running. Rebuild live-open authority from the durable hints
+        // and the projection so a failed renewal can still enforce the
+        // D-CL1 pause -> stop -> write_unfenced ladder.
+        let restored = volume_leases.restore_open_authority().await;
+        if restored > 0 {
+            info!(
+                volumes = restored,
+                "restored class nfs volume lease authority for adopted VMs"
+            );
+        }
         core_owner = Some(owner);
+    } else {
+        // E07 round-4 (D-CL1 rule 3): the legacy composition also needs
+        // live-open authority for VMs that survived an agent restart.
+        // Reconcile re-attaches through `grant_for_open`, but the renewal
+        // worker starts first; without this reconstruction every failed
+        // renewal would be discarded at `current_open_epoch`. Restore only
+        // volumes whose every attached VM the runtime actually knows about;
+        // a volume attached to an absent VM is left to reconcile's
+        // create/open path so `live_opens` is not double-counted.
+        let live_vm_ids: std::collections::HashSet<String> = vm_runtime
+            .list()
+            .await
+            .into_iter()
+            .map(|record| record.vm_id)
+            .collect();
+        let restored = volume_leases.restore_open_authority_for(&live_vm_ids).await;
+        if restored > 0 {
+            info!(
+                volumes = restored,
+                live_vms = live_vm_ids.len(),
+                "restored class nfs volume lease authority for adopted VMs (legacy composition)"
+            );
+        }
     }
+    chv_agent_core::spawn_volume_lease_renewal(volume_leases.clone(), Arc::new(vm_runtime.clone()));
 
     let mut agent_server = AgentServer::new(
         cache.clone(),
@@ -1885,6 +2124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.runtime_dir.clone(),
     )
     .with_stord_backend(stord_backend.clone())
+    .with_volume_leases(volume_leases.clone())
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
@@ -2114,7 +2354,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             migration_registry,
         )
         .await
-        .with_stord_backend(stord_backend.clone()),
+        .with_stord_backend(stord_backend.clone())
+        .with_volume_leases(volume_leases.clone()),
         // Legacy: the full legacy provider-mutation surface (explicit opt-in).
         AgentAuthorityMode::Legacy => {
             warn!(
@@ -2132,6 +2373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await
             .with_stord_backend(stord_backend.clone())
+            .with_volume_leases(volume_leases.clone())
         }
         // CoreNative returns in run_core_native() well before this point; a
         // future variant here becomes a compile error instead of silently
@@ -2697,7 +2939,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // identity is re-reported on the next cycle.
             let fabric_identity =
                 chv_agent_core::inventory::fetch_fabric_identity(&config.nwd_socket).await;
-            let inv = inventory_reporter.build_inventory_with_fabric_identity(fabric_identity);
+            // E07.1c: one bounded probe per inventory cycle, before the
+            // report is built. A failed probe must never skip or fail the
+            // inventory send.
+            let nfs_report = chv_agent_core::nfs_advertisement::probe_for_inventory(
+                &config.storage.nfs,
+                &stord_backend.backend_class,
+                &nfs_prober,
+            )
+            .await;
+            let inv = inventory_reporter
+                .build_inventory_with_nfs_and_fabric_identity(fabric_identity, nfs_report.as_ref());
             let ver = inventory_reporter.build_versions();
             let inv_req =
                 control_plane_node_api::control_plane_node_api::ReportNodeInventoryRequest {
@@ -3062,6 +3314,190 @@ mod tests {
         let cache = load_or_initialize_cache(&config).await;
         assert_eq!(cache.node_id, "node-123");
         assert_eq!(cache.node_state, "Bootstrapping");
+    }
+
+    #[tokio::test]
+    async fn core_native_resources_supplies_a_volume_lease_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            stord_socket: dir.path().join("stord.sock"),
+            nwd_socket: dir.path().join("nwd.sock"),
+            ..AgentConfig::default()
+        };
+
+        let cache = load_core_native_cache(&config).await;
+        let volume_leases = core_native_volume_leases(&config, &cache).await;
+        let resources = core_native_resources(&config, volume_leases);
+
+        assert!(
+            resources.has_volume_leases(),
+            "core-native must pass a lease manager to the Core resource seam"
+        );
+        assert_eq!(
+            core_native_lease_hint_path(&config),
+            dir.path().join("node-cache.lease-hints.json"),
+            "lease hints use a dedicated file so the native-only activation fence never sees cache.json"
+        );
+        assert!(
+            !config.cache_path.exists(),
+            "constructing the manager must not create the fenced NodeCache file"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_native_cache_projects_core_attachments_for_self_pause() {
+        use cellhv_core_types::{
+            BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, RequestedPowerState,
+            ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let cache = load_core_native_cache(&config).await;
+        let definition = VmDefinition {
+            id: VmId::new("vm-1").unwrap(),
+            name: "vm-1-guest".to_string(),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(1, 1024).unwrap(),
+            storage: vec![StorageAttachmentRef {
+                attachment_id: "vol-1".to_string(),
+                storage_ref: "vol-1".to_string(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: Some("nfs".to_string()),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                direct: Some(true),
+            }],
+            networks: vec![NetworkAttachmentRef {
+                attachment_id: "vm-1-net-0".to_string(),
+                network_ref: "net-0".to_string(),
+                mac_address: None,
+                addressing: None,
+                firewall_policy_json: None,
+            }],
+            requested_power_state: RequestedPowerState::Running,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::new(1).unwrap(),
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        };
+        cache
+            .lock()
+            .await
+            .rebuild_from_core(std::slice::from_ref(&definition));
+
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .vm_attachment_state("vm-1")
+                .map(|state| state.volume_ids.clone()),
+            Some(vec!["vol-1".to_string()]),
+            "the renewal worker must find the VM attached to an nfs volume"
+        );
+        assert!(!config.cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn core_native_loads_persisted_lease_hints_from_the_dedicated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let hint_path = core_native_lease_hint_path(&config);
+        let mut saved = NodeCache::new("node-native");
+        saved.volume_leases.insert(
+            "vol-1".to_string(),
+            chv_agent_core::cache::LeaseRecordHint {
+                node_id: "node-native".to_string(),
+                epoch: 4,
+                operation_id: "op".to_string(),
+                expires_unix_ms: 1_700_000_000_000,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                options: std::collections::HashMap::new(),
+            },
+        );
+        saved.record_lease_fence(
+            "vm-1",
+            chv_agent_core::cache::LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 4,
+                action: chv_agent_core::cache::LeaseFenceAction::Paused,
+                at_unix_ms: 1_700_000_000_000,
+                authorized_operation_id: None,
+            },
+        );
+        saved.save(&hint_path).await.unwrap();
+
+        let cache = load_core_native_cache(&config).await;
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.volume_leases.get("vol-1").map(|hint| hint.epoch),
+            Some(4)
+        );
+        assert!(
+            cache.lease_fence("vm-1").is_some(),
+            "a durable enforcement fence must survive a core-native restart"
+        );
+        assert!(!config.cache_path.exists());
+    }
+
+    /// E07 review F1 (Blocker): a core-native restart used to copy only
+    /// `volume_leases` out of the hint file, dropping `lease_fenced_vms`. The
+    /// Core journal poller then dispatched an already-accepted start row to an
+    /// executor oracle that found no fence, booting a fence-enforced VM without
+    /// the operation-scoped CP authorization (D-CL1 rule 8). The restored fence
+    /// must refuse the accepted operation id.
+    #[tokio::test]
+    async fn core_native_restart_keeps_the_fence_the_core_executor_honours() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let hint_path = core_native_lease_hint_path(&config);
+        let mut saved = NodeCache::new("node-native");
+        saved.record_lease_fence(
+            "vm-1",
+            chv_agent_core::cache::LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 4,
+                action: chv_agent_core::cache::LeaseFenceAction::Stopped,
+                at_unix_ms: 1_700_000_000_000,
+                authorized_operation_id: None,
+            },
+        );
+        saved.save(&hint_path).await.unwrap();
+
+        let cache = load_core_native_cache(&config).await;
+        let oracle = chv_agent_core::CacheLeaseFenceOracle::new(
+            cache.clone(),
+            Some(core_native_lease_hint_path(&config)),
+        );
+        use chv_agent_runtime_ch::core_runtime::LeaseFenceOracle as _;
+        let refusal = oracle
+            .start_refusal("vm-1", "op-already-accepted")
+            .await
+            .expect("the poller's accepted start must be refused after a restart");
+        assert!(
+            refusal.contains(chv_agent_core::volume_lease_renewal::NFS_LEASE_FENCED_VM_MARKER),
+            "refusal must carry the stable fence marker: {refusal}"
+        );
     }
 
     #[test]

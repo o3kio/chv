@@ -56,6 +56,10 @@ pub struct MockHostResourceController {
     /// class-dependent locator shaping (the LVM dm-path token vs the
     /// historical `{volume_id}.img` under the VM dir).
     pub open_locators: Arc<Mutex<Vec<(String, String)>>>,
+    /// `read_only` argument of each `open_volume` call as `(volume_id,
+    /// read_only)`, in call order, so tests can pin that the Core
+    /// definition's read-only intent reached the resource seam (E07).
+    pub open_read_only: Arc<Mutex<Vec<(String, bool)>>>,
     /// Live stord sessions the controller can resolve (#711). Empty by
     /// default; tests add sessions explicitly to model a restart where the
     /// cache handle died but stord's durable session row survived.
@@ -74,6 +78,7 @@ impl MockHostResourceController {
             fail_next: Arc::new(Mutex::new(Some(fail_on.to_string()))),
             open_options: Arc::new(Mutex::new(Vec::new())),
             open_locators: Arc::new(Mutex::new(Vec::new())),
+            open_read_only: Arc::new(Mutex::new(Vec::new())),
             volume_sessions: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -143,6 +148,7 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        read_only: bool,
         options: HashMap<String, String>,
         _operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
@@ -157,6 +163,10 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .push((volume_id.to_string(), locator.to_string()));
+        self.open_read_only
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), read_only));
         Ok((
             volume_id.to_string(),
             format!("handle-{volume_id}"),
@@ -318,6 +328,11 @@ pub struct MockCloudHypervisorAdapter {
     /// state; never a shared static. (`NotFound` is reserved for the real
     /// adapter's no-runtime-entry semantics — see `delete_vm`.)
     pub fail_delete: Arc<Mutex<bool>>,
+    /// When true, `start_vm`/`reboot_vm` fail deterministically (a generic
+    /// `Internal` effect failure) without changing the recorded state. Lets a
+    /// test pin that a failed explicit operator start does not clear a durable
+    /// lease fence. Per-instance state; never a shared static.
+    pub fail_start: Arc<Mutex<bool>>,
     /// When true, the next `create_vm` parks forever WITHOUT creating the
     /// VM: a deterministic mid-effect crash window for the create lifecycle
     /// (the controller has already opened+attached volumes; the
@@ -327,6 +342,11 @@ pub struct MockCloudHypervisorAdapter {
     /// Fires when a `create_vm` call parks (the stored permit makes
     /// `notified()` deterministic regardless of await ordering).
     pub create_parked: Arc<tokio::sync::Notify>,
+    /// When true, `create_vm` fails deterministically (a generic `Internal`
+    /// effect failure) WITHOUT recording the VM. Used to pin that a create
+    /// path unwinds the volumes it already opened+attached when the runtime
+    /// never takes ownership. Per-instance state; never a shared static.
+    pub fail_create: Arc<Mutex<bool>>,
     /// Injected `vm_counters` return value (PR-2 sample-path tests):
     /// `None` ⇒ the all-default counters (nothing measured, no epoch —
     /// the honest "VM just started / identity unknown" shape).
@@ -345,6 +365,42 @@ pub struct MockCloudHypervisorAdapter {
     /// `ChvError::Internal`. Used to pin the non-sealing branch: the transfer
     /// window must end and a paused source must be resumed.
     pub migration_definitive_failure: Arc<Mutex<bool>>,
+    /// Per-VM state returned by `vm_info`; a VM absent from this map reports
+    /// `Running` (the historical mock behaviour). `pause_vm`/`start_vm`/
+    /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
+    /// the adapter's observed state.
+    pub vm_states: Arc<Mutex<HashMap<String, String>>>,
+    /// VM ids passed to `pause_vm`, in call order.
+    pub pause_calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockCloudHypervisorAdapter {
+    /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
+    /// tests to distinguish a running guest from an already paused/stopped
+    /// one without driving a full create.
+    pub fn seed_vm(&self, vm_id: &str, state: &str) {
+        self.vms
+            .lock()
+            .unwrap()
+            .entry(vm_id.to_string())
+            .or_insert_with(|| VmConfig {
+                vm_id: vm_id.to_string(),
+                cpus: 1,
+                memory_bytes: 1024,
+                kernel_path: std::path::PathBuf::from("/dev/null"),
+                firmware_path: None,
+                disks: Vec::new(),
+                nics: Vec::new(),
+                api_socket_path: std::path::PathBuf::from("/dev/null"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+            });
+        self.vm_states
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string(), state.to_string());
+    }
 }
 
 #[async_trait]
@@ -358,23 +414,49 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             self.create_parked.notify_one();
             std::future::pending::<()>().await;
         }
+        if *self.fail_create.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced create failure (fail_create knob)".to_string(),
+            });
+        }
         self.vms
             .lock()
             .unwrap()
             .insert(config.vm_id.clone(), config.clone());
+        self.vm_states
+            .lock()
+            .unwrap()
+            .insert(config.vm_id.clone(), "Running".to_string());
         Ok(config.vm_id.clone())
     }
 
-    async fn start_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if *self.fail_start.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced start failure (fail_start knob)".to_string(),
+            });
+        }
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Running".to_string());
+        }
         Ok(())
     }
 
     async fn stop_vm(
         &self,
-        _vm_id: &str,
+        vm_id: &str,
         _force: bool,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Stopped".to_string());
+        }
         Ok(())
     }
 
@@ -394,18 +476,37 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 id: vm_id.to_string(),
             });
         }
+        self.vm_states.lock().unwrap().remove(vm_id);
         Ok(())
     }
 
     async fn reboot_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if *self.fail_start.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced reboot failure (fail_start knob)".to_string(),
+            });
+        }
         Ok(())
     }
 
-    async fn pause_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn pause_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        self.pause_calls.lock().unwrap().push(vm_id.to_string());
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Paused".to_string());
+        }
         Ok(())
     }
 
-    async fn resume_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn resume_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Running".to_string());
+        }
         Ok(())
     }
 
@@ -499,8 +600,15 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
         Ok(VmInfo {
-            state: "Running".to_string(),
+            state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,
         })

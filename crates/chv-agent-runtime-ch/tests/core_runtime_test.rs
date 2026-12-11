@@ -33,6 +33,11 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             size_bytes: None,
             seed_from: None,
             backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
         })
         .collect();
     let networks = (0..nnics)
@@ -824,6 +829,61 @@ async fn create_vm_failure_midway_unwinds() {
     assert!(
         !vm_dir_path(&h, vm_id).exists(),
         "vm dir should be removed after failed create"
+    );
+}
+
+/// Finding E: a vsock-device preparation failure happens after every volume
+/// and NIC is already attached. It must run the same partial-create teardown
+/// as a failed adapter create — not leave the sessions/NICs behind.
+#[tokio::test]
+async fn create_vm_vsock_preparation_failure_unwinds_prepared_resources() {
+    let h = harness(None);
+    std::fs::create_dir_all(&h.runtime_dir).expect("runtime dir");
+    // A non-empty unparseable cursor is the allocator's fail-loud torn-write
+    // case, so the opted-in create fails deterministically after storage/NIC
+    // preparation.
+    std::fs::write(h.runtime_dir.join("vsock-cid-cursor"), b"not-a-cid").expect("corrupt cursor");
+
+    let vm_id = "vm-vsock-fail";
+    let mut def = definition(vm_id, 1, 1);
+    def.vsock = Some(cellhv_core_types::VsockDeviceSpec { enabled: true });
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-vsock-fail",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "a corrupt CID cursor must fail an opted-in create: {result:?}"
+    );
+    assert!(
+        !h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "adapter must not contain the failed VM"
+    );
+
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "open:vol-0",
+                "attach:vol-0",
+                "ensure:net-0",
+                "attach_nic:vm-vsock-fail-net-0",
+                "detach_nic:vm-vsock-fail-net-0",
+                "detach:vol-0",
+                "close:vol-0",
+            ]
+        ),
+        "a vsock failure must unwind the already-prepared volumes and NICs: {log:?}"
+    );
+    assert!(
+        !vm_dir_path(&h, vm_id).exists(),
+        "the partial-create teardown removes the VM dir"
     );
 }
 
@@ -1674,6 +1734,196 @@ async fn start_stop_reboot_passthrough() {
         .expect("reboot succeeds");
 }
 
+/// D-CL1 rule 3 executor gate: records what the runtime asked and what it
+/// admitted, so a refusal can be distinguished from a silent adapter call.
+#[derive(Default)]
+struct RecordingFenceOracle {
+    fence: std::sync::Mutex<bool>,
+    authorized: std::sync::Mutex<Option<String>>,
+    refusals: std::sync::Mutex<Vec<(String, String)>>,
+    admitted: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl RecordingFenceOracle {
+    fn fenced_with_authorization(operation_id: Option<&str>) -> Arc<Self> {
+        let oracle = Arc::new(Self::default());
+        *oracle.fence.lock().unwrap() = true;
+        *oracle.authorized.lock().unwrap() = operation_id.map(str::to_string);
+        oracle
+    }
+
+    fn enforcement_rewrite(&self) {
+        *self.authorized.lock().unwrap() = None;
+    }
+
+    fn is_fenced(&self) -> bool {
+        *self.fence.lock().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::LeaseFenceOracle for RecordingFenceOracle {
+    async fn start_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        if !*self.fence.lock().unwrap() {
+            return None;
+        }
+        let authorized = self.authorized.lock().unwrap().clone();
+        if authorized.as_deref() == Some(operation_id) {
+            return None;
+        }
+        self.refusals
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+        Some(format!(
+            "NFS_LEASE_FENCED_VM: {vm_id} is fenced; {operation_id} is not authorized"
+        ))
+    }
+
+    async fn start_admitted(&self, vm_id: &str, operation_id: &str) {
+        let authorized = self.authorized.lock().unwrap().clone();
+        if authorized.as_deref() == Some(operation_id) {
+            *self.fence.lock().unwrap() = false;
+        }
+        self.admitted
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+    }
+}
+
+fn fenced_runtime(
+    h: &Harness,
+    oracle: Arc<RecordingFenceOracle>,
+) -> Arc<CloudHypervisorCoreRuntime> {
+    Arc::new(
+        CloudHypervisorCoreRuntime::new(
+            h.adapter.clone(),
+            h.controller.clone(),
+            h.runtime_dir.clone(),
+        )
+        .with_lease_fence_oracle(oracle),
+    )
+}
+
+#[tokio::test]
+async fn lease_fenced_start_and_reboot_are_refused_before_the_adapter() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(None);
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-fenced";
+
+    for (kind, command) in [
+        (
+            OperationKind::StartVm,
+            MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            },
+        ),
+        (
+            OperationKind::RebootVm,
+            MutationCommand::RebootVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            },
+        ),
+    ] {
+        let op_id = format!("op-{kind:?}");
+        let result = runtime
+            .execute(entry(kind, vm_id, &op_id, envelope(command)))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Conflict)),
+            "{kind:?} for a fenced VM must be refused with Conflict, got {result:?}"
+        );
+        assert!(
+            oracle.admitted.lock().unwrap().is_empty(),
+            "a refused {kind:?} must never reach the adapter (start_admitted is only called after a successful adapter call)"
+        );
+    }
+    assert_eq!(
+        oracle.refusals.lock().unwrap().len(),
+        2,
+        "both start-family operations consulted the oracle"
+    );
+    assert!(oracle.is_fenced(), "the fence survives a refused start");
+}
+
+#[tokio::test]
+async fn authorized_start_is_admitted_and_clears_the_fence() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-authorized"));
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-authorized";
+
+    runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-authorized",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await
+        .expect("the authorized operation is admitted");
+
+    assert_eq!(
+        oracle.admitted.lock().unwrap().as_slice(),
+        [(vm_id.to_string(), "op-authorized".to_string())],
+        "the adapter call happened before start_admitted"
+    );
+    assert!(
+        !oracle.is_fenced(),
+        "a successful authorized start clears the fence"
+    );
+
+    // A different operation is still refused after the clear only if a new
+    // fence exists; here the authorization is simply not reusable.
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-authorized"));
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let result = runtime
+        .execute(entry(
+            OperationKind::RebootVm,
+            vm_id,
+            "op-other",
+            envelope(MutationCommand::RebootVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "the authorization is scoped to one operation id"
+    );
+}
+
+#[tokio::test]
+async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(Some("op-start"));
+    oracle.enforcement_rewrite();
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-rewritten";
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-start",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fence rewritten by enforcement (no authorization) must refuse the prior operation, got {result:?}"
+    );
+    assert!(oracle.admitted.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
 #[tokio::test]
 async fn update_attach_detach_are_unsupported() {
     let h = harness(None);
@@ -1697,6 +1947,11 @@ async fn update_attach_detach_are_unsupported() {
                     size_bytes: None,
                     seed_from: None,
                     backend_class: None,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: None,
+                    migratable: None,
+                    direct: None,
                 },
             },
         ),
@@ -2321,5 +2576,197 @@ async fn create_rejects_path_unsafe_storage_ref() {
     assert!(
         !h.runtime_dir.join("vms").exists(),
         "no vms tree may be created for a path-unsafe storage_ref"
+    );
+}
+
+/// E07: a Core-managed `nfs` open must shape the same absolute locator and
+/// the same four locator options the legacy create/reconcile paths send, and
+/// must carry the CP's O_DIRECT intent into the hypervisor disk config.
+#[tokio::test]
+async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
+    let h = harness(None);
+    let vm_id = "vm-nfs";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-nfs".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        direct: Some(true),
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-nfs",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a migratable nfs create must open through the Core runtime");
+
+    // Exact locator at the resource boundary.
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[(
+            "vol-nfs".to_string(),
+            "/mnt/chv-shared/vol-nfs.img".to_string()
+        )],
+        "the nfs locator must be the validated mount root plus the volume file"
+    );
+
+    // Exact option map (the four backend-contract keys, nothing else), and
+    // the class the open dispatched with.
+    let opens = h.controller.open_options.lock().expect("options lock");
+    assert_eq!(opens.len(), 1, "exactly one volume open");
+    let (volume_id, backend_class, options) = &opens[0];
+    assert_eq!(volume_id, "vol-nfs");
+    assert_eq!(backend_class, "nfs");
+    assert_eq!(options.len(), 4, "no extra keys: {options:?}");
+    assert_eq!(
+        options.get("nfs_mount_path").map(String::as_str),
+        Some("/mnt/chv-shared")
+    );
+    assert_eq!(
+        options.get("nfs_fsid").map(String::as_str),
+        Some("0x5f3a1c2b0000000a")
+    );
+    assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+    assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+
+    // The Core definition's read-only intent reached the resource seam.
+    let read_only = h.controller.open_read_only.lock().expect("read_only lock");
+    assert_eq!(read_only.as_slice(), &[("vol-nfs".to_string(), false)]);
+
+    // The adapter receives direct=true and read_only=false for the disk.
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(config.disks.len(), 1);
+    assert!(
+        config.disks[0].direct,
+        "a migratable nfs disk must be created with O_DIRECT"
+    );
+    assert!(!config.disks[0].read_only);
+}
+
+/// E07 regression: a non-`nfs` Core open keeps the historical VM-dir
+/// locator, its size/seed hints only, buffered I/O, and the read-only
+/// intent from the definition — no export options leak into other classes.
+#[tokio::test]
+async fn create_vm_non_nfs_open_keeps_the_historical_locator_and_options() {
+    let h = harness(None);
+    let vm_id = "vm-local";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-local".to_string(),
+        read_only: false,
+        size_bytes: Some(10_737_418_240),
+        seed_from: Some("/var/lib/chv/images/ubuntu.img".to_string()),
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-local",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a local create must keep working unchanged");
+
+    let expected_locator = vm_dir_path(&h, vm_id)
+        .join("vol-local.img")
+        .to_string_lossy()
+        .into_owned();
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[("vol-local".to_string(), expected_locator)],
+        "a non-nfs open keeps the VM-directory locator"
+    );
+
+    let opens = h.controller.open_options.lock().expect("options lock");
+    let (_, backend_class, options) = &opens[0];
+    assert_eq!(backend_class, "local");
+    assert_eq!(options.len(), 2, "size + seed only: {options:?}");
+    assert_eq!(
+        options.get("size_bytes").map(String::as_str),
+        Some("10737418240")
+    );
+    assert_eq!(
+        options.get("seed_from").map(String::as_str),
+        Some("/var/lib/chv/images/ubuntu.img")
+    );
+    for key in ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"] {
+        assert!(
+            !options.contains_key(key),
+            "non-nfs open must not carry {key}: {options:?}"
+        );
+    }
+
+    let read_only = h.controller.open_read_only.lock().expect("read_only lock");
+    assert_eq!(read_only.as_slice(), &[("vol-local".to_string(), false)]);
+
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert!(!config.disks[0].direct, "absent direct stays buffered");
+    assert!(!config.disks[0].read_only);
+}
+
+/// E07 parity with the legacy `DiskSpec::locator_options` rule: an export
+/// identity on a non-`nfs` class is a malformed definition, never silently
+/// ignored (and no volume is opened).
+#[tokio::test]
+async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() {
+    let h = harness(None);
+    let vm_id = "vm-mismatch";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-0".to_string(),
+        storage_ref: "vol-local".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        direct: None,
+    }];
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-mismatch",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "an identity on a non-nfs class must be InvalidRequest, got {result:?}"
+    );
+    assert!(
+        !calls(&h.controller)
+            .iter()
+            .any(|call| call.starts_with("open:")),
+        "no volume open may run for a mismatched identity: {:?}",
+        calls(&h.controller)
     );
 }

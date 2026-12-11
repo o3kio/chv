@@ -36,12 +36,106 @@ impl FeatureGate {
     }
 }
 
+/// `[storage.nfs]` configuration for the interim NFS class (ADR-031/E07).
+///
+/// The field is still `enabled` so every existing `storage.nfs.enabled`
+/// fixture keeps parsing. The mount is operator-provided: CHV validates it,
+/// it never mounts, unmounts, or edits `fstab` (ADR-031 §1.1).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NfsStorageConfig {
+    /// Opt into the interim `nfs` storage class. Default off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute mount path, identical on every host (ADR-031 §1.1).
+    #[serde(default)]
+    pub mount_path: Option<PathBuf>,
+    /// Bounded probe budget; a hung NFS mount must surface as unhealthy.
+    #[serde(default = "default_nfs_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    /// v3 is a documented fallback only, never equally supported.
+    #[serde(default)]
+    pub allow_v3_fallback: bool,
+    /// Reporting waiver only, never a qualification waiver (ADR-031 §1.1).
+    /// When `false`, an export that materializes holes is reported as
+    /// `status = Ok` with `sparse_capable = false` instead of an error status;
+    /// class advertisement and placement eligibility still require
+    /// `sparse_capable == true`.
+    #[serde(default = "default_nfs_require_sparse")]
+    pub require_sparse: bool,
+}
+
+fn default_nfs_probe_timeout_ms() -> u64 {
+    2_000
+}
+
+fn default_nfs_require_sparse() -> bool {
+    true
+}
+
+impl Default for NfsStorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mount_path: None,
+            probe_timeout_ms: default_nfs_probe_timeout_ms(),
+            allow_v3_fallback: false,
+            require_sparse: default_nfs_require_sparse(),
+        }
+    }
+}
+
+impl NfsStorageConfig {
+    /// Fail-closed validation of `[storage.nfs]`. A disabled section ignores
+    /// every other key; enabling the class requires a usable mount path and a
+    /// bounded probe budget (ADR-031 §1.1).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(mount_path) = self.mount_path.as_deref() else {
+            return Err(ConfigError::Invalid(
+                "storage.nfs.enabled requires storage.nfs.mount_path (the operator-provided \
+                 NFS mount, identical on every host; ADR-031 §1.1)"
+                    .to_string(),
+            ));
+        };
+        if !mount_path.is_absolute() {
+            return Err(ConfigError::Invalid(format!(
+                "storage.nfs.mount_path must be absolute, got {}",
+                mount_path.display()
+            )));
+        }
+        if mount_path == Path::new("/") {
+            return Err(ConfigError::Invalid(
+                "storage.nfs.mount_path must not be /; it must name the NFS mountpoint \
+                 (ADR-031 §1.1)"
+                    .to_string(),
+            ));
+        }
+        if !(100..=30_000).contains(&self.probe_timeout_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "storage.nfs.probe_timeout_ms must be within 100..=30000, got {}",
+                self.probe_timeout_ms
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `[storage]` feature gates. `[storage.nfs] enabled = true` opts into the
 /// interim NFS storage class (ADR-031/E07).
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct StorageFeatures {
     #[serde(default)]
-    pub nfs: FeatureGate,
+    pub nfs: NfsStorageConfig,
+}
+
+impl StorageFeatures {
+    /// Validate every `[storage]` section. Called by the three config loaders
+    /// that already validate their feature/gate inputs.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.nfs.validate()
+    }
 }
 
 /// `[network]` feature gates. `[network.vlan] enabled = true` opts into
@@ -1151,6 +1245,7 @@ pub fn load_stord_config(path: Option<&Path>) -> Result<StordConfig, ConfigError
         let text = std::fs::read_to_string(p)?;
         cfg = toml::from_str(&text)?;
     }
+    cfg.storage.validate()?;
     Ok(cfg)
 }
 
@@ -1500,6 +1595,7 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     materialize_agent_jwt_secret(&mut cfg);
     cfg.validate_secrets()?;
     cfg.validate_deployment()?;
+    cfg.storage.validate()?;
     Ok(cfg)
 }
 
@@ -2850,6 +2946,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     cfg.audit.validate().map_err(ConfigError::Invalid)?;
     cfg.validate_secrets()?;
     cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
+    cfg.storage.validate()?;
     cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
 }
@@ -4288,6 +4385,135 @@ advertise_addr = "10.0.0.11"
             err.to_string().contains("client_ca_path"),
             "unexpected error: {err}"
         );
+    }
+
+    fn nfs_config(
+        enabled: bool,
+        mount_path: Option<&str>,
+        probe_timeout_ms: u64,
+    ) -> NfsStorageConfig {
+        NfsStorageConfig {
+            enabled,
+            mount_path: mount_path.map(PathBuf::from),
+            probe_timeout_ms,
+            allow_v3_fallback: false,
+            require_sparse: true,
+        }
+    }
+
+    #[test]
+    fn nfs_storage_defaults_are_off_and_valid() {
+        let cfg = NfsStorageConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.mount_path, None);
+        assert_eq!(cfg.probe_timeout_ms, 2_000);
+        assert!(!cfg.allow_v3_fallback);
+        assert!(cfg.require_sparse);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn nfs_enabled_requires_a_usable_mount_path() {
+        let missing = nfs_config(true, None, 2_000);
+        assert!(
+            matches!(missing.validate(), Err(ConfigError::Invalid(msg)) if msg.contains("mount_path")),
+            "enabled NFS without mount_path must be refused"
+        );
+
+        let relative = nfs_config(true, Some("mnt/chv-shared"), 2_000);
+        assert!(
+            matches!(relative.validate(), Err(ConfigError::Invalid(msg)) if msg.contains("absolute")),
+            "a relative mount_path must be refused"
+        );
+
+        let root = nfs_config(true, Some("/"), 2_000);
+        assert!(
+            matches!(root.validate(), Err(ConfigError::Invalid(msg)) if msg.contains("must not be /")),
+            "/ is the root filesystem, not an NFS mountpoint"
+        );
+
+        assert!(nfs_config(true, Some("/mnt/chv-shared"), 2_000)
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn nfs_probe_timeout_is_bounded() {
+        for timeout in [99, 30_001] {
+            assert!(
+                nfs_config(true, Some("/mnt/chv-shared"), timeout)
+                    .validate()
+                    .is_err(),
+                "timeout {timeout} must be outside the accepted 100..=30000 range"
+            );
+        }
+        for timeout in [100, 30_000] {
+            assert!(
+                nfs_config(true, Some("/mnt/chv-shared"), timeout)
+                    .validate()
+                    .is_ok(),
+                "timeout {timeout} is within bounds"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_nfs_ignores_other_keys() {
+        // The section is inert until enabled: a relative path or an
+        // out-of-range timeout left behind in a lab file must not block
+        // startup of the other storage classes.
+        let cfg = nfs_config(false, Some("relative/path"), 0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn load_agent_config_validates_nfs_section() {
+        let err =
+            load_agent_config_from_str(&minimal_agent_toml("[storage.nfs]\nenabled = true\n"))
+                .expect_err("enabled NFS without mount_path must be refused");
+        assert!(err.to_string().contains("mount_path"), "{err}");
+    }
+
+    #[test]
+    fn load_stord_config_validates_nfs_section() {
+        let err = load_stord_config_from_str(
+            r#"
+socket_path = "/run/chv/stord/api.sock"
+runtime_dir = "/run/chv/stord"
+log_level = "info"
+metrics_bind = "127.0.0.1:9090"
+[storage.nfs]
+enabled = true
+mount_path = "/mnt/chv-shared"
+probe_timeout_ms = 50
+"#,
+        )
+        .expect_err("an out-of-range probe timeout must be refused");
+        assert!(err.to_string().contains("probe_timeout_ms"), "{err}");
+    }
+
+    #[test]
+    fn load_controlplane_config_validates_nfs_section() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("controlplane.toml");
+        std::fs::write(
+            &path,
+            minimal_cp_toml(
+                r#"
+jwt_secret = "legacy-master-0123456789abcdef0123456789abcdef"
+[security]
+production = false
+allow_insecure_agent_auth = true
+[storage.nfs]
+enabled = true
+mount_path = "/"
+"#,
+            ),
+        )
+        .expect("write config");
+        let err = load_controlplane_config(Some(&path))
+            .expect_err("storage.nfs.mount_path = / must be refused");
+        assert!(err.to_string().contains("must not be /"), "{err}");
     }
 
     #[test]

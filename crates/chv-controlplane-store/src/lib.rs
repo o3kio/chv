@@ -20,12 +20,14 @@ mod migrations;
 mod monitoring_agents;
 mod network_exposures;
 mod networks;
+mod nfs_mounts;
 mod nodes;
 mod notification_outbox;
 mod observed_state;
 mod operations;
 mod placement;
 mod users;
+mod volume_lease;
 mod vtep;
 
 pub use alert_rules::{
@@ -91,6 +93,10 @@ pub use monitoring_agents::{
 };
 pub use network_exposures::NetworkExposureInput;
 pub use networks::{NetworkRepository, NetworkRow};
+pub use nfs_mounts::{
+    NfsMountInput, NfsMountRecord, NfsMountRepository, NfsMountStatus, UnknownNfsMountStatus,
+    NFS_MOUNT_FUTURE_SKEW_MS, NFS_MOUNT_STALE_AFTER_MS,
+};
 pub use nodes::{
     IssuedNodeCertificateSerial, NodeBootstrapResultInput, NodeCertificateSerials,
     NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
@@ -115,6 +121,11 @@ pub use placement::{
     POLICY_LEAST_ALLOCATED,
 };
 pub use users::UserRepository;
+pub use volume_lease::{
+    destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRefusal, DestroyLeaseRow, Lease,
+    LeasePurpose, LeaseState, UnknownLeasePurpose, UnknownLeaseState, VolumeLeaseError,
+    VolumeLeaseRepository, VOLUME_LEASE_TTL_MS,
+};
 pub use vtep::{FabricPeerRecord, VtepEntry, VtepRepository};
 
 #[cfg(any(test, feature = "test-util"))]

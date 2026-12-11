@@ -40,6 +40,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+cellhv-core-types = { path = "../../crates/cellhv-core-types" }
 chv-monitoring-store = { path = "../../crates/chv-monitoring-store" }
 rcgen = { version = "0.14", features = ["pem"] }
 tonic = { workspace = true }

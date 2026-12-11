@@ -79,6 +79,7 @@ async fn open_close_health_list_smoke() {
             options: Default::default(),
         }),
         policy: None,
+        lease: None,
     };
 
     let open_resp = client
@@ -167,6 +168,7 @@ async fn attach_and_detach_volume_smoke() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -260,6 +262,7 @@ async fn close_refuses_a_session_that_is_still_attached() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -363,6 +366,7 @@ async fn allowlist_rejects_unknown_backend() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -394,6 +398,7 @@ async fn resize_volume_smoke() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -439,6 +444,7 @@ async fn set_device_policy_smoke() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -542,6 +548,7 @@ async fn prepare_snapshot_smoke() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -594,6 +601,7 @@ async fn prepare_clone_smoke() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -710,6 +718,7 @@ async fn sqlite_persistence_roundtrip() {
                 options: Default::default(),
             }),
             policy: None,
+            lease: None,
         })
         .await
         .unwrap()
@@ -779,6 +788,7 @@ async fn create_redrive_residue_is_idempotent_against_the_local_backend() {
             options,
         }),
         policy: None,
+        lease: None,
     };
     let open_resp = client
         .open_volume(open_req.clone())

@@ -14,12 +14,14 @@ use chv_controlplane_service::{
     EnrollmentServiceImplementation, InventoryServiceImplementation,
     LifecycleServiceImplementation, MonitoringIngestImplementation, NodeClientPool, Orchestrator,
     ReconcileServiceImplementation, TelemetryServiceImplementation,
+    VolumeLeaseServiceImplementation,
 };
 use chv_controlplane_store::{
     connect_pool, run_migrations, AlertRepository, AlertRuleRepository, AuditLogRepository,
     AuditOutboxRepository, BackupRepository, BootstrapTokenRepository, ControlPlaneStoreConfig,
-    DesiredStateRepository, EventRepository, NodeRepository, NotificationOutboxRepository,
-    ObservedStateRepository, OperationRepository, VtepRepository,
+    DesiredStateRepository, EventRepository, NfsMountRepository, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository,
+    VolumeLeaseRepository, VtepRepository,
 };
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -862,9 +864,14 @@ pub async fn build_service(
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     );
-    let inventory_service =
-        InventoryServiceImplementation::new(node_repo.clone(), vtep_repo.clone())
-            .with_deployment_topology(config.deployment.topology);
+    let inventory_service = InventoryServiceImplementation::new(
+        node_repo.clone(),
+        vtep_repo.clone(),
+        NfsMountRepository::new(pool.clone()),
+    )
+    .with_deployment_topology(config.deployment.topology);
+    let volume_lease_service =
+        VolumeLeaseServiceImplementation::new(VolumeLeaseRepository::new(pool.clone()));
     let telemetry_service = TelemetryServiceImplementation::new(
         node_repo.clone(),
         observed_state_repo.clone(),
@@ -1400,6 +1407,7 @@ pub async fn build_service(
             reconcile_service,
             (*lifecycle_service).clone(),
             monitoring_ingest_service,
+            volume_lease_service,
         ),
         shutdown_tx,
         vec![

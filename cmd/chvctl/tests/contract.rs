@@ -2503,8 +2503,10 @@ async fn volume_create_requires_node_row() {
 
 /// `chvctl volume delete <volume_id>` — GREEN (#522 DP11, PR 3 of the
 /// adopted decomposition). The command's request shape is the route's
-/// whole contract: verb-POST `/v1/volumes/delete` with the single
-/// `{"volume_id"}` body (the DP11 shape, `vm delete`'s twin) — a
+/// whole contract: verb-POST `/v1/volumes/delete` with the
+/// `{"volume_id","expected_generation"}` body (the DP11 shape,
+/// `vm delete`'s twin plus the E07 contract §4 rule 10 precondition;
+/// the command reads the generation from `/v1/volumes/get` first) — a
 /// renamed field or path 400s/404s through the command's own wire
 /// path, which is what makes the row discriminating against pre-PR
 /// code (there was no `Delete` arm to drive). The journaled row shapes
@@ -2583,11 +2585,14 @@ async fn volume_delete_row() {
     // through the #406 idempotent re-post of the exact body the
     // command sent: a retried delete replays the recorded outcome,
     // which is the response the command prints on a retry (and the
-    // same five keys the fresh accept carries).
+    // same five keys the fresh accept carries). The replay happens
+    // before the contract §4 rule 10 generation equality, so the stale
+    // generation the first attempt carried is still a replay, not a
+    // 409.
     let retry = client
         .post(
             "/v1/volumes/delete",
-            &serde_json::json!({ "volume_id": "vol-del" }),
+            &serde_json::json!({ "volume_id": "vol-del", "expected_generation": 1 }),
         )
         .await
         .expect("idempotent re-post of the delete through the harness server");

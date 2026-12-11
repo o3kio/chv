@@ -121,6 +121,38 @@ accepted.
   postures (some hosts squash, some do not) are refused.
 - `chv` MUST NOT be UID 0.
 
+### 5.4.1 Packaging: the daemons must be allowed to write the mount
+
+Both daemons run under `ProtectSystem=strict`, so systemd mounts `/` read-only
+for them and only the packaged `ReadWritePaths` set (`/run/chv`,
+`/var/lib/chv` for the agent; `/run/chv/stord`, `/var/lib/chv/storage` for
+stord) stays writable. An export mounted anywhere else is therefore refused by
+§5.3's create/delete probe even though the mount itself is healthy.
+
+There is no default mount path — the operator chooses it (§3) — so the packaged
+units cannot hard-code one. The operator adds a drop-in naming the export mount
+path for **both** `chv-stord` and `chv-agent` (stord probes and opens the files,
+the agent's lease-witness/attachment paths resolve under the same mount):
+
+```ini
+# /etc/systemd/system/chv-stord.service.d/nfs-mount.conf
+#   (same content in chv-agent.service.d/nfs-mount.conf)
+[Service]
+ReadWritePaths=/mnt/chv-shared
+```
+
+Then `systemctl daemon-reload` and restart both units. Constraints:
+
+- The path MUST be the same absolute mount path every host uses (§5.3); it is
+  whitespace-separated, so it must not contain spaces.
+- It MUST be the mountpoint itself, not a parent of `/var/lib/chv` (a broader
+  grant than the export needs is a security-review finding).
+- `RequiresMountsFor=/mnt/chv-shared` may be added in the same drop-in when the
+  mount is in `fstab`; it is mount ordering only, never a CHV-managed mount.
+- A missing entry surfaces as the §5.3 refusal (`NFS_READ_ONLY`, or
+  `NFS_NOT_A_MOUNTPOINT` when the sandbox also hides the mount), never as a
+  silent fallback to the default mount path.
+
 ### 5.5 Raw-only constraint (hard)
 
 `build_vm_create_payload` sets `image_type` from the extension (`Qcow2` for
@@ -174,15 +206,141 @@ with the operator/fence evidence recorded; an operator override is `suspect`.
 
 **Renew/release:** release is best-effort at detach and mandatory before
 `destroy`; a failed release leaves the volume leased (safe direction). Detach
-releases **after** the VMM handle closes. Records are kept for audit.
+releases **after** the VMM handle closes. The agent keeps two separate pieces of
+local state per `(volume, epoch)`: the number of confirmed **live opens** and a
+**pending-release** flag. Every open increments `live_opens`; only a release
+whose open close was confirmed decrements it. A same-epoch re-entry (reconcile
+re-attach/recovery onto stord's one session per volume+path) adds a live open
+without creating new authority, so an older same-epoch close can never release
+a grant a newer local open still uses. Because the agent's reconcile loop runs
+on every `TenantReady` pass, it skips a `(vm, volume)` re-attach only while the
+process holds a confirmed live open for that volume **and** that `(vm, volume)`
+pair has a confirmed attachment; after a restart every composition rebuilds the
+accounting from the durable hint before the renewal worker starts, for volumes
+whose attached VMs it can see (the legacy composition passes the VMs its runtime
+lists; a volume attached only to an absent VM is left to the reconcile path).
+The reconcile re-attach for an un-restored volume therefore runs exactly once
+instead of adding a phantom open (and an unreleasable grant) per pass. A live
+open alone is not proof of attachment:
+an open that succeeded, followed by an attach that failed and a close that
+could not be confirmed, is repaired on the next pass through the cached handle
+with no second open and no second grant. If the cached session is stale
+(`NOT_FOUND`), the agent closes it and releases the authority through the
+normal confirmed-close path, then falls through to a full open and attach on
+the same pass. A confirmed detach clears the pair's attachment proof so the
+next pass re-attaches. When the last live
+open closes, the agent drops `live_opens` to zero and releases the CP row, then
+the witness, then removes the hint epoch-conditionally; records are kept for
+audit. A release the
+CP refuses does **not** stay in `live_opens`: it sets `release_pending` and
+retains the hint, so the next last close, a strictly newer grant, or the
+renewal supervisor for an orphaned pending release retries the idempotent,
+epoch-checked release. A same-epoch re-entry while `release_pending` is set
+raises `live_opens` but does not clear `release_pending`; the next last close
+must attempt the release again. A grant acquired for an open that fails before
+the VM owns the volume (a later disk or NIC step, a vsock failure, or the
+hypervisor create itself) is released only after that session is confirmed
+closed; a failed close keeps both the lease and the cached hint so a later
+cleanup or re-attach can retry. A standalone create whose provisioning-session
+close failed is repaired by a retry of the same create: the retry closes the
+cached handle and releases the lease instead of opening a second session. An
+in-band `NOT_FOUND` close means the session is already gone and also releases.
+
+**Destroy gate (contract §4 rule 10).** A volume destroy is refused while
+`volume_lease` has a live (`released_unix_ms IS NULL`) unexpired `held` claim,
+with `NFS_LEASE_HELD` naming the holder node, epoch, and state. `fenced`,
+`suspect`, and `handoff_prepared`/`handoff_active` refuse regardless of expiry
+(operator reconciliation, or finish/abort the handoff). An expired `held` row
+clears and the reliance is logged. The BFF accept gate performs this read inside
+its tombstone transaction; the control plane re-reads the row immediately before
+the destroy dispatch and refuses the same cases as a retryable dispatch failure.
+The agent is the last line: it closes its cached session, releases its own
+claim, and calls `destroy_volume` only when that release is confirmed. An
+unconfirmed release is a retryable `NFS_LEASE_*`/`UNAVAILABLE` refusal and the
+backing store is never unlinked. A live session on another host is visible to
+the CP only through the lease; the agent's close/release covers its own local
+session.
+
+**Cancellation-safe renewal and bounded CP calls:** each renewal tick
+snapshots its per-volume failure state and writes it back only after that
+volume's tick completes. A tick aborted at the supervisor's 5 s deadline
+therefore leaves `first_failure_unix_ms` and `lost` exactly as they were, so
+the 30 s `t_self_pause` is measured across aborted ticks and a hung tick cannot
+reset the episode. Enforcement progress (which VMs are confirmed paused/stopped
+or unfenced) lives in a separate per-volume book owned by a dedicated
+supervised enforcement worker, so it is never torn down by an aborted tick. The
+tick only dispatches a job; the 10 s pause + 10 s stop ladder runs in the
+worker and never consumes the 5 s tick budget, and one volume's ladder does not
+block another volume's job. A job re-checks the cached epoch and this process's
+confirmed live-open epoch before acting on each VM, so a release + new grant
+during the await invalidates the job instead of pausing a VM that is healthy
+under the new epoch. A successful renewal clears the episode once no job is in
+flight, so a later failure starts a fresh episode and can pause again. The
+agent's control-plane connect is bounded (5 s) and every volume-lease
+`acquire`/`renew`/`release`/`get` call is bounded to 4 s (including the lazy
+reconnect for the lease surface). Elapse is a retryable
+`ControlPlaneUnavailable` naming the operation and volume; the timed-out call
+releases its client mutex so the next tick can retry. These bounds are not
+applied wholesale to unrelated long-running RPCs.
+
+**Lease-hint persistence:** a newly committed grant (`live_opens` 0→1) whose hint
+cannot be persisted is rolled back and the open refused, so an agent restart
+cannot lose the epoch. A same-epoch re-entry never creates authority: if its
+refreshed hint cannot be persisted, the agent restores the previous hint and
+fails only that re-open, leaving the live grant, hint and first open intact.
+
+**Cancelled prepare:** a create/recover/re-attach future dropped before commit
+schedules the recorded unwind on the current Tokio runtime using owned
+reconnect data. It preserves the same order (detach, close, release only after
+a confirmed close) and the same live-open/pending-release rule. With no runtime available
+(shutdown) it logs at `warn` and leaves the durable hint (and any session) for
+startup/reconcile; an unwind already in progress is not restarted by `Drop`.
 
 **Fencing a running writer:** `stord` checks the epoch before returning a write
 handle and before permitting a boot, but it is **not** synchronously interposed
 on a running guest's writes. The enforceable runtime fence is the agent: after
 `t_self_pause = 30 s` of failed renewal it MUST pause every VM holding the
 volume, stop it if pause is not confirmed within 10 s, and report
-`write_unfenced` if neither succeeds (D-CL1). `O_DIRECT` is cache coherence,
+`write_unfenced` if neither succeeds (D-CL1). The pause and stop use the local
+Cloud Hypervisor API, not the user stop/delete path, and the enforcement path
+never releases or transfers the lease. Each enforcement batch also writes a
+durable per-VM fence into the agent cache: the volume, the epoch acted under,
+and the action (`paused`, `stopped`, or `unfenced`). Every automatic path
+consults that fence — legacy reconcile's desired-Running start branch, its
+Failed-state re-create branch, and the CREATE pass for a desired VM absent from
+the runtime — so a restart, a cache reload, or a desired-state replay cannot
+start or create a fenced VM; the refusal logs the stable
+`NFS_LEASE_FENCED_VM:` marker. Returning guest vCPUs to execution requires an
+explicit `StartVm`/`RebootVm`, or (legacy-only; Core M1 does not model resume)
+`ResumeVm`, which first verifies for every attached `nfs` volume that the live
+CP `volume_lease` row is owned by this node at the cached epoch, is `held`, and
+is unexpired; a CP error fails closed. Legacy `agent_server` and the Core
+executor both gate the start: the Core executor reads the durable fence itself
+and admits only the operation-scoped authorization the verified handler
+persisted before submission, so an enforcement rewrite of the fence invalidates
+a stale authorization. The fence is lifted only by a successful explicit
+`StartVm`/`RebootVm` or by a delete (every delete path clears it); a gated
+`ResumeVm` does not lift it. Reconcile, renewal, recovery, and attach never
+clear it, and a failed explicit start keeps it. `O_DIRECT` is cache coherence,
 not write authority.
+
+**Fail-closed `write_unfenced` report (CP half):** the holder calls
+`ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind
+(`write_unfenced`), and reason. Only the live row's owner at that epoch may
+report; a wrong node/epoch is `NFS_LEASE_STALE` and an absent live row is
+`NFS_LEASE_FENCED`, so another holder's row is never mutated. The report moves
+the row to the existing `suspect` state and records
+`violation_reason = "<kind>: <reason>"` without releasing it or changing its
+owner, epoch, or expiry. From then on acquire, renew, release, and CP-internal
+handoff activation all refuse `NFS_LEASE_SUSPECT`, and `GetVolumeLease` exposes
+the state and reason. A replay of the same violation is idempotent (`recorded =
+false`) and does not emit a second error-level event. v1 has **no operator
+reconciliation tool** for the resulting `suspect` row; the volume stays closed
+until one is added or the row is manually reconciled with recorded evidence.
+The agent-side pause → stop → report ladder is implemented: an unconfirmed
+pause is followed by a hard stop, and a failed stop (or a report delivery
+failure) keeps the VM in the retry set while the next renewal tick retries the
+idempotent report.
 
 **Standby create (migration receiver):** under a CP-issued `handoff_prepared`
 ticket at `E+1`, the destination MAY `vm.create` the volume **standby
@@ -291,7 +449,10 @@ export. Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
 - `node_export_observed(node_id, export_id, identity_hash, free_bytes, health,
   observed_at)`.
 - Lease semantics: one row per volume, epoch monotonic and never reused,
-  `state ∈ held|released|fenced|unknown`; `unknown` is not free.
+  `state ∈ held|handoff_prepared|handoff_active|fenced|suspect` plus released
+  history; absence is free, never `unknown`-as-free. A `suspect` row carries a
+  durable `violation_reason` (for example `write_unfenced: …`) and refuses every
+  grant/renew/release/activation until operator reconciliation.
 
 ## 9. Failure modes and recovery
 
@@ -313,9 +474,12 @@ or migrate them. A long outage fails VM I/O; the operator decides stop/restart.
 
 Exactly one acquire wins because the CP serializes grants in one transaction;
 the loser gets `NFS_LEASE_HELD` and MUST NOT loop. The VM start/attach fails and
-the operator retries after inspecting which host holds the lease. A filesystem
-race cannot produce two winners because the filesystem is not the arbiter
-(D-CL1).
+the operator retries after inspecting which host holds the lease. A volume
+destroy is also refused while the lease is live: `NFS_LEASE_HELD` at accept and
+again at dispatch, so the holder must release (or the lease must expire) first.
+`fenced`/`suspect` rows refuse regardless of expiry and require operator
+reconciliation. A filesystem race cannot produce two winners because the
+filesystem is not the arbiter (D-CL1).
 
 ### 9.4 Split-brain (two writers)
 
@@ -338,6 +502,64 @@ A rebuilt export with the same `server:/path` but a new `fsid` is detected by
 must re-register the export (new `export_id`) or restore the old dataset. Mount
 option drift (e.g., `nfsvers=3` after a remount) is a refusal unless the export
 is registered as v3.
+
+### 9.7 Failed create/open unwind
+
+A VM create/recover/recreate opens and attaches every volume before the
+hypervisor takes ownership. If any later step fails — a later disk's refused
+grant or open, a NIC attach, an nwd connection, a vsock device, or the
+hypervisor create — the agent detaches and closes exactly the resources that
+path opened and then releases their leases, in that order.
+
+The legacy `agent_server::create_vm` path, reconcile create/recover/recreate
+(`prepare_vm_resources`) and the reconcile volume re-attach share one
+`PreparedVolumes` record and `unwind` implementation. Those paths also
+preflight **all** disks (safe id, class locator and export identity/options)
+before the first open, so a bad later disk cannot strand an earlier session or
+grant. `commit()` runs once the runtime owns the VM. The Core runtime keeps its
+own `opened_volumes`/`attached_nic_ids` record and calls
+`teardown_partial_create` for the same failures, including a vsock-device
+preparation failure; its resource seam releases the lease only after the
+volume close succeeds.
+
+Authority is released only after a confirmed close; an unconfirmed close keeps
+the lease and the cached hint, because the session may still hold the export. A
+grant whose hint cannot be persisted is rolled back and the open refused, so a
+restart cannot lose the epoch; a same-epoch re-entry instead restores the
+previous hint and fails only that re-open. A failed reconcile re-attach follows
+the same rule and leaves the pre-existing cached handle for the next tick.
+Open accounting separates confirmed live opens from unresolved release
+authority per `(volume, epoch)`: only the last confirmed close releases the CP
+row and then the witness, so an older same-epoch close cannot release a grant
+another local open still uses. When that release fails, `live_opens` is already
+zero and a `release_pending` marker keeps the hint; the next last close, a
+strictly newer grant, or the renewal supervisor retries it instead of renewing
+a dead lease.
+
+If a prepare future is cancelled (a dropped request future or client
+disconnect) before commit, the guard schedules the same cleanup on the current
+Tokio runtime, reconnecting stord/nwd from owned socket paths. Without a
+runtime it logs and leaves the durable hint for startup/reconcile. These are
+agent-local cleanup rules; the CP row remains the sole arbiter and expiry still
+never transfers authority.
+
+### 9.8 Known v1 limitations
+
+- **Attaching an existing `nfs` volume is not wired end to end.** The CP attach
+  carrier (`volume_attach_spec_json`, the #379 PR 2 shape) still sends only
+  `{"backend_class": ...}`, so an `nfs` attach reaches the agent without the
+  export identity and is refused by the locator contract (`invalid argument:
+  nfs_mount_path`). The agent parses and honours an `nfs` block when a caller
+  supplies one, and the lease gate sits in front of the same open either way,
+  but no CP path supplies it yet. E09's standby-create handoff owns the
+  attach/detach surface; until then `nfs` lifecycle in practice is create +
+  open-at-boot + destroy, which is what the lab lane exercises.
+- **A stopped VM keeps its volume lease.** `DetachVolume` and `DeleteVolume`
+  release after a confirmed close, but a plain `StopVm` does not: the epoch
+  stays owned until something detaches or deletes the volume. That is the
+  conservative direction (the export may still hold the session) and it is
+  deliberate for v1 — cross-node handoff of a live lease is owned by E09's
+  planned-source-stop + CP `activate` cutover, not by `StopVm`.
 
 ## 10. Security
 

@@ -474,10 +474,15 @@ pub async fn clone_vm_template(
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
 
     // Insert volume
+    //
+    // E07.2b (ADR-031 §3): the template's boot volume is a cluster-created
+    // volume, so it takes the API default `migratable = true` on raw, not
+    // the schema's legacy-row backfill (`raw` / `0`). Without this, every
+    // template-created VM would be permanently ineligible for migration.
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, updated_at)
-        VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, image_type, migratable, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'raw', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)

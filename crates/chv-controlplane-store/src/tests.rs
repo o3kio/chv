@@ -4259,6 +4259,103 @@ async fn test_set_volume_snapshot_audit_commit_failure_rolls_back_the_intent() {
     assert_eq!(outbox_rows, 0, "the enqueue must not survive the rollback");
 }
 
+#[tokio::test]
+async fn volume_upsert_round_trips_and_preserves_image_type_and_migratability() {
+    // E07.2b: explicit values round-trip; an insert that omits them gets
+    // the conservative row defaults (raw / false); a later owner-unaware
+    // upsert with None preserves the stored values; Some updates them.
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-img', 'h', 'h')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let input = |volume_id: &str,
+                 generation: u64,
+                 image_type: Option<&str>,
+                 migratable: Option<bool>| VolumeDesiredStateInput {
+        volume_id: ResourceId::new(volume_id).unwrap(),
+        node_id: Some(NodeId::new("n-img").unwrap()),
+        display_name: volume_id.into(),
+        capacity_bytes: 1024,
+        volume_kind: Some("data".into()),
+        storage_class: Some("nfs".into()),
+        owner_id: None,
+        image_type: image_type.map(str::to_string),
+        migratable,
+        desired_generation: Generation::new(generation),
+        desired_status: None,
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: None,
+        attachment_mode: None,
+        device_name: None,
+        read_only: false,
+        resize_to_bytes: None,
+        snapshot_op: None,
+        snapshot_name: None,
+        clone_source_volume_id: None,
+        requested_unix_ms: (generation * 1000) as i64,
+    };
+
+    // Explicit insert round-trips through get_volume_summary.
+    repo.upsert_volume(&input("vol-img", 1, Some("qcow2"), Some(false)), None)
+        .await
+        .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-img").unwrap())
+        .await
+        .unwrap()
+        .expect("vol-img summary");
+    assert_eq!(row.image_type, "qcow2");
+    assert!(!row.migratable);
+
+    // An upsert that does not carry the fields must not reset them.
+    repo.upsert_volume(&input("vol-img", 2, None, None), None)
+        .await
+        .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-img").unwrap())
+        .await
+        .unwrap()
+        .expect("vol-img summary");
+    assert_eq!(
+        row.image_type, "qcow2",
+        "a None image_type must preserve the stored format"
+    );
+    assert!(
+        !row.migratable,
+        "a None migratable must preserve the stored value"
+    );
+
+    // An upsert that does carry them updates them.
+    repo.upsert_volume(&input("vol-img", 3, Some("raw"), Some(true)), None)
+        .await
+        .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-img").unwrap())
+        .await
+        .unwrap()
+        .expect("vol-img summary");
+    assert_eq!(row.image_type, "raw");
+    assert!(row.migratable);
+
+    // A fresh row without them takes the row defaults (NOT the API
+    // default of true): legacy-shaped inserts stay conservative.
+    repo.upsert_volume(&input("vol-img-default", 1, None, None), None)
+        .await
+        .unwrap();
+    let row = repo
+        .get_volume_summary(&ResourceId::new("vol-img-default").unwrap())
+        .await
+        .unwrap()
+        .expect("vol-img-default summary");
+    assert_eq!(row.image_type, "raw");
+    assert!(!row.migratable);
+}
+
 /// #792 review: the service's accept-time `live_vms` check is not
 /// transactional with the write. The SQL guard re-checks liveness inside
 /// the same statement, so a write that races a delete (the VM is live at

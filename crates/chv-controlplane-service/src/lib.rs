@@ -33,6 +33,7 @@ mod revocation;
 mod server;
 mod telemetry;
 pub mod tls_identity;
+mod volume_lease;
 
 pub mod monitoring_agent;
 pub mod monitoring_ingest;
@@ -79,9 +80,10 @@ pub use revocation::{
 };
 pub use server::{
     EnrollmentServer, InventoryServer, LifecycleServer, MonitoringServer, ReconcileServer,
-    TelemetryServer,
+    TelemetryServer, VolumeLeaseServer,
 };
 pub use telemetry::{TelemetryService, TelemetryServiceImplementation};
+pub use volume_lease::{VolumeLeaseService, VolumeLeaseServiceImplementation};
 
 #[cfg(test)]
 mod tests;

@@ -1891,6 +1891,13 @@ fn build_vm_create_payload(
             "Raw"
         };
         disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+        // E07.2d (ADR-031 §3): O_DIRECT for a migratable nfs disk. Emitted
+        // ONLY when set — no `"direct": false` key — so every pre-E07.2d
+        // payload stays byte-identical. Persisted in `vm-config.json`, so
+        // a VMM respawn replays the same open mode.
+        if disk.direct {
+            disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        }
         disks_json.push(serde_json::Value::Object(disk_obj));
     }
     if let Some(seed_path) = seed_iso_path {
@@ -10567,6 +10574,7 @@ mod tests {
                 path: disk,
                 read_only: false,
                 id: None,
+                direct: false,
             }],
             nics: vec![],
             api_socket_path: PathBuf::from("/tmp/chv/vms/vm-1/vm.sock"),
@@ -10641,6 +10649,138 @@ mod tests {
             payload.get("vsock").is_none(),
             "vsock must be absent from the payload when not configured"
         );
+    }
+
+    /// E07.2d (ADR-031 §3): a migratable disk's `direct` flag becomes the
+    /// `vm.create` disk field. The full payload is pinned (not a
+    /// substring) so the exact wire shape the VMM — and the E09 preflight
+    /// — sees is auditable.
+    #[test]
+    fn vm_create_payload_sets_direct_only_when_requested() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-direct");
+        let cfg = VmConfig {
+            vm_id: "vm-direct".to_string(),
+            cpus: 2,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from("/mnt/chv-shared/vol-direct.img"),
+                read_only: false,
+                id: Some("5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c".to_string()),
+                direct: true,
+            }],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        let payload = build_vm_create_payload(&cfg, None, &vm_dir);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 512 * 1024 * 1024 },
+                "payload": { "kernel": "/tmp/kernel" },
+                "disks": [{
+                    "path": "/mnt/chv-shared/vol-direct.img",
+                    "image_type": "Raw",
+                    "direct": true,
+                }],
+                "net": [],
+                "serial": {
+                    "mode": "Socket",
+                    "socket": vm_dir.join("serial.sock").to_string_lossy(),
+                },
+                "console": { "mode": "Off" },
+            }),
+            "a direct disk must carry exactly one extra key: direct:true"
+        );
+
+        // Unset: byte-identical to the pre-E07.2d payload — no
+        // `"direct": false` key anywhere.
+        let mut plain = cfg.clone();
+        plain.disks[0].direct = false;
+        let payload = build_vm_create_payload(&plain, None, &vm_dir);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+                "memory": { "size": 512 * 1024 * 1024 },
+                "payload": { "kernel": "/tmp/kernel" },
+                "disks": [{
+                    "path": "/mnt/chv-shared/vol-direct.img",
+                    "image_type": "Raw",
+                }],
+                "net": [],
+                "serial": {
+                    "mode": "Socket",
+                    "socket": vm_dir.join("serial.sock").to_string_lossy(),
+                },
+                "console": { "mode": "Off" },
+            }),
+            "an unset flag must leave the pre-E07.2d payload byte-identical"
+        );
+        assert!(
+            payload["disks"][0]
+                .as_object()
+                .expect("disk object")
+                .get("direct")
+                .is_none(),
+            "no direct key may appear when the flag is unset"
+        );
+    }
+
+    /// E07.2d: `respawn_vmm` replays `vm-config.json` verbatim as the
+    /// `vm.create` body, so a migratable disk's `direct` flag must survive
+    /// the persist/read cycle intact — a respawn must never silently
+    /// switch the disk back to buffered I/O.
+    #[tokio::test]
+    async fn persisted_vm_config_replays_direct_verbatim() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-respawn");
+        tokio::fs::create_dir_all(&vm_dir).await.unwrap();
+        let cfg = VmConfig {
+            vm_id: "vm-respawn".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from("/mnt/chv-shared/vol-respawn.img"),
+                read_only: false,
+                id: None,
+                direct: true,
+            }],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        let body = build_vm_create_payload(&cfg, None, &vm_dir).to_string();
+        // Exactly what create_vm persists.
+        tokio::fs::write(vm_config_file(&vm_dir), &body)
+            .await
+            .unwrap();
+
+        // Exactly what respawn_vmm reads and PUTs as the vm.create body.
+        let replayed = tokio::fs::read_to_string(vm_config_file(&vm_dir))
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed, body,
+            "the replay body must be the persisted bytes"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&replayed).unwrap();
+        assert_eq!(
+            parsed["disks"][0]["direct"],
+            serde_json::json!(true),
+            "the respawned vm.create must keep O_DIRECT on the disk"
+        );
+        assert_eq!(parsed["disks"][0]["image_type"], "Raw");
     }
 
     /// Shared fixture for the G5 relay-lifecycle tests: an adapter with a

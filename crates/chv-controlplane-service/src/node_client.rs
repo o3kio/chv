@@ -581,6 +581,58 @@ impl NodeClient {
         result
     }
 
+    /// Backfill the agent's observed volume generation before a destroy.
+    ///
+    /// `ObserveVolumeGeneration` is side-effect-free: it records the
+    /// generation without opening, mounting, attaching, or destroying
+    /// anything. Delete dispatch calls it with the operation's journaled
+    /// caller generation so a volume created or attached before the agent
+    /// recorded volume generations can still satisfy the agent's equality
+    /// check. The control plane's accept-time comparison is the authoritative
+    /// guard; this call never decides whether the caller may delete.
+    pub async fn observe_volume_generation(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: u64,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::ObserveVolumeGenerationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            generation,
+        };
+        let method = "observe_volume_generation";
+        let span = tracing::info_span!("observe_volume_generation", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.reconcile
+                .observe_volume_generation(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     pub async fn apply_network_desired_state(
         &mut self,
         node_id: &str,
@@ -1006,7 +1058,7 @@ impl NodeClient {
     /// the class through the documented #511 `backend_class` wire-key
     /// seam (NULL = local = no key materialized).
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_volume(
+    pub(crate) async fn create_volume(
         &mut self,
         node_id: &str,
         volume_id: &str,
@@ -1015,6 +1067,7 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         backend_class: Option<&str>,
+        nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CreateVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1031,7 +1084,7 @@ impl NodeClient {
                 // attach-at-create); the field is part of the shared
                 // mutation-spec shape, unused here.
                 vm_id: String::new(),
-                volume_spec_json: volume_create_spec_json(size_bytes, backend_class),
+                volume_spec_json: volume_create_spec_json(size_bytes, backend_class, nfs),
             }),
         };
         let method = "create_volume";
@@ -1067,7 +1120,8 @@ impl NodeClient {
     /// materialized `"local"` (the #511 wire-key discipline). No size
     /// rides a delete, and the destroy is idempotent by stord's
     /// contract, so a redriven dispatch re-acks.
-    pub async fn delete_volume(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delete_volume(
         &mut self,
         node_id: &str,
         volume_id: &str,
@@ -1075,6 +1129,8 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         backend_class: Option<&str>,
+        nfs: Option<&NfsSpec>,
+        expected_generation: u64,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::DeleteVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1087,6 +1143,8 @@ impl NodeClient {
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             backend_class: backend_class.unwrap_or("").to_string(),
+            volume_spec_json: volume_delete_spec_json(nfs),
+            expected_generation,
         };
         let method = "delete_volume";
         let span = tracing::info_span!("delete_volume", operation_id);
@@ -2257,12 +2315,23 @@ pub(crate) fn volume_attach_spec_json(
     serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
 }
 
+/// The export identity a standalone `nfs`-class create dispatch carries.
+/// Serializes as the agent's `nfs` block (`mount_path`, `fsid`,
+/// `image_type`, `migratable`); the agent derives the locator itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NfsSpec {
+    pub mount_path: String,
+    pub fsid: String,
+    pub image_type: String,
+    pub migratable: bool,
+}
+
 /// Build the `CreateVolume` RPC's `volume_spec_json` payload (#513 PR 1,
 /// DP2/DP3 — the dispatch-carrier producer; the agent half of the pin is
 /// `create_volume_parses_the_cp_spec_json_shape` in chv-agent-core).
 ///
 /// The agent's create handler parses `size_bytes` and `backend_class`
-/// out of this JSON. The two keys are the whole contract:
+/// out of this JSON. The keys are the whole contract:
 ///
 /// - **`size_bytes` is always present** — the load-bearing #513
 ///   finding: the local backend's create-on-open only provisions on a
@@ -2275,16 +2344,48 @@ pub(crate) fn volume_attach_spec_json(
 ///   wire-key seam: the CP-side store name is `storage_class`, the
 ///   agent-bound key is `backend_class`); the agent's absent-field
 ///   default resolves local.
-pub(crate) fn volume_create_spec_json(size_bytes: u64, storage_class: Option<&str>) -> Vec<u8> {
-    match storage_class {
-        Some(class) => serde_json::to_vec(
-            &(serde_json::json!({ "backend_class": class, "size_bytes": size_bytes })),
-        )
-        .unwrap_or_default(),
-        None => {
-            serde_json::to_vec(&serde_json::json!({ "size_bytes": size_bytes })).unwrap_or_default()
+/// - **`nfs` → an extra `nfs` block** — E07.2b carries the operator-
+///   validated export identity so the agent can derive
+///   `{mount_path}/{volume_id}.img` and its locator options. Every other
+///   class omits the key and stays byte-identical to the pre-E07 payload.
+pub(crate) fn volume_create_spec_json(
+    size_bytes: u64,
+    storage_class: Option<&str>,
+    nfs: Option<&NfsSpec>,
+) -> Vec<u8> {
+    let mut payload = serde_json::Map::new();
+    if let Some(class) = storage_class {
+        payload.insert("backend_class".to_string(), serde_json::json!(class));
+    }
+    if let Some(nfs) = nfs {
+        // Infallible for this field set; a serialization failure would
+        // only drop the block, which the agent then refuses (fail closed).
+        if let Ok(value) = serde_json::to_value(nfs) {
+            payload.insert("nfs".to_string(), value);
         }
     }
+    payload.insert("size_bytes".to_string(), serde_json::json!(size_bytes));
+    // Infallible for these value types; an empty fallback would merely
+    // mean the agent's default path.
+    serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
+}
+
+/// Build the `DeleteVolume` RPC's `volume_spec_json` payload (E07.2c —
+/// the destroy half of the create carrier's export identity).
+///
+/// A delete has no `VolumeMutationSpec`, and `backend_class` alone cannot
+/// shape a safe absolute `nfs` locator, so the CP carries the same `nfs`
+/// block the create producer embeds. `None` is EMPTY bytes (not `{}`), so
+/// a non-`nfs` delete stays on-the-wire identical to the pre-E07 shape and
+/// the agent's empty-means-no-block rule is the single discriminator. A
+/// serialization failure also yields empty bytes: the agent's `nfs`
+/// delete then refuses the missing identity rather than guessing a path.
+pub(crate) fn volume_delete_spec_json(nfs: Option<&NfsSpec>) -> Vec<u8> {
+    let Some(nfs) = nfs else {
+        return Vec::new();
+    };
+    // Infallible for this field set; the empty fallback fails closed.
+    serde_json::to_vec(&serde_json::json!({ "nfs": nfs })).unwrap_or_default()
 }
 
 fn now_iso() -> String {
@@ -2298,7 +2399,7 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
-        with_operation_id_metadata, with_timeout, NodeClient,
+        volume_delete_spec_json, with_operation_id_metadata, with_timeout, NfsSpec, NodeClient,
     };
     use chv_controlplane_store::{
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
@@ -2458,14 +2559,25 @@ mod tests {
     #[test]
     fn volume_create_spec_json_carries_size_and_only_the_class_key() {
         assert_eq!(
-            volume_create_spec_json(1073741824, None),
+            volume_create_spec_json(1073741824, None, None),
             br#"{"size_bytes":1073741824}"#.to_vec(),
             "a NULL-class create carries exactly the size key — no backend_class, no materialized \"local\""
         );
         assert_eq!(
-            volume_create_spec_json(1073741824, Some("lvm")),
+            volume_create_spec_json(1073741824, Some("lvm"), None),
             br#"{"backend_class":"lvm","size_bytes":1073741824}"#.to_vec(),
             "a class-carrying create adds exactly the backend_class key"
+        );
+        let nfs = NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "raw".into(),
+            migratable: true,
+        };
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("nfs"), Some(&nfs)),
+            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"},"size_bytes":1073741824}"#.to_vec(),
+            "an nfs create carries the export identity and its format"
         );
         // The attach producer's embedded legs are unchanged beside the
         // new one (re-pinned here so the #533 change cannot drift them).
@@ -2473,6 +2585,30 @@ mod tests {
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("lvm"), None),
             br#"{"backend_class":"lvm"}"#.to_vec()
+        );
+    }
+
+    /// E07.2c: the delete carrier's spec_json is EMPTY for a non-`nfs`
+    /// delete (byte-identical to the pre-E07 request) and exactly the
+    /// create payload's `nfs` block for an `nfs` one. The agent's
+    /// empty-means-no-block rule is the single discriminator.
+    #[test]
+    fn volume_delete_spec_json_is_empty_or_the_nfs_block() {
+        assert_eq!(
+            volume_delete_spec_json(None),
+            Vec::<u8>::new(),
+            "a local/lvm delete must carry empty spec bytes"
+        );
+        let nfs = NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "raw".into(),
+            migratable: true,
+        };
+        assert_eq!(
+            volume_delete_spec_json(Some(&nfs)),
+            br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "an nfs delete carries the exact export identity block"
         );
     }
 

@@ -1,20 +1,22 @@
 use crate::convergence_metrics::SharedConvergenceMetrics;
 use crate::fabric_planner::FabricPlanner;
+use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
 use crate::node_endpoint::resolve_node_endpoint;
 use crate::overlay::OverlayManager;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    HypervisorSettingsRepository, HypervisorSettingsRow, NodeRepository, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, StorePool,
+    destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
+    HypervisorSettingsRow, NfsMountRepository, NodeRepository, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, StorePool, VolumeLeaseRepository,
 };
 use chv_controlplane_types::domain::{
-    Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
 use chv_errors::ChvError;
 use chv_observability::{CHV_NODES_READY, CHV_OPERATION_DURATION_SECONDS, CHV_VMS_TOTAL};
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use chv_common::hypervisor::HypervisorOverrides;
 
@@ -223,6 +225,33 @@ async fn mark_stale_generation(
 /// implement the RPC (e.g. a legacy-only surface behind the Core
 /// authority), so a verbatim retry can never succeed.
 const UNSUPPORTED_BY_AGENT_ERROR_CODE: &str = "UNSUPPORTED_BY_AGENT";
+
+/// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
+/// *fresh* `available_bytes`. The freshness bound is already enforced by the
+/// dispatch gate before this runs, so this is the binding capacity check
+/// (storage-profile contract §3.3), not a watermark: the export's
+/// `min_free_bytes` margin belongs to the offline copy tool, not to create.
+///
+/// Returns `None` when the export has room (or exactly enough). The refusal is
+/// `ResourceExhausted` with the contract's `NFS_CAPACITY_EXHAUSTED` prefix and
+/// names the volume, the request, and the fresh availability so the operator
+/// can act without inspecting the node.
+fn nfs_capacity_refusal(
+    volume_id: &str,
+    requested_bytes: i64,
+    available_bytes: i64,
+) -> Option<ChvError> {
+    if available_bytes >= requested_bytes {
+        return None;
+    }
+    Some(ChvError::ResourceExhausted {
+        reason: format!(
+            "NFS_CAPACITY_EXHAUSTED: volume {volume_id} requests {requested_bytes} bytes but the \
+             fresh export reports {available_bytes} bytes available; free space on the export or \
+             request a smaller volume"
+        ),
+    })
+}
 
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
@@ -456,6 +485,7 @@ impl Orchestrator {
                 resource_kind,
                 resource_id,
                 desired_generation,
+                expected_generation,
                 correlation_id,
                 COALESCE(
                     (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -464,6 +494,8 @@ impl Orchestrator {
                 ) AS node_id,
                 (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
                 (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
+                (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
+                (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
                 (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
             "#,
         )
@@ -501,6 +533,7 @@ impl Orchestrator {
                 resource_kind,
                 resource_id,
                 desired_generation,
+                expected_generation,
                 correlation_id,
                 COALESCE(
                     (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -509,6 +542,8 @@ impl Orchestrator {
                 ) AS node_id,
                 (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
                 (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
+                (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
+                (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
                 (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
             "#,
         )
@@ -1165,6 +1200,75 @@ impl Orchestrator {
         Ok(true)
     }
 
+    /// Resolve the `nfs` dispatch spec for a node from fresh inventory
+    /// facts + the volume row, or refuse with the gate's reason. One
+    /// producer for both the `CreateVolume` (E07.2b) and `DeleteVolume`
+    /// (E07.2c) arms: the same block, the same freshness/eligibility
+    /// judgement, so a class can never be shaped differently by the two
+    /// carriers.
+    ///
+    /// `refuse` chooses the caller's error class: create keeps its
+    /// `InvalidArgument`, delete uses `BackendUnavailable` so a transient
+    /// mount problem stays on the retry curve instead of terminalising
+    /// (ADR-031 §8 maps `NFS_FACTS_STALE` to Unavailable). Store failures
+    /// remain `Internal` in both arms.
+    ///
+    /// `requested_capacity_bytes` is set only by the create arm (E07.5): after
+    /// the freshness/eligibility gate passes, the same facts record answers the
+    /// binding capacity check, so create never re-reads the row. Delete passes
+    /// `None` — a reclaim must not be refused because the export is full.
+    async fn nfs_dispatch_spec(
+        &self,
+        node_id: &str,
+        row: &AcceptedOperationRow,
+        surface: &str,
+        requested_capacity_bytes: Option<i64>,
+        refuse: impl Fn(String) -> ChvError,
+    ) -> Result<Option<AgentNfsSpec>, ChvError> {
+        if row.volume_storage_class.as_deref() != Some("nfs") {
+            return Ok(None);
+        }
+        let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+            reason: format!("invalid node id on {surface}: {e}"),
+        })?;
+        if let Some(reason) = NodeRepository::new(self.pool.clone())
+            .node_nfs_placement_rejection(&node, surface)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
+            })?
+        {
+            return Err(refuse(reason));
+        }
+        let record = NfsMountRepository::new(self.pool.clone())
+            .get(&node)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
+            })?
+            .ok_or_else(|| {
+                refuse(format!(
+                    "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
+                ))
+            })?;
+        if let Some(requested_bytes) = requested_capacity_bytes {
+            if let Some(refusal) =
+                nfs_capacity_refusal(&row.resource_id, requested_bytes, record.available_bytes)
+            {
+                return Err(refusal);
+            }
+        }
+        Ok(Some(AgentNfsSpec {
+            mount_path: record.mount_path,
+            fsid: record.fsid,
+            image_type: row
+                .volume_image_type
+                .clone()
+                .unwrap_or_else(|| "raw".to_string()),
+            migratable: row.volume_migratable.unwrap_or(false),
+        }))
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -1513,6 +1617,23 @@ impl Orchestrator {
                         ),
                     });
                 }
+                // E07.2b: re-check the node's `nfs` facts at dispatch and
+                // carry the export identity + recorded format. Missing,
+                // stale, or ineligible facts fail the operation; the
+                // class is never lowered to local and the volume is never
+                // created on an unmounted path.
+                let nfs_spec = self
+                    .nfs_dispatch_spec(
+                        node_id,
+                        row,
+                        "volume create dispatch",
+                        Some(capacity),
+                        |reason| ChvError::InvalidArgument {
+                            field: "nfs".to_string(),
+                            reason,
+                        },
+                    )
+                    .await?;
                 client
                     .create_volume(
                         node_id,
@@ -1526,6 +1647,7 @@ impl Orchestrator {
                         // key-free size-only payload (local default at
                         // the agent).
                         row.volume_storage_class.as_deref(),
+                        nfs_spec.as_ref(),
                     )
                     .await
             }
@@ -1539,7 +1661,141 @@ impl Orchestrator {
             // not place); the class resolves in the claim query (the
             // attach arm's discipline) so the agent can shape the DP4
             // carrier locator; NULL emits the empty string.
+            //
+            // E07.2c: an `nfs` destroy needs the same export identity the
+            // create carries. Re-resolve the node's facts here (never
+            // guess a path) and shape the same block through the shared
+            // producer. Missing/stale/ineligible facts refuse the dispatch
+            // with `BackendUnavailable` — ADR-031 §8's mapping for
+            // `NFS_FACTS_STALE`/`NFS_EXPORT_UNMOUNTED` — so the operation
+            // stays on the retry curve while an operator fixes a
+            // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                // Contract §4 rule 10: the caller-supplied expected
+                // generation must reach the agent, which requires equality
+                // with the generation it last observed. An operation without
+                // it (a pre-0084 row or a producer bug) is refused rather
+                // than dispatched with an invented value.
+                let expected_generation = row
+                    .expected_generation
+                    .and_then(|generation| u64::try_from(generation).ok())
+                    .filter(|generation| *generation > 0)
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "expected_generation".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} has no expected_generation; refusing the destroy",
+                            row.operation_id
+                        ),
+                    })?;
+                // D-CL1 / contract §4 rule 10 defense in depth: the BFF
+                // accept gate reads `volume_lease` and writes
+                // `desired_status = 'Deleting'` in the same `BEGIN IMMEDIATE`
+                // transaction as the operation insert, and `acquire`
+                // re-checks that tombstone inside its own `BEGIN IMMEDIATE`
+                // (refusing a later grant as `VolumeDeleting`). A lease
+                // therefore cannot be re-acquired between accept and this
+                // dispatch. This re-read is defense in depth against a policy
+                // regression or a pre-tombstone row, not a reachable acquire
+                // window. Re-read the live row immediately before the destroy
+                // carrier and refuse a live, unexpired claim. Returning the
+                // refusal here (before the agent RPC) keeps the existing retry
+                // shape: `tick` treats it like any other pre-ack dispatch
+                // failure, schedules `RetryPending` with backoff, and the
+                // operation stays on the curve while the holder releases.
+                // `fenced`/`suspect`/handoff rows refuse regardless of
+                // expiry; only an expired `held` row clears, and the reliance
+                // is logged. No other arm checks leases.
+                let volume_id =
+                    ResourceId::new(row.resource_id.clone()).map_err(|e| ChvError::Internal {
+                        reason: format!("invalid volume id {}: {e}", row.resource_id),
+                    })?;
+                let live_lease = VolumeLeaseRepository::new(self.pool.clone())
+                    .get(&volume_id)
+                    .await
+                    .map_err(|e| ChvError::BackendUnavailable {
+                        backend: "controlplane-store".to_string(),
+                        reason: format!(
+                            "volume lease re-check for delete of {} failed: {e}",
+                            row.resource_id
+                        ),
+                    })?;
+                if let Some(lease) = live_lease {
+                    match destroy_lease_gate(
+                        &row.resource_id,
+                        Some(DestroyLeaseRow::from(&lease)),
+                        now_unix_ms(),
+                    ) {
+                        Ok(DestroyLeaseClearance::Expired) => {
+                            warn!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                "live volume lease expired; dispatching the destroy per contract rule 10"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(refusal) => {
+                            warn!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                code = refusal.code,
+                                "refusing DeleteVolume dispatch under a live volume lease"
+                            );
+                            return Err(ChvError::LeaseRefused {
+                                code: refusal.code.to_string(),
+                                volume_id: row.resource_id.clone(),
+                                message: refusal.message,
+                            });
+                        }
+                    }
+                }
+                let nfs_spec = self
+                    .nfs_dispatch_spec(node_id, row, "volume delete dispatch", None, |reason| {
+                        ChvError::BackendUnavailable {
+                            backend: "nfs".to_string(),
+                            reason,
+                        }
+                    })
+                    .await?;
+                // R2-2 upgrade/backfill: a volume created or attached before
+                // the agent started recording volume generations has no local
+                // observation, so its destroy equality check would refuse
+                // deterministically after the BFF already committed the
+                // tombstone. Backfill the journaled caller generation through
+                // the side-effect-free ObserveVolumeGeneration RPC before the
+                // destroy. This is best-effort: an older agent without the RPC
+                // has no equality check to satisfy, and a transient failure
+                // means the agent's check fails closed and the operation
+                // retries (re-running this seed). The CP's accept-time
+                // comparison is the authoritative guard; this only makes the
+                // agent-side defense in depth applicable to pre-upgrade
+                // volumes.
+                match client
+                    .observe_volume_generation(
+                        node_id,
+                        &row.resource_id,
+                        expected_generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ChvError::Unimplemented { .. }) => {
+                        debug!(
+                            volume_id = %row.resource_id,
+                            operation_id = %row.operation_id,
+                            "agent does not implement ObserveVolumeGeneration; relying on its existing observation"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            volume_id = %row.resource_id,
+                            operation_id = %row.operation_id,
+                            error = %error,
+                            "volume generation backfill failed; the agent destroy check will fail closed if it has no observation"
+                        );
+                    }
+                }
                 client
                     .delete_volume(
                         node_id,
@@ -1548,6 +1804,8 @@ impl Orchestrator {
                         &row.operation_id,
                         None,
                         row.volume_storage_class.as_deref(),
+                        nfs_spec.as_ref(),
+                        expected_generation,
                     )
                     .await
             }
@@ -2430,6 +2688,7 @@ impl Orchestrator {
                 vds.desired_power_state,
                 vds.cloud_init_userdata,
                 vds.vsock_enabled,
+                vds.target_node_id,
                 v.hv_cpu_nested,
                 v.hv_cpu_amx,
                 v.hv_cpu_kvm_hyperv,
@@ -2496,7 +2755,9 @@ impl Orchestrator {
                 vds.volume_id,
                 vds.read_only,
                 v.capacity_bytes,
-                v.storage_class
+                v.storage_class,
+                v.image_type,
+                v.migratable
             FROM volume_desired_state vds
             JOIN volumes v ON v.volume_id = vds.volume_id
             WHERE vds.attached_vm_id = ?
@@ -2509,6 +2770,44 @@ impl Orchestrator {
         .map_err(|e| ChvError::Internal {
             reason: format!("failed to query volume desired state: {e}"),
         })?;
+
+        // E07.2d defence in depth (ADR-031 §3): a migratable volume MUST be
+        // raw — two hosts cannot share a qcow2 image, and Cloud Hypervisor's
+        // `direct` on qcow2 is invalid. The BFF refuses the pair at accept
+        // (E07.2b-2a); this catches a hand-edited row BEFORE any agent call.
+        // It runs before the nfs facts fetch: the pair is permanently wrong,
+        // so a stale-facts retry code must not mask it.
+        for v in &volume_rows {
+            if v.migratable && v.image_type != "raw" {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: format!(
+                        "NFS_WRONG_IMAGE_TYPE: volume {} is migratable but has image_type \
+                         '{}'; a migratable volume must be raw",
+                        v.volume_id, v.image_type
+                    ),
+                });
+            }
+        }
+
+        // E07.3 defence in depth: v1 has no shared read-only `nfs` mode.
+        // A reader cannot be given a separate (non-write) authority, so
+        // honouring `read_only` would either take the writer's lease
+        // (`NFS_LEASE_HELD` for the real writer) or fake authority. The
+        // combination is permanently wrong, like the qcow2 pair above, so
+        // refuse it before the nfs facts fetch and any agent call.
+        for v in &volume_rows {
+            if v.read_only.unwrap_or(false) && v.storage_class.as_deref() == Some("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: "read_only".to_string(),
+                    reason: format!(
+                        "NFS_READ_ONLY_UNSUPPORTED: volume {} is read_only and class nfs; \
+                         v1 does not support shared read-only nfs disks",
+                        v.volume_id
+                    ),
+                });
+            }
+        }
 
         let nic_rows = sqlx::query_as::<_, VmNicRow>(
             r#"
@@ -2534,10 +2833,71 @@ impl Orchestrator {
             self.kernel_path.clone()
         };
 
-        let disks: Vec<AgentDiskSpec> =
-            volume_rows
-                .into_iter()
-                .map(|v| AgentDiskSpec {
+        // E07.2b: an `nfs` disk's export identity comes from the target
+        // node's FRESH facts, re-checked at dispatch (the accept-time gate
+        // may be minutes old). A missing/stale/ineligible report fails the
+        // operation with the gate's code — never a silent local downgrade.
+        let needs_nfs = volume_rows
+            .iter()
+            .any(|v| v.storage_class.as_deref() == Some("nfs"));
+        let nfs_record = if needs_nfs {
+            let node_id =
+                vm_row
+                    .target_node_id
+                    .as_deref()
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} has an nfs disk but no target node"),
+                    })?;
+            let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+                reason: format!("invalid target node id '{node_id}': {e}"),
+            })?;
+            let node_repo = NodeRepository::new(self.pool.clone());
+            if let Some(reason) = node_repo
+                .node_nfs_placement_rejection(&node, "vm dispatch")
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to check nfs facts for node {node_id}: {e}"),
+                })?
+            {
+                return Err(ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                });
+            }
+            Some(
+                NfsMountRepository::new(self.pool.clone())
+                    .get(&node)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to read nfs facts for node {node_id}: {e}"),
+                    })?
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!(
+                            "NFS_FACTS_STALE: node {node_id} has no NFS mount report for vm dispatch"
+                        ),
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let disks: Vec<AgentDiskSpec> = volume_rows
+            .into_iter()
+            .map(|v| {
+                let is_nfs = v.storage_class.as_deref() == Some("nfs");
+                let nfs = if is_nfs {
+                    nfs_record.as_ref().map(|record| AgentNfsSpec {
+                        mount_path: record.mount_path.clone(),
+                        fsid: record.fsid.clone(),
+                        image_type: v.image_type.clone(),
+                        migratable: v.migratable,
+                    })
+                } else {
+                    None
+                };
+                AgentDiskSpec {
                     volume_id: v.volume_id,
                     read_only: v.read_only.unwrap_or(false),
                     size_bytes: v.capacity_bytes.and_then(|b| {
@@ -2552,8 +2912,18 @@ impl Orchestrator {
                     // (the agent's "local" default, PR 1's A6 seam);
                     // "local" is never materialized into the spec.
                     backend_class: v.storage_class,
-                })
-                .collect();
+                    nfs,
+                    // E07.2d: O_DIRECT only for a migratable nfs disk;
+                    // every other disk omits the key entirely (the
+                    // agent's buffered default).
+                    direct: if is_nfs && v.migratable {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
 
         let mut network_configs: std::collections::HashMap<
             String,
@@ -2801,6 +3171,9 @@ struct AcceptedOperationRow {
     resource_kind: String,
     resource_id: String,
     desired_generation: Option<i64>,
+    /// E07 / contract §4 rule 10: the caller-supplied generation the
+    /// DeleteVolume caller expected at accept (NULL for other operations).
+    expected_generation: Option<i64>,
     node_id: Option<String>,
     correlation_id: Option<String>,
     /// #379 PR 2 (A8): the volume's storage class, resolved in the same
@@ -2814,6 +3187,11 @@ struct AcceptedOperationRow {
     /// provisioning size in `volume_spec_json` without a follow-up
     /// query — the same single-round-trip discipline as the class.
     volume_capacity_bytes: Option<i64>,
+    /// E07.2b: the volume's image format and migratability, resolved in
+    /// the same claim statement so the standalone `CreateVolume` dispatch
+    /// can shape the agent's `nfs` block without a follow-up query.
+    volume_image_type: Option<String>,
+    volume_migratable: Option<bool>,
     /// #533: the volume's kind, resolved in the same claim statement
     /// for Volume-kind rows (NULL for other kinds and for every
     /// embedded/boot/pre-#513 volume) so the AttachVolume dispatch can
@@ -2851,6 +3229,9 @@ struct VmDesiredStateRow {
     cloud_init_userdata: Option<String>,
     /// G5 vsock device opt-in (NOT NULL, 0 = off, from 0062).
     vsock_enabled: Option<bool>,
+    /// E07.2b: the node the VM is placed on — the node whose fresh `nfs`
+    /// facts shape every `nfs` disk's export identity.
+    target_node_id: Option<String>,
     hv_cpu_nested: Option<bool>,
     hv_cpu_amx: Option<bool>,
     hv_cpu_kvm_hyperv: Option<bool>,
@@ -2876,6 +3257,11 @@ struct VolumeDesiredStateRow {
     capacity_bytes: Option<i64>,
     /// #379 PR 2 (A5): the volume's storage class (NULL = local).
     storage_class: Option<String>,
+    /// E07.2b: the volume's recorded format and migratability (NOT NULL
+    /// columns since migration 0081), carried into the agent's `nfs`
+    /// block for an `nfs` disk.
+    image_type: String,
+    migratable: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -2936,6 +3322,20 @@ struct AgentDiskSpec {
     /// (NULL = local end-to-end; the string is never materialized).
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_class: Option<String>,
+    /// E07.2b: the operator-validated export identity for an `nfs`-class
+    /// disk. Populated ONLY for `nfs`; every other class omits the key, so
+    /// its serialized bytes stay exactly the pre-E07 shape. The agent
+    /// derives `{mount_path}/{volume_id}.img` and its locator options
+    /// from this block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nfs: Option<AgentNfsSpec>,
+    /// E07.2d (ADR-031 §3): O_DIRECT for a migratable `nfs` disk.
+    /// `Some(true)` iff the volume row is `storage_class = nfs` AND
+    /// `migratable = true` (and therefore `image_type = raw`); every other
+    /// disk OMITS the key — absence is the documented default and keeps
+    /// the pre-E07.2d wire bytes. The CP never sends `Some(false)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -2962,6 +3362,7 @@ fn now_unix_ms() -> i64 {
 mod tests {
     use super::*;
     use chv_controlplane_store::test_util::create_test_pool;
+    use chv_controlplane_store::{NfsMountInput, NfsMountStatus, NFS_MOUNT_STALE_AFTER_MS};
     use control_plane_node_api::control_plane_node_api as proto;
 
     /// SQL used by `tick()` to claim Accepted operations and resolve `node_id`
@@ -2982,6 +3383,7 @@ mod tests {
             resource_kind,
             resource_id,
             desired_generation,
+            expected_generation,
             correlation_id,
             COALESCE(
                 (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
@@ -2990,6 +3392,8 @@ mod tests {
             ) AS node_id,
             (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
             (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
+            (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
+            (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
             (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
     "#;
 
@@ -3027,6 +3431,44 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert node inventory");
+    }
+
+    /// Seed the node's `nfs` facts advertised in inventory, with the given
+    /// export capacity/availability and validation timestamp (E07.5 tests
+    /// vary freshness and free space on the same record).
+    async fn seed_nfs_facts(
+        pool: &StorePool,
+        node_id: &str,
+        capacity_bytes: i64,
+        available_bytes: i64,
+        validated_unix_ms: i64,
+    ) {
+        sqlx::query("UPDATE node_inventory SET storage_classes = '[\"nfs\"]' WHERE node_id = ?")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("advertise nfs inventory");
+        NfsMountRepository::new(pool.clone())
+            .upsert(&NfsMountInput {
+                node_id: NodeId::new(node_id).expect("valid node id"),
+                mount_path: "/mnt/chv-shared".into(),
+                export_source: "10.0.0.5:/export/chv".into(),
+                fsid: "00000000000000ab".into(),
+                fstype: "nfs4".into(),
+                version: "4.1".into(),
+                options: Some("rw,vers=4.1,hard".into()),
+                writable: true,
+                sparse_capable: true,
+                uid: None,
+                gid: None,
+                capacity_bytes,
+                available_bytes,
+                validated_unix_ms,
+                status: NfsMountStatus::Ok,
+                detail: None,
+            })
+            .await
+            .expect("seed nfs facts");
     }
 
     #[tokio::test]
@@ -3167,8 +3609,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO operations \
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-              desired_generation, requested_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, ?, ?)",
+              desired_generation, expected_generation, requested_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, 1, ?, ?)",
         )
         .bind(operation_id)
         .bind(format!("idem-{operation_id}"))
@@ -3223,10 +3665,13 @@ mod tests {
             resource_kind: "vm".to_string(),
             resource_id: vm_id.to_string(),
             desired_generation: Some(generation),
+            expected_generation: None,
             node_id: Some("node-a".to_string()),
             correlation_id: None,
             volume_storage_class: None,
             volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
             volume_kind: None,
         }
     }
@@ -4431,11 +4876,305 @@ mod tests {
             read_only: false,
             size_bytes: Some(1024),
             backend_class: None,
+            nfs: None,
+            direct: None,
         };
         assert_eq!(
             serde_json::to_vec(&spec).unwrap(),
             br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024}"#.to_vec(),
             "a NULL class must not change the wire bytes an old agent receives"
+        );
+
+        // E07.2b: a non-nfs class still omits the new key entirely, so its
+        // bytes are exactly the pre-E07 shape.
+        let lvm = AgentDiskSpec {
+            volume_id: "vol-1".to_string(),
+            read_only: false,
+            size_bytes: Some(1024),
+            backend_class: Some("lvm".to_string()),
+            nfs: None,
+            direct: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&lvm).unwrap(),
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"lvm"}"#
+                .to_vec(),
+            "a non-nfs class must not grow an nfs key"
+        );
+
+        // And a migratable `nfs` disk carries the exact export identity
+        // block plus E07.2d's O_DIRECT flag (migratable ⇒ raw ⇒ direct).
+        let nfs = AgentDiskSpec {
+            volume_id: "vol-1".to_string(),
+            read_only: false,
+            size_bytes: Some(1024),
+            backend_class: Some("nfs".to_string()),
+            nfs: Some(AgentNfsSpec {
+                mount_path: "/mnt/chv-shared".to_string(),
+                fsid: "00000000000000ab".to_string(),
+                image_type: "raw".to_string(),
+                migratable: true,
+            }),
+            direct: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_vec(&nfs).unwrap(),
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true}"#.to_vec(),
+            "a migratable nfs disk must carry direct:true after the nfs block"
+        );
+
+        // A NON-migratable `nfs` disk omits `direct` entirely: absence is
+        // the documented buffered default, never `"direct":false`.
+        let nfs_static = AgentDiskSpec {
+            volume_id: "vol-1".to_string(),
+            read_only: false,
+            size_bytes: Some(1024),
+            backend_class: Some("nfs".to_string()),
+            nfs: Some(AgentNfsSpec {
+                mount_path: "/mnt/chv-shared".to_string(),
+                fsid: "00000000000000ab".to_string(),
+                image_type: "qcow2".to_string(),
+                migratable: false,
+            }),
+            direct: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&nfs_static).unwrap(),
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}"#.to_vec(),
+            "a non-migratable nfs disk must not grow a direct key"
+        );
+    }
+
+    /// E07.2b: a VM with an `nfs` disk must re-check the target node's
+    /// facts at dispatch and shape the export identity from them + the
+    /// volume row. Missing facts fail the spec build (so no agent call is
+    /// made); fresh facts produce the exact block.
+    #[tokio::test]
+    async fn build_agent_vm_spec_shapes_nfs_identity_and_requires_fresh_facts() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nfs").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-nfs', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        seed_vm(&pool, "vm-nfs", "node-nfs").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-nfs', 'node-nfs', 'Vol vol-nfs', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-nfs', 1, 'Attached', 'vm-nfs')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs attachment");
+        // E07.2d: the same VM also carries a NON-migratable nfs volume,
+        // the explicit opt-out: its disk must omit `direct` entirely.
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-nfs-static', 'node-nfs', 'Vol vol-nfs-static', 1024, 'nfs', 'qcow2', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed non-migratable nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-nfs-static', 1, 'Attached', 'vm-nfs')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed non-migratable nfs attachment");
+
+        let orchestrator = crate::Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            "/tmp/chv-{node_id}.sock".to_string(),
+            "/var/lib/chv/vmlinux".to_string(),
+            "/var/lib/chv/CLOUDHV.fd".to_string(),
+            crate::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let err = orchestrator
+            .build_agent_vm_spec("vm-nfs")
+            .await
+            .expect_err("missing nfs facts must fail the spec build");
+        assert!(
+            err.to_string().contains("NFS_FACTS_STALE"),
+            "the refusal must carry the greppable code: {err}"
+        );
+
+        NfsMountRepository::new(pool.clone())
+            .upsert(&NfsMountInput {
+                node_id: NodeId::new("node-nfs").unwrap(),
+                mount_path: "/mnt/chv-shared".into(),
+                export_source: "10.0.0.5:/export/chv".into(),
+                fsid: "00000000000000ab".into(),
+                fstype: "nfs4".into(),
+                version: "4.1".into(),
+                options: Some("rw,vers=4.1,hard".into()),
+                writable: true,
+                sparse_capable: true,
+                uid: None,
+                gid: None,
+                capacity_bytes: 1,
+                available_bytes: 1,
+                validated_unix_ms: chv_common::now_unix_ms(),
+                status: NfsMountStatus::Ok,
+                detail: None,
+            })
+            .await
+            .expect("seed fresh nfs facts");
+
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-nfs")
+            .await
+            .expect("fresh facts must build the spec");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).unwrap();
+        let disks = spec["disks"].as_array().expect("disks array");
+        let by_volume = |id: &str| {
+            disks
+                .iter()
+                .find(|d| d["volume_id"] == id)
+                .unwrap_or_else(|| panic!("disk for {id} missing: {spec}"))
+        };
+        let disk = by_volume("vol-nfs");
+        assert_eq!(disk["backend_class"], "nfs");
+        assert_eq!(disk["nfs"]["mount_path"], "/mnt/chv-shared");
+        assert_eq!(disk["nfs"]["fsid"], "00000000000000ab");
+        assert_eq!(disk["nfs"]["image_type"], "raw");
+        assert_eq!(disk["nfs"]["migratable"], true);
+        // E07.2d: a migratable nfs disk is opened with O_DIRECT.
+        assert_eq!(
+            disk["direct"],
+            serde_json::json!(true),
+            "a migratable nfs disk must carry direct:true: {spec}"
+        );
+        // ... and a non-migratable one omits the key entirely (never
+        // `"direct":false`) — the agent's buffered default.
+        let static_disk = by_volume("vol-nfs-static");
+        assert!(
+            static_disk.get("direct").is_none(),
+            "a non-migratable nfs disk must omit the direct key: {spec}"
+        );
+    }
+
+    /// E07.2d defence in depth (ADR-031 §3): a `migratable` volume whose
+    /// row says `qcow2` (only possible via a hand-edited row — the BFF
+    /// refuses the pair at accept) fails the dispatch with the stable
+    /// `NFS_WRONG_IMAGE_TYPE:` reason, before any agent call. It fails
+    /// ahead of the nfs-facts check: the pair is permanently wrong, so a
+    /// stale-facts retry code must not mask it.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_migratable_qcow2_disk() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nfs").await;
+        seed_vm(&pool, "vm-bad-format", "node-nfs").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-bad', 'node-nfs', 'Vol vol-bad', 1024, 'nfs', 'qcow2', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed hand-edited volume row");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-bad', 1, 'Attached', 'vm-bad-format')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attachment");
+
+        let orchestrator = crate::Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            "/tmp/chv-{node_id}.sock".to_string(),
+            "/var/lib/chv/vmlinux".to_string(),
+            "/var/lib/chv/CLOUDHV.fd".to_string(),
+            crate::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        let err = orchestrator
+            .build_agent_vm_spec("vm-bad-format")
+            .await
+            .expect_err("a migratable qcow2 row must fail the dispatch");
+        assert!(
+            err.to_string().starts_with("invalid argument")
+                && err.to_string().contains("NFS_WRONG_IMAGE_TYPE:"),
+            "the refusal must carry the stable code: {err}"
+        );
+        assert!(
+            err.to_string().contains("vol-bad"),
+            "the refusal must name the volume: {err}"
+        );
+    }
+
+    /// E07.3 defence in depth: a `read_only` `nfs` volume has no supported
+    /// shared-reader authority in v1. Honouring it would either take the
+    /// writer's lease or fake a non-write grant, so the dispatch fails with
+    /// the stable `NFS_READ_ONLY_UNSUPPORTED:` reason before the nfs-facts
+    /// fetch and any agent call.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_read_only_nfs_disk() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-nfs-ro").await;
+        seed_vm(&pool, "vm-ro-nfs", "node-nfs-ro").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-ro', 'node-nfs-ro', 'Vol vol-ro', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed read-only nfs volume row");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-ro', 1, 'Attached', 'vm-ro-nfs', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed read-only attachment");
+
+        let orchestrator = crate::Orchestrator::new(
+            pool.clone(),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            "/tmp/chv-{node_id}.sock".to_string(),
+            "/var/lib/chv/vmlinux".to_string(),
+            "/var/lib/chv/CLOUDHV.fd".to_string(),
+            crate::NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+
+        // No nfs facts are seeded: a facts check that ran first would fail
+        // with a stale/unavailable-facts code instead of this refusal.
+        let err = orchestrator
+            .build_agent_vm_spec("vm-ro-nfs")
+            .await
+            .expect_err("a read-only nfs disk must fail the dispatch");
+        assert!(
+            err.to_string().starts_with("invalid argument")
+                && err.to_string().contains("NFS_READ_ONLY_UNSUPPORTED:"),
+            "the refusal must carry the stable code: {err}"
+        );
+        assert!(
+            err.to_string().contains("vol-ro"),
+            "the refusal must name the volume: {err}"
         );
     }
 
@@ -4593,6 +5332,8 @@ mod tests {
                     snapshot_op: None,
                     snapshot_name: None,
                     clone_source_volume_id: None,
+                    image_type: None,
+                    migratable: None,
                     requested_unix_ms: 1000,
                 },
                 None,
@@ -5055,6 +5796,293 @@ mod tests {
         );
     }
 
+    /// E07.2b: an `nfs` create re-checks the node's export facts at
+    /// dispatch. Facts gone (here: never reported) is an ordinary
+    /// dispatch error carrying `NFS_FACTS_STALE`, and no RPC reaches the
+    /// agent — the volume must never be created on an unmounted path.
+    #[tokio::test]
+    async fn create_volume_nfs_dispatch_without_facts_never_calls_the_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-crnfs").await;
+        seed_node_tenant_ready(&pool, "node-crnfs").await;
+        sqlx::query(
+            "UPDATE node_inventory SET storage_classes = '[\"nfs\"]' WHERE node_id = 'node-crnfs'",
+        )
+        .execute(&pool)
+        .await
+        .expect("advertise nfs inventory");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs', 'node-crnfs', 'Vol vol-cr-nfs', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at) \
+             VALUES ('op-cr-nfs', 'idem-op-cr-nfs', 'Volume', 'vol-cr-nfs', 'CreateVolume', \
+              'Accepted', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs create op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+            create_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-crnfs", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-nfs").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_FACTS_STALE"),
+            "the refusal must carry the greppable code: {error_message:?}"
+        );
+        assert!(
+            agent.create_calls.lock().unwrap().is_empty(),
+            "no RPC may reach the agent when the node has no NFS facts"
+        );
+    }
+
+    /// E07.5: the create arm's binding capacity check runs on the SAME fresh
+    /// facts record the eligibility gate just read. An export with room
+    /// dispatches; a request above `available_bytes` is refused with
+    /// `NFS_CAPACITY_EXHAUSTED` before any RPC reaches the agent.
+    #[tokio::test]
+    async fn create_volume_nfs_dispatch_refuses_below_fresh_available_capacity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-nfs-cap").await;
+        seed_node_tenant_ready(&pool, "node-cr-nfs-cap").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs-roomy', 'node-cr-nfs-cap', 'Roomy', 1024, 'nfs', 'raw', 1), \
+                    ('vol-cr-nfs-tight', 'node-cr-nfs-cap', 'Tight', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volumes");
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-roomy",
+            "Volume",
+            "vol-cr-nfs-roomy",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-tight",
+            "Volume",
+            "vol-cr-nfs-tight",
+            "CreateVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        // Fresh facts with 2048 bytes available: the 1024-byte volume fits,
+        // the 4096-byte one does not. Capacity above availability is a normal
+        // thin-provisioned export, not a malformed record.
+        seed_nfs_facts(
+            &pool,
+            "node-cr-nfs-cap",
+            10_000,
+            2048,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-cap", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let calls = agent.create_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the volume that fits the fresh export may dispatch: {calls:?}"
+        );
+        assert_eq!(
+            calls[0].volume.as_ref().unwrap().volume_id,
+            "vol-cr-nfs-roomy"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-nfs-tight").await;
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("NFS_CAPACITY_EXHAUSTED"),
+            "the refusal must carry the greppable code: {message}"
+        );
+        for expected in ["vol-cr-nfs-tight", "4096", "2048"] {
+            assert!(
+                message.contains(expected),
+                "the refusal must name {expected:?}: {message}"
+            );
+        }
+    }
+
+    /// E07.5: the capacity check is *after* the freshness gate, not a
+    /// replacement for it. Stale facts still refuse with `NFS_FACTS_STALE`
+    /// even when their (stale) `available_bytes` would also fail the size
+    /// check — capacity never masks a stale/missing report.
+    #[tokio::test]
+    async fn create_volume_nfs_stale_facts_refuse_before_capacity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-nfs-stale").await;
+        seed_node_tenant_ready(&pool, "node-cr-nfs-stale").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs-stale', 'node-cr-nfs-stale', 'Stale', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-cr-nfs-stale",
+            "Volume",
+            "vol-cr-nfs-stale",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_nfs_facts(
+            &pool,
+            "node-cr-nfs-stale",
+            10_000,
+            1,
+            chv_common::now_unix_ms() - NFS_MOUNT_STALE_AFTER_MS - 1_000,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-stale", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-nfs-stale").await;
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("NFS_FACTS_STALE"),
+            "stale facts keep their freshness refusal: {message}"
+        );
+        assert!(
+            !message.contains("NFS_CAPACITY_EXHAUSTED"),
+            "capacity must not mask stale facts: {message}"
+        );
+        assert!(
+            agent.create_calls.lock().unwrap().is_empty(),
+            "no RPC may reach the agent on stale facts"
+        );
+    }
+
+    #[test]
+    fn nfs_capacity_refusal_is_inclusive_at_the_available_boundary() {
+        assert!(
+            nfs_capacity_refusal("vol-1", 1024, 2048).is_none(),
+            "room below the request passes"
+        );
+        assert!(
+            nfs_capacity_refusal("vol-1", 2048, 2048).is_none(),
+            "exactly the available bytes passes"
+        );
+        let refusal =
+            nfs_capacity_refusal("vol-1", 4096, 2048).expect("a short export must refuse");
+        assert!(matches!(refusal, ChvError::ResourceExhausted { .. }));
+        let message = refusal.to_string();
+        assert!(message.contains("NFS_CAPACITY_EXHAUSTED:"));
+        for expected in ["vol-1", "4096", "2048"] {
+            assert!(
+                message.contains(expected),
+                "missing {expected:?}: {message}"
+            );
+        }
+    }
+
     /// #513 DP7 (the CP half of the core-managed posture): an agent
     /// refusing the create with gRPC `Unimplemented` (the fail-closed
     /// core-managed gate) takes the operation terminal on the FIRST
@@ -5185,8 +6213,8 @@ mod tests {
             sqlx::query(
                 "INSERT INTO operations \
                  (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-                  desired_generation, requested_at, updated_at) \
-                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 1, \
+                  desired_generation, expected_generation, requested_at, updated_at) \
+                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 1, 1, \
                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
             )
             .bind(op_id)
@@ -5247,6 +6275,16 @@ mod tests {
             "",
             "a NULL-class volume's delete must carry the empty class — no materialized \"local\""
         );
+        // E07.2c: a non-nfs delete carries EMPTY spec bytes, so the
+        // request is on-the-wire identical to the pre-E07 shape.
+        assert!(
+            call_for("vol-dl-lvm").volume_spec_json.is_empty(),
+            "an lvm delete must not carry a volume spec"
+        );
+        assert!(
+            call_for("vol-dl-bare").volume_spec_json.is_empty(),
+            "a NULL-class delete must not carry a volume spec"
+        );
 
         // Both ops converged on the OK ack.
         for op_id in ["op-dl-cls", "op-dl-bare"] {
@@ -5258,6 +6296,374 @@ mod tests {
                     .expect("op status");
             assert_eq!(status, "Succeeded", "{op_id} must converge");
         }
+    }
+
+    /// R2-2 upgrade path: dispatch must backfill the agent's observed volume
+    /// generation from the operation's caller value BEFORE the destroy, so a
+    /// volume that predates the agent's generation recording can still delete.
+    /// The reconcile mock records the seed and the lifecycle mock records the
+    /// delete; both must carry the same pre-delete generation.
+    #[tokio::test]
+    async fn delete_volume_dispatch_backfills_the_agent_generation_before_destroy() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-bf").await;
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+             VALUES ('vol-bf', 'node-bf', 'Vol vol-bf', 1073741824, 'lvm')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, expected_generation, requested_at, updated_at) \
+             VALUES ('op-bf', 'idem-op-bf', 'Volume', 'vol-bf', 'DeleteVolume', 'Accepted', 8, 7, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed delete op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        let reconcile = MockReconcileAgent::default();
+        {
+            let socket = pattern.replace("{node_id}", "node-bf");
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let lifecycle_service =
+                proto::lifecycle_service_server::LifecycleServiceServer::new(lifecycle.clone());
+            let reconcile_service =
+                proto::reconcile_service_server::ReconcileServiceServer::new(reconcile.clone());
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(lifecycle_service)
+                    .add_service(reconcile_service)
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let seeds = reconcile
+            .volume_generation_observations
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(seeds.len(), 1, "one backfill before the one destroy");
+        assert_eq!(seeds[0].node_id, "node-bf");
+        assert_eq!(seeds[0].volume_id, "vol-bf");
+        assert_eq!(seeds[0].generation, 7);
+        assert_eq!(
+            seeds[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("7"),
+            "the seed carries the caller's pre-bump generation"
+        );
+
+        let deletes = lifecycle.delete_calls.lock().unwrap().clone();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].volume_id, "vol-bf");
+        assert_eq!(
+            deletes[0].expected_generation, 7,
+            "the delete carries the same value the agent was seeded with"
+        );
+    }
+
+    /// E07.2c: an `nfs` delete re-resolves the node's export facts at
+    /// dispatch (never a guessed path) and carries the create-side block
+    /// in `volume_spec_json`, including the volume row's recorded
+    /// `image_type`/`migratable`.
+    #[tokio::test]
+    async fn delete_volume_nfs_dispatch_carries_the_export_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dlnfs").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-dlnfs', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-dl-nfs', 'node-dlnfs', 'Vol vol-dl-nfs', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-dl-nfs",
+            "Volume",
+            "vol-dl-nfs",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        NfsMountRepository::new(pool.clone())
+            .upsert(&NfsMountInput {
+                node_id: NodeId::new("node-dlnfs").unwrap(),
+                mount_path: "/mnt/chv-shared".into(),
+                export_source: "10.0.0.5:/export/chv".into(),
+                fsid: "00000000000000ab".into(),
+                fstype: "nfs4".into(),
+                version: "4.1".into(),
+                options: Some("rw,vers=4.1,hard".into()),
+                writable: true,
+                sparse_capable: true,
+                uid: None,
+                gid: None,
+                capacity_bytes: 1,
+                available_bytes: 1,
+                validated_unix_ms: chv_common::now_unix_ms(),
+                status: NfsMountStatus::Ok,
+                detail: None,
+            })
+            .await
+            .expect("seed fresh nfs facts");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dlnfs", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let calls = agent.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one delete dispatch: {calls:?}");
+        assert_eq!(calls[0].backend_class, "nfs");
+        assert_eq!(
+            calls[0].volume_spec_json,
+            br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "the delete must carry the exact create-side export identity block"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-dl-nfs'")
+                .fetch_one(&pool)
+                .await
+                .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// E07.2c: an `nfs` delete with no (or stale) facts is REFUSED before
+    /// any agent call — never a guessed path. The refusal uses
+    /// `BackendUnavailable` so the operation stays on the retry curve
+    /// (a transient mount problem must not terminalise the delete).
+    #[tokio::test]
+    async fn delete_volume_nfs_dispatch_without_facts_never_calls_the_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dlnfs2").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-dlnfs2', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-dl-nfs2', 'node-dlnfs2', 'Vol vol-dl-nfs2', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-dl-nfs2",
+            "Volume",
+            "vol-dl-nfs2",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dlnfs2", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, _, error_message, retry_count, _, _) = op_row(&pool, "op-dl-nfs2").await;
+        assert_eq!(
+            status, "RetryPending",
+            "a transient missing-facts refusal must retry, not terminalise"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_FACTS_STALE"),
+            "the refusal must carry the greppable code: {error_message:?}"
+        );
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "no RPC may reach the agent without fresh NFS facts"
+        );
+    }
+
+    /// D-CL1 / contract §4 rule 10 (the dispatch half): a live, unexpired
+    /// `volume_lease` row re-read at dispatch refuses the destroy before any
+    /// agent RPC. The refusal is the existing retryable shape — the tick
+    /// schedules `RetryPending` and keeps the `NFS_LEASE_HELD` code — so the
+    /// operation waits for the holder to release instead of terminalising.
+    #[tokio::test]
+    async fn delete_volume_dispatch_refuses_a_live_lease_before_the_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-lease").await;
+        seed_node(&pool, "node-holder").await;
+        seed_volume(&pool, "vol-dl-lease", "node-dl-lease").await;
+        seed_accepted_op(
+            &pool,
+            "op-dl-lease",
+            "Volume",
+            "vol-dl-lease",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO volume_lease \
+             (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+              acquired_unix_ms, renewed_unix_ms, expires_unix_ms) \
+             VALUES ('vol-dl-lease', 'node-holder', 9, 'held', 'op-holder', 'write', 0, 0, ?)",
+        )
+        .bind(chv_common::now_unix_ms() + 60_000)
+        .execute(&pool)
+        .await
+        .expect("seed live volume lease");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-lease", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, _, error_message, retry_count, _, _) = op_row(&pool, "op-dl-lease").await;
+        assert_eq!(
+            status, "RetryPending",
+            "a live-lease refusal must retry, not terminalise"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_LEASE_HELD"),
+            "the refusal must carry the contract code: {error_message:?}"
+        );
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "no destroy RPC may reach the agent under a live lease"
+        );
     }
 
     /// #522 DP10 (the CP half of the core-managed posture): an agent
@@ -5280,9 +6686,9 @@ mod tests {
         sqlx::query(
             "INSERT INTO operations \
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-              desired_generation, requested_at, updated_at) \
+              desired_generation, expected_generation, requested_at, updated_at) \
              VALUES ('op-dl-cm', 'idem-op-dl-cm', 'Volume', 'vol-dl-cm', 'DeleteVolume', \
-              'Accepted', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+              'Accepted', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .execute(&pool)
         .await
@@ -6547,6 +7953,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockReconcileAgent {
         vm_applies: std::sync::Arc<std::sync::Mutex<Vec<proto::ApplyVmDesiredStateRequest>>>,
+        volume_generation_observations:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::ObserveVolumeGenerationRequest>>>,
     }
 
     fn mock_ok_ack(operation_id: &str) -> proto::AckResponse {
@@ -6603,6 +8011,23 @@ mod tests {
             _request: tonic::Request<proto::AcknowledgeDesiredStateVersionRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Ok(tonic::Response::new(mock_ok_ack("")))
+        }
+
+        async fn observe_volume_generation(
+            &self,
+            request: tonic::Request<proto::ObserveVolumeGenerationRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let inner = request.into_inner();
+            let operation_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.volume_generation_observations
+                .lock()
+                .unwrap()
+                .push(inner);
+            Ok(tonic::Response::new(mock_ok_ack(&operation_id)))
         }
     }
 

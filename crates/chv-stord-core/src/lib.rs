@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 pub mod handlers;
+pub mod lease_witness;
 pub mod migration;
 pub mod server;
 pub mod session;

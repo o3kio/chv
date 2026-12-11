@@ -825,6 +825,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             path: root_disk,
             read_only: false,
             id: None,
+            direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             network_id: "g4b-evidence".to_string(),

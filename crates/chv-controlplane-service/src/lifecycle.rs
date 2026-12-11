@@ -536,6 +536,39 @@ impl LifecycleServiceImplementation {
         }
     }
 
+    /// E07.2b: the fail-closed `nfs` fact gate at accept time. Unlike the
+    /// capability check above, a missing/stale report is a refusal: an
+    /// `nfs` volume on a node whose export facts are gone would fall back
+    /// to a directory on the root filesystem (ADR-031 §1.1/§2). The store
+    /// owns the decision; this wrapper maps it to the documented 503
+    /// (`NFS_FACTS_STALE` / `NFS_EXPORT_UNMOUNTED`), never a 400.
+    async fn ensure_node_nfs_placement(
+        &self,
+        node_id: &NodeId,
+        surface: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        match self
+            .node_repo
+            .node_nfs_placement_rejection(node_id, surface)
+            .await?
+        {
+            Some(reason) => {
+                let code = reason
+                    .split(':')
+                    .next()
+                    .unwrap_or("NFS_FACTS_STALE")
+                    .trim()
+                    .to_string();
+                Err(ControlPlaneServiceError::ClusterApi {
+                    status: 503,
+                    code,
+                    message: reason,
+                })
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The distinct storage classes a create_vm request's disk specs
     /// name (#379 DP4): `disks[].backend_class` from the raw agent-spec
     /// JSON, `None` for a classless disk (NULL = local). A spec without
@@ -1321,6 +1354,14 @@ impl LifecycleService for LifecycleServiceImplementation {
         for class in Self::vm_spec_disk_classes(&vm.vm_spec_json) {
             self.ensure_node_offers_storage_class(&node_id, class.as_deref(), "vm create")
                 .await?;
+            // E07.2b: `nfs` additionally requires fresh, eligible, and
+            // advertised export facts. Fail closed (503), before any
+            // journaling, so the volume can never land on an unmounted
+            // path.
+            if class.as_deref() == Some("nfs") {
+                self.ensure_node_nfs_placement(&node_id, "vm create")
+                    .await?;
+            }
         }
 
         let (operation_id, desired_generation, _operation_created) = self

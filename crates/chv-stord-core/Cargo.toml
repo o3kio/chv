@@ -11,7 +11,10 @@ chv-errors = { path = "../chv-errors" }
 chv-observability = { path = "../chv-observability" }
 chv-stord-api = { path = "../../gen/rust/chv-stord-api" }
 chv-stord-backends = { path = "../chv-stord-backends" }
+libc = "0.2"
 metrics = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tonic-health = { workspace = true }

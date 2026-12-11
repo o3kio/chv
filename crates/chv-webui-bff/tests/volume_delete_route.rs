@@ -276,6 +276,20 @@ async fn seed_vm(state: &AppState, vm_id: &str, requested_by: &str, desired_stat
     .expect("insert vm_desired_state");
 }
 
+/// Seed the observed runtime status a DP5 'Deleting' VM is judged by
+/// (`vm_observed_state.runtime_status`, the only runtime-status source).
+async fn seed_vm_observed(state: &AppState, vm_id: &str, runtime_status: &str) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES (?, 1, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .execute(&state.pool)
+    .await
+    .expect("insert vm_observed_state");
+}
+
 /// Seed a deletable standalone volume: `volume_kind = 'data'` (DP6's
 /// gate), an owner, a capacity, and an `Active` desired state at
 /// generation 1 — optionally attached to a VM (DP5's guard input).
@@ -305,6 +319,36 @@ async fn seed_data_volume(
     .execute(&state.pool)
     .await
     .expect("insert volume_desired_state");
+}
+
+/// Seed one `volume_lease` row. `released_unix_ms = None` is a live claim
+/// (the destroy gate's input); `Some(_)` is history the live-row query
+/// ignores. Expiry is supplied explicitly so tests can pin both the
+/// unexpired-refusal and the expired-clearance branches without a clock.
+async fn seed_volume_lease(
+    state: &AppState,
+    volume_id: &str,
+    owner_node_id: &str,
+    epoch: u64,
+    lease_state: &str,
+    expires_unix_ms: i64,
+    released_unix_ms: Option<i64>,
+) {
+    sqlx::query(
+        "INSERT INTO volume_lease \
+         (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+          acquired_unix_ms, renewed_unix_ms, expires_unix_ms, released_unix_ms) \
+         VALUES (?, ?, ?, ?, 'op-lease', 'write', 0, 0, ?, ?)",
+    )
+    .bind(volume_id)
+    .bind(owner_node_id)
+    .bind(i64::try_from(epoch).expect("test epoch fits i64"))
+    .bind(lease_state)
+    .bind(expires_unix_ms)
+    .bind(released_unix_ms)
+    .execute(&state.pool)
+    .await
+    .expect("insert volume lease");
 }
 
 /// Seed an operation row for a volume with an explicit status (DP7's
@@ -394,14 +438,33 @@ async fn post(state: &AppState, token: &str, path: &str, body: &str) -> (StatusC
     (status, body)
 }
 
-/// POST /v1/volumes/delete as the operator `sub`.
+/// POST /v1/volumes/delete as the operator `sub`, sending the generation the
+/// detail read reports (contract §4 rule 10). A missing volume falls back to
+/// generation 1 so the 404 path is still exercised.
 async fn delete_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusCode, Value) {
     let token = token_for(state, sub, "operator");
+    let expected_generation = {
+        let (status, body) = post(
+            state,
+            &token,
+            "/v1/volumes/get",
+            &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        )
+        .await;
+        if status == StatusCode::OK {
+            body.pointer("/summary/desired_generation")
+                .and_then(Value::as_u64)
+                .filter(|generation| *generation > 0)
+                .unwrap_or(1)
+        } else {
+            1
+        }
+    };
     post(
         state,
         &token,
         "/v1/volumes/delete",
-        &format!(r#"{{"volume_id":"{volume_id}"}}"#),
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":{expected_generation}}}"#),
     )
     .await
 }
@@ -608,7 +671,7 @@ async fn requires_authentication_and_operator_role() {
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-auth", Some("u-admin"), None).await;
-    let body = r#"{"volume_id":"vol-auth"}"#;
+    let body = r#"{"volume_id":"vol-auth","expected_generation":1}"#;
 
     // No bearer token → 401.
     let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
@@ -677,6 +740,56 @@ async fn rejects_missing_and_unknown_volume_ids() {
                 .unwrap();
         assert_eq!(count, 0, "a rejected delete must not journal {label}");
     }
+}
+
+#[tokio::test]
+async fn delete_requires_the_observed_generation_and_refuses_a_stale_one() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-gen", Some("u-operator"), None).await;
+    let token = token_for(&state, "u-operator", "operator");
+
+    // Missing expected_generation is a caller error, never an implicit
+    // "delete whatever is current".
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.to_string().contains("expected_generation"),
+        "the rejection must name the field: {body}"
+    );
+
+    // A stale observation is the contract §4 rule 10 typed 409, and it
+    // journals nothing.
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen","expected_generation":99}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(
+        body.get("code").and_then(Value::as_str),
+        Some("NFS_DESTROY_GENERATION_MISMATCH"),
+        "the refusal must be the typed mismatch: {body}"
+    );
+    assert_delete_journaled_nothing(&state, "vol-gen").await;
+
+    // The generation the detail read reports is accepted exactly once.
+    let (status, body) = post(
+        &state,
+        &token,
+        "/v1/volumes/delete",
+        r#"{"volume_id":"vol-gen","expected_generation":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 }
 
 #[tokio::test]
@@ -750,19 +863,24 @@ async fn rejects_attached_volume_naming_the_detach_path() {
 #[tokio::test]
 async fn allows_delete_of_a_volume_attached_to_a_deleting_vm() {
     // DP5's refinement, pinned: VM delete tombstones the VM rows and
-    // never clears volume VDS attached_vm_id, so the guard treats an
-    // attachment to a 'Deleting' VM as not-attached — without this, a
-    // volume whose VM was deleted could never be deleted.
+    // never clears volume VDS attached_vm_id, so an attachment to a
+    // 'Deleting' VM can count as not-attached — without this, a volume
+    // whose VM was deleted could never be deleted. The refinement is
+    // now gated on the OBSERVED runtime state: the delete intent alone
+    // is journaled while the guest may still run, so only an observed
+    // non-executing state (Stopped here) frees the disk. The refusing
+    // companion test below pins Running/Paused/Created/Unknown/absent.
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_vm(&state, "vm-dying", "u-bob", "Deleting").await;
+    seed_vm_observed(&state, "vm-dying", "Stopped").await;
     seed_data_volume(&state, "vol-orphaned", Some("u-operator"), Some("vm-dying")).await;
 
     let (status, body) = delete_as(&state, "u-operator", "vol-orphaned").await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "a volume attached to a deleting VM IS deletable: {body}"
+        "a volume attached to a deleting STOPPED VM IS deletable: {body}"
     );
     let vds: (i64, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = 'vol-orphaned'",
@@ -772,6 +890,45 @@ async fn allows_delete_of_a_volume_attached_to_a_deleting_vm() {
     .unwrap();
     assert_eq!(vds.1.as_deref(), Some("Deleting"));
     assert_eq!(vds.0, 2);
+}
+
+#[tokio::test]
+async fn rejects_delete_of_a_deleting_vms_volume_until_it_is_observed_non_executing() {
+    // The intent is 'Deleting' but the observed guest may still be
+    // executing. Every state except Stopped/Failed/Deleted (and an
+    // absent observation) must keep the volume attached — fail closed.
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    for (index, observed) in [
+        Some("Running"),
+        Some("Paused"),
+        Some("Created"),
+        Some("Unknown"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let vm_id = format!("vm-dying-{index}");
+        let volume_id = format!("vol-dying-{index}");
+        seed_vm(&state, &vm_id, "u-bob", "Deleting").await;
+        if let Some(runtime_status) = observed {
+            seed_vm_observed(&state, &vm_id, runtime_status).await;
+        }
+        seed_data_volume(&state, &volume_id, Some("u-operator"), Some(&vm_id)).await;
+
+        let (status, body) = delete_as(&state, "u-operator", &volume_id).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "desired Deleting + observed {observed:?} must stay attached: {body}"
+        );
+        assert!(
+            body.to_string().contains(&vm_id),
+            "the refusal must name the attaching VM: {body}"
+        );
+        assert_delete_journaled_nothing(&state, &volume_id).await;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -985,27 +1142,47 @@ async fn core_managed_check_fails_open_on_unreported_and_legacy_modes() {
 // #406 — idempotent retry
 // ─────────────────────────────────────────────────────────────────────
 
+async fn delete_with_generation(
+    state: &AppState,
+    sub: &str,
+    volume_id: &str,
+    expected_generation: u64,
+) -> (StatusCode, Value) {
+    let token = token_for(state, sub, "operator");
+    post(
+        state,
+        &token,
+        "/v1/volumes/delete",
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":{expected_generation}}}"#),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn idempotent_retry_replays_the_recorded_outcome() {
     // The tombstone keeps the rows, so a retried delete re-enters the
     // handler with the same `delete-volume-{volume_id}` key. The #406
-    // contract: replay the recorded outcome — the original task_id —
-    // without re-bumping the generation or journaling a second
-    // operation. The replay check runs BEFORE the guards, so the
-    // delete's own now-in-flight operation cannot 409 the retry.
+    // contract: a retry that repeats the SAME payload replays the
+    // recorded outcome — the original task_id — without re-bumping the
+    // generation or journaling a second operation. The replay check runs
+    // BEFORE the guards, so the delete's own now-in-flight operation
+    // cannot 409 the retry. Both calls pin generation 1 explicitly: the
+    // tombstone advances the stored generation to 2, so re-reading it (as
+    // `delete_as` does) would send a DIFFERENT payload and must conflict
+    // (see `idempotent_retry_with_a_changed_generation_conflicts`).
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-retry", Some("u-operator"), None).await;
 
-    let (status, first) = delete_as(&state, "u-operator", "vol-retry").await;
+    let (status, first) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(status, StatusCode::OK, "body: {first}");
     let first_task = first["task_id"].as_str().unwrap().to_string();
 
-    let (status, second) = delete_as(&state, "u-operator", "vol-retry").await;
+    let (status, second) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "a retried delete must replay, not 409/500: {second}"
+        "a same-payload retried delete must replay, not 409/500: {second}"
     );
     assert_eq!(
         second["task_id"].as_str(),
@@ -1034,6 +1211,64 @@ async fn idempotent_retry_replays_the_recorded_outcome() {
     .await
     .unwrap();
     assert_eq!(generation, 2, "the retry must not re-bump the generation");
+}
+
+#[tokio::test]
+async fn idempotent_retry_with_a_changed_generation_conflicts() {
+    // Contract §6.1: a replay is only valid for the recorded payload. The
+    // generation is part of the delete payload, so a retry that presents a
+    // different precondition (here: the post-tombstone generation 2) is a
+    // conflicting request, not a replay. It must 409 without a second
+    // operation, a second tombstone, or another generation bump.
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-changed", Some("u-operator"), None).await;
+
+    let (status, first) = delete_with_generation(&state, "u-operator", "vol-changed", 1).await;
+    assert_eq!(status, StatusCode::OK, "body: {first}");
+
+    let (status, second) = delete_with_generation(&state, "u-operator", "vol-changed", 2).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a changed payload under the same key is CONFLICT: {second}"
+    );
+    assert_eq!(
+        second["code"].as_str(),
+        Some("CONFLICT"),
+        "the refusal surfaces the typed code: {second}"
+    );
+
+    let ops: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'DeleteVolume' AND resource_id = 'vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ops, 1,
+        "the conflicting retry must not journal an operation"
+    );
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        generation, 2,
+        "the conflicting retry must not re-bump the generation"
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT expected_generation FROM operations WHERE idempotency_key = 'delete-volume-vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded, 1,
+        "the journal keeps the original request's precondition"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1082,6 +1317,178 @@ async fn task_watch_surfaces_the_delete_operation() {
         body.pointer("/detail/actor").and_then(|v| v.as_str()),
         Some("u-operator")
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// cluster-1.0 E07 — cluster-wide lease authority at accept (contract §4 rule 10)
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rejects_delete_under_an_unexpired_held_lease() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_node(&state, "n-2").await;
+    seed_data_volume(&state, "vol-leased", Some("u-operator"), None).await;
+    // Far-future expiry: the holder is live and has not released.
+    seed_volume_lease(
+        &state,
+        "vol-leased",
+        "n-2",
+        7,
+        "held",
+        4_000_000_000_000,
+        None,
+    )
+    .await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-leased").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an unexpired live lease must refuse with 409: {body}"
+    );
+    let text = body.to_string();
+    assert!(
+        text.contains("NFS_LEASE_HELD"),
+        "the refusal must carry the contract code: {text}"
+    );
+    assert!(
+        text.contains("n-2"),
+        "the refusal must name the holder node: {text}"
+    );
+    assert!(
+        text.contains("epoch 7"),
+        "the refusal must name the holder epoch: {text}"
+    );
+    assert!(
+        text.contains("stop/detach"),
+        "the refusal must name the remediation: {text}"
+    );
+    assert!(
+        text.contains("stays leased"),
+        "the refusal must state the lease survives until release: {text}"
+    );
+    assert_delete_journaled_nothing(&state, "vol-leased").await;
+}
+
+#[tokio::test]
+async fn allows_delete_under_an_expired_held_lease() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_node(&state, "n-2").await;
+    seed_data_volume(&state, "vol-expired", Some("u-operator"), None).await;
+    // Long past: contract rule 10 lets an expired lease clear.
+    seed_volume_lease(&state, "vol-expired", "n-2", 3, "held", 1_000, None).await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-expired").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an expired lease clears per rule 10: {body}"
+    );
+    let vds: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = 'vol-expired'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(vds.1.as_deref(), Some("Deleting"));
+    assert_eq!(vds.0, 2);
+}
+
+#[tokio::test]
+async fn allows_delete_when_the_live_lease_was_released() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_node(&state, "n-2").await;
+    seed_data_volume(&state, "vol-released", Some("u-operator"), None).await;
+    // A released row is history, not authority: the live-row query skips it.
+    seed_volume_lease(
+        &state,
+        "vol-released",
+        "n-2",
+        4,
+        "held",
+        4_000_000_000_000,
+        Some(1_000),
+    )
+    .await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-released").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a released lease must not block the destroy: {body}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_delete_under_fenced_or_suspect_leases_even_when_expired() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_node(&state, "n-2").await;
+    for (lease_state, code) in [
+        ("fenced", "NFS_LEASE_FENCED"),
+        ("suspect", "NFS_LEASE_SUSPECT"),
+    ] {
+        let volume_id = format!("vol-{lease_state}");
+        seed_data_volume(&state, &volume_id, Some("u-operator"), None).await;
+        // Already expired on purpose: expiry must never clear a row that
+        // needs operator reconciliation.
+        seed_volume_lease(&state, &volume_id, "n-2", 3, lease_state, 1_000, None).await;
+
+        let (status, body) = delete_as(&state, "u-operator", &volume_id).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a {lease_state} lease must refuse even when expired: {body}"
+        );
+        assert!(
+            body.to_string().contains(code),
+            "the refusal must carry {code}: {body}"
+        );
+        assert_delete_journaled_nothing(&state, &volume_id).await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_delete_under_a_handoff_in_flight() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_node(&state, "n-2").await;
+    seed_node(&state, "n-3").await;
+    seed_data_volume(&state, "vol-handoff", Some("u-operator"), None).await;
+    // A prepared handoff rides the source's live row: source n-2 owns epoch
+    // 5, destination n-3 holds the non-writable ticket at epoch 6.
+    sqlx::query(
+        "INSERT INTO volume_lease \
+         (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+          acquired_unix_ms, renewed_unix_ms, expires_unix_ms, \
+          handoff_destination_node_id, handoff_epoch, handoff_prepared_unix_ms) \
+         VALUES (?, 'n-2', 5, 'handoff_prepared', 'op-handoff', 'write', 0, 0, ?, 'n-3', 6, 0)",
+    )
+    .bind("vol-handoff")
+    .bind(4_000_000_000_000_i64)
+    .execute(&state.pool)
+    .await
+    .expect("insert prepared handoff lease");
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-handoff").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a handoff in flight must refuse the destroy: {body}"
+    );
+    let text = body.to_string();
+    assert!(
+        text.contains("NFS_LEASE_HELD"),
+        "the refusal must carry the live-claim code: {text}"
+    );
+    assert!(
+        text.contains("handoff"),
+        "the refusal must name the in-flight handoff: {text}"
+    );
+    assert_delete_journaled_nothing(&state, "vol-handoff").await;
 }
 
 // ─────────────────────────────────────────────────────────────────────

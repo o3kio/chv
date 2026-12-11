@@ -31,11 +31,39 @@ message BackendLocator {
   map<string, string> options = 3;
 }
 
+// E07.3: the control-plane lease grant presented with an `nfs` open. The CP
+// row is the arbiter (D-CL1); this grant is only evidence the caller holds a
+// committed epoch. Presenting it makes stord write/compare the export witness
+// before it opens the volume. Non-`nfs` classes ignore the field entirely.
+message VolumeLeaseGrant {
+  // Monotonic per-volume epoch allocated by the CP; 0 means "no grant".
+  uint64 lease_epoch = 1;
+  string lease_holder_node_id = 2;
+  string lease_operation_id = 3;
+  // CP-recorded expiry, forensic only at stord (stord never revives on expiry).
+  int64 lease_expires_unix_ms = 4;
+}
+
 message OpenVolumeRequest {
   Meta meta = 1;
   string volume_id = 2;
   BackendLocator backend = 3;
   DevicePolicy policy = 4;
+  // Additive (E07.3): absent = no grant. Required for class `nfs`, ignored by
+  // every other class, so old callers keep their exact behavior.
+  VolumeLeaseGrant lease = 5;
+}
+
+// E07.3: best-effort witness release. Closing a volume handle never releases
+// lease authority; detach/destroy paths call this explicitly.
+message ReleaseVolumeLeaseRequest {
+  Meta meta = 1;
+  string volume_id = 2;
+  // Locates the export witness; must be a validated class `nfs` locator.
+  BackendLocator backend = 3;
+  string holder_node_id = 4;
+  uint64 epoch = 5;
+  string reason = 6;
 }
 
 message OpenVolumeResponse {
@@ -229,6 +257,10 @@ message ResumeDiskMigrationResponse {
 service StorageService {
   rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
   rpc CloseVolume(CloseVolumeRequest) returns (Result);
+  // E07.3: release the export-side lease witness for `volume_id`/`epoch`.
+  // Idempotent; a missing witness record is success. No activate RPC exists:
+  // lease activation stays control-plane internal (D-CL1).
+  rpc ReleaseVolumeLease(ReleaseVolumeLeaseRequest) returns (Result);
   rpc AttachVolumeToVm(AttachVolumeToVmRequest) returns (AttachVolumeToVmResponse);
   rpc DetachVolumeFromVm(DetachVolumeFromVmRequest) returns (Result);
   rpc ResizeVolume(ResizeVolumeRequest) returns (Result);

@@ -1,6 +1,8 @@
 use chv_common::hypervisor;
 use chv_errors::ChvError;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 fn default_running() -> String {
     "Running".to_string()
@@ -64,6 +66,70 @@ pub struct DiskSpec {
     /// (`backend_class`, B5).
     #[serde(default)]
     pub backend_class: Option<String>,
+    /// Operator-validated export identity for an `nfs`-class volume
+    /// (ADR-031, E07.2b). Present exactly when the disk's backend class is
+    /// `nfs`; any other class carrying it is refused by
+    /// [`DiskSpec::locator_options`] rather than silently ignored.
+    #[serde(default)]
+    pub nfs: Option<NfsVolumeSpec>,
+    /// O_DIRECT (`vm.create` disk `direct`) opt-in for this disk (ADR-031
+    /// §3, E07.2d). The control plane sets `true` iff the volume is a
+    /// migratable `nfs` volume; `None` means "not specified" (the
+    /// historical buffered open, and the explicit opt-out for a
+    /// non-migratable volume). Additive: an absent field deserializes and
+    /// serializes exactly like a pre-E07.2d spec.
+    ///
+    /// The agent never infers this from the class or `migratable` — the
+    /// control plane decides, the agent executes — it only refuses the
+    /// incoherent pair (`direct` + `nfs` qcow2, see
+    /// [`DiskSpec::locator_options`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+}
+
+/// Operator-validated export identity for an `nfs`-class volume (ADR-031).
+///
+/// Mirrors the `nfs` locator options E07.2a's `NfsLocatorSpec` requires.
+/// The fields are strings/bool rather than enums so the spec model stays
+/// serde-tolerant and the backend remains the validating boundary.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NfsVolumeSpec {
+    pub mount_path: String,
+    pub fsid: String,
+    /// `"raw"` or `"qcow2"`; validated by [`NfsVolumeSpec::locator_options`].
+    pub image_type: String,
+    pub migratable: bool,
+}
+
+impl NfsVolumeSpec {
+    /// Absolute locator for this export's volume:
+    /// `{mount_path}/{volume_id}.img`.
+    ///
+    /// E07.2a refuses a relative `nfs` locator (it would silently resolve
+    /// against stord's local runtime dir, ADR-031 §2). Delegates to the
+    /// shared `chv_hypervisor_api::resources::nfs_volume_locator` so the
+    /// agent never constructs `/mnt/chv-shared/../../etc/x.img` in the
+    /// first place, even though stord's containment check would also
+    /// refuse it.
+    pub fn volume_locator(&self, volume_id: &str) -> Result<PathBuf, String> {
+        chv_hypervisor_api::resources::nfs_volume_locator(&self.mount_path, volume_id)
+    }
+
+    /// Locator options for an `nfs` open or destroy: the export identity
+    /// the backend's `NfsLocatorSpec` requires.
+    ///
+    /// Delegates to `chv_hypervisor_api::resources::nfs_locator_options`,
+    /// the one producer shared with the Core-managed runtime, so the
+    /// create, open, reconcile, destroy, and Core paths cannot drift.
+    /// [`DiskSpec`] delegates here for the same reason.
+    pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
+        chv_hypervisor_api::resources::nfs_locator_options(
+            &self.mount_path,
+            &self.fsid,
+            &self.image_type,
+            self.migratable,
+        )
+    }
 }
 
 impl DiskSpec {
@@ -78,6 +144,152 @@ impl DiskSpec {
             .as_deref()
             .unwrap_or(chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS)
     }
+
+    /// Whether this disk must be opened with O_DIRECT (`vm.create` disk
+    /// `direct`), the single accessor every agent runtime site uses
+    /// (E07.2d). `None` — absent, the historical shape — means buffered
+    /// I/O.
+    pub fn direct_io(&self) -> bool {
+        self.direct.unwrap_or(false)
+    }
+
+    /// Locator options for this disk's stord open. `nfs` requires the export
+    /// identity; any other class must not carry it.
+    ///
+    /// This is the single seam every agent open site uses, so the option
+    /// contract cannot drift between VM create, standalone create, and
+    /// reconcile. The map is empty for non-`nfs` classes, preserving the
+    /// historical `open_volume` request byte-for-byte.
+    ///
+    /// E07.2d: Cloud Hypervisor's `direct` on a qcow2 image is invalid, so
+    /// the incoherent pair (`direct = Some(true)` + an `nfs` block with
+    /// `image_type = qcow2`) is refused here — every open path inherits
+    /// the refusal. `direct = Some(false)` is the explicit opt-out for a
+    /// non-migratable volume and is accepted; `direct` on a non-`nfs`
+    /// class is accepted but unused (local disks may legally use O_DIRECT).
+    pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
+        let class = self.backend_class_or_local();
+        match (class, &self.nfs) {
+            ("nfs", None) => Err(
+                "class nfs requires the export identity (nfs.mount_path, nfs.fsid, \
+                 nfs.image_type, nfs.migratable)"
+                    .to_string(),
+            ),
+            ("nfs", Some(nfs)) => {
+                if self.direct == Some(true) && nfs.image_type == "qcow2" {
+                    return Err("direct = true is invalid for nfs.image_type 'qcow2': \
+                         a migratable nfs disk must be raw"
+                        .to_string());
+                }
+                nfs.locator_options()
+            }
+            (_, Some(_)) => Err(format!(
+                "backend class '{class}' must not carry the nfs export identity"
+            )),
+            (_, None) => Ok(HashMap::new()),
+        }
+    }
+
+    /// Absolute locator for an `nfs` disk: `{nfs.mount_path}/{volume_id}.img`.
+    ///
+    /// E07.2a refuses a relative `nfs` locator (it would silently resolve
+    /// against stord's local runtime dir, ADR-031 §2). Every other class
+    /// keeps its historical locator shape at the call site.
+    ///
+    /// The volume id is validated here so the agent never constructs
+    /// `/mnt/chv-shared/../../etc/x.img` in the first place, even though
+    /// stord's containment check would also refuse it. A non-`nfs` disk
+    /// returns `Ok(None)`.
+    pub fn nfs_volume_locator(&self) -> Result<Option<PathBuf>, String> {
+        match self.nfs.as_ref() {
+            Some(nfs) => nfs.volume_locator(&self.volume_id).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The validated inputs for one stord volume open.
+///
+/// Produced by [`preflight_disk_opens`] before a create path opens anything,
+/// so a bad later disk cannot strand an earlier disk's session and lease.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskOpenPlan {
+    pub backend_class: String,
+    pub locator: String,
+    pub options: HashMap<String, String>,
+}
+
+/// Validate every disk's identity, class, locator and export options before
+/// the first open.
+///
+/// Create paths call this once, then open from the returned plans. A failure
+/// therefore happens while nothing is open, instead of after an earlier disk
+/// already acquired a lease (the #886 review's preflight split). `volume_group`
+/// shapes the LVM locator; `local_locator` preserves each path's historical
+/// locator for every other non-`nfs` class.
+pub fn preflight_disk_opens<F>(
+    disks: &[DiskSpec],
+    volume_group: &str,
+    mut local_locator: F,
+) -> Result<Vec<DiskOpenPlan>, ChvError>
+where
+    F: FnMut(&str) -> String,
+{
+    disks
+        .iter()
+        .map(|disk| {
+            // The volume id becomes a path component of the stord locator
+            // (`{volume_id}.img` under the vm dir): a crafted id (`../..`) is
+            // a write traversal. Reject anything that is not a single safe
+            // component at the node boundary — the control plane is a
+            // trusted-but-buggy peer, and the stord path allowlist is empty
+            // by default.
+            if !chv_common::is_safe_id(&disk.volume_id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "volume_id".to_string(),
+                    reason: format!(
+                        "'{}' is not a safe volume id (must be a single path component)",
+                        disk.volume_id
+                    ),
+                });
+            }
+            let backend_class = disk.backend_class_or_local().to_string();
+            let options = disk
+                .locator_options()
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?;
+            // Class-dependent locator shaping — an LVM-class disk opens
+            // against a /dev/mapper/{vg}-{vid} dm-path token the standard
+            // device_allowlist admits; an `nfs` disk opens an absolute path
+            // under its validated mount (E07.2a refuses a relative nfs
+            // locator); every other class keeps the call site's historical
+            // locator.
+            let locator = if backend_class == "lvm" {
+                chv_hypervisor_api::resources::lvm_locator(volume_group, &disk.volume_id)
+            } else if backend_class == "nfs" {
+                disk.nfs_volume_locator()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason,
+                    })?
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: "class nfs requires the export identity".to_string(),
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                local_locator(&disk.volume_id)
+            };
+            Ok(DiskOpenPlan {
+                backend_class,
+                locator,
+                options,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -332,6 +544,8 @@ mod tests {
                 read_only: true,
                 size_bytes: Some(1024),
                 backend_class: None,
+                nfs: None,
+                direct: None,
             }
         );
 
@@ -344,6 +558,8 @@ mod tests {
                 read_only: false,
                 size_bytes: None,
                 backend_class: Some("lvm".to_string()),
+                nfs: None,
+                direct: None,
             }
         );
         // Re-parsing the same JSON is deterministic (same value back).
@@ -361,6 +577,241 @@ mod tests {
         let set: DiskSpec =
             serde_json::from_str(r#"{"volume_id":"v","backend_class":"lvm"}"#).unwrap();
         assert_eq!(set.backend_class_or_local(), "lvm");
+    }
+
+    fn nfs_spec(mount: &str, fsid: &str, image_type: &str, migratable: bool) -> NfsVolumeSpec {
+        NfsVolumeSpec {
+            mount_path: mount.to_string(),
+            fsid: fsid.to_string(),
+            image_type: image_type.to_string(),
+            migratable,
+        }
+    }
+
+    fn nfs_disk(class: Option<&str>, nfs: Option<NfsVolumeSpec>) -> DiskSpec {
+        DiskSpec {
+            volume_id: "vol-nfs".to_string(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: class.map(str::to_string),
+            nfs,
+            direct: None,
+        }
+    }
+
+    #[test]
+    fn nfs_disk_spec_emits_the_exact_four_locator_options() {
+        for migratable in [true, false] {
+            let disk = nfs_disk(
+                Some("nfs"),
+                Some(nfs_spec(
+                    "/mnt/chv-shared",
+                    "00000000000000ab",
+                    "raw",
+                    migratable,
+                )),
+            );
+            let options = disk.locator_options().unwrap();
+            assert_eq!(options.len(), 4, "exactly four nfs keys");
+            assert_eq!(
+                options.get("nfs_mount_path").map(String::as_str),
+                Some("/mnt/chv-shared")
+            );
+            assert_eq!(
+                options.get("nfs_fsid").map(String::as_str),
+                Some("00000000000000ab")
+            );
+            assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+            assert_eq!(
+                options.get("migratable").map(String::as_str),
+                Some(if migratable { "true" } else { "false" })
+            );
+        }
+    }
+
+    #[test]
+    fn nfs_class_without_the_export_identity_is_refused() {
+        let error = nfs_disk(Some("nfs"), None).locator_options().unwrap_err();
+        assert!(
+            error.contains("class nfs requires the export identity"),
+            "{error}"
+        );
+        assert!(error.contains("nfs.mount_path"), "{error}");
+        assert!(error.contains("nfs.fsid"), "{error}");
+        assert!(error.contains("nfs.image_type"), "{error}");
+        assert!(error.contains("nfs.migratable"), "{error}");
+    }
+
+    #[test]
+    fn nfs_identity_with_empty_fields_names_the_field() {
+        let empty_mount = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec("  ", "00000000000000ab", "raw", false)),
+        );
+        let error = empty_mount.locator_options().unwrap_err();
+        assert!(error.contains("nfs.mount_path"), "{error}");
+
+        let empty_fsid = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec("/mnt/chv-shared", "", "raw", false)),
+        );
+        let error = empty_fsid.locator_options().unwrap_err();
+        assert!(error.contains("nfs.fsid"), "{error}");
+    }
+
+    #[test]
+    fn nfs_identity_rejects_unknown_image_type() {
+        let disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "vmdk",
+                false,
+            )),
+        );
+        let error = disk.locator_options().unwrap_err();
+        assert!(error.contains("nfs.image_type"), "{error}");
+        assert!(error.contains("vmdk"), "{error}");
+    }
+
+    #[test]
+    fn non_nfs_classes_emit_no_options() {
+        for class in [None, Some("local"), Some("lvm"), Some("local-file")] {
+            let options = nfs_disk(class, None).locator_options().unwrap();
+            assert!(options.is_empty(), "class {class:?} must emit no options");
+        }
+    }
+
+    #[test]
+    fn non_nfs_class_carrying_an_export_identity_is_refused() {
+        let disk = nfs_disk(
+            Some("local"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "raw",
+                false,
+            )),
+        );
+        let error = disk.locator_options().unwrap_err();
+        assert!(
+            error.contains("must not carry the nfs export identity"),
+            "{error}"
+        );
+        assert!(error.contains("local"), "{error}");
+    }
+
+    #[test]
+    fn nfs_locator_path_is_absolute_under_the_mount() {
+        let disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec("/mnt/chv-shared", "00000000000000ab", "raw", true)),
+        );
+        assert_eq!(
+            disk.nfs_volume_locator(),
+            Ok(Some(PathBuf::from("/mnt/chv-shared/vol-nfs.img")))
+        );
+        assert_eq!(nfs_disk(Some("local"), None).nfs_volume_locator(), Ok(None));
+    }
+
+    #[test]
+    fn nfs_volume_locator_refuses_unsafe_volume_ids() {
+        for volume_id in ["../vol", "a/b", "/abs.img", "", "..", "vol/../x"] {
+            let mut disk = nfs_disk(
+                Some("nfs"),
+                Some(nfs_spec("/mnt/chv-shared", "00000000000000ab", "raw", true)),
+            );
+            disk.volume_id = volume_id.to_string();
+            let error = disk.nfs_volume_locator().unwrap_err();
+            assert!(
+                error.contains("not a safe id"),
+                "volume_id {volume_id:?} must be refused: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn nfs_spec_json_is_additive_and_parse_stable() {
+        let absent: DiskSpec = serde_json::from_str(r#"{"volume_id":"v"}"#).unwrap();
+        assert_eq!(absent.nfs, None);
+
+        let with = r#"{"volume_id":"v","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#;
+        let parsed: DiskSpec = serde_json::from_str(with).unwrap();
+        assert_eq!(
+            parsed.nfs,
+            Some(nfs_spec("/mnt/chv-shared", "00000000000000ab", "raw", true))
+        );
+        assert_eq!(parsed.backend_class_or_local(), "nfs");
+    }
+
+    /// E07.2d (ADR-031 §3): the agent reads the CP's `direct` flag from the
+    /// exact wire bytes — present (`true`) for a migratable nfs disk,
+    /// absent for a non-migratable one and for every pre-E07.2d spec. The
+    /// agent never infers it from the class or `migratable`.
+    #[test]
+    fn direct_io_reads_the_cp_wire_shape_exactly() {
+        let migratable = r#"{"volume_id":"v","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true}"#;
+        let parsed: DiskSpec = serde_json::from_str(migratable).unwrap();
+        assert_eq!(parsed.direct, Some(true));
+        assert!(parsed.direct_io());
+
+        let static_disk = r#"{"volume_id":"v","read_only":false,"size_bytes":1024,"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}"#;
+        let parsed: DiskSpec = serde_json::from_str(static_disk).unwrap();
+        assert_eq!(parsed.direct, None, "absence is the buffered default");
+        assert!(!parsed.direct_io());
+
+        // A pre-E07.2d spec deserializes exactly as before.
+        let parsed: DiskSpec = serde_json::from_str(r#"{"volume_id":"v"}"#).unwrap();
+        assert_eq!(parsed.direct, None);
+        assert!(!parsed.direct_io());
+    }
+
+    /// E07.2d: `direct = true` + an `nfs` qcow2 block is the incoherent
+    /// pair Cloud Hypervisor rejects — refused at the single open seam so
+    /// every path inherits the refusal, naming both fields.
+    #[test]
+    fn direct_with_qcow2_nfs_is_refused_at_the_open_seam() {
+        let mut disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "qcow2",
+                false,
+            )),
+        );
+        disk.direct = Some(true);
+        let error = disk.locator_options().unwrap_err();
+        assert!(error.contains("direct"), "{error}");
+        assert!(error.contains("nfs.image_type"), "{error}");
+        assert!(error.contains("qcow2"), "{error}");
+    }
+
+    /// E07.2d: an explicit opt-out (`direct = Some(false)`) is accepted for
+    /// any class, and `direct` on a non-`nfs` class is accepted but unused
+    /// (local disks may legally use O_DIRECT; this slice never sets it).
+    #[test]
+    fn direct_false_and_non_nfs_direct_are_accepted() {
+        let mut static_disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "qcow2",
+                false,
+            )),
+        );
+        static_disk.direct = Some(false);
+        let options = static_disk.locator_options().unwrap();
+        assert_eq!(options.len(), 4, "direct is not a locator option");
+
+        let mut local = nfs_disk(Some("local"), None);
+        local.direct = Some(true);
+        assert!(
+            local.locator_options().unwrap().is_empty(),
+            "direct on a non-nfs class must not fail and emits no options"
+        );
     }
 
     #[test]

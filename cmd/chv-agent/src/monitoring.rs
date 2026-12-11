@@ -1138,6 +1138,7 @@ mod tests {
                 path: image_qcow2,
                 read_only: true,
                 id: None,
+                direct: false,
             }],
             nics: vec![],
             api_socket_path: dir.path().join("vms/g2-vm/vm.sock"),

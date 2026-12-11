@@ -10,9 +10,9 @@ use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, CloseVolumeRequest,
     DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
     GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
-    PrepareCloneRequest, PrepareSnapshotRequest, ResizeVolumeRequest, RestoreSnapshotRequest,
-    ResumeDiskMigrationRequest, SetDevicePolicyRequest, TriggerDiskMigrationRequest,
-    VolumeHealthRequest,
+    PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
+    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest,
+    TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
 };
 use std::path::Path;
 use tokio::net::UnixStream;
@@ -58,6 +58,7 @@ fn with_operation_id<T>(req: T, operation_id: Option<&str>) -> tonic::Request<T>
 
 pub struct StordClient {
     inner: StorageServiceClient<Channel>,
+    socket_path: std::path::PathBuf,
 }
 
 impl StordClient {
@@ -84,7 +85,14 @@ impl StordClient {
             })?;
         Ok(Self {
             inner: StorageServiceClient::new(channel),
+            socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// The Unix socket this client connected to. Used by the cancellation-safe
+    /// prepared-volume guard to reconnect for cleanup after a dropped future.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     pub async fn health_probe(&mut self) -> Result<bool, ChvError> {
@@ -106,6 +114,7 @@ impl StordClient {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        lease: Option<VolumeLeaseGrant>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         self.open_volume_with_options(
@@ -113,6 +122,7 @@ impl StordClient {
             backend_class,
             locator,
             std::collections::HashMap::new(),
+            lease,
             operation_id,
         )
         .await
@@ -124,6 +134,7 @@ impl StordClient {
         backend_class: &str,
         locator: &str,
         mut options: std::collections::HashMap<String, String>,
+        lease: Option<VolumeLeaseGrant>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         options
@@ -144,6 +155,9 @@ impl StordClient {
                 options,
             }),
             policy: None,
+            // E07.3: a class-`nfs` open must carry the committed CP grant;
+            // non-`nfs` callers pass `None` and keep the historical bytes.
+            lease,
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
@@ -171,6 +185,73 @@ impl StordClient {
             }
         }
         Ok((resp.volume_id, resp.attachment_handle, resp.export_path))
+    }
+
+    /// Release the export-side lease witness for `volume_id` at `epoch`.
+    /// Idempotent; stord treats a missing witness record as success.
+    ///
+    /// `options` carries the locator contract the release needs to locate the
+    /// witness (`nfs_mount_path` + `nfs_fsid` for class `nfs`). Sending an
+    /// empty map made every `nfs` release fail with
+    /// `invalid argument: nfs_mount_path`, leaving a stale `held` witness on
+    /// the export (E07 review D1).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn release_volume_lease(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: std::collections::HashMap<String, String>,
+        holder_node_id: &str,
+        epoch: u64,
+        reason: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let req = ReleaseVolumeLeaseRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.unwrap_or("").to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
+                backend_class: backend_class.to_string(),
+                locator: locator.to_string(),
+                options,
+            }),
+            holder_node_id: holder_node_id.to_string(),
+            epoch,
+            reason: reason.to_string(),
+        };
+        let span = tracing::info_span!(
+            "release_volume_lease",
+            operation_id = operation_id.unwrap_or("")
+        );
+        let resp = self
+            .inner
+            .release_volume_lease(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        if !resp.status.eq_ignore_ascii_case("ok")
+            && !resp.status.eq_ignore_ascii_case("0")
+            && !resp.status.is_empty()
+        {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!(
+                    "stord release_volume_lease failed (code {}): {}",
+                    resp.error_code, resp.human_summary
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub async fn attach_volume_to_vm(
@@ -389,11 +470,16 @@ impl StordClient {
     /// `delete_volume` node-RPC handler does exactly that). Idempotent
     /// by stord's contract: an already-gone backing store is a
     /// success, never an error.
+    ///
+    /// E07.2c: `options` carries the export identity for an `nfs`
+    /// destroy. Every other class passes an empty map, keeping its
+    /// request byte-identical to the pre-E07 shape.
     pub async fn destroy_volume(
         &mut self,
         volume_id: &str,
         backend_class: &str,
         locator: &str,
+        options: std::collections::HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let req = DestroyVolumeRequest {
@@ -408,7 +494,7 @@ impl StordClient {
             backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
                 backend_class: backend_class.to_string(),
                 locator: locator.to_string(),
-                options: Default::default(),
+                options,
             }),
         };
         let span = tracing::info_span!("destroy_volume", operation_id = operation_id.unwrap_or(""));
@@ -792,6 +878,7 @@ impl StordClient {
 
 pub struct NwdClient {
     inner: NetworkServiceClient<Channel>,
+    socket_path: std::path::PathBuf,
 }
 
 impl NwdClient {
@@ -818,7 +905,14 @@ impl NwdClient {
             })?;
         Ok(Self {
             inner: NetworkServiceClient::new(channel),
+            socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// The Unix socket this client connected to. Used by the cancellation-safe
+    /// prepared-volume guard to reconnect for cleanup after a dropped future.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     pub async fn health_probe(&mut self) -> Result<bool, ChvError> {
@@ -1692,6 +1786,14 @@ mod tests {
                 error_code: "OK".to_string(),
                 human_summary: String::new(),
             }))
+        }
+        // E07.3: the agent does not call ReleaseVolumeLease yet; its
+        // witness release wiring is a later task.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
         }
         // #522 PR 1: the daemon-client suite's mock does not drive the
         // destroy primitive (its coverage is the connect/open paths).

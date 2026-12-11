@@ -274,6 +274,12 @@ pub struct VmDiskConfig {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// Open this disk with O_DIRECT (`vm.create` disk `direct`, ADR-031
+    /// §3, E07.2d). Default `false` (buffered) at every construction
+    /// site; only a migratable `nfs` disk carries `true`. Not serialized
+    /// — the field becomes the `direct` key in the persisted
+    /// `vm-config.json` payload.
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone)]

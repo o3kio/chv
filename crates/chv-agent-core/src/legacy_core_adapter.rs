@@ -274,9 +274,10 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     spec.validate()?;
     // Legacy fields Core does not model are still rejected explicitly —
     // never silently dropped. Cloud-init userdata, the hypervisor override
-    // surface, disk sizing/seed, and control-plane NIC addressing are all
-    // modeled in VmDefinition now and translate below. Tap configuration
-    // remains runtime-owned and unsupported here.
+    // surface, disk sizing/seed, the `nfs` export identity, O_DIRECT intent,
+    // and control-plane NIC addressing are all modeled in VmDefinition now
+    // and translate below. Tap configuration remains runtime-owned and
+    // unsupported here.
     if spec.nics.iter().any(|nic| !nic.tap_name.is_empty()) {
         return unsupported("nics.tap_name");
     }
@@ -313,27 +314,51 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
             .disks
             .into_iter()
             .enumerate()
-            .map(|(index, disk)| StorageAttachmentRef {
-                attachment_id: legacy_storage_attachment_id(&disk.volume_id),
-                storage_ref: disk.volume_id,
-                read_only: disk.read_only,
-                size_bytes: disk.size_bytes,
-                // #379 PR 2 (A7 producer): the per-disk stord backend
-                // class from the CP's VM spec rides the Core definition so
-                // the executor's volume opens dispatch with it — absent
-                // stays absent (the runtime's node-level "local" default),
-                // never materialized.
-                backend_class: disk.backend_class,
-                // The legacy seed path is per-VM and applies to the boot
-                // disk only — a deliberate divergence from the legacy
-                // reconcile loop, which would seed every absent disk from
-                // the same image; existing (already-provisioned) volumes
-                // skip seeding in stord either way.
-                seed_from: if index == 0 {
-                    seed_path.map(str::to_string)
-                } else {
-                    None
-                },
+            .map(|(index, disk)| {
+                // E07: the validated `nfs` export identity travels with the
+                // disk so a Core-managed open can shape the same locator and
+                // option map as the legacy sites. It is already all-or-
+                // nothing in the spec model (`DiskSpec::locator_options`),
+                // and the Core validator re-checks it.
+                let (nfs_mount_path, nfs_fsid, image_type, migratable) = match disk.nfs {
+                    Some(nfs) => (
+                        Some(nfs.mount_path),
+                        Some(nfs.fsid),
+                        Some(nfs.image_type),
+                        Some(nfs.migratable),
+                    ),
+                    None => (None, None, None, None),
+                };
+                StorageAttachmentRef {
+                    attachment_id: legacy_storage_attachment_id(&disk.volume_id),
+                    storage_ref: disk.volume_id,
+                    read_only: disk.read_only,
+                    size_bytes: disk.size_bytes,
+                    // #379 PR 2 (A7 producer): the per-disk stord backend
+                    // class from the CP's VM spec rides the Core definition so
+                    // the executor's volume opens dispatch with it — absent
+                    // stays absent (the runtime's node-level "local" default),
+                    // never materialized.
+                    backend_class: disk.backend_class,
+                    nfs_mount_path,
+                    nfs_fsid,
+                    image_type,
+                    migratable,
+                    // E07.2d: O_DIRECT is a data-integrity requirement, so it
+                    // is carried rather than refused; absent stays absent
+                    // (the executor's historical buffered open).
+                    direct: disk.direct,
+                    // The legacy seed path is per-VM and applies to the boot
+                    // disk only — a deliberate divergence from the legacy
+                    // reconcile loop, which would seed every absent disk from
+                    // the same image; existing (already-provisioned) volumes
+                    // skip seeding in stord either way.
+                    seed_from: if index == 0 {
+                        seed_path.map(str::to_string)
+                    } else {
+                        None
+                    },
+                }
             })
             .collect(),
         networks: spec
@@ -424,6 +449,7 @@ fn unsupported<T>(feature: &str) -> Result<T, ChvError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::NfsVolumeSpec;
     use crate::{DiskSpec, NicSpec};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -463,6 +489,69 @@ mod tests {
             hypervisor_overrides: None,
             vsock: None,
         }
+    }
+
+    #[test]
+    fn create_carries_direct_and_the_nfs_export_identity_into_the_core_definition() {
+        // E07: the Core definition models the `nfs` export identity and the
+        // O_DIRECT intent, so a `direct=true` migratable disk converts
+        // instead of being refused, and every field reaches the journal.
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let mut spec = minimal_spec();
+        spec.disks.push(DiskSpec {
+            volume_id: "volume-a".into(),
+            read_only: false,
+            size_bytes: Some(10_737_418_240),
+            backend_class: Some("nfs".into()),
+            nfs: Some(NfsVolumeSpec {
+                mount_path: "/mnt/chv-shared".into(),
+                fsid: "0x5f3a1c2b0000000a".into(),
+                image_type: "raw".into(),
+                migratable: true,
+            }),
+            direct: Some(true),
+        });
+        // A later, non-`nfs` disk keeps the absent-identity/buffered shape.
+        spec.disks.push(DiskSpec {
+            volume_id: "volume-b".into(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: None,
+            nfs: None,
+            direct: None,
+        });
+        let result = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-a".into(),
+                spec: Box::new(spec),
+            },
+            version(1),
+        )
+        .expect("a direct nfs disk is now carryable by the Core definition");
+        let MutationCommand::CreateVm { definition } = result.submission.command else {
+            panic!("expected create command")
+        };
+        let nfs_disk = &definition.storage[0];
+        assert_eq!(nfs_disk.backend_class.as_deref(), Some("nfs"));
+        assert_eq!(nfs_disk.nfs_mount_path.as_deref(), Some("/mnt/chv-shared"));
+        assert_eq!(nfs_disk.nfs_fsid.as_deref(), Some("0x5f3a1c2b0000000a"));
+        assert_eq!(nfs_disk.image_type.as_deref(), Some("raw"));
+        assert_eq!(nfs_disk.migratable, Some(true));
+        assert_eq!(nfs_disk.direct, Some(true));
+        // Round-trips through the serde contract (the try_from raw struct).
+        let encoded = serde_json::to_string(nfs_disk).unwrap();
+        let decoded: StorageAttachmentRef = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(&decoded, nfs_disk);
+
+        let plain_disk = &definition.storage[1];
+        assert_eq!(plain_disk.nfs_mount_path, None);
+        assert_eq!(plain_disk.nfs_fsid, None);
+        assert_eq!(plain_disk.image_type, None);
+        assert_eq!(plain_disk.migratable, None);
+        assert_eq!(plain_disk.direct, None);
     }
 
     #[test]
@@ -612,6 +701,8 @@ mod tests {
             read_only: false,
             size_bytes: Some(10_737_418_240),
             backend_class: None,
+            nfs: None,
+            direct: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -621,6 +712,8 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: Some("lvm".into()),
+            nfs: None,
+            direct: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -708,6 +801,8 @@ mod tests {
             read_only: false,
             size_bytes: None,
             backend_class: None,
+            nfs: None,
+            direct: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -881,6 +976,8 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: None,
+            nfs: None,
+            direct: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),

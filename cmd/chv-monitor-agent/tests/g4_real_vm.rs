@@ -863,6 +863,7 @@ async fn g4_real_vm_collectors_checks_and_plugin_constraints() {
             path: root_disk,
             read_only: false,
             id: None,
+            direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
             network_id: "g4-evidence".to_string(),

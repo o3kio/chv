@@ -5,6 +5,24 @@ use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
+/// Map the store's `nfs` placement refusal (`NFS_FACTS_STALE: …` /
+/// `NFS_EXPORT_UNMOUNTED: …`) to the documented 503 carrier, preserving
+/// the greppable code. Never a 400: the request was valid; the node's
+/// storage facts are what make it unsatisfiable (ADR-031 §1.1).
+pub(crate) fn nfs_placement_error(reason: String) -> BffError {
+    let code = reason
+        .split(':')
+        .next()
+        .unwrap_or("NFS_FACTS_STALE")
+        .trim()
+        .to_string();
+    BffError::ClusterApi {
+        status: 503,
+        code,
+        message: reason,
+    }
+}
+
 pub async fn list_volumes(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -42,6 +60,7 @@ pub async fn list_volumes(
             v.node_id,
             COALESCE(vos.health_status, 'unknown') AS health,
             COALESCE(vds.desired_status, vos.runtime_status, 'Unknown') AS status,
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE WHEN v.capacity_bytes IS NULL THEN ''
                  WHEN v.capacity_bytes >= 1073741824 THEN printf('%.1f GiB', CAST(v.capacity_bytes AS REAL)/1073741824.0)
                  WHEN v.capacity_bytes >= 1048576 THEN printf('%.1f MiB', CAST(v.capacity_bytes AS REAL)/1048576.0)
@@ -81,6 +100,7 @@ pub async fn list_volumes(
                 "attached_vm_id": r.attached_vm_id,
                 "attached_vm_name": r.attached_vm_name,
                 "status": r.status,
+                "desired_generation": r.desired_generation,
                 "last_task": r.last_task,
             })
         })
@@ -128,12 +148,15 @@ pub async fn get_volume(
                  ELSE printf('%d B', v.capacity_bytes) END AS size,
             v.capacity_bytes,
             COALESCE(vds.desired_status, vos.runtime_status, 'Unknown') AS status,
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             COALESCE(vds.attached_vm_id, '') AS attached_vm_id,
             COALESCE(vms.display_name, '') AS attached_vm_name,
             COALESCE(vds.device_name, '') AS device_name,
             COALESCE(vds.read_only, false) AS read_only,
             COALESCE(v.volume_kind, '') AS volume_kind,
             COALESCE(v.storage_class, '') AS storage_class,
+            v.image_type,
+            v.migratable,
             COALESCE(
                 (SELECT operation_type FROM operations
                  WHERE resource_kind = 'volume' AND resource_id = v.volume_id
@@ -202,12 +225,15 @@ pub async fn get_volume(
                     "size": r.size,
                     "capacity_bytes": r.capacity_bytes,
                     "status": r.status,
+                    "desired_generation": r.desired_generation,
                     "attached_vm_id": r.attached_vm_id,
                     "attached_vm_name": r.attached_vm_name,
                     "device_name": r.device_name,
                     "read_only": r.read_only,
                     "volume_kind": r.volume_kind,
                     "storage_class": r.storage_class,
+                    "image_type": r.image_type,
+                    "migratable": r.migratable,
                     "last_task": r.last_task,
                     "recent_tasks": tasks_json,
                 }
@@ -365,12 +391,74 @@ pub async fn create_volume(
                 Some(class.to_string())
             } else {
                 return Err(BffError::BadRequest(format!(
-                    "unknown storage_class '{}': must be one of local, iscsi, ceph, lvm",
-                    class
+                    "unknown storage_class '{}': must be one of {}",
+                    class,
+                    chv_hypervisor_api::resources::BACKEND_CLASSES.join(", ")
                 )));
             }
         }
     };
+
+    // ADR-031 §2: an `nfs` volume is owned by `legacy-stord`. The owner
+    // is authoritative and is never inferred from the class, but the
+    // class and owner are both fixed here, so a request that names `nfs`
+    // with any other owner (`storage_owner = volvisor`) is a client
+    // error — never a silent re-route to the legacy path. Absent or
+    // blank `storage_owner` means the fixed pair (legacy-stord).
+    if storage_class.as_deref() == Some("nfs") {
+        if let Some(owner) = payload.get("storage_owner") {
+            let owner = owner
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("storage_owner must be a string".into()))?;
+            let owner = owner.trim();
+            if !owner.is_empty() && owner != "legacy-stord" {
+                return Err(BffError::BadRequest(format!(
+                    "storage_owner '{owner}' cannot own an nfs volume: nfs volumes are \
+                     legacy-stord, and the pair is never silently re-routed"
+                )));
+            }
+        }
+    }
+
+    // E07.2b: image format and migratability (ADR-031 §3). The same
+    // `raw|qcow2` vocabulary stord's `NfsLocatorSpec` validates. Absent,
+    // null, or blank `image_type` defaults to raw; absent/null
+    // `migratable` defaults to TRUE — the API default for new volumes
+    // (the migration backfill's false is for legacy rows only). A
+    // migratable volume must be raw: two hosts cannot share qcow2.
+    let image_type = match payload.get("image_type") {
+        None => "raw".to_string(),
+        Some(value) if value.is_null() => "raw".to_string(),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("image_type must be a string".into()))?;
+            match raw.trim() {
+                "" => "raw".to_string(),
+                "raw" => "raw".to_string(),
+                "qcow2" => "qcow2".to_string(),
+                other => {
+                    return Err(BffError::BadRequest(format!(
+                        "unknown image_type '{other}': must be one of raw, qcow2"
+                    )));
+                }
+            }
+        }
+    };
+    let migratable = match payload.get("migratable") {
+        None => true,
+        Some(value) if value.is_null() => true,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            BffError::BadRequest("migratable must be a boolean (true or false)".into())
+        })?,
+    };
+    if migratable && image_type == "qcow2" {
+        return Err(BffError::BadRequest(
+            "a migratable volume must be raw because two hosts cannot share a qcow2 image; \
+             set image_type 'raw' or migratable false"
+                .into(),
+        ));
+    }
 
     // Both node checks share one NodeId parse. A node_id that does not
     // parse skips the checks (fail-open) and keeps today's behavior —
@@ -391,6 +479,20 @@ pub async fn create_volume(
         {
             tracing::warn!(%node_id, class = ?storage_class, "create_volume: rejecting storage class the node does not offer");
             return Err(BffError::BadRequest(reason));
+        }
+
+        // E07.2b: an explicit `nfs` class additionally requires fresh,
+        // eligible, and still-advertised export facts. Fail closed (503)
+        // BEFORE the transaction so a rejection journals nothing.
+        if storage_class.as_deref() == Some("nfs") {
+            if let Some(reason) = state
+                .node_repo
+                .node_nfs_placement_rejection(&node, "volume create")
+                .await?
+            {
+                tracing::warn!(%node_id, "create_volume: rejecting nfs placement without eligible facts");
+                return Err(nfs_placement_error(reason));
+            }
         }
 
         // DP7 (#378 mirror): reject at accept on core-managed nodes —
@@ -457,8 +559,8 @@ pub async fn create_volume(
     // class (the historical row shape).
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'data', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
@@ -467,6 +569,8 @@ pub async fn create_volume(
     .bind(&claims.sub)
     .bind(capacity_bytes)
     .bind(&storage_class)
+    .bind(&image_type)
+    .bind(migratable)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume: {}", e)))?;
@@ -810,6 +914,22 @@ pub async fn delete_volume(
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
 
+    // Contract §4 rule 10: the caller must state the generation it observed.
+    // The value is compared inside the tombstone transaction (below) and
+    // stored on the operation for the dispatch/agent equality check. A
+    // missing/zero value is a caller error, never an implicit "current".
+    let expected_generation = payload
+        .get("expected_generation")
+        .and_then(|v| v.as_u64())
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| {
+            BffError::BadRequest(
+                "missing expected_generation: send the volume's current desired_generation \
+                 (the value /v1/volumes/get reports as summary.desired_generation)"
+                    .into(),
+            )
+        })?;
+
     let requested_by = claims.sub.clone();
 
     // Existence + placement read (the delete_vm shape): a missing
@@ -876,6 +996,46 @@ pub async fn delete_volume(
     if let Some(recorded) =
         crate::handlers::operations::find_recorded_operation(&mut tx, &idempotency_key).await?
     {
+        // Contract §6.1: a replay is only a replay for the SAME request.
+        // The delete payload carries the caller's observed
+        // `expected_generation` (journaled by migration 0084), so a retry
+        // that presents a different precondition is a conflicting request,
+        // not a replay: 409 without re-running the tombstone or bumping
+        // the generation again. A NULL journal value means the row predates
+        // 0084, where the delete request had no generation at all; replay
+        // it rather than block a pre-upgrade retry, and say so in the log.
+        match recorded.expected_generation {
+            Some(recorded_generation) => {
+                if u64::try_from(recorded_generation).ok() != Some(expected_generation) {
+                    tracing::warn!(
+                        %volume_id,
+                        operation_id = %recorded.operation_id,
+                        recorded_generation,
+                        expected_generation,
+                        "delete_volume: refusing an idempotent retry whose expected_generation \
+                         differs from the recorded request"
+                    );
+                    return Err(BffError::Conflict(format!(
+                        "idempotency key {} is recorded for expected_generation {} but this \
+                         request sends {}; a replay must repeat the original payload — refresh \
+                         the volume and inspect the recorded task {}",
+                        idempotency_key,
+                        recorded_generation,
+                        expected_generation,
+                        recorded.operation_id
+                    )));
+                }
+            }
+            None => {
+                tracing::warn!(
+                    %volume_id,
+                    operation_id = %recorded.operation_id,
+                    expected_generation,
+                    "delete_volume: replaying a delete recorded before expected_generation was \
+                     journaled; the recorded payload cannot be compared"
+                );
+            }
+        }
         tracing::info!(
             %volume_id,
             operation_id = %recorded.operation_id,
@@ -945,13 +1105,21 @@ pub async fn delete_volume(
     // DP5: an attached volume rejects at accept, naming the
     // detach-first path — no force flag in v1 (force-on-delete is
     // data-loss-plus-live-disk in one key). Refinement: an attachment
-    // to a VM whose own desired_status is 'Deleting' does NOT count as
-    // attached (the `networks.rs` liveness predicate, byte-exactly) —
-    // VM delete tombstones the VM rows and never clears volume VDS
-    // `attached_vm_id`, so without this a volume whose VM was deleted
-    // could never be deleted. A dangling attached_vm_id (no VDS row
-    // for the VM) is treated as attached — fail-closed on the removal
-    // path.
+    // to a VM whose own desired_status is 'Deleting' can count as
+    // detached — VM delete tombstones the VM rows and never clears
+    // volume VDS `attached_vm_id`, so without this a volume whose VM
+    // was deleted could never be deleted. But desired_status is only
+    // the *intent*: the delete is journaled while the guest may still
+    // be executing, so it is not evidence the disk is free. The
+    // observed runtime status decides. It lives in
+    // `vm_observed_state.runtime_status` (`vms` has no runtime
+    // status). Only an observed non-executing state (`Stopped`,
+    // `Failed`, or `Deleted`, which the VM-delete completion writes
+    // after it clears `attached_vm_id`) frees the volume; absent,
+    // unknown, `Running`, `Paused`, `Created`, and any other value
+    // remain attached — fail closed on the removal path. This applies
+    // to every storage class: unlinking a local or LVM disk under a
+    // live guest loses data exactly like unlinking an nfs disk does.
     if let Some(attached_vm_id) = attached_vm_id {
         let vm_status: Option<String> =
             sqlx::query_scalar("SELECT desired_status FROM vm_desired_state WHERE vm_id = ?")
@@ -967,6 +1135,38 @@ pub async fn delete_volume(
                 "volume {} is attached to VM {}: detach it via POST /v1/volumes/mutate with \
                  action 'detach' and vm_id first (there is no force delete)",
                 volume_id, attached_vm_id
+            )));
+        }
+
+        let observed_status: Option<String> =
+            sqlx::query_scalar("SELECT runtime_status FROM vm_observed_state WHERE vm_id = ?")
+                .bind(&attached_vm_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to read attaching VM observed state: {}", e))
+                })?;
+        let observed_non_executing = observed_status.as_deref().is_some_and(|status| {
+            matches!(
+                status.to_ascii_lowercase().as_str(),
+                "stopped" | "failed" | "deleted"
+            )
+        });
+        if !observed_non_executing {
+            tracing::warn!(
+                %volume_id,
+                %attached_vm_id,
+                observed = ?observed_status,
+                "delete_volume: rejecting delete of a volume attached to a deleting VM that is still observed executing"
+            );
+            return Err(BffError::BadRequest(format!(
+                "volume {} is attached to VM {}: the VM is marked for deletion, but its observed \
+                 runtime status is {} — a VM delete is not proof the guest stopped. Wait for the \
+                 VM to reach Stopped/Failed (or detach the volume) before deleting it; there is \
+                 no force delete",
+                volume_id,
+                attached_vm_id,
+                observed_status.as_deref().unwrap_or("unknown")
             )));
         }
     }
@@ -1023,6 +1223,113 @@ pub async fn delete_volume(
         )));
     }
 
+    // cluster-1.0 E07 (D-CL1; contract §4 rule 10): a destroy requires the
+    // caller's expected generation to match the current desired generation.
+    // Read and compare inside the same `BEGIN IMMEDIATE` transaction as the
+    // tombstone so a concurrent mutation cannot invalidate the caller's
+    // observation between the check and the generation bump. A mismatch is a
+    // typed 409; refresh the volume read and retry with the new generation.
+    let current_generation: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(&volume_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read volume generation: {}", e)))?;
+    let current_generation =
+        current_generation.and_then(|generation| u64::try_from(generation).ok());
+    if current_generation != Some(expected_generation) {
+        tracing::warn!(
+            %volume_id,
+            expected_generation,
+            current_generation = ?current_generation,
+            "delete_volume: refusing a destroy whose expected_generation does not match"
+        );
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: "NFS_DESTROY_GENERATION_MISMATCH".to_string(),
+            message: format!(
+                "volume {} generation changed: expected {}, current {} — refresh the volume \
+                 and retry the delete with the new desired_generation",
+                volume_id,
+                expected_generation,
+                current_generation
+                    .map(|generation| generation.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            ),
+        });
+    }
+
+    // cluster-1.0 E07 (D-CL1; contract §4 rule 10): a destroy requires a
+    // released or expired lease. The `volume_lease` live row
+    // (`released_unix_ms IS NULL`) is the cluster-wide authority for "someone
+    // may still have this volume open" — neither the local cache nor the DP5
+    // attachment can see a session on another host. Read it inside this
+    // `BEGIN IMMEDIATE` transaction so a concurrent acquire/release serializes
+    // against the tombstone, and refuse before writing the tombstone or the
+    // operation (a rejected delete journals nothing). An unexpired `held`
+    // lease is `NFS_LEASE_HELD`; `fenced`/`suspect` and a handoff in flight
+    // refuse regardless of expiry (operator reconciliation / finish-or-abort
+    // the migration); an expired `held` row clears per rule 10 and the
+    // reliance is logged. The control-plane dispatch re-checks this row and
+    // the agent fails closed if it cannot release its own cached claim, so
+    // this accept gate is the first of three checks, not the only one.
+    let lease_row: Option<(String, i64, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT owner_node_id, epoch, state, expires_unix_ms
+        FROM volume_lease
+        WHERE volume_id = ? AND released_unix_ms IS NULL
+        "#,
+    )
+    .bind(&volume_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read the live volume lease: {}", e)))?;
+    if let Some((owner_node_id, epoch, state, expires_unix_ms)) = lease_row {
+        let epoch = u64::try_from(epoch).map_err(|_| {
+            BffError::Internal(format!(
+                "volume {} has an invalid live lease epoch {}",
+                volume_id, epoch
+            ))
+        })?;
+        let state = state
+            .parse::<chv_controlplane_store::LeaseState>()
+            .map_err(|error| {
+                BffError::Conflict(format!(
+                    "NFS_LEASE_SUSPECT: volume {} has an unreadable live lease state ({}); \
+                     operator reconciliation is required before the volume can be destroyed",
+                    volume_id, error
+                ))
+            })?;
+        let lease = chv_controlplane_store::DestroyLeaseRow {
+            owner_node_id,
+            epoch,
+            state,
+            expires_unix_ms,
+        };
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        match chv_controlplane_store::destroy_lease_gate(&volume_id, Some(lease), now_unix_ms) {
+            Ok(chv_controlplane_store::DestroyLeaseClearance::Expired) => {
+                tracing::warn!(
+                    %volume_id,
+                    "delete_volume: the live volume lease has expired; proceeding with the destroy per contract rule 10"
+                );
+            }
+            Ok(_) => {}
+            Err(refusal) => {
+                tracing::warn!(
+                    %volume_id,
+                    code = refusal.code,
+                    "delete_volume: refusing a destroy under a live volume lease"
+                );
+                return Err(BffError::Conflict(refusal.message));
+            }
+        }
+    }
+
     // cluster-1.0 E02: a volume whose node was removed cannot be reclaimed by
     // any agent. The delete tombstone is still the right control-plane state
     // (it drops the volume from reads and releases quota), so journal the
@@ -1073,8 +1380,8 @@ pub async fn delete_volume(
     // the node by resource_id regardless of kind.
     let insert_operation = sqlx::query(
         r#"
-        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at, completed_at)
-        VALUES (?, ?, 'volume', ?, 'DeleteVolume', ?, ?, ?,
+        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, expected_generation, requested_at, created_at, updated_at, completed_at)
+        VALUES (?, ?, 'volume', ?, 'DeleteVolume', ?, ?, ?, ?,
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
@@ -1087,6 +1394,9 @@ pub async fn delete_volume(
     .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .bind(&requested_by)
     .bind(new_generation)
+    .bind(i64::try_from(expected_generation).map_err(|_| {
+        BffError::BadRequest("expected_generation does not fit the journal".into())
+    })?)
     .bind(if node_removed { "Succeeded" } else { "Accepted" })
     .execute(&mut *tx)
     .await;
@@ -1191,6 +1501,7 @@ struct VolumeRow {
     attached_vm_id: String,
     attached_vm_name: String,
     status: String,
+    desired_generation: i64,
     last_task: String,
 }
 
@@ -1203,12 +1514,15 @@ struct VolumeSummaryRow {
     size: String,
     capacity_bytes: Option<i64>,
     status: String,
+    desired_generation: i64,
     attached_vm_id: String,
     attached_vm_name: String,
     device_name: String,
     read_only: bool,
     volume_kind: String,
     storage_class: String,
+    image_type: String,
+    migratable: bool,
     last_task: String,
 }
 

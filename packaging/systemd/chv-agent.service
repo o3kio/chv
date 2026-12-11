@@ -68,6 +68,14 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/chv /var/lib/chv
 ReadOnlyPaths=/etc/chv /usr/bin
+# Sharing an NFS export (cluster-1.0 `nfs` class) needs the mount point
+# writable inside this sandbox. There is no default mount path, so the
+# operator adds a drop-in instead of editing this unit:
+#   /etc/systemd/system/chv-agent.service.d/nfs-mount.conf
+#   [Service]
+#   ReadWritePaths=/mnt/chv-shared
+# The same path must be added for chv-stord. See
+# docs/specs/cluster/nfs-shared-storage-spec.md §5.4.1.
 
 # Legacy cleanup retains its established behavior. Only the native Core
 # listener uses inode-safe cleanup. The persistent Core lease is never removed.

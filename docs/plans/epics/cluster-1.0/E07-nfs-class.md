@@ -76,6 +76,25 @@ NFS mount option that fixes it. The mount itself MUST be `hard` with bounded
 - `crates/chv-webui-bff/src/handlers/nodes.rs` (volume detail)
 - `proposed: cmd/chv-controlplane/migrations/<next-free>_nfs_volume_fields.sql`
 
+E07.1c inventory notes:
+
+- **One backend implementation, two class names.** `nfs` is not a second
+  stord backend; its locators are served by the same `LocalFileBackend`.
+  The agent therefore reports `["local", "nfs"]` when the mount qualifies:
+  `local` is the node's backend class and `nfs` is the extra class name that
+  one backend implementation serves. A node whose stord backend is
+  `lvm`/`ceph`/`iscsi` has no file backend and never advertises `nfs`.
+- **`require_sparse = false` is a reporting waiver, not a qualification
+  waiver.** It only downgrades a sparse-hole probe failure from an error
+  status to `status = Ok` with `sparse_capable = false`, so the control plane
+  can show the reason. Advertisement and placement eligibility still require
+  `sparse_capable == true` (ADR-031 §1.1).
+- **E07.1c's advertisement is inert for volume operations until E07.2**
+  extends `LocalFileBackend`'s accepted classes to `nfs`. The two changes
+  must ship in the same branch/PR: advertising the class before the backend
+  accepts `nfs` locators would create placement targets that cannot open a
+  volume.
+
 ## 7. Work breakdown
 
 1. Mount validation + export identity probe + inventory advertisement.
@@ -91,6 +110,7 @@ NFS mount option that fixes it. The mount itself MUST be `hard` with bounded
 | Code | Condition | Mapping |
 |---|---|---|
 | `NFS_EXPORT_UNMOUNTED` | Path not a mountpoint or export gone | `Unavailable`, 503 |
+| `NFS_FACTS_STALE` | No mount report, report older than the inventory bound, future-skewed, or the class is no longer advertised | `Unavailable`, 503 |
 | `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs across hosts | `Conflict`, 409 |
 | `NFS_LEASE_HELD` | Another node holds a live lease | `Conflict`, 409 |
 | `NFS_LEASE_STALE` | Recorded epoch behind the CP grant | `StaleGeneration`, 409 |

@@ -3,6 +3,8 @@ use crate::daemon_clients::{NwdClient, StordClient};
 use crate::migration_registry::MigrationTaskRegistry;
 use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
+use crate::volume_lease_client::{VolumeLeaseManager, REASON_RECONCILE_REPAIR, REASON_VM_DELETE};
+use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::ChvError;
 use chv_hypervisor_api::{VmConfig, VmDiskConfig, VmNicConfig};
 use futures_util::stream::{self, StreamExt};
@@ -45,6 +47,20 @@ pub use chv_hypervisor_api::{
 /// nwd connections, so this constant doubles as a bound on per-tick socket
 /// pressure on those daemons.
 const VM_RECONCILE_CONCURRENCY: usize = 8;
+
+/// Outcome of repairing a live-but-unattached `(vm, volume)` session
+/// (see [`Reconciler::repair_volume_attachment`]).
+enum RepairedAttachment {
+    /// The cached session accepted the attach; the pair is confirmed.
+    Attached,
+    /// The repair could not be confirmed (or its stale session could not be
+    /// closed); the next reconcile pass retries. Never fall through to a
+    /// second open while the current one may still be live.
+    Deferred,
+    /// The cached session was stale and has been closed and released, so the
+    /// caller should run the full open + attach on this pass.
+    FallThrough,
+}
 
 pub struct Reconciler {
     pub cache: Arc<tokio::sync::Mutex<NodeCache>>,
@@ -94,6 +110,10 @@ pub struct Reconciler {
     /// inside `LegacyMutation`) because it is read-only dispatch data,
     /// not a mutation surface.
     stord_backend: crate::stord_backend::StordBackendInfo,
+    /// E07.3: class-`nfs` lease coordinator for the legacy reconcile open and
+    /// cleanup sites. Absent means an `nfs` open fails closed; non-`nfs`
+    /// classes never consult it.
+    volume_leases: Option<VolumeLeaseManager>,
 }
 
 /// Mutation-only state for the legacy reconcile path: the VM runtime dir used
@@ -104,6 +124,26 @@ pub struct Reconciler {
 #[derive(Debug)]
 struct LegacyMutation {
     runtime_dir: PathBuf,
+}
+
+/// Log the stable marker for a VM that lease-loss enforcement fenced and this
+/// reconcile pass refuses to start/re-create.
+///
+/// Free function so the two start paths and their tests share one marker and
+/// field shape without borrowing the reconciler.
+fn log_lease_fenced_skip(vm_id: &str, fence: &crate::cache::LeaseFence) {
+    warn!(
+        marker = crate::volume_lease_renewal::NFS_LEASE_FENCED_VM_MARKER,
+        vm_id = %vm_id,
+        volume_id = %fence.volume_id,
+        epoch = fence.epoch,
+        action = fence.action.as_str(),
+        "{} vm {vm_id} is lease-fenced (volume {} epoch {} action {}); refusing to start or re-create it. Only a successful operator StartVm/RebootVm or a delete clears the fence",
+        crate::volume_lease_renewal::NFS_LEASE_FENCED_VM_MARKER,
+        fence.volume_id,
+        fence.epoch,
+        fence.action.as_str()
+    );
 }
 
 /// Backoff predicate: should we skip this VM on this tick?
@@ -166,6 +206,7 @@ impl Reconciler {
             migration_registry,
             mutation: Some(LegacyMutation { runtime_dir }),
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
+            volume_leases: None,
         }
     }
 
@@ -195,7 +236,16 @@ impl Reconciler {
             migration_registry,
             mutation: None,
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
+            volume_leases: None,
         }
+    }
+
+    /// Install the class-`nfs` lease coordinator (E07.3). Builder shape: this
+    /// is read-only dispatch data, not a provider-mutation surface, so the
+    /// observe-only/legacy split stays fixed at construction.
+    pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
+        self.volume_leases = Some(volume_leases);
+        self
     }
 
     /// Set the node's stord backend info (#379 DP5): the LVM volume
@@ -938,21 +988,154 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Fail-closed resolution of a cached volume's desired-state disk spec.
+    ///
+    /// The re-attach pair set and this map come from the same cache, so an
+    /// absent entry is a bug. Defaulting it to `local` would silently
+    /// re-attach a fresh file under `runtime_dir` instead of the real volume
+    /// on the shared export (ADR-031 §2), so refuse instead.
+    fn reattach_disk<'a>(
+        vm_id: &str,
+        volume_id: &str,
+        disk_specs: &'a std::collections::HashMap<(String, String), crate::spec::DiskSpec>,
+    ) -> Result<&'a crate::spec::DiskSpec, ChvError> {
+        disk_specs
+            .get(&(vm_id.to_string(), volume_id.to_string()))
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cached volume handle for vm {vm_id} volume {volume_id} has no \
+                     desired-state disk spec; refusing to guess its backend class"
+                ),
+            })
+    }
+
+    /// Repair the attachment of a volume that still has a confirmed live open
+    /// but is not attached to `vm_id` in this process (E07 review finding 2).
+    ///
+    /// The failure window this closes: `open_volume` returned a handle, the
+    /// attach failed, and the close that should have unwound the session also
+    /// failed. The handle and `live_opens` stay in place, so the old
+    /// `has_live_open`-only skip stranded the disk forever. Re-attaching the
+    /// **cached** session creates no new grant and no second open; only a
+    /// confirmed stale-handle close ends it, and only after that does the
+    /// caller fall through to the normal `grant_for_open` + open path.
+    async fn repair_volume_attachment(
+        stord: &mut StordClient,
+        manager: &VolumeLeaseManager,
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        vm_id: &str,
+        volume_id: &str,
+        cached_handle: Option<&String>,
+        operation_id: &str,
+    ) -> RepairedAttachment {
+        let Some(handle) = cached_handle else {
+            // A live open without a cached handle cannot be repaired without
+            // guessing a session id; retry when the cache has one.
+            warn!(
+                volume_id = %volume_id,
+                vm_id = %vm_id,
+                "volume has a live open but no cached stord handle; deferring attachment repair"
+            );
+            return RepairedAttachment::Deferred;
+        };
+        match stord
+            .attach_volume_to_vm(volume_id, vm_id, handle, Some(operation_id))
+            .await
+        {
+            Ok(_) => {
+                manager.mark_attached(volume_id, vm_id);
+                info!(
+                    volume_id = %volume_id,
+                    vm_id = %vm_id,
+                    "repaired the attachment on the existing stord session without a new open or grant"
+                );
+                RepairedAttachment::Attached
+            }
+            Err(error) if Self::stord_handle_is_stale(&error) => {
+                warn!(
+                    volume_id = %volume_id,
+                    vm_id = %vm_id,
+                    error = %error,
+                    "cached stord handle is stale; closing and releasing it before a full re-open"
+                );
+                match stord
+                    .close_volume(volume_id, handle, Some(operation_id))
+                    .await
+                {
+                    Ok(()) => {
+                        // Confirmed close: the session no longer serves this
+                        // VM, so the process's attachment proof and the cached
+                        // handle are both gone. Release authority only now.
+                        manager.mark_detached(volume_id, vm_id);
+                        let mut cache = cache.lock().await;
+                        if cache.volume_handles.get(volume_id) == Some(handle) {
+                            cache.volume_handles.remove(volume_id);
+                        }
+                        drop(cache);
+                        if let Err(error) =
+                            manager.release(volume_id, REASON_RECONCILE_REPAIR).await
+                        {
+                            warn!(
+                                volume_id = %volume_id,
+                                error = %error,
+                                "lease release after a stale-handle close failed; the hint is retained for retry"
+                            );
+                        }
+                        RepairedAttachment::FallThrough
+                    }
+                    Err(close_error) => {
+                        warn!(
+                            volume_id = %volume_id,
+                            vm_id = %vm_id,
+                            error = %close_error,
+                            "failed to close the stale stord session; keeping the live open and deferring repair"
+                        );
+                        RepairedAttachment::Deferred
+                    }
+                }
+            }
+            Err(error) => {
+                // Any other attach failure may be transient (stord restarting,
+                // backend busy). Keep the live open: releasing it without a
+                // confirmed close could drop a grant the session still holds.
+                warn!(
+                    volume_id = %volume_id,
+                    vm_id = %vm_id,
+                    error = %error,
+                    "attachment repair on the existing session failed; retrying on the next reconcile pass"
+                );
+                RepairedAttachment::Deferred
+            }
+        }
+    }
+
+    /// Whether a stord attach error says the session handle is gone.
+    ///
+    /// `StordClient::attach_volume_to_vm` maps the in-band `NOT_FOUND` result
+    /// (stord's `sessions.get(...)` miss) to `BackendUnavailable` with the
+    /// `check_stord_result` shape `stord attach_volume_to_vm failed (code
+    /// NOT_FOUND): ...`. No other attach failure is treated as stale.
+    fn stord_handle_is_stale(error: &ChvError) -> bool {
+        matches!(
+            error,
+            ChvError::BackendUnavailable { reason, .. } if reason.contains("(code NOT_FOUND)")
+        )
+    }
+
     async fn reconcile_volumes(&mut self) -> Result<(), ChvError> {
         // M2.3 fail-closed: never run on an observe-only (core-managed)
         // Reconciler — the Core runtime is the sole provider effector.
         self.require_mutation()?;
-        let (pairs, cached_handles, volume_fragments, backend_classes) = {
+        let (pairs, cached_handles, volume_fragments, disk_specs) = {
             let cache = self.cache.lock().await;
             let pairs: HashSet<(String, String)> = cache.vm_volume_handles().into_iter().collect();
-            // #379 PR 1: the re-attach open resolves the backend class
-            // from the same desired-state spec the pairs came from
-            // (absent field = the historical "local" default — no
-            // producer sets it yet, so this is zero behavior change).
-            let backend_classes = cache.vm_volume_backend_classes();
+            // #379 PR 1 / E07.2b: the re-attach open resolves the backend
+            // class and the `nfs` export identity from the same
+            // desired-state disk spec the pairs came from.
+            let disk_specs = cache.vm_volume_disk_specs();
             let cached_handles = cache.volume_handles.clone();
             let volume_fragments = cache.volume_fragments.clone();
-            (pairs, cached_handles, volume_fragments, backend_classes)
+            (pairs, cached_handles, volume_fragments, disk_specs)
         };
         let needs_stord = !pairs.is_empty() || !volume_fragments.is_empty();
         if !needs_stord {
@@ -973,49 +1156,179 @@ impl Reconciler {
             if !cached_handles.contains_key(&volume_id) {
                 continue;
             }
-            // #379 PR 1 (A2): the class value from the disk's desired-state
-            // spec instead of the inline "local" literal (absent → local).
-            let backend_class = backend_classes
-                .get(&(vm_id.clone(), volume_id.clone()))
-                .map(String::as_str)
-                .unwrap_or(chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS);
+            // E07 review finding 2: the grant for a same-epoch re-entry is
+            // idempotent at the CP, but every call increments this process's
+            // `live_opens`. Reconcile runs on every `TenantReady` pass, so
+            // without this guard a steady state would accumulate one phantom
+            // live open per pass and the eventual confirmed close could no
+            // longer release the grant. `has_live_open` is empty after a
+            // restart, so the first pass still re-attaches exactly once.
+            //
+            // A live open alone does NOT prove this VM is attached: an open
+            // that succeeded followed by a failed attach whose unwind could
+            // not close the session leaves both the handle and the live open
+            // in place. Skipping on `has_live_open` alone stranded that disk
+            // forever, so the skip is now per `(vm, volume)` attachment.
+            if let Some(manager) = self.volume_leases.as_ref() {
+                if manager.has_live_open(&volume_id) {
+                    if manager.is_attached(&volume_id, &vm_id) {
+                        debug!(
+                            volume_id = %volume_id,
+                            vm_id = %vm_id,
+                            "volume already has a confirmed live open attached to this vm; skipping duplicate re-attach"
+                        );
+                        continue;
+                    }
+                    let repair_op_id =
+                        format!("reconcile-volume-reattach-repair-{}-{}", vm_id, volume_id);
+                    match Self::repair_volume_attachment(
+                        &mut stord,
+                        manager,
+                        &self.cache,
+                        &vm_id,
+                        &volume_id,
+                        cached_handles.get(&volume_id),
+                        &repair_op_id,
+                    )
+                    .await
+                    {
+                        RepairedAttachment::Attached | RepairedAttachment::Deferred => continue,
+                        RepairedAttachment::FallThrough => {
+                            // The cached session was stale and has been closed
+                            // and released; fall through to the full
+                            // open + attach on this pass.
+                        }
+                    }
+                }
+            }
+            // #379 PR 1 / E07.2b: the class and the `nfs` export identity
+            // come from the disk's desired-state spec. The `pairs` set and
+            // this map are derived from the same cache, so an absent spec is
+            // a bug — and defaulting it to `local` would silently re-attach
+            // a fresh file under runtime_dir instead of the real volume on
+            // the shared export (ADR-031 §2).
+            let disk = Self::reattach_disk(&vm_id, &volume_id, &disk_specs)?;
+            let backend_class = disk.backend_class_or_local();
+            let open_options =
+                disk.locator_options()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} volume {volume_id}: {reason}"),
+                    })?;
             // #379 DP5: an LVM-class re-attach opens against the dm-path
-            // locator convention (same shaping as the create path); every
-            // other class keeps the historical {volume_id}.img default.
+            // locator convention (same shaping as the create path); an
+            // `nfs` re-attach uses the absolute path under its validated
+            // mount; every other class keeps the historical
+            // {volume_id}.img default.
             let locator = if backend_class == "lvm" {
                 chv_hypervisor_api::resources::lvm_locator(
                     self.stord_backend.volume_group(),
                     &volume_id,
                 )
+            } else if backend_class == "nfs" {
+                disk.nfs_volume_locator()
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} volume {volume_id}: {reason}"),
+                    })?
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!(
+                            "vm {vm_id} volume {volume_id}: class nfs requires the export identity"
+                        ),
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 format!("{}.img", volume_id)
             };
             let op_id = format!("reconcile-volume-attach-{}-{}", vm_id, volume_id);
-            match stord
-                .open_volume(&volume_id, backend_class, &locator, Some(&op_id))
-                .await
-            {
+            // E07.3: a class-`nfs` re-attach acquires the CP grant before
+            // stord is contacted. A refusal leaves the volume closed here.
+            let lease = match &self.volume_leases {
+                Some(manager) => {
+                    manager
+                        .grant_for_open_with_options(
+                            &volume_id,
+                            backend_class,
+                            &locator,
+                            &open_options,
+                            &op_id,
+                            disk.read_only,
+                        )
+                        .await?
+                }
+                None if backend_class == "nfs" => {
+                    return Err(ChvError::ControlPlaneUnavailable {
+                        reason: format!(
+                            "class nfs re-attach of volume {volume_id} requires a volume lease authority, and none is configured"
+                        ),
+                    });
+                }
+                None => None,
+            };
+            let lease_epoch = lease.as_ref().map(|grant| grant.lease_epoch);
+            let mut prepared = PreparedVolumes::new();
+            prepared.bind(
+                &self.cache,
+                Some(&stord),
+                None,
+                self.volume_leases.as_ref(),
+                &vm_id,
+                &op_id,
+                REASON_VM_DELETE,
+            );
+            // Record the grant before the open so a cancelled/dropped future
+            // or a failed open still has a record whose lease can be released.
+            prepared.record_grant(&volume_id, lease_epoch, backend_class, &locator);
+            let open_result = if open_options.is_empty() {
+                stord
+                    .open_volume(&volume_id, backend_class, &locator, lease, Some(&op_id))
+                    .await
+            } else {
+                stord
+                    .open_volume_with_options(
+                        &volume_id,
+                        backend_class,
+                        &locator,
+                        open_options,
+                        lease,
+                        Some(&op_id),
+                    )
+                    .await
+            };
+            match open_result {
                 Ok((_, handle, _)) => {
+                    prepared.record_open(&volume_id, &handle);
                     if let Err(e) = stord
                         .attach_volume_to_vm(&volume_id, &vm_id, &handle, Some(&op_id))
                         .await
                     {
                         warn!(volume_id = %volume_id, vm_id = %vm_id, error = %e, "failed to attach volume");
-                        // Same unwind as the create paths: a failed attach
-                        // must not leave the session it opened behind, or a
-                        // later delete could find an undeletable stray row
+                        // The shared unwind closes the session it just
+                        // opened (the pre-existing cached handle is left in
+                        // place so the next tick retries the attachment) and
+                        // releases authority only after a confirmed close
                         // (#711 review).
-                        if let Err(close_err) =
-                            stord.close_volume(&volume_id, &handle, Some(&op_id)).await
-                        {
-                            warn!(
-                                volume_id = %volume_id,
-                                vm_id = %vm_id,
-                                error = %close_err,
-                                "failed to close volume after failed reconcile re-attach"
-                            );
-                        }
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm_id,
+                                operation_id: &op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
                     } else {
+                        // The pair is confirmed for this process, so a later
+                        // `TenantReady` pass skips the re-attach only while
+                        // this exact VM is still attached.
+                        if let Some(manager) = self.volume_leases.as_ref() {
+                            manager.mark_attached(&volume_id, &vm_id);
+                        }
+                        prepared.commit();
                         // Volume health check (Sprint 11 A1)
                         match stord.get_volume_health(&volume_id).await {
                             Ok(health) => {
@@ -1031,6 +1344,21 @@ impl Reconciler {
                     }
                 }
                 Err(e) => {
+                    // No session was returned. Release the grant (matching
+                    // the create paths) instead of leaving the CP row held
+                    // until expiry; the cached handle stays so the next tick
+                    // retries the re-attach.
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(&mut stord),
+                            nwd: None,
+                            cache: &self.cache,
+                            leases: self.volume_leases.as_ref(),
+                            vm_id: &vm_id,
+                            operation_id: &op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
                     warn!(volume_id = %volume_id, error = %e, "failed to open volume during reconcile");
                 }
             }
@@ -1156,7 +1484,8 @@ async fn prepare_vm_resources(
     vm_spec: &crate::spec::VmSpec,
     operation_id: &str,
     stord_backend: &crate::stord_backend::StordBackendInfo,
-) -> Result<VmConfig, ChvError> {
+    volume_leases: Option<&VolumeLeaseManager>,
+) -> Result<(VmConfig, PreparedVolumes), ChvError> {
     let vm_dir = vm_runtime_dir(runtime_dir, vm_id);
     tokio::fs::create_dir_all(&vm_dir)
         .await
@@ -1169,24 +1498,34 @@ async fn prepare_vm_resources(
         let _ = nix::unistd::chown(&vm_dir, None, Some(group.gid));
     }
 
+    // Validate every disk before the first open. A later disk's bad id,
+    // locator or export identity is refused while this path still holds
+    // nothing, so no earlier session/lease needs unwinding (and none can be
+    // stranded if the refusal races a cancellation).
+    let open_plans = crate::spec::preflight_disk_opens(
+        &vm_spec.disks,
+        stord_backend.volume_group(),
+        |volume_id| {
+            vm_dir
+                .join(format!("{}.img", volume_id))
+                .to_string_lossy()
+                .into_owned()
+        },
+    )?;
+
     let mut disks = Vec::new();
     let mut volume_ids = Vec::new();
-    for disk in &vm_spec.disks {
-        // The volume id becomes a path component of the stord locator
-        // (`{volume_id}.img` under the vm dir): a crafted id (`../..`) is a
-        // write traversal. Reject anything that is not a single safe
-        // component at the node boundary — the control plane is a
-        // trusted-but-buggy peer, and the stord path allowlist is empty by
-        // default.
-        if !chv_common::is_safe_id(&disk.volume_id) {
-            return Err(ChvError::InvalidArgument {
-                field: "volume_id".to_string(),
-                reason: format!(
-                    "'{}' is not a safe volume id (must be a single path component)",
-                    disk.volume_id
-                ),
-            });
-        }
+    let mut prepared = PreparedVolumes::new();
+    prepared.bind(
+        cache,
+        Some(stord),
+        Some(nwd),
+        volume_leases,
+        vm_id,
+        operation_id,
+        REASON_VM_DELETE,
+    );
+    for (disk, plan) in vm_spec.disks.iter().zip(open_plans) {
         let open_op_id = format!("{}-open-volume-{}", operation_id, disk.volume_id);
         let mut open_options = std::collections::HashMap::new();
         if let Some(size_bytes) = disk.size_bytes {
@@ -1200,28 +1539,66 @@ async fn prepare_vm_resources(
         {
             open_options.insert("seed_from".to_string(), seed_from.to_string());
         }
-        let backend_class = disk.backend_class_or_local();
-        let disk_path = vm_dir.join(format!("{}.img", disk.volume_id));
-        // #379 DP5: class-dependent locator shaping — an LVM-class disk
-        // opens against a /dev/mapper/{vg}-{vid} dm-path token the
-        // standard device_allowlist admits (the backend ignores the
-        // locator and derives /dev/{vg}/{vid} itself); every other class
-        // keeps the historical {volume_id}.img under the VM dir.
-        let locator = if backend_class == "lvm" {
-            chv_hypervisor_api::resources::lvm_locator(
-                stord_backend.volume_group(),
-                &disk.volume_id,
-            )
-        } else {
-            disk_path.to_string_lossy().into_owned()
-        };
+        open_options.extend(plan.options);
+        let backend_class = plan.backend_class.as_str();
+        let locator = plan.locator;
         tracing::info!(
             vm_id = %vm_id,
             volume_id = %disk.volume_id,
             locator = %locator,
             "opening volume via stord"
         );
-        let (_volume_id, handle, export_path) = stord
+        // E07.3: acquire the CP grant before stord is contacted. A class-`nfs`
+        // open without a committed grant is refused here (fail closed).
+        let granted = match volume_leases {
+            Some(manager) => {
+                manager
+                    .grant_for_open_with_options(
+                        &disk.volume_id,
+                        backend_class,
+                        &locator,
+                        &open_options,
+                        &open_op_id,
+                        disk.read_only,
+                    )
+                    .await
+            }
+            None if backend_class == "nfs" => Err(ChvError::ControlPlaneUnavailable {
+                reason: format!(
+                    "class nfs open of volume {} requires a volume lease authority, and none is configured",
+                    disk.volume_id
+                ),
+            }),
+            None => Ok(None),
+        };
+        let lease = match granted {
+            Ok(lease) => lease,
+            Err(error) => {
+                // No grant exists for this disk, but earlier disks of the
+                // same VM are already open+attached. The shared unwind gives
+                // them back instead of leaking a session and a lease behind a
+                // refused create.
+                prepared
+                    .unwind(UnwindContext {
+                        stord: Some(stord),
+                        nwd: Some(nwd),
+                        cache,
+                        leases: volume_leases,
+                        vm_id,
+                        operation_id,
+                        reason: REASON_VM_DELETE,
+                    })
+                    .await;
+                return Err(error);
+            }
+        };
+        prepared.record_grant(
+            &disk.volume_id,
+            lease.as_ref().map(|grant| grant.lease_epoch),
+            backend_class,
+            &locator,
+        );
+        let opened = stord
             .open_volume_with_options(
                 &disk.volume_id,
                 // #379 PR 1 (A1): the class value from the disk spec
@@ -1229,9 +1606,31 @@ async fn prepare_vm_resources(
                 backend_class,
                 &locator,
                 open_options,
+                lease,
                 Some(&open_op_id),
             )
-            .await?;
+            .await;
+        let (_volume_id, handle, export_path) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                // The grant committed but no session was returned. The
+                // shared unwind releases it (and any earlier disk's
+                // session/lease) before the failure propagates.
+                prepared
+                    .unwind(UnwindContext {
+                        stord: Some(stord),
+                        nwd: Some(nwd),
+                        cache,
+                        leases: volume_leases,
+                        vm_id,
+                        operation_id,
+                        reason: REASON_VM_DELETE,
+                    })
+                    .await;
+                return Err(error);
+            }
+        };
+        prepared.record_open(&disk.volume_id, &handle);
         tracing::info!(
             vm_id = %vm_id,
             volume_id = %disk.volume_id,
@@ -1242,33 +1641,44 @@ async fn prepare_vm_resources(
             .attach_volume_to_vm(&disk.volume_id, vm_id, &handle, Some(&open_op_id))
             .await
         {
-            // The open succeeded, so the session exists. Close it best-effort
-            // before returning: a stranded `open` row is spared by the
-            // detached sweep and blocks destroy_volume (#711 review).
-            if let Err(close_err) = stord
-                .close_volume(&disk.volume_id, &handle, Some(&open_op_id))
-                .await
-            {
-                tracing::warn!(
-                    vm_id = %vm_id,
-                    volume_id = %disk.volume_id,
-                    error = %close_err,
-                    "close after failed attach also failed; session may leak"
-                );
-            }
+            // The shared unwind detaches/closes every volume this path
+            // opened (this one included) and releases a lease only after a
+            // confirmed close; a failed close keeps both so a later cleanup
+            // can retry (#711 review).
+            prepared
+                .unwind(UnwindContext {
+                    stord: Some(stord),
+                    nwd: Some(nwd),
+                    cache,
+                    leases: volume_leases,
+                    vm_id,
+                    operation_id,
+                    reason: REASON_VM_DELETE,
+                })
+                .await;
             return Err(e);
+        }
+        prepared.record_attached(&disk.volume_id);
+        if let Some(manager) = volume_leases {
+            manager.mark_attached(&disk.volume_id, vm_id);
         }
         // TODO(Sprint 11): Wire set_device_policy when DiskSpec includes device policy configuration.
         disks.push(VmDiskConfig {
             path: PathBuf::from(export_path),
             read_only: disk.read_only,
             id: Some(disk.volume_id.clone()),
+            // E07.2d: the cached spec is the authority — a reconcile
+            // re-attach must not silently switch a migratable nfs disk
+            // back to buffered I/O.
+            direct: disk.direct_io(),
         });
         volume_ids.push(disk.volume_id.clone());
         let mut cache_guard = cache.lock().await;
         cache_guard
             .volume_handles
             .insert(disk.volume_id.clone(), handle);
+        drop(cache_guard);
+        prepared.record_cache_handle(&disk.volume_id);
     }
 
     const DEFAULT_NIC_CIDR: &str = "10.0.0.0/24";
@@ -1311,41 +1721,24 @@ async fn prepare_vm_resources(
             )
             .await;
         if let Err(e) = nic_result {
-            // Clean up already-opened volumes before propagating the error
-            let cleanup_op_id = format!("{}-cleanup-nic-fail", operation_id);
-            let handles: Vec<(String, Option<String>)> = {
-                let cache_guard = cache.lock().await;
-                volume_ids
-                    .iter()
-                    .map(|vid| (vid.clone(), cache_guard.volume_handles.get(vid).cloned()))
-                    .collect()
-            };
-            for (vol_id, handle) in &handles {
-                if let Err(cleanup_err) = stord
-                    .detach_volume_from_vm(vol_id, vm_id, false, Some(&cleanup_op_id))
-                    .await
-                {
-                    tracing::warn!(
-                        volume_id = %vol_id,
-                        error = %cleanup_err,
-                        "failed to detach volume after NIC attach failure"
-                    );
-                }
-                if let Some(h) = handle {
-                    if let Err(cleanup_err) =
-                        stord.close_volume(vol_id, h, Some(&cleanup_op_id)).await
-                    {
-                        tracing::warn!(
-                            volume_id = %vol_id,
-                            error = %cleanup_err,
-                            "failed to close volume after NIC attach failure"
-                        );
-                    }
-                }
-            }
+            // The shared unwind detaches this path's NICs (none yet), the
+            // volumes it attached, closes their sessions and releases their
+            // leases only after a confirmed close.
+            prepared
+                .unwind(UnwindContext {
+                    stord: Some(stord),
+                    nwd: Some(nwd),
+                    cache,
+                    leases: volume_leases,
+                    vm_id,
+                    operation_id,
+                    reason: REASON_VM_DELETE,
+                })
+                .await;
             return Err(e);
         }
         let (_namespace_handle, tap_handle) = nic_result.unwrap();
+        prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
         nics.push(VmNicConfig {
             network_id: nic.network_id.clone(),
             mac_address: nic.mac_address.clone(),
@@ -1364,6 +1757,8 @@ async fn prepare_vm_resources(
     if !volume_ids.is_empty() || !nic_attachments.is_empty() {
         let mut cache_guard = cache.lock().await;
         cache_guard.observe_vm_attachment(vm_id, &volume_ids, &nic_attachments);
+        drop(cache_guard);
+        prepared.record_attachment_observed();
     }
 
     // G5 vsock device (legacy path): same node-authority semantics as
@@ -1375,35 +1770,57 @@ async fn prepare_vm_resources(
         Some(_) => {
             let runtime_dir = runtime_dir.to_path_buf();
             let vm_dir = vm_dir.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir)
-                })
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!("vsock device preparation task failed: {e}"),
-                })?
-                .map_err(|e| ChvError::Internal {
+            let prepared_device = tokio::task::spawn_blocking(move || {
+                chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir)
+            })
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("vsock device preparation task failed: {e}"),
+            })
+            .and_then(|device| {
+                device.map_err(|e| ChvError::Internal {
                     reason: format!("vsock device preparation failed: {e}"),
-                })?,
-            )
+                })
+            });
+            match prepared_device {
+                Ok(device) => Some(device),
+                Err(error) => {
+                    // The volumes and NICs are already attached; nothing is
+                    // handed to the VM, so the shared unwind gives them back.
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(stord),
+                            nwd: Some(nwd),
+                            cache,
+                            leases: volume_leases,
+                            vm_id,
+                            operation_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
+                    return Err(error);
+                }
+            }
         }
         None => None,
     };
 
-    Ok(VmConfig {
-        vm_id: vm_id.to_string(),
-        cpus: vm_spec.cpus,
-        memory_bytes: vm_spec.memory_bytes,
-        kernel_path: PathBuf::from(&vm_spec.kernel_path),
-        firmware_path: vm_spec.firmware_path.as_ref().map(PathBuf::from),
-        disks,
-        nics,
-        api_socket_path: vm_dir.join("vm.sock"),
-        cloud_init_userdata: vm_spec.cloud_init_userdata.clone(),
-        hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
-        vsock,
-    })
+    Ok((
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            cpus: vm_spec.cpus,
+            memory_bytes: vm_spec.memory_bytes,
+            kernel_path: PathBuf::from(&vm_spec.kernel_path),
+            firmware_path: vm_spec.firmware_path.as_ref().map(PathBuf::from),
+            disks,
+            nics,
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: vm_spec.cloud_init_userdata.clone(),
+            hypervisor_overrides: vm_spec.hypervisor_overrides.clone(),
+            vsock,
+        },
+        prepared,
+    ))
 }
 
 impl Reconciler {
@@ -1471,6 +1888,7 @@ impl Reconciler {
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
+            let volume_leases = self.volume_leases.clone();
 
             let _: Vec<()> = stream::iter(create_inputs)
                 .map(|input| {
@@ -1480,6 +1898,7 @@ impl Reconciler {
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         create_one_vm(
                             input,
@@ -1490,6 +1909,7 @@ impl Reconciler {
                             runtime_dir,
                             reconcile_tick,
                             stord_backend,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1508,6 +1928,7 @@ impl Reconciler {
             let stord_socket: Arc<PathBuf> = Arc::new(self.stord_socket.clone());
             let nwd_socket: Arc<PathBuf> = Arc::new(self.nwd_socket.clone());
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
+            let volume_leases = self.volume_leases.clone();
 
             delete_results = stream::iter(delete_ids)
                 .map(|vm_id| {
@@ -1516,6 +1937,7 @@ impl Reconciler {
                     let stord_socket = stord_socket.clone();
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         delete_one_vm(
                             vm_id,
@@ -1524,6 +1946,7 @@ impl Reconciler {
                             stord_socket,
                             nwd_socket,
                             runtime_dir,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1568,6 +1991,7 @@ impl Reconciler {
             let runtime_dir: Arc<PathBuf> = Arc::new(mutation.runtime_dir.clone());
             let stord_backend: Arc<crate::stord_backend::StordBackendInfo> =
                 Arc::new(self.stord_backend.clone());
+            let volume_leases = self.volume_leases.clone();
 
             reconcile_results = stream::iter(reconcile_inputs)
                 .map(|input| {
@@ -1577,6 +2001,7 @@ impl Reconciler {
                     let nwd_socket = nwd_socket.clone();
                     let runtime_dir = runtime_dir.clone();
                     let stord_backend = stord_backend.clone();
+                    let volume_leases = volume_leases.clone();
                     async move {
                         reconcile_one_vm(
                             input,
@@ -1587,6 +2012,7 @@ impl Reconciler {
                             runtime_dir,
                             reconcile_tick,
                             stord_backend,
+                            volume_leases,
                         )
                         .await
                     }
@@ -1655,6 +2081,7 @@ async fn create_one_vm(
     runtime_dir: Arc<PathBuf>,
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) {
     let CreateInput {
         vm_id,
@@ -1664,6 +2091,18 @@ async fn create_one_vm(
 
     let span = tracing::info_span!("reconcile_create_vm", vm_id = %vm_id);
     let _enter = span.enter();
+
+    // D-CL1 rule 3: a VM that lease-loss enforcement paused or stopped must
+    // not be created or started by the automatic create pass. This input is a
+    // desired VM absent from the runtime (a fresh create, a restart replay, or
+    // a reconcile after the VM disappeared); the fence is durable and only an
+    // explicit, successful operator StartVm/RebootVm or a delete clears it.
+    // Check before any stord/nwd contact so a fenced create provisions
+    // nothing.
+    if let Some(fence) = cache.lock().await.lease_fence(&vm_id).cloned() {
+        log_lease_fenced_skip(&vm_id, &fence);
+        return;
+    }
 
     let failures = vm_runtime
         .consecutive_failures_for_generation(&vm_id, &generation)
@@ -1716,7 +2155,7 @@ async fn create_one_vm(
         }
     };
 
-    let config = match prepare_vm_resources(
+    let (config, prepared) = match prepare_vm_resources(
         &cache,
         runtime_dir.as_path(),
         &mut stord,
@@ -1725,6 +2164,7 @@ async fn create_one_vm(
         &spec,
         &op_id,
         &stord_backend,
+        volume_leases.as_ref(),
     )
     .await
     {
@@ -1741,12 +2181,26 @@ async fn create_one_vm(
         .create_vm(vm_id.clone(), generation.clone(), &config, Some(&op_id))
         .await
     {
+        // The VM never took ownership: give the volumes (and their leases)
+        // back instead of leaking a session that blocks destroy.
+        prepared
+            .unwind(UnwindContext {
+                stord: Some(&mut stord),
+                nwd: Some(&mut nwd),
+                cache: &cache,
+                leases: volume_leases.as_ref(),
+                vm_id: &vm_id,
+                operation_id: &op_id,
+                reason: REASON_VM_DELETE,
+            })
+            .await;
         warn!(vm_id = %vm_id, error = %e, "failed to create vm");
         vm_runtime
             .record_failure(vm_id.clone(), generation.clone(), e.to_string())
             .await;
         return;
     }
+    prepared.commit();
     if spec.desired_state == "Running" {
         let start_op_id = format!("{}-start", op_id);
         if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
@@ -1767,6 +2221,7 @@ async fn delete_one_vm(
     stord_socket: Arc<PathBuf>,
     nwd_socket: Arc<PathBuf>,
     runtime_dir: Arc<PathBuf>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) -> DeleteResult {
     let span = tracing::info_span!("reconcile_delete_vm", vm_id = %vm_id);
     let _enter = span.enter();
@@ -1780,6 +2235,7 @@ async fn delete_one_vm(
         &cache,
         stord_socket.as_path(),
         nwd_socket.as_path(),
+        volume_leases.as_ref(),
         &vm_id,
         Some(&cleanup_op_id),
     )
@@ -1817,6 +2273,7 @@ async fn reconcile_one_vm(
     runtime_dir: Arc<PathBuf>,
     reconcile_tick: u64,
     stord_backend: Arc<crate::stord_backend::StordBackendInfo>,
+    volume_leases: Option<VolumeLeaseManager>,
 ) -> ReconcileResult {
     let ReconcileInput {
         vm_id,
@@ -1865,10 +2322,23 @@ async fn reconcile_one_vm(
         return result;
     };
 
+    // D-CL1 rule 3: a VM that lease-loss enforcement paused or stopped must
+    // never be started again by this loop. The fence is durable (NodeCache)
+    // and cleared only by an explicit, successful operator StartVm/RebootVm or
+    // a delete — never by reconcile, renewal, recovery, or attach. A fencing
+    // record is checked on both start paths below: the normal desired-Running
+    // start and the Failed-state re-create, which starts the re-created VM
+    // unconditionally.
+    let lease_fence = { cache.lock().await.lease_fence(&vm_id).cloned() };
+
     // Recovery path for VMs stuck in "Failed" state.
     // After `should_skip_vm` has gated us here (meaning we are within retry
     // window), attempt to recover by re-creating the VM from scratch.
     if record.runtime_status == "Failed" {
+        if let Some(fence) = &lease_fence {
+            log_lease_fenced_skip(&vm_id, fence);
+            return result;
+        }
         warn!(vm_id = %vm_id, failures = failures, "VM in Failed state, attempting recovery via re-create");
         if let Err(e) = vm_runtime.delete_vm(&vm_id, None).await {
             // Fail closed on anything but NotFound: the delete's
@@ -1917,7 +2387,7 @@ async fn reconcile_one_vm(
             }
         };
 
-        let config = match prepare_vm_resources(
+        let (config, prepared) = match prepare_vm_resources(
             &cache,
             runtime_dir.as_path(),
             &mut stord,
@@ -1926,6 +2396,7 @@ async fn reconcile_one_vm(
             &spec,
             &recover_op_id,
             &stord_backend,
+            volume_leases.as_ref(),
         )
         .await
         {
@@ -1947,12 +2418,25 @@ async fn reconcile_one_vm(
             )
             .await
         {
+            // The VM never took ownership of the recovered resources.
+            prepared
+                .unwind(UnwindContext {
+                    stord: Some(&mut stord),
+                    nwd: Some(&mut nwd),
+                    cache: &cache,
+                    leases: volume_leases.as_ref(),
+                    vm_id: &vm_id,
+                    operation_id: &recover_op_id,
+                    reason: REASON_VM_DELETE,
+                })
+                .await;
             warn!(vm_id = %vm_id, error = %e, "failed to re-create vm during recovery");
             vm_runtime
                 .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                 .await;
             return result;
         }
+        prepared.commit();
         if spec.desired_state == "Running" {
             let start_op_id = format!("{}-start", recover_op_id);
             if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
@@ -1966,6 +2450,10 @@ async fn reconcile_one_vm(
     }
 
     if spec.desired_state == "Running" && record.runtime_status != "Running" {
+        if let Some(fence) = &lease_fence {
+            log_lease_fenced_skip(&vm_id, fence);
+            return result;
+        }
         let op_id = format!("reconcile-vm-start-{}", vm_id);
         if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&op_id)).await {
             let err_str = e.to_string();
@@ -2017,7 +2505,7 @@ async fn reconcile_one_vm(
                     }
                 };
 
-                let config = match prepare_vm_resources(
+                let (config, prepared) = match prepare_vm_resources(
                     &cache,
                     runtime_dir.as_path(),
                     &mut stord,
@@ -2026,6 +2514,7 @@ async fn reconcile_one_vm(
                     &spec,
                     &recreate_op_id,
                     &stord_backend,
+                    volume_leases.as_ref(),
                 )
                 .await
                 {
@@ -2047,12 +2536,24 @@ async fn reconcile_one_vm(
                     )
                     .await
                 {
+                    prepared
+                        .unwind(UnwindContext {
+                            stord: Some(&mut stord),
+                            nwd: Some(&mut nwd),
+                            cache: &cache,
+                            leases: volume_leases.as_ref(),
+                            vm_id: &vm_id,
+                            operation_id: &recreate_op_id,
+                            reason: REASON_VM_DELETE,
+                        })
+                        .await;
                     warn!(vm_id = %vm_id, error = %e, "failed to re-create vm");
                     vm_runtime
                         .record_failure(vm_id.clone(), generation.clone(), e.to_string())
                         .await;
                     return result;
                 }
+                prepared.commit();
                 let start_op_id = format!("{}-start", recreate_op_id);
                 if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
                     warn!(vm_id = %vm_id, error = %e, "failed to start re-created vm");
@@ -2091,6 +2592,7 @@ async fn reconcile_one_vm(
             &cache,
             stord_socket.as_path(),
             nwd_socket.as_path(),
+            volume_leases.as_ref(),
             &vm_id,
             Some(&cleanup_op_id),
         )
@@ -2147,6 +2649,7 @@ pub(crate) async fn cleanup_vm_resources(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     stord_socket: &Path,
     nwd_socket: &Path,
+    volume_leases: Option<&VolumeLeaseManager>,
     vm_id: &str,
     operation_id: Option<&str>,
 ) -> Result<(), ChvError> {
@@ -2246,12 +2749,19 @@ pub(crate) async fn cleanup_vm_resources(
                 }
                 continue;
             }
+            // The detach is confirmed, so this process may no longer claim
+            // `(vm, volume)` is attached even if the close below fails.
+            if let Some(manager) = volume_leases {
+                manager.mark_detached(volume_id, vm_id);
+            }
+            let mut sessions_closed = true;
             if let Some(handle) = cached_handle {
                 if let Err(e) = stord.close_volume(volume_id, handle, operation_id).await {
                     tracing::warn!(volume_id = %volume_id, error = %e, "cleanup: close_volume failed, continuing");
                     if first_error.is_none() {
                         first_error = Some(e);
                     }
+                    sessions_closed = false;
                 }
             }
             if let Err(e) = stord
@@ -2261,6 +2771,25 @@ pub(crate) async fn cleanup_vm_resources(
                 tracing::warn!(volume_id = %volume_id, error = %e, "cleanup: close_detached_volume_sessions failed, continuing");
                 if first_error.is_none() {
                     first_error = Some(e);
+                }
+                sessions_closed = false;
+            }
+            // E07.3: every session for the volume is closed above, so this
+            // node's write authority ends. Release the CP row first and the
+            // export witness second. A release failure is logged (and the
+            // hint kept) but must not fail the cleanup: leaving the volume
+            // leased is safer than blocking a stop/delete. A failed close
+            // keeps the lease too — the session may still hold the export.
+            if sessions_closed {
+                if let Some(manager) = volume_leases {
+                    if let Err(error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                        tracing::warn!(
+                            volume_id = %volume_id,
+                            vm_id = %vm_id,
+                            error = %error,
+                            "cleanup: volume lease release failed, continuing"
+                        );
+                    }
                 }
             }
         }
@@ -2410,6 +2939,143 @@ mod tests {
             node_state: "TenantReady".to_string(),
             ..Default::default()
         }
+    }
+
+    /// E07.3: a class-`nfs` reconcile test needs a lease authority that
+    /// grants epoch 1 without a live control plane, plus an observable log of
+    /// the CP releases it accepted. The witness still uses the test's stord
+    /// socket, so witness release behavior stays real.
+    #[derive(Default)]
+    struct TestLeaseLog {
+        cp_releases: std::sync::Mutex<Vec<(String, u64, String)>>,
+        /// CP acquires, so a repair test can prove no second grant was taken.
+        cp_acquires: std::sync::Mutex<Vec<(String, u64)>>,
+    }
+
+    fn test_volume_leases(stord_socket: PathBuf) -> VolumeLeaseManager {
+        test_volume_leases_recording(
+            stord_socket,
+            Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1"))),
+        )
+        .0
+    }
+
+    fn test_volume_leases_recording(
+        stord_socket: PathBuf,
+        cache: Arc<tokio::sync::Mutex<NodeCache>>,
+    ) -> (VolumeLeaseManager, Arc<TestLeaseLog>) {
+        struct Granting {
+            log: Arc<TestLeaseLog>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::volume_lease_client::VolumeLeaseAuthority for Granting {
+            async fn acquire(
+                &self,
+                node_id: &str,
+                volume_id: &str,
+                operation_id: &str,
+                _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+            ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
+            {
+                self.log
+                    .cp_acquires
+                    .lock()
+                    .unwrap()
+                    .push((volume_id.to_string(), 1));
+                Ok(control_plane_node_api::control_plane_node_api::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: node_id.to_string(),
+                    epoch: 1,
+                    state: control_plane_node_api::control_plane_node_api::VolumeLeaseState::Held
+                        as i32,
+                    operation_id: operation_id.to_string(),
+                    purpose:
+                        control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
+                            as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: 1_700_000_030_000,
+                    handoff_destination_node_id: None,
+                    handoff_epoch: None,
+                    violation_reason: None,
+                })
+            }
+
+            async fn renew(
+                &self,
+                node_id: &str,
+                volume_id: &str,
+                epoch: u64,
+            ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
+            {
+                Ok(control_plane_node_api::control_plane_node_api::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: node_id.to_string(),
+                    epoch,
+                    state: control_plane_node_api::control_plane_node_api::VolumeLeaseState::Held
+                        as i32,
+                    operation_id: "op".to_string(),
+                    purpose:
+                        control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
+                            as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: 1_700_000_030_000,
+                    handoff_destination_node_id: None,
+                    handoff_epoch: None,
+                    violation_reason: None,
+                })
+            }
+
+            async fn release(
+                &self,
+                _node_id: &str,
+                volume_id: &str,
+                epoch: u64,
+                reason: &str,
+            ) -> Result<(), ChvError> {
+                self.log.cp_releases.lock().unwrap().push((
+                    volume_id.to_string(),
+                    epoch,
+                    reason.to_string(),
+                ));
+                Ok(())
+            }
+
+            async fn get(
+                &self,
+                _volume_id: &str,
+            ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+            {
+                Ok(None)
+            }
+
+            async fn report_volume_lease_violation(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _epoch: u64,
+                _kind: &str,
+                _reason: &str,
+            ) -> Result<bool, ChvError> {
+                Ok(true)
+            }
+        }
+
+        let log = Arc::new(TestLeaseLog::default());
+        (
+            VolumeLeaseManager::new(
+                Arc::new(Granting { log: log.clone() }),
+                Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                    stord_socket,
+                )),
+                "node-1",
+                cache,
+                None,
+            ),
+            log,
+        )
     }
 
     /// Like [`test_cache`] but vm-1 carries two disks — one with an
@@ -2769,10 +3435,30 @@ mod tests {
     #[derive(Clone, Default)]
     struct StordOpenLog {
         opens: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// E07.2b: the options the agent threaded into each open.
+        open_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         /// #711 review: closes the agent issued, so a test can pin that a
         /// failed attach unwinds the session it just opened.
         closes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// Unwind coverage: detaches the agent issued, as
+        /// `(volume_id, vm_id)`.
+        detaches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// Attaches the agent issued, as `(volume_id, vm_id, handle)`, so a
+        /// test can prove an attachment repair reused the cached session
+        /// instead of opening a second one.
+        attaches: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// Handles whose attach answers the in-band `NOT_FOUND` stord returns
+        /// for a missing/stale session, so the stale-handle branch is
+        /// exercised through the real `check_stord_result` mapping.
+        stale_handles: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
         fail_attach: Arc<std::sync::atomic::AtomicBool>,
+        /// When set, `open_volume` for this volume id answers RPC-OK with an
+        /// in-band error, modelling a backend open failure after the CP grant
+        /// committed.
+        fail_open: Arc<std::sync::Mutex<Option<String>>>,
+        /// When true, `close_volume` answers an in-band error, so a test can
+        /// pin that authority is not released without a confirmed close.
+        fail_close: Arc<std::sync::atomic::AtomicBool>,
     }
 
     struct MockStordOk {
@@ -2795,11 +3481,28 @@ mod tests {
         ) -> Result<Response<chv_stord_api::chv_stord_api::OpenVolumeResponse>, Status> {
             let inner = req.into_inner();
             stord_operation_id(inner.meta.clone())?;
-            // #379 PR 1: record the backend class the agent threaded into
-            // this open so the class-plumbing tests can pin it. #533 adds
-            // the locator for the same reason: the A1 vm-nested path and
-            // the A2 re-attach shape are pinned so the standalone-attach
-            // fix cannot silently move an embedded disk's file.
+            if self
+                .opens
+                .fail_open
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|volume_id| volume_id == inner.volume_id)
+            {
+                return Ok(Response::new(
+                    chv_stord_api::chv_stord_api::OpenVolumeResponse {
+                        result: Some(chv_stord_api::chv_stord_api::Result {
+                            status: "error".to_string(),
+                            error_code: "open_failed".to_string(),
+                            human_summary: "simulated backend open failure".to_string(),
+                        }),
+                        volume_id: inner.volume_id,
+                        attachment_handle: String::new(),
+                        export_kind: String::new(),
+                        export_path: String::new(),
+                    },
+                ));
+            }
             self.opens.opens.lock().unwrap().push((
                 inner.volume_id.clone(),
                 inner
@@ -2813,6 +3516,13 @@ mod tests {
                     .map(|b| b.locator.clone())
                     .unwrap_or_default(),
             ));
+            self.opens.open_options.lock().unwrap().push(
+                inner
+                    .backend
+                    .as_ref()
+                    .map(|b| b.options.clone())
+                    .unwrap_or_default(),
+            );
             Ok(Response::new(
                 chv_stord_api::chv_stord_api::OpenVolumeResponse {
                     result: Some(chv_stord_api::chv_stord_api::Result {
@@ -2838,11 +3548,32 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((inner.volume_id, inner.attachment_handle));
+            if self
+                .opens
+                .fail_close
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code: "close_failed".to_string(),
+                    human_summary: "simulated backend close failure".to_string(),
+                }));
+            }
             Ok(Response::new(chv_stord_api::chv_stord_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
                 human_summary: "".to_string(),
             }))
+        }
+        // E07.3: the agent's explicit release path does call this RPC with
+        // the cached epoch. This mock leaves it unimplemented so a test that
+        // asserts a witness release must install a recording witness; a
+        // release against this mock surfaces as the logged witness failure.
+        async fn release_volume_lease(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
         }
         // #522 PR 1: the reconcile suite does not drive the destroy
         // primitive (reconcile never unlinks, by design).
@@ -2877,6 +3608,32 @@ mod tests {
         {
             let inner = req.into_inner();
             stord_operation_id(inner.meta.clone())?;
+            self.opens.attaches.lock().unwrap().push((
+                inner.volume_id.clone(),
+                inner.vm_id.clone(),
+                inner.attachment_handle.clone(),
+            ));
+            if self
+                .opens
+                .stale_handles
+                .lock()
+                .unwrap()
+                .remove(&inner.attachment_handle)
+            {
+                return Ok(Response::new(
+                    chv_stord_api::chv_stord_api::AttachVolumeToVmResponse {
+                        result: Some(chv_stord_api::chv_stord_api::Result {
+                            status: "error".to_string(),
+                            error_code: "NOT_FOUND".to_string(),
+                            human_summary: "session not found".to_string(),
+                        }),
+                        volume_id: inner.volume_id.clone(),
+                        vm_id: inner.vm_id.clone(),
+                        export_kind: String::new(),
+                        export_path: String::new(),
+                    },
+                ));
+            }
             if self
                 .opens
                 .fail_attach
@@ -2914,7 +3671,13 @@ mod tests {
             &self,
             req: Request<chv_stord_api::chv_stord_api::DetachVolumeFromVmRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
-            stord_operation_id(req.into_inner().meta)?;
+            let inner = req.into_inner();
+            stord_operation_id(inner.meta)?;
+            self.opens
+                .detaches
+                .lock()
+                .unwrap()
+                .push((inner.volume_id, inner.vm_id));
             Ok(Response::new(chv_stord_api::chv_stord_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -3051,6 +3814,10 @@ mod tests {
     struct NwdCallLog {
         ensured_networks: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         firewall_calls: std::sync::Arc<std::sync::Mutex<Vec<FirewallCall>>>,
+        /// Unwind coverage: NICs the agent detached, in call order.
+        detached_nics: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// When true, `attach_vm_nic` answers an in-band error.
+        fail_attach: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[derive(Clone, Default)]
@@ -3120,6 +3887,23 @@ mod tests {
             let inner = req.into_inner();
             nwd_operation_id(inner.meta.clone())?;
             let nic = inner.nic.unwrap();
+            if self
+                .calls
+                .fail_attach
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Response::new(
+                    chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
+                        result: Some(chv_nwd_api::chv_nwd_api::Result {
+                            status: "error".to_string(),
+                            error_code: "attach_failed".to_string(),
+                            human_summary: "simulated NIC attach failure".to_string(),
+                        }),
+                        namespace_handle: String::new(),
+                        tap_handle: String::new(),
+                    },
+                ));
+            }
             Ok(Response::new(
                 chv_nwd_api::chv_nwd_api::AttachVmNicResponse {
                     result: Some(chv_nwd_api::chv_nwd_api::Result {
@@ -3136,7 +3920,9 @@ mod tests {
             &self,
             req: Request<chv_nwd_api::chv_nwd_api::DetachVmNicRequest>,
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
-            nwd_operation_id(req.into_inner().meta)?;
+            let inner = req.into_inner();
+            nwd_operation_id(inner.meta)?;
+            self.calls.detached_nics.lock().unwrap().push(inner.nic_id);
             Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -3512,6 +4298,150 @@ mod tests {
         );
     }
 
+    fn direct_test_cache() -> NodeCache {
+        use crate::cache::DesiredStateFragment;
+        NodeCache {
+            node_state: "TenantReady".to_string(),
+            vm_fragments: {
+                let mut m = HashMap::new();
+                m.insert("vm-1".to_string(), DesiredStateFragment {
+                    id: "vm-1".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-direct","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-static","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#.to_vec(),
+                    policy_json: vec![],
+                    updated_at: "2024-01-01T00:00:00Z".to_string(),
+                    updated_by: "cp".to_string(),
+                });
+                m
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Two disks where the second cannot possibly open: an `nfs` disk with no
+    /// export identity is refused by `locator_options`. Preflight must reject
+    /// it before the first disk is opened, so no stord session or lease is
+    /// ever created.
+    fn preflight_test_cache() -> NodeCache {
+        use crate::cache::DesiredStateFragment;
+        NodeCache {
+            node_state: "TenantReady".to_string(),
+            vm_fragments: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "vm-1".to_string(),
+                    DesiredStateFragment {
+                        id: "vm-1".to_string(),
+                        kind: "vm".to_string(),
+                        generation: "1".to_string(),
+                        spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-1"},{"volume_id":"vol-2","backend_class":"nfs"}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#.to_vec(),
+                        policy_json: vec![],
+                        updated_at: "2024-01-01T00:00:00Z".to_string(),
+                        updated_by: "cp".to_string(),
+                    },
+                );
+                m
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_vm_preflights_every_disk_before_opening_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(preflight_test_cache()));
+        let (manager, _lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_vms().await.unwrap();
+
+        let opened = opens.opens.lock().unwrap().clone();
+        assert!(
+            opened.is_empty(),
+            "the valid first disk must never be opened when a later disk fails preflight: {opened:?}"
+        );
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "a VM must not be created from an un-preflighted spec"
+        );
+        let cache = cache.lock().await;
+        assert!(
+            cache.volume_handles.is_empty(),
+            "no handle may be recorded for an unopened disk: {:?}",
+            cache.volume_handles
+        );
+        assert!(
+            cache.volume_leases.is_empty(),
+            "no lease hint may survive a refused preflight: {:?}",
+            cache.volume_leases
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_vm_threads_disk_direct_flag_to_hypervisor_config() {
+        // E07.2d: a reconcile (re-)attach rebuilds the VmConfig from the
+        // cached spec, so the O_DIRECT decision must ride it — a
+        // respawned/reattached VMM must not silently switch a migratable
+        // disk back to buffered I/O. vol-direct carries the flag;
+        // vol-static (the explicit non-migratable opt-out) does not.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(direct_test_cache())),
+            VmRuntime::new(mock.clone()),
+            stord_socket.clone(),
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(test_volume_leases(stord_socket));
+        rec.reconcile_vms().await.unwrap();
+
+        let vms = mock.vms.lock().unwrap();
+        let config = vms.get("vm-1").expect("vm-1 created");
+        let direct = config
+            .disks
+            .iter()
+            .find(|d| d.id.as_deref() == Some("vol-direct"))
+            .expect("vol-direct disk");
+        assert!(
+            direct.direct,
+            "a migratable nfs disk must keep O_DIRECT through a reconcile re-attach"
+        );
+        let static_disk = config
+            .disks
+            .iter()
+            .find(|d| d.id.as_deref() == Some("vol-static"))
+            .expect("vol-static disk");
+        assert!(
+            !static_disk.direct,
+            "an absent direct flag must stay buffered (no inferred O_DIRECT)"
+        );
+    }
+
     /// #711 review: a failed in-band attach in `prepare_vm_resources` must
     /// close the session its own `open_volume` just created, or the
     /// stranded `open` row blocks `destroy_volume` forever.
@@ -3544,6 +4474,450 @@ mod tests {
             [("vol-1".to_string(), "handle-vol-1".to_string())],
             "the first opened volume must be closed after its attach fails"
         );
+    }
+
+    /// Finding D (cancellation safety): dropping an uncommitted guard after
+    /// `record_open` (a client disconnect / dropped future) must still close
+    /// the session and release the lease, not leak them.
+    #[tokio::test]
+    async fn dropping_a_prepared_volumes_guard_closes_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let grant = manager
+            .grant_for_open("vol-1", "nfs", "/mnt/shared/vol-1.img", "op-create", false)
+            .await
+            .unwrap()
+            .expect("nfs grant");
+        let stord = StordClient::connect(&stord_socket).await.unwrap();
+        let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &cache,
+            Some(&stord),
+            None,
+            Some(&manager),
+            "vm-1",
+            "op-create",
+            crate::volume_lease_client::REASON_VM_DELETE,
+        );
+        prepared.record_grant(
+            "vol-1",
+            Some(grant.lease_epoch),
+            "nfs",
+            "/mnt/shared/vol-1.img",
+        );
+        prepared.record_open("vol-1", "handle-vol-1");
+        prepared.record_attached("vol-1");
+        cache
+            .lock()
+            .await
+            .volume_handles
+            .insert("vol-1".to_string(), "handle-vol-1".to_string());
+        prepared.record_cache_handle("vol-1");
+
+        drop(prepared);
+
+        // The cleanup is scheduled on the runtime; wait for it to finish.
+        for _ in 0..200 {
+            let released = !lease_log.cp_releases.lock().unwrap().is_empty();
+            let hint_cleared = cache.lock().await.volume_leases.is_empty();
+            if released && hint_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "vm-1".to_string())],
+            "cancellation cleanup must detach the attached volume"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "handle-vol-1".to_string())],
+            "cancellation cleanup must close the session"
+        );
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 1, "vm_delete".to_string())],
+            "the lease is released only after the confirmed close"
+        );
+        assert!(
+            cache.lock().await.volume_handles.is_empty(),
+            "the cache handle is removed after the cleanup close"
+        );
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "the lease hint is cleared after the release"
+        );
+    }
+
+    /// Finding D: when the cancellation cleanup cannot confirm the close, it
+    /// must keep the handle and the durable lease hint for a later retry.
+    #[tokio::test]
+    async fn dropping_a_prepared_volumes_guard_keeps_the_hint_when_close_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        opens
+            .fail_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let grant = manager
+            .grant_for_open("vol-1", "nfs", "/mnt/shared/vol-1.img", "op-create", false)
+            .await
+            .unwrap()
+            .expect("nfs grant");
+        let stord = StordClient::connect(&stord_socket).await.unwrap();
+        let mut prepared = PreparedVolumes::new();
+        prepared.bind(
+            &cache,
+            Some(&stord),
+            None,
+            Some(&manager),
+            "vm-1",
+            "op-create",
+            crate::volume_lease_client::REASON_VM_DELETE,
+        );
+        prepared.record_grant(
+            "vol-1",
+            Some(grant.lease_epoch),
+            "nfs",
+            "/mnt/shared/vol-1.img",
+        );
+        prepared.record_open("vol-1", "handle-vol-1");
+
+        drop(prepared);
+
+        for _ in 0..200 {
+            if !opens.closes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), "handle-vol-1".to_string())],
+            "the cleanup attempted the close"
+        );
+        assert!(
+            lease_log.cp_releases.lock().unwrap().is_empty(),
+            "an unconfirmed close must not release authority"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.epoch),
+            Some(1),
+            "the durable hint stays for the next cleanup/reconcile"
+        );
+    }
+
+    /// Finding 2 (shared unwind): when a later disk's open fails, every
+    /// volume the create path already opened+attached is given back —
+    /// detach, confirmed close, lease release — and no VM is recorded.
+    #[tokio::test]
+    async fn prepare_vm_unwinds_opened_volumes_when_a_later_open_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+        opens
+            .fail_open
+            .lock()
+            .unwrap()
+            .replace("vol-static".to_string());
+
+        let cache = Arc::new(tokio::sync::Mutex::new(direct_test_cache()));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_vms().await.unwrap();
+
+        assert!(
+            mock.vms.lock().unwrap().is_empty(),
+            "a VM must not be created from half-prepared resources"
+        );
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-direct".to_string(), "vm-1".to_string())],
+            "the already-attached volume must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-direct".to_string(), "handle-vol-direct".to_string())],
+            "its session must be closed before the failure propagates"
+        );
+        assert_eq!(
+            lease_log
+                .cp_releases
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(volume_id, epoch, _)| (volume_id.as_str(), *epoch))
+                .collect::<Vec<_>>(),
+            [("vol-static", 1), ("vol-direct", 1)],
+            "the failed open's grant and the closed volume's lease are both released"
+        );
+        assert!(
+            cache.lock().await.volume_handles.is_empty(),
+            "the closed session's cached handle must be gone"
+        );
+    }
+
+    /// Finding 2: a NIC attach failure unwinds the volumes that path already
+    /// opened (the NIC itself was never attached, so it is not detached).
+    #[tokio::test]
+    async fn prepare_vm_unwinds_volumes_and_leases_when_a_nic_attach_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        let nwd_calls = start_mock_nwd(&nwd_socket).await;
+        nwd_calls
+            .fail_attach
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cache = Arc::new(tokio::sync::Mutex::new(direct_test_cache()));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_vms().await.unwrap();
+
+        assert!(mock.vms.lock().unwrap().is_empty());
+        let mut detached = opens.detaches.lock().unwrap().clone();
+        detached.sort();
+        assert_eq!(
+            detached,
+            vec![
+                ("vol-direct".to_string(), "vm-1".to_string()),
+                ("vol-static".to_string(), "vm-1".to_string()),
+            ],
+            "both attached volumes must be detached"
+        );
+        let mut closed = opens.closes.lock().unwrap().clone();
+        closed.sort();
+        assert_eq!(
+            closed,
+            vec![
+                ("vol-direct".to_string(), "handle-vol-direct".to_string()),
+                ("vol-static".to_string(), "handle-vol-static".to_string()),
+            ],
+            "both sessions must be closed"
+        );
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().len(),
+            2,
+            "both committed leases must be released after their close"
+        );
+        assert!(cache.lock().await.volume_handles.is_empty());
+        assert!(
+            nwd_calls.detached_nics.lock().unwrap().is_empty(),
+            "the NIC whose attach failed was never recorded as attached"
+        );
+    }
+
+    /// Finding 2: a runtime create failure after a successful prepare gives
+    /// the volumes, their leases and the attached NIC back, and drops the
+    /// cache's attachment record so the next tick re-prepares from scratch.
+    #[tokio::test]
+    async fn reconcile_create_failure_unwinds_the_prepared_volumes_and_nic() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        let nwd_calls = start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(direct_test_cache()));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        *mock.fail_create.lock().unwrap() = true;
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_vms().await.unwrap();
+
+        assert!(mock.vms.lock().unwrap().is_empty());
+        let mut detached = opens.detaches.lock().unwrap().clone();
+        detached.sort();
+        assert_eq!(
+            detached,
+            vec![
+                ("vol-direct".to_string(), "vm-1".to_string()),
+                ("vol-static".to_string(), "vm-1".to_string()),
+            ],
+            "both attached volumes must be detached"
+        );
+        assert_eq!(
+            nwd_calls.detached_nics.lock().unwrap().as_slice(),
+            ["vm-1-net-1".to_string()],
+            "the attached NIC must be detached"
+        );
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().len(),
+            2,
+            "both committed leases must be released after their close"
+        );
+        let cache = cache.lock().await;
+        assert!(cache.volume_handles.is_empty());
+        assert!(
+            cache.vm_attachment_state("vm-1").is_none(),
+            "the unwound attachment record must not claim the volumes/NIC"
+        );
+    }
+
+    /// Finding 3: a reconcile re-attach releases authority only after a
+    /// confirmed close. A failed close keeps the lease hint so another node
+    /// cannot write the export while the old session may still hold it.
+    #[tokio::test]
+    async fn reconcile_reattach_keeps_the_lease_when_the_close_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+        opens
+            .fail_attach
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        opens
+            .fail_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cache = Arc::new(tokio::sync::Mutex::new(direct_test_cache()));
+        {
+            let mut cache = cache.lock().await;
+            cache
+                .volume_handles
+                .insert("vol-direct".to_string(), "handle-vol-direct".to_string());
+            cache
+                .volume_handles
+                .insert("vol-static".to_string(), "handle-vol-static".to_string());
+        }
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_volumes().await.unwrap();
+
+        assert!(
+            lease_log.cp_releases.lock().unwrap().is_empty(),
+            "an unconfirmed close must not release authority"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.volume_handles.len(),
+            2,
+            "the pre-existing cached handles stay so the next tick retries"
+        );
+        assert_eq!(
+            cache.volume_leases.get("vol-direct").map(|hint| hint.epoch),
+            Some(1),
+            "the lease hint survives a failed close"
+        );
+    }
+
+    /// Finding 3: the confirmed-close path still releases authority, matching
+    /// the create paths.
+    #[tokio::test]
+    async fn reconcile_reattach_releases_the_lease_after_a_confirmed_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+        opens
+            .fail_attach
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cache = Arc::new(tokio::sync::Mutex::new(direct_test_cache()));
+        {
+            let mut cache = cache.lock().await;
+            cache
+                .volume_handles
+                .insert("vol-direct".to_string(), "handle-vol-direct".to_string());
+            cache
+                .volume_handles
+                .insert("vol-static".to_string(), "handle-vol-static".to_string());
+        }
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+        rec.reconcile_volumes().await.unwrap();
+
+        let released = {
+            let releases = lease_log.cp_releases.lock().unwrap();
+            let mut released = releases
+                .iter()
+                .map(|(volume_id, epoch, _)| (volume_id.clone(), *epoch))
+                .collect::<Vec<_>>();
+            released.sort();
+            released
+        };
+        assert_eq!(
+            released,
+            [("vol-direct".to_string(), 1), ("vol-static".to_string(), 1)],
+            "each confirmed close releases the lease it opened"
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
     }
 
     #[tokio::test]
@@ -3604,6 +4978,288 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reattach_disk_refuses_to_guess_an_absent_desired_state_spec() {
+        // The pair set and the disk-spec map come from the same cache, so an
+        // absent entry is a bug. Defaulting it to `local` would silently
+        // re-attach a fresh file under runtime_dir (ADR-031 §2), so the
+        // resolution fails closed instead.
+        let specs: std::collections::HashMap<(String, String), crate::spec::DiskSpec> =
+            std::collections::HashMap::new();
+        let error = Reconciler::reattach_disk("vm-1", "vol-1", &specs)
+            .expect_err("an absent spec must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vm-1"), "{message}");
+        assert!(message.contains("vol-1"), "{message}");
+        assert!(
+            message.contains("refusing to guess its backend class"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_on_invalid_locator_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-bad","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"vmdk","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-bad".to_string(), "handle-vol-bad".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("invalid locator options must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vol-bad"), "{message}");
+        assert!(message.contains("nfs.image_type"), "{message}");
+        assert!(message.contains("vmdk"), "{message}");
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted for a disk with invalid locator options"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_when_nfs_identity_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs"}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("a class-nfs disk without its export identity must fail the pass");
+        let message = error.to_string();
+        assert!(message.contains("vol-nfs"), "{message}");
+        assert!(
+            message.contains("class nfs requires the export identity"),
+            "{message}"
+        );
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted without the export identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_fails_the_pass_on_an_unsafe_nfs_volume_id() {
+        // The reconcile path parses a desired-state spec without running
+        // VmSpec::validate, so the nfs locator seam is the load-bearing
+        // guard against joining `../x` into the export mount.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"../escape","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("../escape".to_string(), "handle-escape".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        let error = rec
+            .reconcile_volumes()
+            .await
+            .expect_err("an unsafe volume id must fail the pass");
+        assert!(error.to_string().contains("not a safe id"), "{error}");
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "no open may be attempted for an unsafe volume id"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_volumes_reattach_forwards_the_nfs_export_identity() {
+        // E07.2b: a restart with an `nfs` disk must re-open it with the
+        // full export identity, not guess it from the class alone.
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket.clone(),
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(test_volume_leases(stord_socket));
+        rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            opens.opens.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-nfs.img".to_string(),
+            )]
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one re-attach open");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// E07 review finding 2: a second reconcile pass over an already-live
+    /// `nfs` open must not re-enter the grant. Same-epoch re-entry is
+    /// idempotent at the CP but increments the local `live_opens`; repeated
+    /// passes would leave phantom opens that a single confirmed close cannot
+    /// release. The first pass still opens exactly once.
+    #[tokio::test]
+    async fn reconcile_reattach_skips_a_volume_with_a_live_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let lease_manager = manager.clone();
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager);
+
+        rec.reconcile_volumes().await.unwrap();
+        rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            opens.opens.lock().unwrap().len(),
+            1,
+            "the second pass must not re-open or re-enter the same live grant"
+        );
+        assert!(
+            lease_manager.has_live_open("vol-nfs"),
+            "the first pass left one confirmed live open"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-nfs")
+                .map(|hint| hint.epoch),
+            Some(1),
+            "the hint still names the live epoch"
+        );
+
+        // One confirmed close must now release the single grant; an inflated
+        // live-open count would keep it held.
+        lease_manager
+            .release("vol-nfs", REASON_VM_DELETE)
+            .await
+            .expect("confirmed close releases the lease");
+        assert_eq!(
+            lease_log.cp_releases.lock().unwrap().as_slice(),
+            [("vol-nfs".to_string(), 1, REASON_VM_DELETE.to_string())],
+            "exactly one release is required for the one live open"
+        );
+        assert!(!lease_manager.has_live_open("vol-nfs"));
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-nfs"));
+    }
+
     /// #711 review: the A2 re-attach loop must unwind the session its own
     /// open just created when the in-band attach fails, matching the create
     /// paths; otherwise a stray `open` row can outlive the retry.
@@ -3648,6 +5304,243 @@ mod tests {
             ],
             "each failed re-attach must close the session it opened"
         );
+    }
+
+    struct ReattachFixture {
+        opens: StordOpenLog,
+        cache: Arc<tokio::sync::Mutex<NodeCache>>,
+        manager: VolumeLeaseManager,
+        lease_log: Arc<TestLeaseLog>,
+        rec: Reconciler,
+    }
+
+    /// A legacy reconciler over an `nfs` volume pair (`vm-1`, `vol-nfs`) with
+    /// a pre-existing cached handle, plus a mock stord that records opens,
+    /// attaches, and closes. Models a restart where the handle survived but
+    /// the per-process live-open accounting has to be rebuilt.
+    async fn nfs_reattach_fixture() -> (tempfile::TempDir, ReattachFixture) {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mut cache = class_test_cache();
+        cache
+            .vm_fragments
+            .get_mut("vm-1")
+            .expect("vm-1 fragment")
+            .spec_json = br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-nfs","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#.to_vec();
+        cache
+            .volume_handles
+            .insert("vol-nfs".to_string(), "handle-vol-nfs".to_string());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await
+        .with_volume_leases(manager.clone());
+        (
+            dir,
+            ReattachFixture {
+                opens,
+                cache,
+                manager,
+                lease_log,
+                rec,
+            },
+        )
+    }
+
+    /// E07 review finding 2: an open that succeeded followed by a failed
+    /// attach whose unwind could not close the session used to be skipped
+    /// forever (`has_live_open` alone). The next pass must repair the
+    /// attachment on the **cached** session — no second open, no second grant
+    /// — and only then become a steady-state skip.
+    #[tokio::test]
+    async fn reconcile_repairs_a_failed_attach_that_could_not_close() {
+        let (_dir, mut fx) = nfs_reattach_fixture().await;
+        fx.opens
+            .fail_attach
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.opens
+            .fail_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        fx.rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(fx.opens.opens.lock().unwrap().len(), 1, "one open");
+        assert_eq!(
+            fx.opens.attaches.lock().unwrap().len(),
+            1,
+            "the first attach failed"
+        );
+        assert_eq!(fx.opens.closes.lock().unwrap().len(), 1, "one close");
+        assert!(fx.manager.has_live_open("vol-nfs"));
+        assert!(
+            !fx.manager.is_attached("vol-nfs", "vm-1"),
+            "a failed attach must not be recorded as attached"
+        );
+        assert_eq!(fx.lease_log.cp_acquires.lock().unwrap().len(), 1);
+
+        // Recovery pass: the cached session accepts the attach.
+        fx.opens
+            .fail_attach
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fx.opens
+            .fail_close
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fx.rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            fx.opens.opens.lock().unwrap().len(),
+            1,
+            "repair must reuse the cached session, not open a second one"
+        );
+        assert_eq!(
+            fx.lease_log.cp_acquires.lock().unwrap().len(),
+            1,
+            "repair must not acquire a second grant"
+        );
+        assert_eq!(
+            fx.opens.attaches.lock().unwrap().as_slice(),
+            [
+                (
+                    "vol-nfs".to_string(),
+                    "vm-1".to_string(),
+                    "handle-vol-nfs".to_string()
+                ),
+                (
+                    "vol-nfs".to_string(),
+                    "vm-1".to_string(),
+                    "handle-vol-nfs".to_string()
+                ),
+            ],
+            "the repair attaches through the cached handle"
+        );
+        assert!(fx.manager.is_attached("vol-nfs", "vm-1"));
+        assert_eq!(
+            fx.cache
+                .lock()
+                .await
+                .volume_handles
+                .get("vol-nfs")
+                .map(String::as_str),
+            Some("handle-vol-nfs"),
+            "the confirmed handle stays cached"
+        );
+
+        // Steady state: the confirmed pair is skipped, exactly like the
+        // pre-existing two-pass idempotence test.
+        fx.rec.reconcile_volumes().await.unwrap();
+        assert_eq!(fx.opens.opens.lock().unwrap().len(), 1);
+        assert_eq!(fx.opens.attaches.lock().unwrap().len(), 2);
+
+        // One confirmed close releases the single underlying grant.
+        fx.manager
+            .release("vol-nfs", REASON_VM_DELETE)
+            .await
+            .expect("confirmed close releases the lease");
+        assert_eq!(
+            fx.lease_log.cp_releases.lock().unwrap().len(),
+            1,
+            "repair did not inflate the live-open count"
+        );
+    }
+
+    /// A stale cached session (`NOT_FOUND`) cannot be repaired in place: it
+    /// must be closed and released through the normal confirmed path, then the
+    /// same pass falls through to a full open + attach.
+    #[tokio::test]
+    async fn reconcile_closes_a_stale_session_and_falls_through_to_a_full_open() {
+        let (_dir, mut fx) = nfs_reattach_fixture().await;
+        fx.opens
+            .fail_attach
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.opens
+            .fail_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.rec.reconcile_volumes().await.unwrap();
+        assert!(fx.manager.has_live_open("vol-nfs"));
+        assert_eq!(fx.opens.opens.lock().unwrap().len(), 1);
+
+        // The cached handle is now gone at stord; repair answers NOT_FOUND.
+        // Consuming the marker models a fresh handle from the re-open.
+        fx.opens
+            .fail_attach
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fx.opens
+            .fail_close
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fx.opens
+            .stale_handles
+            .lock()
+            .unwrap()
+            .insert("handle-vol-nfs".to_string());
+        fx.rec.reconcile_volumes().await.unwrap();
+
+        assert!(
+            fx.opens
+                .closes
+                .lock()
+                .unwrap()
+                .contains(&("vol-nfs".to_string(), "handle-vol-nfs".to_string())),
+            "the stale session is closed through the confirmed path"
+        );
+        assert_eq!(
+            fx.lease_log.cp_releases.lock().unwrap().len(),
+            1,
+            "authority is released only after the stale close is confirmed"
+        );
+        assert_eq!(
+            fx.opens.opens.lock().unwrap().len(),
+            2,
+            "the fall-through opens a fresh session"
+        );
+        assert_eq!(
+            fx.lease_log.cp_acquires.lock().unwrap().len(),
+            2,
+            "the fresh session takes a new grant"
+        );
+        assert!(fx.manager.is_attached("vol-nfs", "vm-1"));
+    }
+
+    /// A confirmed detach clears the per-pair attachment proof, so the next
+    /// pass re-attaches instead of assuming the pair is still served.
+    #[tokio::test]
+    async fn confirmed_detach_lets_the_next_pass_reattach() {
+        let (_dir, mut fx) = nfs_reattach_fixture().await;
+        fx.rec.reconcile_volumes().await.unwrap();
+        assert!(fx.manager.is_attached("vol-nfs", "vm-1"));
+        assert_eq!(fx.opens.opens.lock().unwrap().len(), 1);
+
+        // This is exactly what the detach/cleanup/unwind paths call after a
+        // confirmed `detach_volume_from_vm`.
+        fx.manager.mark_detached("vol-nfs", "vm-1");
+        assert!(!fx.manager.is_attached("vol-nfs", "vm-1"));
+
+        fx.rec.reconcile_volumes().await.unwrap();
+
+        assert_eq!(
+            fx.opens.opens.lock().unwrap().len(),
+            1,
+            "the session is still live, so the re-attach reuses it"
+        );
+        assert_eq!(
+            fx.opens.attaches.lock().unwrap().len(),
+            2,
+            "the next pass re-attaches after the confirmed detach"
+        );
+        assert!(fx.manager.is_attached("vol-nfs", "vm-1"));
     }
 
     fn network_fragment_cache(firewall_rules: &str) -> NodeCache {
@@ -4020,6 +5913,148 @@ mod tests {
             rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
             "Running"
         );
+    }
+
+    /// E07 D-CL1 rule 3: legacy reconcile must never start or re-create a VM
+    /// that lease-loss enforcement fenced, whatever the fence action. This is
+    /// the "no auto-resume" half of the enforcement ladder; the fence is only
+    /// lifted by an explicit successful StartVm/RebootVm or a delete.
+    #[tokio::test]
+    async fn lease_fenced_vm_is_neither_started_nor_recreated() {
+        use crate::cache::{LeaseFence, LeaseFenceAction};
+
+        for action in [
+            LeaseFenceAction::Paused,
+            LeaseFenceAction::Stopped,
+            LeaseFenceAction::Unfenced,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let stord_socket = dir.path().join("stord.sock");
+            let nwd_socket = dir.path().join("nwd.sock");
+            start_mock_stord(&stord_socket).await;
+            start_mock_nwd(&nwd_socket).await;
+
+            // Branch 1: a Stopped VM that desired-state Running would
+            // normally be started.
+            let mock = std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            );
+            let runtime = VmRuntime::new(mock);
+            let config = VmConfig {
+                vm_id: "vm-1".to_string(),
+                cpus: 1,
+                memory_bytes: 1024,
+                kernel_path: PathBuf::from("/dev/null"),
+                firmware_path: None,
+                disks: vec![],
+                nics: vec![],
+                api_socket_path: dir.path().join("vms/vm-1/vm.sock"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+            };
+            runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+            runtime.stop_vm("vm-1", false, None).await.unwrap();
+
+            let mut cache = test_cache();
+            cache.record_lease_fence(
+                "vm-1",
+                LeaseFence {
+                    volume_id: "vol-1".to_string(),
+                    epoch: 7,
+                    action,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                },
+            );
+            let mut rec = Reconciler::new_legacy(
+                Arc::new(tokio::sync::Mutex::new(cache)),
+                runtime,
+                stord_socket.clone(),
+                nwd_socket.clone(),
+                dir.path().to_path_buf(),
+                Arc::new(MigrationTaskRegistry::new()),
+            )
+            .await;
+            rec.reconcile_vms().await.unwrap();
+            assert_eq!(
+                rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+                "Stopped",
+                "{action:?}: a fenced VM must not be started"
+            );
+
+            // Branch 2: a Failed VM that the recovery branch would normally
+            // delete, re-create, and start.
+            let mock = std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            );
+            let runtime = VmRuntime::new(mock);
+            runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+            runtime
+                .record_failure("vm-1", "1", "injected create failure")
+                .await;
+            assert_eq!(runtime.get("vm-1").await.unwrap().runtime_status, "Failed");
+
+            let mut cache = test_cache();
+            cache.record_lease_fence(
+                "vm-1",
+                LeaseFence {
+                    volume_id: "vol-1".to_string(),
+                    epoch: 7,
+                    action,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                },
+            );
+            let mut rec = Reconciler::new_legacy(
+                Arc::new(tokio::sync::Mutex::new(cache)),
+                runtime,
+                stord_socket.clone(),
+                nwd_socket.clone(),
+                dir.path().to_path_buf(),
+                Arc::new(MigrationTaskRegistry::new()),
+            )
+            .await;
+            rec.reconcile_vms().await.unwrap();
+            assert_eq!(
+                rec.vm_runtime().get("vm-1").await.unwrap().runtime_status,
+                "Failed",
+                "{action:?}: the Failed-recovery branch must not re-create a fenced VM"
+            );
+
+            // Branch 3: the desired VM is absent from the runtime, so the
+            // CREATE pass (which has no runtime record to consult) would
+            // normally provision and boot it from the fragment.
+            let mock = std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            );
+            let runtime = VmRuntime::new(mock.clone());
+            let mut cache = test_cache();
+            cache.record_lease_fence(
+                "vm-1",
+                LeaseFence {
+                    volume_id: "vol-1".to_string(),
+                    epoch: 7,
+                    action,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                },
+            );
+            let mut rec = Reconciler::new_legacy(
+                Arc::new(tokio::sync::Mutex::new(cache)),
+                runtime,
+                stord_socket,
+                nwd_socket,
+                dir.path().to_path_buf(),
+                Arc::new(MigrationTaskRegistry::new()),
+            )
+            .await;
+            rec.reconcile_vms().await.unwrap();
+            assert!(
+                mock.vms.lock().unwrap().get("vm-1").is_none(),
+                "{action:?}: the create pass must not provision or boot a fenced VM"
+            );
+        }
     }
 
     /// Adapter wrapper that forwards every call to an inner mock but injects a

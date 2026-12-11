@@ -10,7 +10,7 @@ use crate::router::AppState;
 use crate::BffError;
 use chv_common::hypervisor::HypervisorOverrides;
 use chv_controlplane_store::{
-    PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
+    NodeRepository, PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -763,8 +763,9 @@ pub async fn create_vm(
                 Some(class.to_string())
             } else {
                 return Err(BffError::BadRequest(format!(
-                    "unknown storage_class '{}': must be one of local, iscsi, ceph, lvm",
-                    class
+                    "unknown storage_class '{}': must be one of {}",
+                    class,
+                    chv_hypervisor_api::resources::BACKEND_CLASSES.join(", ")
                 )));
             }
         }
@@ -826,6 +827,22 @@ pub async fn create_vm(
     record_placement_decision(placement.policy);
     let node_id = placement.chosen_node_id.clone();
     tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
+
+    // E07.2b: an `nfs` boot disk additionally requires fresh, eligible,
+    // and still-advertised export facts on the node placement chose. The
+    // gate reads on the transaction's own connection (the BFF test pool
+    // is one connection). A refusal rolls the transaction back before any
+    // row is written.
+    if storage_class.as_deref() == Some("nfs") {
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+            .map_err(|e| BffError::Internal(format!("invalid placement node id: {e}")))?;
+        if let Some(reason) =
+            NodeRepository::node_nfs_placement_rejection_on(&mut tx, &node, "vm create").await?
+        {
+            tracing::warn!(%node_id, "create_vm: rejecting nfs placement without eligible facts");
+            return Err(super::volumes::nfs_placement_error(reason));
+        }
+    }
 
     // Insert VM. `placement_generation` starts at 1: this insert is the VM's
     // first placement commit, and later moves fence on the stored value.
@@ -930,10 +947,18 @@ pub async fn create_vm(
     }
 
     // Insert volume
+    //
+    // E07.2b (ADR-031 §3): the boot volume is a cluster-created volume, so
+    // it takes the API default `migratable = true` and stord provisions it
+    // raw (`set_len` on `{volume_id}.img`, never a qcow2 body). Relying on
+    // the schema default would silently record `migratable = 0` here and
+    // make every BFF-created VM ineligible for live migration — the
+    // column's backfill default exists only for rows that predate the
+    // promise.
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'raw', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)

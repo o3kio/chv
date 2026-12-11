@@ -1933,6 +1933,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -2016,6 +2017,7 @@ async fn report_service_versions_refreshes_the_node_row_agent_version() {
     let service = InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     InventoryService::report_service_versions(
         &service,
@@ -2114,6 +2116,7 @@ async fn test_enrollment_registers_fabric_identity() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -2153,6 +2156,7 @@ async fn test_enrollment_registers_fabric_identity() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     crate::inventory::InventoryService::report_node_inventory(
         &inventory_service,
@@ -2181,6 +2185,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 agent_transport: Default::default(),
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
+                nfs_mount: None,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -2251,6 +2256,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -2349,6 +2355,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -2419,6 +2426,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -2443,6 +2451,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     crate::inventory::InventoryService::report_node_inventory(
         &inventory_service,
@@ -2471,6 +2480,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 agent_transport: Default::default(),
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
+                nfs_mount: None,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -4174,6 +4184,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -7734,6 +7745,8 @@ async fn clone_volume_creates_target_volume_row() {
                 snapshot_op: None,
                 snapshot_name: None,
                 clone_source_volume_id: None,
+                image_type: None,
+                migratable: None,
                 requested_unix_ms: 1000,
             },
             None,
@@ -7799,6 +7812,8 @@ async fn clone_volume_creates_target_volume_row() {
                 snapshot_op: None,
                 snapshot_name: None,
                 clone_source_volume_id: None,
+                image_type: None,
+                migratable: None,
                 requested_unix_ms: 2000,
             },
             None,
@@ -7852,6 +7867,8 @@ async fn clone_volume_rejects_existing_target() {
                     snapshot_op: None,
                     snapshot_name: None,
                     clone_source_volume_id: None,
+                    image_type: None,
+                    migratable: None,
                     requested_unix_ms: 1000,
                 },
                 None,
@@ -7974,6 +7991,8 @@ async fn seed_clone_source(pool: &StorePool, volume_id: &str, capacity_bytes: i6
                 snapshot_op: None,
                 snapshot_name: None,
                 clone_source_volume_id: None,
+                image_type: None,
+                migratable: None,
                 requested_unix_ms: 1000,
             },
             None,
@@ -8229,6 +8248,8 @@ async fn seed_volume(pool: &StorePool, volume_id: &str, node_id: Option<&str>) {
                 snapshot_op: None,
                 snapshot_name: None,
                 clone_source_volume_id: None,
+                image_type: None,
+                migratable: None,
                 requested_unix_ms: 1000,
             },
             None,
@@ -8652,6 +8673,8 @@ async fn seed_volume_with_class(
                 snapshot_op: None,
                 snapshot_name: None,
                 clone_source_volume_id: None,
+                image_type: None,
+                migratable: None,
                 requested_unix_ms: 1000,
             },
             None,
@@ -8748,6 +8771,73 @@ async fn create_vm_rejects_disk_class_the_node_does_not_offer() {
         other => panic!("expected invalid-argument, got {other:?}"),
     }
     assert_dp4_rejection_journaled_nothing(&pool, "vm-dp4-1", "vol-dp4-a").await;
+}
+
+/// E07.2b: seed the `nfs` mount facts an eligible node reports.
+async fn seed_fresh_nfs_facts(pool: &StorePool, node: &str) {
+    NfsMountRepository::new(pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: NodeId::new(node).unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1_099_511_627_776,
+            available_bytes: 824_633_720_832,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed nfs facts");
+}
+
+#[tokio::test]
+async fn create_vm_nfs_disk_without_facts_returns_503_and_journals_nothing() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-nfs", &["nfs"]).await;
+    let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-miss","backend_class":"nfs"}]}"#;
+
+    let result = service
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-miss", spec))
+        .await;
+    match result {
+        Err(ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!(status, 503, "NFS fact refusals are Unavailable, not 400");
+            assert_eq!(code, "NFS_FACTS_STALE");
+            assert!(message.contains("no NFS mount report"), "got: {message}");
+        }
+        other => panic!("expected 503 NFS_FACTS_STALE, got {other:?}"),
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "a fact refusal must not journal an operation");
+}
+
+#[tokio::test]
+async fn create_vm_nfs_disk_with_fresh_facts_is_accepted() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-nfs", &["nfs"]).await;
+    seed_fresh_nfs_facts(&pool, "node-nfs").await;
+    let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-ok","backend_class":"nfs"}]}"#;
+
+    let ack = service
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-ok", spec))
+        .await
+        .expect("fresh eligible facts must accept");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
 }
 
 #[tokio::test]
@@ -8910,6 +9000,7 @@ async fn report_node_inventory_persists_authority_mode() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         NodeRepository::new(pool.clone()),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
 
     let report = |node: &str, mode: i32| proto::ReportNodeInventoryRequest {
@@ -8937,6 +9028,7 @@ async fn report_node_inventory_persists_authority_mode() {
             agent_transport: Default::default(),
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
+            nfs_mount: None,
         }),
     };
 
@@ -9028,6 +9120,333 @@ async fn report_node_inventory_persists_authority_mode() {
             .unwrap()
             .as_deref(),
         Some("legacy")
+    );
+}
+
+// ── E07.1b: inventory reports persist NFS mount facts ─────────────────
+
+fn nfs_test_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn nfs_test_facts(status: proto::NfsMountStatus) -> proto::NfsMountFacts {
+    proto::NfsMountFacts {
+        mount_path: "/mnt/chv-shared".into(),
+        export_source: "10.0.0.5:/export/chv".into(),
+        fsid: "00000000000000ab".into(),
+        fstype: "nfs4".into(),
+        version: "4.1".into(),
+        options: "rw,vers=4.1,hard,proto=tcp,timeo=600,retrans=2,addr=10.0.0.5".into(),
+        writable: true,
+        sparse_capable: true,
+        uid: Some(9_001),
+        gid: Some(9_002),
+        capacity_bytes: 1_099_511_627_776,
+        available_bytes: 824_633_720_832,
+        validated_unix_ms: 1_700_000_000_000,
+        status: status as i32,
+        detail: String::new(),
+    }
+}
+
+fn nfs_inventory_report(
+    node: &str,
+    nfs_mount: Option<proto::NfsMountFacts>,
+) -> proto::ReportNodeInventoryRequest {
+    proto::ReportNodeInventoryRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: format!("op-{node}"),
+            requested_by: "test".into(),
+            target_node_id: node.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1_000,
+        }),
+        inventory: Some(proto::NodeInventory {
+            node_id: node.into(),
+            hostname: "host-nfs".into(),
+            architecture: "x86_64".into(),
+            cpu_threads: 2,
+            memory_bytes: 1024,
+            storage_classes: vec![],
+            network_capabilities: vec![],
+            hypervisor_capabilities: vec![],
+            labels: std::collections::HashMap::new(),
+            vtep_ip: String::new(),
+            wireguard_public_key: String::new(),
+            underlay_mtu: 0,
+            authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
+            nfs_mount,
+        }),
+    }
+}
+
+fn nfs_test_service(pool: StorePool) -> crate::inventory::InventoryServiceImplementation {
+    crate::inventory::InventoryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool),
+    )
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_nfs_mount_facts() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-healthy").unwrap();
+    let facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+
+    let ack = crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-healthy", Some(facts.clone())),
+        None,
+    )
+    .await
+    .expect("healthy NFS report must succeed");
+    assert_eq!(ack.result.expect("ack result").status, "ok");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("facts row must be persisted");
+
+    assert_eq!(record.mount_path, facts.mount_path);
+    assert_eq!(record.export_source, facts.export_source);
+    assert_eq!(record.fsid, facts.fsid);
+    assert_eq!(record.fstype, facts.fstype);
+    assert_eq!(record.version, facts.version);
+    assert_eq!(record.options.as_deref(), Some(facts.options.as_str()));
+    assert!(record.writable);
+    assert!(record.sparse_capable);
+    assert_eq!(record.uid, Some(9_001));
+    assert_eq!(record.gid, Some(9_002));
+    assert_eq!(record.capacity_bytes, 1_099_511_627_776);
+    assert_eq!(record.available_bytes, 824_633_720_832);
+    assert_eq!(record.validated_unix_ms, facts.validated_unix_ms);
+    assert_eq!(record.status, NfsMountStatus::Ok);
+    assert!(record.detail.is_none());
+    assert!(record.is_eligible());
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_unmounted_status_as_ineligible() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-unmounted").unwrap();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Unmounted);
+    facts.writable = false;
+    facts.sparse_capable = false;
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-unmounted", Some(facts)),
+        None,
+    )
+    .await
+    .expect("an unmounted export is a valid report, not a rejected one");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(record.status, NfsMountStatus::Unmounted);
+    assert!(!record.is_eligible());
+}
+
+#[tokio::test]
+async fn absent_nfs_mount_deletes_previously_persisted_facts() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-withdraw").unwrap();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report(
+            "node-nfs-withdraw",
+            Some(nfs_test_facts(proto::NfsMountStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect("initial report");
+    assert!(NfsMountRepository::new(pool.clone())
+        .get(&node_id)
+        .await
+        .expect("get")
+        .is_some());
+
+    // The node stopped reporting NFS (class disabled or withdrawn): the
+    // facts row must not outlive the report.
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-withdraw", None),
+        None,
+    )
+    .await
+    .expect("withdrawing report must succeed");
+    assert!(NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .is_none());
+}
+
+#[tokio::test]
+async fn unknown_nfs_status_ingests_as_unspecified_and_ineligible() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-unknown-status").unwrap();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+    // A future status integer this control plane does not know.
+    facts.status = 99;
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-unknown-status", Some(facts)),
+        None,
+    )
+    .await
+    .expect("unknown status must not reject the whole report");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(record.status, NfsMountStatus::Unspecified);
+    assert!(!record.is_eligible());
+}
+
+#[tokio::test]
+async fn tombstoned_node_facts_are_not_written() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = NodeId::new("node-nfs-tombstoned").unwrap();
+    NodeRepository::new(pool.clone())
+        .upsert_node(&NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: "host-nfs-tombstoned".into(),
+            display_name: "node-nfs-tombstoned".into(),
+            certificate_serial: None,
+            server_certificate_serial: None,
+            agent_version: None,
+            control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
+            enrolled_unix_ms: 1_000,
+            last_seen_unix_ms: 2_000,
+        })
+        .await
+        .expect("insert node");
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed' WHERE node_id = ?",
+    )
+    .bind(node_id.as_str())
+    .execute(&pool)
+    .await
+    .expect("tombstone node");
+
+    let service = nfs_test_service(pool.clone());
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report(
+            "node-nfs-tombstoned",
+            Some(nfs_test_facts(proto::NfsMountStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect_err("the existing tombstone gate must reject the report");
+
+    assert!(
+        NfsMountRepository::new(pool)
+            .get(&node_id)
+            .await
+            .expect("get")
+            .is_none(),
+        "facts must not be written for a tombstoned node"
+    );
+}
+
+#[tokio::test]
+async fn nfs_freshness_uses_the_callers_boundary() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-fresh").unwrap();
+    let repo = NfsMountRepository::new(pool);
+
+    for (validated, expect_fresh) in [
+        (nfs_test_now_ms() - 44_000, true),
+        (nfs_test_now_ms() - 46_000, false),
+    ] {
+        let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+        facts.validated_unix_ms = validated;
+        crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            nfs_inventory_report("node-nfs-fresh", Some(facts)),
+            None,
+        )
+        .await
+        .expect("report");
+
+        let record = repo.get(&node_id).await.expect("get").expect("row");
+        assert_eq!(
+            record.is_fresh(nfs_test_now_ms(), 45_000),
+            expect_fresh,
+            "validated {} ms ago at a 45 s bound",
+            nfs_test_now_ms() - validated
+        );
+    }
+}
+
+#[tokio::test]
+async fn absurdly_future_nfs_timestamp_is_clamped_to_now() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = nfs_test_service(pool.clone());
+    let node_id = NodeId::new("node-nfs-future").unwrap();
+    let before = nfs_test_now_ms();
+    let mut facts = nfs_test_facts(proto::NfsMountStatus::Ok);
+    facts.validated_unix_ms = before + 10 * 60 * 1000;
+    facts.detail = "clock skew acknowledged".into();
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        nfs_inventory_report("node-nfs-future", Some(facts)),
+        None,
+    )
+    .await
+    .expect("a skewed timestamp must not reject the report");
+
+    let record = NfsMountRepository::new(pool)
+        .get(&node_id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert!(
+        record.validated_unix_ms <= nfs_test_now_ms(),
+        "future timestamp must be clamped to now, got {}",
+        record.validated_unix_ms
+    );
+    assert_eq!(
+        record.detail.as_deref(),
+        Some("clock skew acknowledged"),
+        "clamping must not rewrite detail"
     );
 }
 
@@ -11060,6 +11479,7 @@ fn endpoint_inventory_report(
             agent_transport: transport as i32,
             agent_advertise_addr: advertise_addr.into(),
             agent_grpc_port: port,
+            nfs_mount: None,
         }),
     }
 }
@@ -11072,6 +11492,7 @@ async fn report_node_inventory_persists_tcp_advertisement_and_bumps_generation_o
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     let node_id = NodeId::new("node-advert-inventory").unwrap();
 
@@ -11133,6 +11554,7 @@ async fn multi_host_inventory_rejects_a_unix_advertisement_before_writes() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     )
     .with_deployment_topology(DeploymentTopology::MultiHost);
 
@@ -11179,6 +11601,7 @@ async fn single_host_inventory_still_accepts_a_unix_advertisement() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     )
     .with_deployment_topology(DeploymentTopology::SingleHost);
 
@@ -11235,6 +11658,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             agent_transport: proto::AgentTransport::Tcp as i32,
             agent_advertise_addr: "192.168.10.20".into(),
             agent_grpc_port: 9443,
+            nfs_mount: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),
@@ -11343,6 +11767,7 @@ async fn unspecified_advertisement_preserves_an_existing_tcp_endpoint() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     let node_id = NodeId::new("node-advert-backcompat").unwrap();
 
@@ -11394,6 +11819,7 @@ async fn invalid_tcp_advertisement_is_refused_without_writing_inventory() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     let node_id = NodeId::new("node-advert-invalid").unwrap();
 
@@ -11496,6 +11922,7 @@ async fn unix_advertisement_persists_unix_without_an_address() {
     let inventory_service = crate::inventory::InventoryServiceImplementation::new(
         node_repo.clone(),
         VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
     );
     let node_id = NodeId::new("node-advert-unix").unwrap();
 

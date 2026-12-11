@@ -6,18 +6,361 @@ use async_trait::async_trait;
 use chv_common::types::{BackendLocator, DevicePolicy};
 use chv_errors::ChvError;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// `NFS_SUPER_MAGIC` from `linux/magic.h` (`0x6969`). A mount whose
+/// `statfs().f_type` is not this value is not an NFS mount, regardless of
+/// what its path looks like.
+const NFS_SUPER_MAGIC: u32 = 0x6969;
+
+/// The one class gate for every class this backend implementation serves.
+///
+/// `local`, `local-file`, and `localdisk` are the historical spellings of
+/// the local directory backend. `nfs` is a second *class name* served by the
+/// same `LocalFileBackend`; it is never a synonym for `local` — an `nfs`
+/// locator is additionally fenced against its expected export.
+fn class_is_served_by_local_backend(class: &str) -> bool {
+    matches!(class, "local" | "local-file" | "localdisk" | "nfs")
+}
+
+/// E07.5: map a volume-create/open error that says the filesystem is full to a
+/// structured capacity refusal instead of a generic backend/I/O failure.
+///
+/// The interim `nfs` class carries the contract's machine-readable
+/// `NFS_CAPACITY_EXHAUSTED` prefix (storage-profile contract §5); every other
+/// class gets a generic capacity reason. A non-`ENOSPC` error returns `None` so
+/// the caller keeps its existing class-specific mapping.
+fn capacity_exhausted_error(
+    class: &str,
+    context: &str,
+    error: &std::io::Error,
+) -> Option<ChvError> {
+    let disk_full = error.kind() == std::io::ErrorKind::StorageFull
+        || error.raw_os_error() == Some(libc::ENOSPC);
+    if !disk_full {
+        return None;
+    }
+    let reason = if class == "nfs" {
+        format!("NFS_CAPACITY_EXHAUSTED: {context}: {error}")
+    } else {
+        format!("CAPACITY_EXHAUSTED: {context}: {error}")
+    };
+    Some(ChvError::ResourceExhausted { reason })
+}
+
 struct DirtyTracker {
     block_size: u64,
     volume_size: u64,
     bitmap: Vec<u8>,
+}
+
+/// Image format accepted by the interim `nfs` class. `image_type` is absent
+/// in older locators and defaults to `raw` (ADR-031 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NfsImageType {
+    Raw,
+    Qcow2,
+}
+
+/// Fully validated class `nfs` locator. Every field is derived from explicit
+/// locator options; nothing is guessed and no path defaults to `local`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NfsLocatorSpec {
+    mount_path: PathBuf,
+    expected_fsid: String,
+    image_type: NfsImageType,
+    migratable: bool,
+    volume_path: PathBuf,
+}
+
+impl NfsLocatorSpec {
+    /// Parse and validate the `nfs` locator contract (E07.2a).
+    ///
+    /// Required: `nfs_mount_path` (absolute, validated mount root) and
+    /// `nfs_fsid` (the agent's 16-hex-char `f_fsid`). `image_type` defaults
+    /// to `raw`; `migratable` defaults to `false`. `nfs_export_source` is
+    /// accepted but used for messages only.
+    fn parse(locator: &BackendLocator) -> Result<Self, ChvError> {
+        let mount_path = normalized_absolute(
+            Path::new(required_nfs_option(locator, "nfs_mount_path")?),
+            "nfs_mount_path",
+        )?;
+        let expected_fsid = canonical_nfs_fsid(required_nfs_option(locator, "nfs_fsid")?)?;
+
+        let image_type = match locator.options.get("image_type") {
+            None => NfsImageType::Raw,
+            Some(raw) => match raw.trim() {
+                "raw" => NfsImageType::Raw,
+                "qcow2" => NfsImageType::Qcow2,
+                "" => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "image_type".to_string(),
+                        reason: "class nfs image_type must not be empty (use raw or qcow2)"
+                            .to_string(),
+                    });
+                }
+                other => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "image_type".to_string(),
+                        reason: format!(
+                            "unrecognized image_type '{other}' (expected raw or qcow2)"
+                        ),
+                    });
+                }
+            },
+        };
+
+        let migratable = match locator.options.get("migratable") {
+            None => false,
+            Some(raw) => match raw.trim() {
+                "true" => true,
+                "false" => false,
+                "" => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "migratable".to_string(),
+                        reason: "class nfs migratable must not be empty (use true or false)"
+                            .to_string(),
+                    });
+                }
+                other => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "migratable".to_string(),
+                        reason: format!(
+                            "unrecognized migratable '{other}' (expected true or false)"
+                        ),
+                    });
+                }
+            },
+        };
+
+        // ADR-031 §3: a migratable disk can be opened by two hosts, so it
+        // must be raw. qcow2 remains allowed for non-migratable volumes.
+        // The `direct=true` requirement for migratable raw disks is a
+        // control-plane VM-config preflight (E07.2b), not a stord rule.
+        if migratable && image_type == NfsImageType::Qcow2 {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "NFS_WRONG_IMAGE_TYPE: migratable nfs volumes must be raw; qcow2 cannot be opened by two hosts".to_string(),
+            });
+        }
+
+        let volume_path = resolve_nfs_volume_path(&mount_path, &locator.locator)?;
+
+        Ok(Self {
+            mount_path,
+            expected_fsid,
+            image_type,
+            migratable,
+            volume_path,
+        })
+    }
+}
+
+/// Resolved export-witness location for a validated class `nfs` locator
+/// (E07.3). The witness lives at `<mount_path>/.chv/leases`; `fsid` is the
+/// normalized `f_fsid` the locator contract already validated, so callers
+/// never re-parse paths or re-derive export identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NfsLeaseLocation {
+    pub mount_path: PathBuf,
+    pub directory: PathBuf,
+    pub fsid: String,
+}
+
+/// Return the export witness directory (`<mount_path>/.chv/leases`) and the
+/// normalized export fsid for a locator that passes the full `nfs` contract
+/// (`NfsLocatorSpec::parse`). This is the only way stord derives the
+/// witness location: the locator contract is not duplicated.
+pub fn nfs_lease_directory(locator: &BackendLocator) -> Result<NfsLeaseLocation, ChvError> {
+    let spec = NfsLocatorSpec::parse(locator)?;
+    Ok(NfsLeaseLocation {
+        directory: spec.mount_path.join(".chv").join("leases"),
+        mount_path: spec.mount_path,
+        fsid: spec.expected_fsid,
+    })
+}
+
+fn required_nfs_option<'a>(locator: &'a BackendLocator, key: &str) -> Result<&'a str, ChvError> {
+    match locator.options.get(key).map(|value| value.trim()) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(ChvError::InvalidArgument {
+            field: key.to_string(),
+            reason: format!("class nfs requires a non-empty '{key}' option"),
+        }),
+    }
+}
+
+fn canonical_nfs_fsid(raw: &str) -> Result<String, ChvError> {
+    if raw.len() != 16 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ChvError::InvalidArgument {
+            field: "nfs_fsid".to_string(),
+            reason: format!(
+                "expected 16 hex characters (the agent's zero-padded f_fsid form), got '{raw}'"
+            ),
+        });
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// Normalize an absolute path and refuse `..` traversal. `field` names the
+/// locator option in the resulting error.
+fn normalized_absolute(path: &Path, field: &str) -> Result<PathBuf, ChvError> {
+    if !path.is_absolute() {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: format!("must be an absolute path, got '{}'", path.display()),
+        });
+    }
+    let mut normalized = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ChvError::InvalidArgument {
+                    field: field.to_string(),
+                    reason: format!("must not contain '..': '{}'", path.display()),
+                });
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve an `nfs` locator inside its mount root, rejecting escape through
+/// either `..` or a symlink.
+///
+/// Containment is component-wise against the canonicalized deepest existing
+/// ancestor, so `/mnt/chv-shared-evil` never passes for `/mnt/chv-shared`
+/// and an in-mount symlink that points outside is refused.
+fn resolve_nfs_volume_path(mount_path: &Path, locator: &str) -> Result<PathBuf, ChvError> {
+    let locator_path = normalized_absolute(Path::new(locator), "locator")?;
+    // The mount root must already exist for a usable NFS mount; fall back to
+    // the normalized path when it does not, so the export fence (not the
+    // path helper) reports the unmounted export.
+    let mount_root = std::fs::canonicalize(mount_path).unwrap_or_else(|_| mount_path.to_path_buf());
+    let resolved = canonicalize_deepest_existing(&locator_path).map_err(|error| {
+        ChvError::InvalidArgument {
+            field: "locator".to_string(),
+            reason: format!(
+                "cannot resolve nfs locator '{}': {error}",
+                locator_path.display()
+            ),
+        }
+    })?;
+    if !resolved.starts_with(&mount_root) {
+        return Err(ChvError::InvalidArgument {
+            field: "locator".to_string(),
+            reason: format!(
+                "nfs locator '{}' escapes nfs_mount_path '{}' (component-wise containment)",
+                locator_path.display(),
+                mount_root.display()
+            ),
+        });
+    }
+    Ok(resolved)
+}
+
+fn canonicalize_deepest_existing(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path;
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(mut resolved) => {
+                for part in remainder.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+                    return Err(error);
+                };
+                remainder.push(name.to_os_string());
+                current = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Verify that `mount` is the expected NFS export: `statfs().f_type` must be
+/// `NFS_SUPER_MAGIC` and the canonical `f_fsid` hex must match exactly.
+///
+/// The injectable `statfs` keeps the decision logic testable without an NFS
+/// server; production passes [`statfs_export`].
+fn verify_nfs_export_with(
+    mount: &Path,
+    expected_fsid: &str,
+    statfs: impl Fn(&Path) -> std::io::Result<(i64, u64)>,
+) -> Result<(), ChvError> {
+    let (f_type, fsid) = statfs(mount).map_err(|error| ChvError::BackendUnavailable {
+        backend: "nfs".to_string(),
+        reason: format!(
+            "NFS_EXPORT_UNMOUNTED: statfs {} failed: {error}",
+            mount.display()
+        ),
+    })?;
+
+    // `f_type` is a signed `__fsword_t` (i64 on 64-bit, i32 on 32-bit Linux).
+    // Filesystem magic numbers are 32-bit, so compare the low 32 bits.
+    if f_type as u32 != NFS_SUPER_MAGIC {
+        return Err(ChvError::BackendUnavailable {
+            backend: "nfs".to_string(),
+            reason: format!(
+                "NFS_EXPORT_UNMOUNTED: {} is not an NFS mount (f_type = 0x{:x}); \
+                 refusing to fall back to a plain directory",
+                mount.display(),
+                f_type as u32
+            ),
+        });
+    }
+
+    let actual_fsid = format!("{fsid:016x}");
+    if actual_fsid != expected_fsid {
+        return Err(ChvError::BackendUnavailable {
+            backend: "nfs".to_string(),
+            reason: format!(
+                "NFS_EXPORT_IDENTITY_MISMATCH: expected fsid {expected_fsid} at {}, found {actual_fsid}",
+                mount.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Production `statfs` for the export fence. Returns the signed `f_type` and
+/// the two `fsid_t` words concatenated into one `u64` in the same order the
+/// agent uses, i.e. the canonical 16-character lowercase hex form.
+fn statfs_export(mount: &Path) -> std::io::Result<(i64, u64)> {
+    let c_path = CString::new(mount.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mount path contains a NUL byte",
+        )
+    })?;
+
+    // SAFETY: `statfs` writes into the zeroed `statfs` value only on success;
+    // the path is a valid NUL-terminated C string for the call's duration.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // `fsid_t` is `#[repr(C)] { __val: [c_int; 2] }` on Linux. Concatenating
+    // the words preserves the agent's `format!("{:08x}{:08x}")` ordering.
+    let fsid_words: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
+    let fsid = ((fsid_words[0] as u32 as u64) << 32) | (fsid_words[1] as u32 as u64);
+    Ok((stat.f_type as i64, fsid))
 }
 
 pub struct LocalFileBackend {
@@ -47,6 +390,21 @@ impl LocalFileBackend {
         } else {
             self.runtime_dir.join(path)
         }
+    }
+
+    /// Run the export-identity fence on the blocking pool, like every other
+    /// filesystem operation in this backend.
+    async fn verify_nfs_export(&self, mount: &Path, expected_fsid: &str) -> Result<(), ChvError> {
+        let mount = mount.to_path_buf();
+        let expected_fsid = expected_fsid.to_string();
+        tokio::task::spawn_blocking(move || {
+            verify_nfs_export_with(&mount, &expected_fsid, statfs_export)
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "nfs".to_string(),
+            reason: format!("NFS_EXPORT_UNMOUNTED: statfs task failed: {error}"),
+        })?
     }
 
     /// Defense in depth: snapshot/clone names become path components in
@@ -244,6 +602,108 @@ impl LocalFileBackend {
         );
         Ok(())
     }
+
+    /// The `nfs` destroy option contract. Every field the create carrier
+    /// sends must be present, including `image_type`/`migratable` which do
+    /// not change the path: a delete has no `VolumeMutationSpec` to fall
+    /// back on, so absence is refused rather than defaulted.
+    const NFS_DESTROY_OPTION_CONTRACT: [&'static str; 4] =
+        ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"];
+
+    /// Resolve and fence an `nfs` destroy locator: the option contract is
+    /// required, the locator must be absolute and contained in its mount
+    /// (`NfsLocatorSpec::parse`), and the export must still be the one the
+    /// agent probed.
+    ///
+    /// The fence is load-bearing on the delete path, not a copy of the open
+    /// path's paranoia: without it, an unmounted mount path makes the
+    /// absolute locator `NotFound`, the idempotent destroy would return
+    /// `Ok`, and the real file would be orphaned on the export forever.
+    async fn nfs_destroy_path_with(
+        &self,
+        locator: &BackendLocator,
+        statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
+    ) -> Result<PathBuf, ChvError> {
+        for key in Self::NFS_DESTROY_OPTION_CONTRACT {
+            match locator.options.get(key).map(|value| value.trim()) {
+                Some(value) if !value.is_empty() => {}
+                _ => {
+                    return Err(ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!(
+                            "class nfs destroy requires the export identity option contract \
+                             (nfs_mount_path, nfs_fsid, image_type, migratable); \
+                             missing or empty '{key}' — refusing to guess a path"
+                        ),
+                    });
+                }
+            }
+        }
+        let spec = NfsLocatorSpec::parse(locator)?;
+        let mount = spec.mount_path.clone();
+        let expected_fsid = spec.expected_fsid.clone();
+        // The same fence `open` uses (mountpoint identity/fstype/fsid);
+        // a mismatched or unmounted export must prevent the unlink.
+        tokio::task::spawn_blocking(move || verify_nfs_export_with(&mount, &expected_fsid, statfs))
+            .await
+            .map_err(|error| ChvError::BackendUnavailable {
+                backend: "nfs".to_string(),
+                reason: format!("NFS_EXPORT_UNMOUNTED: statfs task failed: {error}"),
+            })??;
+        Ok(spec.volume_path)
+    }
+
+    /// `destroy`'s implementation, with the `nfs` export fence injectable
+    /// so the decision logic is testable without an NFS server (the same
+    /// pattern as [`verify_nfs_export_with`]).
+    async fn destroy_impl(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
+    ) -> Result<(), ChvError> {
+        if !class_is_served_by_local_backend(&locator.backend_class) {
+            return Err(ChvError::BackendUnavailable {
+                backend: locator.backend_class.clone(),
+                reason: format!(
+                    "local backend does not serve class '{}' (serves local, local-file, localdisk, nfs)",
+                    locator.backend_class
+                ),
+            });
+        }
+        let path = if locator.backend_class == "nfs" {
+            self.nfs_destroy_path_with(locator, statfs).await?
+        } else {
+            self.resolve_path(locator)
+        };
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {
+                info!(volume_id, path = %path.display(), "destroyed local volume file");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Idempotent (DP3): the backing store is already gone —
+                // a replayed delete is a success, not an error.
+                info!(
+                    volume_id,
+                    path = %path.display(),
+                    "local volume file already absent; destroy is a no-op"
+                );
+            }
+            Err(e) => {
+                return Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to destroy volume file: {}", e),
+                });
+            }
+        }
+        // A destroy leaves no open handle behind by contract (stord
+        // refuses while a session exists), but drop any dirty tracker
+        // keyed on this volume's handle shape anyway so a stale tracker
+        // can never outlive the backing file.
+        let handle = format!("local-{}-{}", volume_id, locator.locator);
+        self.dirty_trackers.write().await.remove(&handle);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -254,17 +714,43 @@ impl StorageBackend for LocalFileBackend {
         locator: &BackendLocator,
         _policy: &DevicePolicy,
     ) -> Result<VolumeExport, ChvError> {
-        if locator.backend_class != "local"
-            && locator.backend_class != "local-file"
-            && locator.backend_class != "localdisk"
-        {
+        if !class_is_served_by_local_backend(&locator.backend_class) {
             return Err(ChvError::BackendUnavailable {
                 backend: locator.backend_class.clone(),
-                reason: "local backend only handles local class".to_string(),
+                reason: format!(
+                    "local backend does not serve class '{}' (serves local, local-file, localdisk, nfs)",
+                    locator.backend_class
+                ),
             });
         }
 
-        let path = self.resolve_path(locator);
+        // The `nfs` class is not a synonym for `local`: it must carry the
+        // full locator contract and its export must still be the one the
+        // agent probed. A plain directory (or a different export) must never
+        // be opened as if it were the configured mount.
+        let nfs_spec = if locator.backend_class == "nfs" {
+            let spec = NfsLocatorSpec::parse(locator)?;
+            self.verify_nfs_export(&spec.mount_path, &spec.expected_fsid)
+                .await?;
+            Some(spec)
+        } else {
+            None
+        };
+
+        let path = match &nfs_spec {
+            Some(spec) => spec.volume_path.clone(),
+            None => self.resolve_path(locator),
+        };
+        if let Some(spec) = &nfs_spec {
+            info!(
+                volume_id,
+                path = %path.display(),
+                mount = %spec.mount_path.display(),
+                image_type = ?spec.image_type,
+                migratable = spec.migratable,
+                "opening nfs volume on the fenced export"
+            );
+        }
         info!(volume_id, path = %path.display(), "opening local volume");
 
         let path_exists_check = path.clone();
@@ -285,6 +771,7 @@ impl StorageBackend for LocalFileBackend {
 
             let path_clone = path.clone();
             let volume_id_owned = volume_id.to_string();
+            let class = locator.backend_class.clone();
 
             // Resolve seed path outside spawn_blocking (needs &self)
             let seed_path = seed_from
@@ -293,9 +780,12 @@ impl StorageBackend for LocalFileBackend {
 
             tokio::task::spawn_blocking(move || {
                 if let Some(parent) = path_clone.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| ChvError::BackendUnavailable {
-                        backend: "local".to_string(),
-                        reason: format!("failed to create parent directory: {}", e),
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        capacity_exhausted_error(&class, "failed to create parent directory", &e)
+                            .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                backend: "local".to_string(),
+                                reason: format!("failed to create parent directory: {}", e),
+                            })
                     })?;
                 }
 
@@ -308,10 +798,11 @@ impl StorageBackend for LocalFileBackend {
                             });
                         }
                         std::fs::copy(&seed_path, &path_clone).map_err(|e| {
-                            ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to seed volume from image: {}", e),
-                            }
+                            capacity_exhausted_error(&class, "failed to seed volume from image", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to seed volume from image: {}", e),
+                                })
                         })?;
 
                         if LocalFileBackend::detect_kind(&path_clone) == "qcow2" {
@@ -332,11 +823,19 @@ impl StorageBackend for LocalFileBackend {
                                 reason: format!("failed to open seeded volume: {}", e),
                             })?;
                         if file.metadata().map(|m| m.len()).unwrap_or(0) < size_bytes {
-                            file.set_len(size_bytes)
-                                .map_err(|e| ChvError::BackendUnavailable {
-                                    backend: "local".to_string(),
-                                    reason: format!("failed to expand seeded volume: {}", e),
-                                })?;
+                            file.set_len(size_bytes).map_err(|e| {
+                                capacity_exhausted_error(
+                                    &class,
+                                    "failed to expand seeded volume",
+                                    &e,
+                                )
+                                .unwrap_or_else(|| {
+                                    ChvError::BackendUnavailable {
+                                        backend: "local".to_string(),
+                                        reason: format!("failed to expand seeded volume: {}", e),
+                                    }
+                                })
+                            })?;
                         }
                         info!(
                             volume_id = %volume_id_owned,
@@ -354,16 +853,19 @@ impl StorageBackend for LocalFileBackend {
                             "path does not exist yet; creating sparse raw volume"
                         );
                         let file = std::fs::File::create(&path_clone).map_err(|e| {
-                            ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to create volume file: {}", e),
-                            }
+                            capacity_exhausted_error(&class, "failed to create volume file", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to create volume file: {}", e),
+                                })
                         })?;
-                        file.set_len(size_bytes)
-                            .map_err(|e| ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!("failed to set volume file size: {}", e),
-                            })?;
+                        file.set_len(size_bytes).map_err(|e| {
+                            capacity_exhausted_error(&class, "failed to set volume file size", &e)
+                                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                                    backend: "local".to_string(),
+                                    reason: format!("failed to set volume file size: {}", e),
+                                })
+                        })?;
                     }
                 }
                 Ok::<(), ChvError>(())
@@ -412,44 +914,12 @@ impl StorageBackend for LocalFileBackend {
     /// bare-`{volume_id}` file (#533) is deliberately NOT chased —
     /// folding it would hard-code the attach surface's bug into the
     /// reclaim contract.
+    ///
+    /// E07.2c: an `nfs` destroy requires the export identity options
+    /// (mount path, fsid, image type, migratability) and the export fence
+    /// runs before the unlink; every other class keeps this exact shape.
     async fn destroy(&self, volume_id: &str, locator: &BackendLocator) -> Result<(), ChvError> {
-        if locator.backend_class != "local"
-            && locator.backend_class != "local-file"
-            && locator.backend_class != "localdisk"
-        {
-            return Err(ChvError::BackendUnavailable {
-                backend: locator.backend_class.clone(),
-                reason: "local backend only handles local class".to_string(),
-            });
-        }
-        let path = self.resolve_path(locator);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {
-                info!(volume_id, path = %path.display(), "destroyed local volume file");
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Idempotent (DP3): the backing store is already gone —
-                // a replayed delete is a success, not an error.
-                info!(
-                    volume_id,
-                    path = %path.display(),
-                    "local volume file already absent; destroy is a no-op"
-                );
-            }
-            Err(e) => {
-                return Err(ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to destroy volume file: {}", e),
-                });
-            }
-        }
-        // A destroy leaves no open handle behind by contract (stord
-        // refuses while a session exists), but drop any dirty tracker
-        // keyed on this volume's handle shape anyway so a stale tracker
-        // can never outlive the backing file.
-        let handle = format!("local-{}-{}", volume_id, locator.locator);
-        self.dirty_trackers.write().await.remove(&handle);
-        Ok(())
+        self.destroy_impl(volume_id, locator, statfs_export).await
     }
 
     async fn attach(
@@ -1184,15 +1654,24 @@ impl StorageBackend for LocalFileBackend {
                     });
                 }
                 Err(e) => {
-                    return Err(ChvError::Io {
+                    return Err(capacity_exhausted_error(
+                        "",
+                        "failed to create receiving volume",
+                        &e,
+                    )
+                    .unwrap_or_else(|| ChvError::Io {
                         path: dest_clone.display().to_string(),
                         source: e,
-                    });
+                    }));
                 }
             };
-            file.set_len(size_bytes).map_err(|e| ChvError::Io {
-                path: dest_clone.display().to_string(),
-                source: e,
+            file.set_len(size_bytes).map_err(|e| {
+                capacity_exhausted_error("", "failed to size receiving volume", &e).unwrap_or_else(
+                    || ChvError::Io {
+                        path: dest_clone.display().to_string(),
+                        source: e,
+                    },
+                )
             })?;
             Ok(())
         })
@@ -1215,6 +1694,44 @@ impl StorageBackend for LocalFileBackend {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// E07.5: the capacity mapping is one helper for every class. `ENOSPC` is
+    /// the same errno whether it arrives as `ErrorKind::StorageFull` or a raw
+    /// OS error; `nfs` gets the contract's prefix, other classes a generic
+    /// reason, and every other error stays with the caller's mapping.
+    #[test]
+    fn capacity_exhausted_error_maps_enospc_per_class() {
+        for enospc in [
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ] {
+            let nfs = capacity_exhausted_error("nfs", "failed to create volume file", &enospc)
+                .expect("ENOSPC on nfs must map to a capacity refusal");
+            assert!(matches!(nfs, ChvError::ResourceExhausted { .. }));
+            let message = nfs.to_string();
+            assert!(
+                message.contains("NFS_CAPACITY_EXHAUSTED:"),
+                "nfs must carry the contract prefix: {message}"
+            );
+            assert!(message.contains("failed to create volume file"));
+
+            let local = capacity_exhausted_error("local", "failed to create volume file", &enospc)
+                .expect("ENOSPC on any class must map to a capacity refusal");
+            assert!(matches!(local, ChvError::ResourceExhausted { .. }));
+            let message = local.to_string();
+            assert!(message.contains("CAPACITY_EXHAUSTED:"));
+            assert!(
+                !message.contains("NFS_CAPACITY_EXHAUSTED"),
+                "a non-nfs class must not claim the nfs code: {message}"
+            );
+        }
+
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(
+            capacity_exhausted_error("nfs", "failed to create volume file", &denied).is_none(),
+            "non-ENOSPC errors keep their existing mapping"
+        );
+    }
 
     #[tokio::test]
     async fn local_backend_open_resolves_path() {
@@ -2174,5 +2691,529 @@ mod tests {
             )
             .await;
         assert!(matches!(res, Err(ChvError::BackendUnavailable { .. })));
+    }
+
+    // ---- E07.2a: the `nfs` class on LocalFileBackend ----
+
+    const NFS_TEST_FSID: &str = "00000000000000ab";
+
+    fn nfs_locator(mount: &Path, locator_path: &Path) -> BackendLocator {
+        BackendLocator {
+            backend_class: "nfs".to_string(),
+            locator: locator_path.to_string_lossy().into_owned(),
+            options: [
+                (
+                    "nfs_mount_path".to_string(),
+                    mount.to_string_lossy().into_owned(),
+                ),
+                ("nfs_fsid".to_string(), NFS_TEST_FSID.to_string()),
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "false".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn invalid_argument_field(error: ChvError) -> String {
+        match error {
+            ChvError::InvalidArgument { field, .. } => field,
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    fn backend_unavailable_reason(error: ChvError) -> (String, String) {
+        match error {
+            ChvError::BackendUnavailable { backend, reason } => (backend, reason),
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn class_gate_serves_local_spellings_and_nfs_only() {
+        for class in ["local", "local-file", "localdisk", "nfs"] {
+            assert!(
+                class_is_served_by_local_backend(class),
+                "{class} must be served"
+            );
+        }
+        for class in ["iscsi", "lvm", "ceph", ""] {
+            assert!(
+                !class_is_served_by_local_backend(class),
+                "{class} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nfs_class_is_accepted_by_open_and_reaches_the_export_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        let result = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await;
+
+        // The class gate accepted `nfs`; the temp dir is not an NFS mount,
+        // so the next failure is the export fence, never the class gate.
+        let (backend_name, reason) = backend_unavailable_reason(result.unwrap_err());
+        assert_eq!(backend_name, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    /// E07.2c: the `nfs` destroy matrix. The export fence is injectable
+    /// (fake `statfs`) so the decision logic is pinned without an NFS
+    /// server; production passes `statfs_export`.
+    fn nfs_verified(_path: &Path) -> std::io::Result<(i64, u64)> {
+        Ok((NFS_SUPER_MAGIC as i64, 0xab))
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_with_options_and_verified_export_unlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .unwrap();
+
+        assert!(!file.exists(), "a verified export's file must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_without_options_is_refused_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = nfs_locator(&mount, &file);
+        locator.options.clear();
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect_err("a destroy without the export identity must be refused");
+        let (field, reason) = match error {
+            ChvError::InvalidArgument { field, reason } => (field, reason),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        };
+        assert_eq!(field, "nfs");
+        assert!(
+            reason.contains("export identity option contract"),
+            "the refusal must name the missing contract: {reason}"
+        );
+        assert!(file.exists(), "a refused destroy must not unlink anything");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_requires_every_option_in_the_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        for key in ["nfs_mount_path", "nfs_fsid", "image_type", "migratable"] {
+            let mut locator = nfs_locator(&mount, &file);
+            locator.options.remove(key);
+            let error = backend
+                .destroy_impl("vol-1", &locator, nfs_verified)
+                .await
+                .expect_err("a partial export identity must be refused");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "nfs"),
+                "missing {key} must be refused: {error:?}"
+            );
+        }
+        assert!(file.exists(), "no refused destroy may unlink the file");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_a_relative_locator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = nfs_locator(&mount, &mount.join("vol-1.img"));
+        locator.locator = "vol-1.img".to_string();
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect_err("a relative nfs locator must never resolve under runtime_dir");
+        assert_eq!(invalid_argument_field(error), "locator");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_an_unmounted_export_without_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, |_| Ok((0xef53, 0xab)))
+            .await
+            .expect_err("a non-NFS filesystem must not pass the fence");
+        let (backend_name, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend_name, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "unexpected reason: {reason}"
+        );
+        assert!(
+            file.exists(),
+            "the fence must run BEFORE the unlink; the file must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_an_identity_mismatch_without_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let file = mount.join("vol-1.img");
+        std::fs::write(&file, b"tenant data").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &file);
+
+        let error = backend
+            .destroy_impl("vol-1", &locator, |_| Ok((NFS_SUPER_MAGIC as i64, 0xbeef)))
+            .await
+            .expect_err("a different export fsid must not pass the fence");
+        let (backend_name, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend_name, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
+            "unexpected reason: {reason}"
+        );
+        assert!(
+            file.exists(),
+            "the fence must run BEFORE the unlink; the file must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_absent_file_on_a_verified_export_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let locator = nfs_locator(&mount, &mount.join("already-gone.img"));
+
+        backend
+            .destroy_impl("vol-1", &locator, nfs_verified)
+            .await
+            .expect("a genuinely absent file on a verified export is Ok");
+    }
+
+    #[tokio::test]
+    async fn nfs_class_is_accepted_by_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let path = dir.path().join("vol.img");
+        std::fs::File::create(&path).unwrap();
+        let handle = format!("local-vol-1-{}", path.display());
+
+        let health = backend.health("vol-1", &handle).await.unwrap();
+        assert_eq!(health.status, "healthy");
+    }
+
+    #[tokio::test]
+    async fn foreign_classes_are_refused_by_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        for class in ["iscsi", "lvm", "ceph", ""] {
+            let locator = BackendLocator {
+                backend_class: class.to_string(),
+                locator: "vol.img".to_string(),
+                options: Default::default(),
+            };
+            let result = backend
+                .open("vol-1", &locator, &DevicePolicy::default())
+                .await;
+            let (backend_name, _) = backend_unavailable_reason(result.unwrap_err());
+            assert_eq!(backend_name, class);
+        }
+    }
+
+    #[test]
+    fn nfs_locator_requires_mount_path_and_fsid() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        for key in ["nfs_mount_path", "nfs_fsid"] {
+            let mut locator = base.clone();
+            locator.options.remove(key);
+            let field = invalid_argument_field(NfsLocatorSpec::parse(&locator).unwrap_err());
+            assert_eq!(field, key, "missing {key} must name that option");
+
+            let mut empty = base.clone();
+            empty.options.insert(key.to_string(), String::new());
+            let field = invalid_argument_field(NfsLocatorSpec::parse(&empty).unwrap_err());
+            assert_eq!(field, key, "empty {key} must name that option");
+        }
+    }
+
+    #[test]
+    fn nfs_lease_directory_reuses_the_validated_locator_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        let location = nfs_lease_directory(&locator).unwrap();
+        assert_eq!(location.mount_path, dir.path());
+        assert_eq!(
+            location.directory,
+            location.mount_path.join(".chv").join("leases")
+        );
+        assert_eq!(location.fsid, NFS_TEST_FSID);
+
+        // The same contract that gates open/destroy gates the witness: a
+        // locator escaping the mount or missing the export identity is
+        // refused before any witness path is derived.
+        let mut missing_fsid = locator.clone();
+        missing_fsid.options.remove("nfs_fsid");
+        assert!(nfs_lease_directory(&missing_fsid).is_err());
+        let escaping = nfs_locator(dir.path(), &dir.path().join("..").join("escape.img"));
+        assert!(nfs_lease_directory(&escaping).is_err());
+    }
+
+    #[test]
+    fn nfs_locator_rejects_malformed_fsid() {
+        let dir = tempfile::tempdir().unwrap();
+        for fsid in ["", "xyz", "0000000000000ab", "00000000000000ab00"] {
+            let mut locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+            locator
+                .options
+                .insert("nfs_fsid".to_string(), fsid.to_string());
+            assert_eq!(
+                invalid_argument_field(NfsLocatorSpec::parse(&locator).unwrap_err()),
+                "nfs_fsid"
+            );
+        }
+    }
+
+    #[test]
+    fn nfs_locator_accepts_uppercase_fsid_but_canonicalizes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+        locator
+            .options
+            .insert("nfs_fsid".to_string(), "00000000000000AB".to_string());
+        let spec = NfsLocatorSpec::parse(&locator).unwrap();
+        assert_eq!(spec.expected_fsid, NFS_TEST_FSID);
+    }
+
+    #[test]
+    fn nfs_relative_locator_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+        locator.locator = "vol.img".to_string();
+
+        assert_eq!(
+            invalid_argument_field(NfsLocatorSpec::parse(&locator).unwrap_err()),
+            "locator"
+        );
+    }
+
+    #[test]
+    fn nfs_locator_refuses_parent_directory_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = nfs_locator(dir.path(), &dir.path().join("..").join("outside.img"));
+        let error = NfsLocatorSpec::parse(&locator).unwrap_err();
+        assert_eq!(invalid_argument_field(error), "locator");
+    }
+
+    #[test]
+    fn nfs_locator_refuses_sibling_with_a_shared_string_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt/chv-shared");
+        let evil = dir.path().join("mnt/chv-shared-evil");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&evil).unwrap();
+
+        let locator = nfs_locator(&mount, &evil.join("vol.img"));
+        let error = NfsLocatorSpec::parse(&locator).unwrap_err();
+        assert_eq!(invalid_argument_field(error), "locator");
+    }
+
+    #[test]
+    fn nfs_locator_refuses_symlink_escape_from_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, mount.join("link")).unwrap();
+
+        let locator = nfs_locator(&mount, &mount.join("link/vol.img"));
+        let error = NfsLocatorSpec::parse(&locator).unwrap_err();
+        assert_eq!(invalid_argument_field(error), "locator");
+    }
+
+    #[test]
+    fn nfs_raw_rule_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path();
+
+        // (image_type, migratable, accepted)
+        let cases: [(Option<&str>, Option<&str>, bool); 5] = [
+            (Some("raw"), Some("true"), true),
+            (Some("qcow2"), Some("true"), false),
+            (Some("qcow2"), Some("false"), true),
+            (Some("raw"), Some("false"), true),
+            (None, None, true),
+        ];
+
+        for (image_type, migratable, accepted) in cases {
+            let mut locator = nfs_locator(mount, &mount.join("vol.img"));
+            locator.options.remove("image_type");
+            locator.options.remove("migratable");
+            if let Some(value) = image_type {
+                locator
+                    .options
+                    .insert("image_type".to_string(), value.to_string());
+            }
+            if let Some(value) = migratable {
+                locator
+                    .options
+                    .insert("migratable".to_string(), value.to_string());
+            }
+
+            let result = NfsLocatorSpec::parse(&locator);
+            if accepted {
+                let spec = result.unwrap_or_else(|error| {
+                    panic!("({image_type:?}, {migratable:?}) must be accepted: {error:?}")
+                });
+                if image_type.is_none() {
+                    assert_eq!(spec.image_type, NfsImageType::Raw, "absent defaults to raw");
+                }
+                if migratable.is_none() {
+                    assert!(!spec.migratable, "absent defaults to non-migratable");
+                }
+            } else {
+                match result.unwrap_err() {
+                    ChvError::InvalidArgument { field, reason } => {
+                        assert_eq!(field, "image_type");
+                        assert!(
+                            reason.starts_with("NFS_WRONG_IMAGE_TYPE:"),
+                            "unexpected reason: {reason}"
+                        );
+                    }
+                    other => panic!("expected InvalidArgument, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nfs_unknown_option_values_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+
+        for (key, value) in [("image_type", "vmdk"), ("migratable", "yes")] {
+            let mut locator = base.clone();
+            locator.options.insert(key.to_string(), value.to_string());
+            let field = invalid_argument_field(NfsLocatorSpec::parse(&locator).unwrap_err());
+            assert_eq!(field, key);
+        }
+    }
+
+    #[test]
+    fn nfs_export_source_is_accepted_but_not_used_for_a_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut locator = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+        locator.options.insert(
+            "nfs_export_source".to_string(),
+            "10.0.0.5:/export/chv".to_string(),
+        );
+        let without_source = nfs_locator(dir.path(), &dir.path().join("vol.img"));
+        assert_eq!(
+            NfsLocatorSpec::parse(&locator).unwrap(),
+            NfsLocatorSpec::parse(&without_source).unwrap()
+        );
+    }
+
+    #[test]
+    fn fence_refuses_a_non_nfs_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let error =
+            verify_nfs_export_with(dir.path(), NFS_TEST_FSID, |_| Ok((0xef53, 0xab))).unwrap_err();
+        let (backend, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn fence_refuses_a_different_export_fsid() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = verify_nfs_export_with(dir.path(), NFS_TEST_FSID, |_| Ok((0x6969, 0xbeef)))
+            .unwrap_err();
+        let (backend, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn fence_accepts_matching_type_and_fsid() {
+        verify_nfs_export_with(Path::new("/mnt/chv-shared"), NFS_TEST_FSID, |_| {
+            Ok((0x6969, 0xab))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn fence_real_statfs_refuses_a_non_nfs_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = verify_nfs_export_with(dir.path(), NFS_TEST_FSID, statfs_export).unwrap_err();
+        let (backend, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_UNMOUNTED:"),
+            "a tmpfs/ext4 temp dir must not pass: {reason}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CHV_NFS_PROBE_TEST_PATH pointing at a real NFS mount"]
+    fn fence_against_a_real_export_when_configured() {
+        let path = match std::env::var("CHV_NFS_PROBE_TEST_PATH") {
+            Ok(path) if !path.is_empty() => PathBuf::from(path),
+            _ => {
+                tracing::info!("CHV_NFS_PROBE_TEST_PATH unset; skipping real-export fence test");
+                return;
+            }
+        };
+        let (f_type, fsid) = statfs_export(&path).expect("statfs real export");
+        tracing::info!(
+            export = %path.display(),
+            f_type = format_args!("0x{:x}", f_type as u32),
+            fsid = format_args!("{fsid:016x}"),
+            "real export identity"
+        );
+        verify_nfs_export_with(&path, &format!("{fsid:016x}"), statfs_export)
+            .expect("real export must pass its own identity fence");
     }
 }

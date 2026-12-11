@@ -1,3 +1,4 @@
+use crate::lease_witness::{self, LeaseGrant, LeaseWitness};
 use crate::migration::sender::{start_migration_to_peer, MigrationTlsConfig};
 use crate::migration::task::{MigrationPhase, MigrationTask, MigrationTaskTable};
 use crate::session::{Session, SessionTable};
@@ -370,6 +371,52 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     }
 }
 
+/// E07.3: acquire the export witness for an `nfs` open before the backend can
+/// open or create anything.
+///
+/// The CP `volume_lease` row is the arbiter (D-CL1); this witness only detects
+/// that this host is running with a stale view of authority and leaves
+/// forensic evidence. Non-`nfs` classes ignore the grant fields entirely, so
+/// an old caller with no grant keeps its exact behavior.
+async fn acquire_export_witness(
+    locator: &BackendLocator,
+    request: &proto::OpenVolumeRequest,
+) -> Result<(), ChvError> {
+    if locator.backend_class != "nfs" {
+        return Ok(());
+    }
+    let grant = match request.lease.as_ref() {
+        Some(grant) if grant.lease_epoch > 0 && !grant.lease_holder_node_id.trim().is_empty() => {
+            grant
+        }
+        // No epoch/holder = no grant presented. There is nothing to compare
+        // against and inventing epoch 1 would manufacture authority.
+        _ => return Err(lease_witness::missing_grant(&request.volume_id)),
+    };
+    if grant.lease_operation_id.trim().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "lease.lease_operation_id".to_string(),
+            reason: "NFS_LEASE_INVALID: class nfs open requires a non-empty lease operation id"
+                .to_string(),
+        });
+    }
+
+    let witness = LeaseWitness::resolve(locator)?;
+    witness
+        .acquire(
+            &LeaseGrant {
+                volume_id: request.volume_id.clone(),
+                holder_node_id: grant.lease_holder_node_id.clone(),
+                operation_id: grant.lease_operation_id.clone(),
+                epoch: grant.lease_epoch,
+                expires_unix_ms: grant.lease_expires_unix_ms,
+            },
+            chv_common::now_unix_ms(),
+        )
+        .await?;
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl<B: StorageBackend> proto::storage_service_server::StorageService for StorageServiceImpl<B> {
     async fn open_volume(
@@ -377,7 +424,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         request: Request<proto::OpenVolumeRequest>,
     ) -> Result<Response<proto::OpenVolumeResponse>, Status> {
         self.metrics.increment_counter("stord_open_volume_total");
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         let _span = req
             .meta
             .as_ref()
@@ -400,7 +447,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }));
         }
 
-        let locator = match Self::map_backend_locator(req.backend) {
+        let locator = match Self::map_backend_locator(req.backend.take()) {
             Ok(l) => l,
             Err(e) => {
                 return Ok(Response::new(proto::OpenVolumeResponse {
@@ -452,6 +499,20 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     export_path: String::new(),
                 }));
             }
+        }
+
+        // E07.3: for class `nfs`, write/compare the export witness *before*
+        // the backend opens or creates anything. The CP row is still the
+        // arbiter; a higher witness epoch means this host's view is stale, so
+        // the open is refused (NFS_LEASE_FENCED), never treated as free.
+        if let Err(e) = acquire_export_witness(&locator, &req).await {
+            return Ok(Response::new(proto::OpenVolumeResponse {
+                result: Some(e.to_proto_result()),
+                volume_id: req.volume_id,
+                attachment_handle: String::new(),
+                export_kind: String::new(),
+                export_path: String::new(),
+            }));
         }
 
         let policy = Self::map_device_policy(req.policy);
@@ -569,6 +630,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }))
     }
 
+    /// Close an open volume handle. This **never** releases lease authority:
+    /// the export witness (and the CP `volume_lease` row) survive a close, so
+    /// a later open is still fenced against the committed epoch. Detach and
+    /// destroy paths call `ReleaseVolumeLease` explicitly.
     async fn close_volume(
         &self,
         request: Request<proto::CloseVolumeRequest>,
@@ -609,6 +674,83 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         Ok(Response::new(Self::ok_result()))
+    }
+
+    async fn release_volume_lease(
+        &self,
+        request: Request<proto::ReleaseVolumeLeaseRequest>,
+    ) -> Result<Response<proto::Result>, Status> {
+        self.metrics
+            .increment_counter("stord_release_volume_lease_total");
+        let req = request.into_inner();
+        let _span = req
+            .meta
+            .as_ref()
+            .map(|m| operation_span(&m.operation_id))
+            .unwrap_or_else(|| operation_span(""));
+
+        if req.volume_id.is_empty() {
+            return Ok(Response::new(
+                ChvError::InvalidArgument {
+                    field: "volume_id".to_string(),
+                    reason: "volume_id must not be empty".to_string(),
+                }
+                .to_proto_result(),
+            ));
+        }
+
+        let locator = match Self::map_backend_locator(req.backend) {
+            Ok(locator) => locator,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        // Only class `nfs` has an export witness; there is nothing to release
+        // for a local/lvm/ceph/iscsi volume and guessing would be unsafe.
+        if locator.backend_class != "nfs" {
+            return Ok(Response::new(
+                ChvError::InvalidArgument {
+                    field: "backend.backend_class".to_string(),
+                    reason: format!(
+                        "NFS_LEASE_INVALID: only class nfs has an export witness, got '{}'",
+                        locator.backend_class
+                    ),
+                }
+                .to_proto_result(),
+            ));
+        }
+        if let Err(e) = self.check_allowlist(&locator.backend_class) {
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if req.holder_node_id.trim().is_empty() || req.epoch == 0 {
+            return Ok(Response::new(
+                ChvError::InvalidArgument {
+                    field: "lease_holder_node_id/epoch".to_string(),
+                    reason:
+                        "NFS_LEASE_INVALID: release requires the holder node id and the held epoch"
+                            .to_string(),
+                }
+                .to_proto_result(),
+            ));
+        }
+
+        let witness = match LeaseWitness::resolve(&locator) {
+            Ok(witness) => witness,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        // A missing record is success; a higher witness epoch is fenced; an
+        // epoch/holder mismatch is stale. The witness never deletes the file.
+        match witness
+            .release(
+                &req.volume_id,
+                &req.holder_node_id,
+                req.epoch,
+                &req.reason,
+                chv_common::now_unix_ms(),
+            )
+            .await
+        {
+            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Err(e) => Ok(Response::new(e.to_proto_result())),
+        }
     }
 
     async fn get_volume_health(
@@ -1925,5 +2067,468 @@ mod tests {
         .unwrap();
         let (status, _, _) = result_fields(&resp.into_inner());
         assert_ne!(status, "ok", "a traversal locator must be refused");
+    }
+
+    // ============================================================
+    // E07.3 — export lease witness handler wiring
+    // ============================================================
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const WITNESS_FSID: &str = "0123456789abcdef";
+
+    /// A backend whose `open` succeeds without a filesystem, so the handler
+    /// gate (not an NFS fstype fence) is what the test observes. Every other
+    /// method is unused by the open/release paths.
+    #[derive(Default)]
+    struct WitnessMockBackend {
+        opens: AtomicUsize,
+    }
+
+    impl WitnessMockBackend {
+        fn opens(&self) -> usize {
+            self.opens.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tonic::async_trait]
+    impl StorageBackend for WitnessMockBackend {
+        async fn open(
+            &self,
+            volume_id: &str,
+            _locator: &BackendLocator,
+            _policy: &DevicePolicy,
+        ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(chv_stord_backends::VolumeExport {
+                export_kind: "raw".to_string(),
+                export_path: format!("/mock/{volume_id}.img"),
+                attachment_handle: format!("mock-{volume_id}"),
+            })
+        }
+
+        async fn close(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn attach(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _vm_id: &str,
+        ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn detach(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _ownership: chv_common::AttachmentOwnership,
+            _force: bool,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn health(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+        ) -> Result<chv_stord_backends::BackendHealth, ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn resize(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _new_size_bytes: u64,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn prepare_snapshot(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _ownership: chv_common::AttachmentOwnership,
+            _snapshot_name: &str,
+        ) -> Result<(), ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn prepare_clone(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _ownership: chv_common::AttachmentOwnership,
+            _clone_name: &str,
+        ) -> Result<(), ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn restore_snapshot(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _snapshot_name: &str,
+        ) -> Result<(), ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn delete_snapshot(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _snapshot_name: &str,
+        ) -> Result<(), ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn destroy(
+            &self,
+            _volume_id: &str,
+            _locator: &BackendLocator,
+        ) -> Result<(), ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+
+        async fn set_device_policy(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _policy: &DevicePolicy,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn read_block(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, ChvError> {
+            Ok(vec![0u8; length as usize])
+        }
+
+        async fn write_block(
+            &self,
+            _volume_id: &str,
+            _handle: &str,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn volume_size(&self, _volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
+            Ok(1024 * 1024)
+        }
+
+        async fn create_receiving_volume(
+            &self,
+            _volume_id: &str,
+            _size_bytes: u64,
+            _format: &str,
+        ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
+            unimplemented!("not needed for witness handler tests")
+        }
+    }
+
+    fn make_witness_service(
+        runtime_dir: &std::path::Path,
+    ) -> (
+        StorageServiceImpl<WitnessMockBackend>,
+        Arc<WitnessMockBackend>,
+    ) {
+        let backend = Arc::new(WitnessMockBackend::default());
+        let svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            runtime_dir.to_path_buf(),
+            vec!["nfs".to_string(), "local".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        (svc, backend)
+    }
+
+    fn nfs_locator(mount: &std::path::Path) -> proto::BackendLocator {
+        proto::BackendLocator {
+            backend_class: "nfs".to_string(),
+            locator: mount.join("vol-1.img").to_string_lossy().to_string(),
+            options: [
+                (
+                    "nfs_mount_path".to_string(),
+                    mount.to_string_lossy().to_string(),
+                ),
+                ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn lease_grant(epoch: u64, holder: &str, operation: &str) -> proto::VolumeLeaseGrant {
+        proto::VolumeLeaseGrant {
+            lease_epoch: epoch,
+            lease_holder_node_id: holder.to_string(),
+            lease_operation_id: operation.to_string(),
+            lease_expires_unix_ms: 1_700_000_030_000,
+        }
+    }
+
+    fn nfs_open_request(
+        mount: &std::path::Path,
+        lease: Option<proto::VolumeLeaseGrant>,
+    ) -> proto::OpenVolumeRequest {
+        proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-open".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: "vol-1".to_string(),
+            backend: Some(nfs_locator(mount)),
+            policy: None,
+            lease,
+        }
+    }
+
+    fn witness_path(mount: &std::path::Path) -> std::path::PathBuf {
+        mount.join(".chv").join("leases").join("vol-1.lease")
+    }
+
+    fn read_witness(mount: &std::path::Path) -> crate::lease_witness::LeaseRecord {
+        let bytes = std::fs::read(witness_path(mount)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn nfs_open_without_a_grant_is_refused_before_creating_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+
+        let response = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(dir.path(), None)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_FENCED:"),
+            "the refusal must carry the fenced code: {summary}"
+        );
+        assert_eq!(backend.opens(), 0, "the backend must not be opened");
+        assert!(
+            !dir.path().join("vol-1.img").exists(),
+            "a refused nfs open must create no volume file"
+        );
+        assert!(
+            !witness_path(dir.path()).exists(),
+            "a refused open must not write a witness"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_open_with_a_grant_writes_the_witness_then_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+
+        let response = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+
+        assert_eq!(status, "OK", "open should succeed: {summary}");
+        assert_eq!(backend.opens(), 1);
+        assert_eq!(response.export_path, "/mock/vol-1.img");
+
+        let record = read_witness(dir.path());
+        assert_eq!(record.volume_id, "vol-1");
+        assert_eq!(record.owner_node, "node-a");
+        assert_eq!(record.epoch, 1);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+        assert_eq!(record.export_fsid, WITNESS_FSID);
+    }
+
+    #[tokio::test]
+    async fn nfs_open_at_a_lower_epoch_is_fenced_and_does_not_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+
+        let first = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(3, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(first.result.as_ref().unwrap().status, "OK");
+        assert_eq!(backend.opens(), 1);
+
+        let stale = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node-b", "op-stale")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(stale.result.as_ref().unwrap());
+
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_FENCED:"),
+            "a lower epoch must be fenced: {summary}"
+        );
+        assert_eq!(
+            backend.opens(),
+            1,
+            "the fenced open must not reach the backend"
+        );
+        assert_eq!(read_witness(dir.path()).epoch, 3);
+    }
+
+    #[tokio::test]
+    async fn release_volume_lease_marks_the_witness_released_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+
+        proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap();
+
+        let request = proto::ReleaseVolumeLeaseRequest {
+            meta: None,
+            volume_id: "vol-1".to_string(),
+            backend: Some(nfs_locator(dir.path())),
+            holder_node_id: "node-a".to_string(),
+            epoch: 1,
+            reason: "detach".to_string(),
+        };
+        let response = proto::storage_service_server::StorageService::release_volume_lease(
+            &svc,
+            Request::new(request.clone()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(&response);
+        assert_eq!(status, "OK", "release should succeed: {summary}");
+
+        let record = read_witness(dir.path());
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Released);
+        assert_eq!(record.epoch, 1);
+
+        // Replay: still success, and the file is retained for the next epoch
+        // comparison.
+        let replay = proto::storage_service_server::StorageService::release_volume_lease(
+            &svc,
+            Request::new(request),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(replay.status, "OK");
+        assert!(witness_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn release_volume_lease_refuses_another_nodes_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+
+        proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap();
+
+        let response = proto::storage_service_server::StorageService::release_volume_lease(
+            &svc,
+            Request::new(proto::ReleaseVolumeLeaseRequest {
+                meta: None,
+                volume_id: "vol-1".to_string(),
+                backend: Some(nfs_locator(dir.path())),
+                holder_node_id: "node-b".to_string(),
+                epoch: 1,
+                reason: "steal".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(&response);
+
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_STALE:"),
+            "another node's epoch must be refused: {summary}"
+        );
+        assert_eq!(
+            read_witness(dir.path()).state,
+            crate::lease_witness::WitnessState::Held
+        );
+    }
+
+    #[tokio::test]
+    async fn non_nfs_open_still_works_without_the_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+
+        let response = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                meta: None,
+                volume_id: "vol-local".to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: "vol-local.img".to_string(),
+                    options: Default::default(),
+                }),
+                policy: None,
+                lease: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(response.result.unwrap().status, "OK");
+        assert_eq!(backend.opens(), 1);
+        assert!(
+            !dir.path().join(".chv").exists(),
+            "non-nfs classes must not touch the witness directory"
+        );
     }
 }

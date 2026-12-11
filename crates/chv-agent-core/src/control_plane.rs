@@ -2,7 +2,16 @@ use crate::cache::{NodeCache, PendingControlPlaneMessage, PendingControlPlaneMes
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::sync::Arc;
+use std::time::Duration;
 use tonic::transport::Channel;
+
+/// Deadline for establishing the agent's control-plane transport.
+///
+/// `Endpoint::connect()` has no deadline of its own, so a blackholed address
+/// (SYN dropped, TLS handshake stalled) could otherwise hold a lease renewal
+/// tick past its 5 s budget. 5 s bounds the connect itself; lease calls carry a
+/// shorter 4 s per-call deadline in `volume_lease_client`.
+pub const CONTROL_PLANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// In-memory TLS identity material used while building a client.
 struct PemIdentity {
@@ -11,12 +20,14 @@ struct PemIdentity {
     ca_pem: Option<Vec<u8>>,
 }
 
+#[derive(Clone)]
 pub struct ControlPlaneClient {
     reconcile: proto::reconcile_service_client::ReconcileServiceClient<Channel>,
     telemetry: proto::telemetry_service_client::TelemetryServiceClient<Channel>,
     inventory: proto::inventory_service_client::InventoryServiceClient<Channel>,
     monitoring: proto::monitoring_service_client::MonitoringServiceClient<Channel>,
     enrollment: proto::enrollment_service_client::EnrollmentServiceClient<Channel>,
+    volume_lease: proto::volume_lease_service_client::VolumeLeaseServiceClient<Channel>,
 }
 
 impl ControlPlaneClient {
@@ -127,6 +138,7 @@ impl ControlPlaneClient {
         }
 
         let channel = endpoint
+            .connect_timeout(CONTROL_PLANE_CONNECT_TIMEOUT)
             .connect()
             .await
             .map_err(|e| ChvError::ControlPlaneUnavailable {
@@ -145,8 +157,83 @@ impl ControlPlaneClient {
             monitoring: proto::monitoring_service_client::MonitoringServiceClient::new(
                 channel.clone(),
             ),
-            enrollment: proto::enrollment_service_client::EnrollmentServiceClient::new(channel),
+            enrollment: proto::enrollment_service_client::EnrollmentServiceClient::new(
+                channel.clone(),
+            ),
+            volume_lease: proto::volume_lease_service_client::VolumeLeaseServiceClient::new(
+                channel,
+            ),
         })
+    }
+
+    /// Ask the control plane for a class-`nfs` volume lease. The CP row is the
+    /// arbiter; this method never synthesizes a grant and keeps the contract
+    /// `NFS_LEASE_*` code on every refusal.
+    pub async fn acquire_volume_lease(
+        &mut self,
+        request: proto::AcquireVolumeLeaseRequest,
+    ) -> Result<proto::AcquireVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .acquire_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Extend a committed volume lease at the current epoch. A mismatch is a
+    /// `NFS_LEASE_STALE` refusal from the CP; the contract code is preserved.
+    pub async fn renew_volume_lease(
+        &mut self,
+        request: proto::RenewVolumeLeaseRequest,
+    ) -> Result<proto::RenewVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .renew_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Release a committed volume lease. Missing claims are success at the CP.
+    pub async fn release_volume_lease(
+        &mut self,
+        request: proto::ReleaseVolumeLeaseRequest,
+    ) -> Result<proto::ReleaseVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .release_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Read the live claim for a volume (absent = free). Read-only.
+    pub async fn get_volume_lease(
+        &mut self,
+        request: proto::GetVolumeLeaseRequest,
+    ) -> Result<proto::GetVolumeLeaseResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .get_volume_lease(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
+    }
+
+    /// Report that this node can no longer fence its writer (D-CL1 rule 3).
+    /// The control plane closes the volume as `suspect`; the boolean is
+    /// `true` when this call recorded it and `false` on an idempotent replay.
+    pub async fn report_volume_lease_violation(
+        &mut self,
+        request: proto::ReportVolumeLeaseViolationRequest,
+    ) -> Result<proto::ReportVolumeLeaseViolationResponse, ChvError> {
+        let volume_id = request.volume_id.clone();
+        self.volume_lease
+            .report_volume_lease_violation(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| crate::volume_lease_client::status_to_chv_error(status, &volume_id))
     }
 
     /// Report the result of first-enrollment bootstrap.

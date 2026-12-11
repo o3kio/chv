@@ -187,7 +187,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 		const volume_id = detail.summary.volume_id;
 		try {
 			await mutateWithRefresh(
-				() => deleteVolume(buildDeleteVolumePayload(volume_id), token),
+				() => deleteVolume(
+					buildDeleteVolumePayload(volume_id, detail.summary.desired_generation),
+					token
+				),
 				{
 					patterns: ['volumes:'],
 					detailId: volume_id,

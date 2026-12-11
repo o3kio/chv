@@ -50,6 +50,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
+/// D-CL1 rule 3, executor half: the durable lease fence consulted before an
+/// explicit `StartVm`/`RebootVm`.
+///
+/// The legacy `AgentServer` handlers consult the fence themselves, but the
+/// Core executor performs the adapter call directly. Without this oracle a
+/// fenced VM could be booted from the Core journal even though the explicit
+/// handler verified nothing. The protocol is operation-scoped: the explicit
+/// handler records the operation id it verified, `start_refusal` admits only
+/// that id, and `start_admitted` clears the fence after the adapter start
+/// succeeds. An enforcement rewrite of the fence (which always writes no
+/// authorization) invalidates a prior authorization.
+#[async_trait::async_trait]
+pub trait LeaseFenceOracle: Send + Sync {
+    /// `Some(reason)` means the executor must refuse this start/reboot
+    /// before touching the hypervisor. `None` admits it.
+    async fn start_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String>;
+
+    /// The adapter start/reboot for `operation_id` succeeded. An
+    /// implementation clears the fence only when this operation owns the
+    /// recorded authorization.
+    async fn start_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
 /// Runtime-side mirror of the `cellhv-core-types` path-safety rule.
 ///
 /// The authority-side gate lives in `VmDefinition::validate`, `StorageAttachmentRef::validate`
@@ -96,6 +119,49 @@ pub(crate) fn is_safe_resource_id(value: &str) -> bool {
         && !value.contains('\0')
         && value != "."
         && value != ".."
+}
+
+/// The validated `nfs` export identity carried by a Core storage
+/// attachment (E07): mount root, export `f_fsid`, image type, and the
+/// migration intent.
+struct NfsAttachmentIdentity<'a> {
+    mount_path: &'a str,
+    fsid: &'a str,
+    image_type: &'a str,
+    migratable: bool,
+}
+
+/// Resolve the class-`nfs` identity from a Core attachment, refusing a
+/// partial one with the same field vocabulary the authority validator
+/// uses. The authority already enforces all-or-nothing, so this only
+/// fires for a row journaled outside that gate — never for a valid
+/// definition.
+fn nfs_attachment_identity(
+    storage: &StorageAttachmentRef,
+) -> Result<NfsAttachmentIdentity<'_>, ChvError> {
+    let missing = |field: &'static str| ChvError::InvalidArgument {
+        field: field.to_string(),
+        reason: "class nfs requires the export identity (nfs_mount_path, nfs_fsid, \
+                 image_type, migratable)"
+            .to_string(),
+    };
+    Ok(NfsAttachmentIdentity {
+        mount_path: storage
+            .nfs_mount_path
+            .as_deref()
+            .ok_or_else(|| missing("storage.nfs_mount_path"))?,
+        fsid: storage
+            .nfs_fsid
+            .as_deref()
+            .ok_or_else(|| missing("storage.nfs_fsid"))?,
+        image_type: storage
+            .image_type
+            .as_deref()
+            .ok_or_else(|| missing("storage.image_type"))?,
+        migratable: storage
+            .migratable
+            .ok_or_else(|| missing("storage.migratable"))?,
+    })
 }
 
 /// Belt-and-braces canonicalization: require the VM runtime dir to be a strict
@@ -174,6 +240,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// [`Self::with_lvm_volume_group`] (the same stord-config source as
     /// the node's reported backend class, DP4).
     lvm_volume_group: String,
+    /// D-CL1 rule 3 executor gate. Defaults to `None`, which keeps a runtime
+    /// constructed without a composition's cache byte-identical to the
+    /// pre-round-4 behavior (tests and non-agent embedders).
+    lease_fence: Option<Arc<dyn LeaseFenceOracle>>,
 }
 
 impl CloudHypervisorCoreRuntime {
@@ -191,6 +261,7 @@ impl CloudHypervisorCoreRuntime {
             observed_attachments: Arc::new(NoObservedAttachments),
             default_backend_class: chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS.to_string(),
             lvm_volume_group: chv_hypervisor_api::resources::DEFAULT_LVM_VOLUME_GROUP.to_string(),
+            lease_fence: None,
         }
     }
 
@@ -228,6 +299,14 @@ impl CloudHypervisorCoreRuntime {
     /// derivation agree.
     pub fn with_lvm_volume_group(mut self, volume_group: impl Into<String>) -> Self {
         self.lvm_volume_group = volume_group.into();
+        self
+    }
+
+    /// Wire the durable lease-fence oracle (D-CL1 rule 3, executor half).
+    /// Without it the executor never consults the fence; the core-managed and
+    /// core-native compositions wire the NodeCache-backed oracle.
+    pub fn with_lease_fence_oracle(mut self, oracle: Arc<dyn LeaseFenceOracle>) -> Self {
+        self.lease_fence = Some(oracle);
         self
     }
 
@@ -373,22 +452,36 @@ impl CloudHypervisorCoreRuntime {
             Some(_) => {
                 let runtime_dir = self.runtime_dir.clone();
                 let vm_dir_for_vsock = vm_dir.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                let prepared = tokio::task::spawn_blocking(move || {
+                    chv_hypervisor_api::prepare_vm_vsock_device(&runtime_dir, &vm_dir_for_vsock)
+                })
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("vsock device preparation task failed: {e}"),
+                })
+                .and_then(|device| {
+                    device.map_err(|e| ChvError::Internal {
+                        reason: format!("vsock device preparation failed: {e}"),
                     })
-                    .await
-                    .map_err(|e| {
-                        Self::map_err(ChvError::Internal {
-                            reason: format!("vsock device preparation task failed: {e}"),
-                        })
-                    })?
-                    .map_err(|e| {
-                        Self::map_err(ChvError::Internal {
-                            reason: format!("vsock device preparation failed: {e}"),
-                        })
-                    })?,
-                )
+                });
+                match prepared {
+                    Ok(device) => Some(device),
+                    Err(error) => {
+                        // The volumes and NICs are already attached and the
+                        // device was never handed to the hypervisor: give the
+                        // prepared resources back exactly like a failed
+                        // adapter create.
+                        self.teardown_partial_create(
+                            vm_id,
+                            &vm_dir,
+                            &attached_nic_ids,
+                            &opened_volumes,
+                            op_id,
+                        )
+                        .await;
+                        return Err(Self::map_err(error));
+                    }
+                }
             }
             None => None,
         };
@@ -468,15 +561,50 @@ impl CloudHypervisorCoreRuntime {
             .backend_class
             .as_deref()
             .unwrap_or(&self.default_backend_class);
+        // The `nfs` export identity is carried by the Core definition
+        // (E07). Refuse a class-`nfs` attachment that lacks it rather than
+        // shaping a locator/option map from absent fields: the authority
+        // validator already rejects a partial identity, this is the
+        // belt-and-braces arm for a row journaled outside that gate.
+        let nfs_identity = if backend_class == "nfs" {
+            Some(nfs_attachment_identity(storage)?)
+        } else {
+            // The legacy `DiskSpec::locator_options` refuses an export
+            // identity on any other class rather than silently ignoring
+            // it; keep that rule on the Core path too.
+            let carries_identity = storage.nfs_mount_path.is_some()
+                || storage.nfs_fsid.is_some()
+                || storage.image_type.is_some()
+                || storage.migratable.is_some();
+            if carries_identity {
+                return Err(ChvError::InvalidArgument {
+                    field: "storage.backend_class".to_string(),
+                    reason: format!(
+                        "backend class '{backend_class}' must not carry the nfs export identity"
+                    ),
+                });
+            }
+            None
+        };
         // #379 DP5: class-dependent locator shaping — an LVM-class open
         // carries a /dev/mapper/{vg}-{vid} dm-path token the standard
         // device_allowlist admits (the LVM backend ignores the locator
-        // and derives /dev/{vg}/{vid} itself); every other class keeps
-        // the historical {volume_id}.img under the VM dir. Same
-        // convention as the legacy open sites (reconcile.rs A1/A2,
-        // agent_server.rs A4/A10).
+        // and derives /dev/{vg}/{vid} itself); an `nfs` open carries the
+        // absolute `{mount_path}/{volume_id}.img` locator under its
+        // validated export; every other class keeps the historical
+        // {volume_id}.img under the VM dir. Same convention as the legacy
+        // open sites (reconcile.rs A1/A2, agent_server.rs A4/A10), from the
+        // same shared locator helper.
         let locator = if backend_class == "lvm" {
             chv_hypervisor_api::resources::lvm_locator(&self.lvm_volume_group, volume_id)
+        } else if let Some(identity) = &nfs_identity {
+            chv_hypervisor_api::resources::nfs_volume_locator(identity.mount_path, volume_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?
+                .to_string_lossy()
+                .into_owned()
         } else {
             vm_dir
                 .join(format!("{volume_id}.img"))
@@ -498,12 +626,30 @@ impl CloudHypervisorCoreRuntime {
         {
             open_options.insert("seed_from".to_string(), seed_from.to_string());
         }
+        // E07: an `nfs` open carries the same four locator options the
+        // legacy create/reconcile/destroy sites produce, from the one
+        // shared producer — never a second copy of the key strings.
+        if let Some(identity) = &nfs_identity {
+            open_options.extend(
+                chv_hypervisor_api::resources::nfs_locator_options(
+                    identity.mount_path,
+                    identity.fsid,
+                    identity.image_type,
+                    identity.migratable,
+                )
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })?,
+            );
+        }
         let (_volume_id, handle, _export_path) = self
             .resources
             .open_volume(
                 volume_id,
                 backend_class,
                 &locator,
+                storage.read_only,
                 open_options,
                 Some(op_id),
             )
@@ -526,6 +672,12 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(export_path),
             read_only: storage.read_only,
             id: Some(storage.attachment_id.clone()),
+            // E07.2d: the Core definition carries the CP's O_DIRECT intent
+            // (`storage.direct`), so a migratable `nfs` disk is created
+            // buffered only when the CP did not ask for `direct=true`.
+            // Absent stays absent on the wire and is false here, exactly
+            // like the legacy `DiskSpec::direct_io()` accessor.
+            direct: storage.direct.unwrap_or(false),
         });
         Ok(())
     }
@@ -1055,6 +1207,53 @@ impl CloudHypervisorCoreRuntime {
     }
 }
 
+impl CloudHypervisorCoreRuntime {
+    /// Consult the durable lease fence, call the adapter, then report the
+    /// admitted start. A refusal is a `Conflict` (the operation is terminally
+    /// refused, matching the explicit handler's `FAILED_PRECONDITION` family)
+    /// and never reaches the adapter. A failed adapter call never reaches
+    /// `start_admitted`, so the fence survives.
+    async fn start_with_fence(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        let vm_id = operation.operation.vm_id.as_str();
+        if let Some(oracle) = &self.lease_fence {
+            if let Some(reason) = oracle.start_refusal(vm_id, op_id).await {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id = op_id,
+                    reason,
+                    "refusing to start or reboot a lease-fenced VM in the Core executor"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        match operation.operation.kind {
+            OperationKind::StartVm => {
+                self.adapter
+                    .start_vm(vm_id, Some(op_id))
+                    .await
+                    .map_err(Self::map_err)?;
+            }
+            OperationKind::RebootVm => {
+                self.adapter
+                    .reboot_vm(vm_id, Some(op_id))
+                    .await
+                    .map_err(Self::map_err)?;
+            }
+            // `execute` calls this only for the two start-family kinds.
+            _ => return Err(RuntimeFailure::InvalidRequest),
+        }
+        if let Some(oracle) = &self.lease_fence {
+            oracle.start_admitted(vm_id, op_id).await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl CoreVmRuntime for CloudHypervisorCoreRuntime {
     async fn execute(
@@ -1066,10 +1265,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::CreateVm => self.create_vm(&operation, op_id).await,
             OperationKind::DeleteVm => self.delete_vm(&operation, op_id).await,
             OperationKind::StartVm => {
-                self.adapter
-                    .start_vm(operation.operation.vm_id.as_str(), Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+                self.start_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
             OperationKind::StopVm => {
@@ -1081,10 +1277,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 Ok(None)
             }
             OperationKind::RebootVm => {
-                self.adapter
-                    .reboot_vm(operation.operation.vm_id.as_str(), Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+                self.start_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
