@@ -479,6 +479,23 @@ pub(crate) fn serial_from_cert(
     })
 }
 
+/// Subject `CN` of a parsed leaf, **byte-exact** (no trimming).
+///
+/// ADR-029 I3 makes the CN authoritative for the CP→agent hop: a peer answers
+/// for a node only when the certificate's subject CN equals that node id. A
+/// padded or decorated CN is a different identity, so this deliberately does
+/// not normalize the value the way [`node_id_from_cert`] does for the dual-use
+/// node-id/SAN derivation.
+pub(crate) fn common_name_from_cert(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> Option<String> {
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string)
+}
+
 fn node_id_from_cert(
     cert: &x509_parser::certificate::X509Certificate<'_>,
 ) -> Result<NodeId, PeerIdentityError> {
