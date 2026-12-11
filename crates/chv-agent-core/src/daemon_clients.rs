@@ -2068,9 +2068,10 @@ mod tests {
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
             if self.refuse_scope {
                 return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
-                    status: "FAILED_PRECONDITION".to_string(),
-                    error_code: "DHCP_SCOPE_NOT_CHV".to_string(),
-                    human_summary: "network uses external dhcp".to_string(),
+                    status: "error".to_string(),
+                    error_code: "FAILED_PRECONDITION".to_string(),
+                    human_summary: "DHCP_SCOPE_NOT_CHV: network net-1 uses dhcp_mode external"
+                        .to_string(),
                 }));
             }
             Err(Status::unimplemented(""))
@@ -2081,9 +2082,10 @@ mod tests {
         ) -> Result<Response<chv_nwd_api::chv_nwd_api::Result>, Status> {
             if self.refuse_scope {
                 return Ok(Response::new(chv_nwd_api::chv_nwd_api::Result {
-                    status: "FAILED_PRECONDITION".to_string(),
-                    error_code: "DHCP_SCOPE_NOT_CHV".to_string(),
-                    human_summary: "network uses external dhcp".to_string(),
+                    status: "error".to_string(),
+                    error_code: "FAILED_PRECONDITION".to_string(),
+                    human_summary: "DHCP_SCOPE_NOT_CHV: network net-1 uses dhcp_mode external"
+                        .to_string(),
                 }));
             }
             Err(Status::unimplemented(""))

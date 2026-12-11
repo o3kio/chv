@@ -146,7 +146,7 @@ Deterministic review-fix rows (run per package):
 | Store identity/index/trigger | `chv-controlplane-store --lib a_deleting_network`, `l2_identity_columns_are_immutable`, `additive_network_fragments` | 4 passed |
 | Placement fail-closed/uplink | `chv-controlplane-store --lib placement` | 22 passed |
 | BFF legacy-compatible predicate | `chv-webui-bff --lib network_binding_tests` | 3 passed |
-| BFF placement integration (empty vs post-E03 agent) | `chv-webui-bff --test network_resolution vm_create_` | 3 passed |
+| BFF placement integration (empty vs post-E03 agent) | `chv-webui-bff --test network_resolution` (`vm_create_default_bridge_places_on_empty_capability_agent`, `vm_create_refuses_post_e03_bridge_intent_on_empty_capability_agent`, `vm_create_accepts_post_e03_bridge_intent_on_post_e03_agent`) | 3 passed |
 | Agent surfaces nwd scope refusal | `chv-agent-core --lib nwd_dhcp_and_dns_scope_refusals_are_surfaced` | 1 passed |
 | nwd scope refusal / unknown network | `chv-nwd-core --test nwd_daemon dhcp_and_dns_scope_refuse` | 1 passed |
 | Fragment gate/shape/identity | `chv-controlplane-service --lib network_fragment_tests` | 3 passed |

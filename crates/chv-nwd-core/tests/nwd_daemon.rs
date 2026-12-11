@@ -585,6 +585,7 @@ async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
         .unwrap()
         .into_inner();
     assert_ne!(unknown.status, "OK");
+    assert_eq!(unknown.error_code, "NOT_FOUND", "{unknown:?}");
     assert!(unknown.human_summary.contains("not found"), "{unknown:?}");
 
     let unknown_dns = service
@@ -593,6 +594,7 @@ async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
         .unwrap()
         .into_inner();
     assert_ne!(unknown_dns.status, "OK");
+    assert_eq!(unknown_dns.error_code, "NOT_FOUND", "{unknown_dns:?}");
     assert!(
         unknown_dns.human_summary.contains("not found"),
         "{unknown_dns:?}"
