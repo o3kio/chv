@@ -10,7 +10,13 @@
 //!   behind a higher witness epoch (`NFS_LEASE_FENCED`);
 //! * the agent acquires before every class-`nfs` open, releases after a
 //!   confirmed close, and pauses attached VMs after a failed renewal;
-//! * attach/detach and destroy lease gating is still out of scope for v1.
+//! * volume destroy is gated on the live claim in three layers: the BFF
+//!   accept route inside the `Deleting` tombstone transaction, the
+//!   orchestrator's dispatch re-check, and the agent's fail-closed release
+//!   confirmation (CP release accepted, no local live open remains, no cached
+//!   hint survives). The tombstone (`desired_status = 'Deleting'`) also
+//!   refuses any new acquisition in the same store transaction as the grant;
+//! * attach/detach-time lease gating is still out of scope for v1.
 //!
 //! Activation of a prepared handoff is intentionally absent from this agent
 //! RPC surface: it is a control-plane-internal store operation for the E09
@@ -25,6 +31,11 @@ use chv_controlplane_store::{
 };
 use chv_controlplane_types::domain::{NodeId, ResourceId};
 use control_plane_node_api::control_plane_node_api as proto;
+
+/// Upper bound for the agent-supplied violation `kind`, in UTF-8 bytes.
+const VIOLATION_KIND_MAX_BYTES: usize = 64;
+/// Upper bound for the agent-supplied violation `reason`, in UTF-8 bytes.
+const VIOLATION_REASON_MAX_BYTES: usize = 512;
 
 #[async_trait]
 pub trait VolumeLeaseService: Send + Sync {
@@ -367,6 +378,20 @@ impl VolumeLeaseService for VolumeLeaseServiceImplementation {
             return Err(ControlPlaneServiceError::InvalidArgument(
                 "volume lease violation kind must not be empty".into(),
             ));
+        }
+        if request.kind.len() > VIOLATION_KIND_MAX_BYTES {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "volume lease violation kind must be at most {VIOLATION_KIND_MAX_BYTES} bytes \
+                 (got {})",
+                request.kind.len()
+            )));
+        }
+        if request.reason.len() > VIOLATION_REASON_MAX_BYTES {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "volume lease violation reason must be at most {VIOLATION_REASON_MAX_BYTES} bytes \
+                 (got {})",
+                request.reason.len()
+            )));
         }
         let recorded = self
             .lease_repo
@@ -857,6 +882,71 @@ mod tests {
         assert_eq!(tonic::Status::from(error).code(), Code::InvalidArgument);
 
         // The volume was not closed by the malformed request.
+        let lease = service
+            .get_volume_lease(proto::GetVolumeLeaseRequest {
+                meta: meta(),
+                volume_id: "vol-1".into(),
+            })
+            .await
+            .expect("get")
+            .lease
+            .expect("live row");
+        assert_eq!(lease.state, proto::VolumeLeaseState::Held as i32);
+        assert!(lease.violation_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn write_unfenced_report_rejects_over_long_kind_and_reason_without_writing() {
+        let (_db, service) = fixture().await;
+        service
+            .acquire_volume_lease(acquire_request(
+                "node-a",
+                "vol-1",
+                proto::VolumeLeasePurpose::Write,
+            ))
+            .await
+            .expect("acquire");
+
+        let over_long_kind = "k".repeat(VIOLATION_KIND_MAX_BYTES + 1);
+        let error = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                &over_long_kind,
+                "detail",
+            ))
+            .await
+            .expect_err("over-long kind must be rejected");
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(
+            status.message().contains("kind") && status.message().contains("64"),
+            "the refusal must name the field and its limit: {}",
+            status.message()
+        );
+
+        let over_long_reason = "r".repeat(VIOLATION_REASON_MAX_BYTES + 1);
+        let error = service
+            .report_volume_lease_violation(report_request(
+                "node-a",
+                "vol-1",
+                1,
+                "write_unfenced",
+                &over_long_reason,
+            ))
+            .await
+            .expect_err("over-long reason must be rejected");
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(
+            status.message().contains("reason") && status.message().contains("512"),
+            "the refusal must name the field and its limit: {}",
+            status.message()
+        );
+
+        // Neither refusal reached the store: the volume is still held and
+        // carries no violation reason.
         let lease = service
             .get_volume_lease(proto::GetVolumeLeaseRequest {
                 meta: meta(),
