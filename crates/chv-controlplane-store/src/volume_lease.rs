@@ -889,6 +889,13 @@ impl VolumeLeaseRepository {
         now_unix_ms: i64,
     ) -> Result<Lease, VolumeLeaseError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        // Review R2-1: acquire already refuses the tombstone, but renew must
+        // too. Destroy treats an expired `held` row as clear, so a holder that
+        // still has a live open can otherwise renew after the dispatch read,
+        // un-expire the row, and keep writing while the destroy unlinks the
+        // backing file. Re-check inside this transaction, before extending the
+        // TTL, so a renewal that lands in that window is refused.
+        ensure_not_deleting(&mut tx, volume_id).await?;
         let mut lease = load_live(&mut tx, volume_id.as_str())
             .await?
             .ok_or_else(|| VolumeLeaseError::Fenced {
@@ -1448,10 +1455,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_tombstone_also_stops_the_current_holder_renewing() {
+    async fn deletion_tombstone_also_refuses_the_current_holders_next_acquire() {
         // Expiry is not authority: once the accept gate has tombstoned the
         // volume (only possible after the live lease gate cleared), a lapsed
-        // holder must not be able to resurrect the grant by renewing.
+        // holder must not be able to resurrect the grant by acquiring again.
+        // (R2-1: the direct `renew` path is covered separately below.)
         let db = TestDb::new().await;
         seed_node(&db.pool, "node-a").await;
         seed_volume(&db.pool, "vol-renew-del").await;
@@ -1476,7 +1484,7 @@ mod tests {
                 2_000,
             )
             .await
-            .expect_err("renewal after the tombstone must be refused");
+            .expect_err("a re-acquire after the tombstone must be refused");
         assert!(matches!(error, VolumeLeaseError::VolumeDeleting { .. }));
         let live = repo
             .get(&volume("vol-renew-del"))
@@ -1484,6 +1492,127 @@ mod tests {
             .expect("get")
             .expect("the old row is history, not cleared by the refusal");
         assert_eq!(live.expires_unix_ms, 1_000 + VOLUME_LEASE_TTL_MS);
+    }
+
+    #[tokio::test]
+    async fn renew_refuses_a_volume_tombstoned_for_deletion() {
+        // Review R2-1: `renew` is a separate RPC and must read the same
+        // `Deleting` tombstone inside its own `BEGIN IMMEDIATE` transaction.
+        // The holder can still have a live open and a running renewer after
+        // its lease expired; without this check it un-expires the row.
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-a").await;
+        seed_volume(&db.pool, "vol-renew-direct").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        let lease = repo
+            .acquire(
+                &volume("vol-renew-direct"),
+                &node("node-a"),
+                "op-1",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("initial acquire");
+        seed_volume_status(&db.pool, "vol-renew-direct", "Deleting").await;
+
+        let error = repo
+            .renew(
+                &volume("vol-renew-direct"),
+                &node("node-a"),
+                lease.epoch,
+                2_000,
+            )
+            .await
+            .expect_err("renew must refuse a tombstoned volume");
+        match error {
+            VolumeLeaseError::VolumeDeleting { volume_id } => {
+                assert_eq!(volume_id, "vol-renew-direct")
+            }
+            other => panic!("expected NFS_VOLUME_DELETING, got {other:?}"),
+        }
+        let live = repo
+            .get(&volume("vol-renew-direct"))
+            .await
+            .expect("get")
+            .expect("the live row is not cleared by the refusal");
+        assert_eq!(
+            live.expires_unix_ms,
+            1_000 + VOLUME_LEASE_TTL_MS,
+            "a refused renew must not extend the TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_renew_cannot_undo_a_destroy_dispatch_that_cleared_an_expired_lease() {
+        // Review R2-1 interleaving: dispatch reads the live row, sees an
+        // expired `held` lease, and treats it as clear. A renew that commits
+        // after that read must not resurrect authority. Model the order
+        // explicitly: acquire -> expire -> dispatch gate -> tombstone -> renew.
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-a").await;
+        seed_volume(&db.pool, "vol-renew-window").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        let lease = repo
+            .acquire(
+                &volume("vol-renew-window"),
+                &node("node-a"),
+                "op-1",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("initial acquire");
+
+        let expired_at = 1_000 + VOLUME_LEASE_TTL_MS + 1;
+        let row = repo
+            .get(&volume("vol-renew-window"))
+            .await
+            .expect("get")
+            .expect("live row");
+        assert_eq!(
+            destroy_lease_gate(
+                "vol-renew-window",
+                Some(DestroyLeaseRow::from(&row)),
+                expired_at
+            ),
+            Ok(DestroyLeaseClearance::Expired),
+            "dispatch clears an expired held lease"
+        );
+
+        // The BFF accept gate commits the tombstone; the holder's renew then
+        // lands in the dispatch-to-unlink window.
+        seed_volume_status(&db.pool, "vol-renew-window", "Deleting").await;
+        let error = repo
+            .renew(
+                &volume("vol-renew-window"),
+                &node("node-a"),
+                lease.epoch,
+                expired_at + 1,
+            )
+            .await
+            .expect_err("the late renew must be refused");
+        assert!(matches!(error, VolumeLeaseError::VolumeDeleting { .. }));
+
+        let after = repo
+            .get(&volume("vol-renew-window"))
+            .await
+            .expect("get")
+            .expect("live row");
+        assert_eq!(
+            after.expires_unix_ms,
+            1_000 + VOLUME_LEASE_TTL_MS,
+            "the refused renew leaves the row expired"
+        );
+        assert_eq!(
+            destroy_lease_gate(
+                "vol-renew-window",
+                Some(DestroyLeaseRow::from(&after)),
+                expired_at + 1
+            ),
+            Ok(DestroyLeaseClearance::Expired),
+            "the destroy dispatch still sees a clear lease after the refused renew"
+        );
     }
 
     #[tokio::test]
