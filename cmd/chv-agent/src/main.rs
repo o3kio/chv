@@ -2888,13 +2888,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        // #876: the volume report set is derived from the VM report set as
-        // seen on this tick, so keep the VM generation keyed by id before
-        // `reported` is consumed below.
-        let vm_generations: std::collections::HashMap<String, String> = reported
-            .iter()
-            .map(|vm| (vm.vm_id.clone(), vm.observed_generation.clone()))
-            .collect();
         for vm in reported {
             let mut counters = control_plane_node_api::control_plane_node_api::VmStateReport {
                 node_id: node_id.clone(),
@@ -2958,21 +2951,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
 
-        let volume_generations = {
+        let volume_states = {
             let cache = cache.lock().await;
-            chv_agent_core::telemetry::volume_generations_for_tick(
+            chv_agent_core::telemetry::volume_states_for_tick(
                 &cache.volume_handles,
                 &cache.volume_generations,
                 &cache.vm_attachments,
-                &vm_generations,
             )
         };
-        for (volume_id, observed_generation) in volume_generations {
+        for (volume_id, state) in volume_states {
             let vol_report = reporter.volume_state_report(
                 &volume_id,
-                "Attached",
-                observed_generation.as_str(),
-                "Healthy",
+                state.runtime_status,
+                state.observed_generation.as_str(),
+                // The agent cannot measure per-volume health; report the
+                // shared unknown casing instead of inventing "Healthy".
+                "unknown",
             );
             send_or_defer_control_plane_message(
                 &cache,

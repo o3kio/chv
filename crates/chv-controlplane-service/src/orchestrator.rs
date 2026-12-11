@@ -481,9 +481,16 @@ impl Orchestrator {
         .await
         .unwrap_or(0);
 
+        // #887/#876 review: select through `live_volumes`, the single source
+        // of truth for the succeeded-delete predicate, like `live_vms`. An
+        // in-flight or terminally Failed delete stays visible and counts as
+        // drift; only a succeeded-delete tombstone is excluded. Its observed
+        // row is also converged at completion, so this join protects
+        // pre-fix tombstones whose row can no longer be re-stamped.
         let volume_drift: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM volume_desired_state vds
+            JOIN live_volumes lv ON lv.volume_id = vds.volume_id
             LEFT JOIN volume_observed_state vos ON vds.volume_id = vos.volume_id
             WHERE vds.desired_generation != COALESCE(vos.observed_generation, -1)
             "#,
@@ -2238,7 +2245,57 @@ impl Orchestrator {
                 // detach (never delete) the VM's volumes in one transaction.
                 // A failed delete takes the ordinary status path and leaves
                 // attachments untouched, so the failure never lies.
-                if accepted && row.operation_type == "DeleteVm" {
+                if accepted
+                    && (row.operation_type == "DetachVolume"
+                        || row.operation_type == "DeleteVolume")
+                {
+                    let runtime_status = if row.operation_type == "DeleteVolume" {
+                        "Deleted"
+                    } else {
+                        "Detached"
+                    };
+                    // The detach/delete generation is the operation's desired
+                    // generation. A missing/non-positive value is not invented:
+                    // the operation still terminalizes, but no observed
+                    // generation is stamped.
+                    let observed_generation = row
+                        .desired_generation
+                        .and_then(|generation| u64::try_from(generation).ok())
+                        .filter(|generation| *generation > 0)
+                        .map(Generation::new);
+                    let converged = self
+                        .operation_repo
+                        .complete_volume_mutation_succeeded(
+                            &status_update,
+                            &row.operation_type,
+                            &row.resource_id,
+                            observed_generation,
+                            runtime_status,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to complete {} {} and stamp its observed state: {e}",
+                                row.operation_type, row.operation_id
+                            ),
+                        })?;
+                    if converged {
+                        debug!(
+                            operation_id = %row.operation_id,
+                            volume_id = %row.resource_id,
+                            operation_type = %row.operation_type,
+                            runtime_status,
+                            "volume mutation succeeded; observed row converged"
+                        );
+                    } else {
+                        debug!(
+                            operation_id = %row.operation_id,
+                            volume_id = %row.resource_id,
+                            operation_type = %row.operation_type,
+                            "volume mutation completion did not win the terminal transition"
+                        );
+                    }
+                } else if accepted && row.operation_type == "DeleteVm" {
                     let cleared = self
                         .operation_repo
                         .complete_delete_vm_succeeded(&status_update, &row.resource_id)
@@ -6559,6 +6616,97 @@ mod tests {
         }
     }
 
+    /// #876 review: once the agent confirms a detach it stops reporting the
+    /// volume as attached, so the completion hook is the only writer that can
+    /// move the observed row off `Attached`. Without it the row sits at the
+    /// detach generation still saying `Attached`, drift reads zero, and the
+    /// false convergence hides a detach the UI never sees.
+    #[tokio::test]
+    async fn detach_completion_converges_observed_state_at_the_detach_generation() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dt").await;
+        seed_volume(&pool, "vol-dt", "node-dt").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-dt', 5, 'Attached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status) \
+             VALUES ('vol-dt', 5, 'Attached', 'healthy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed observed state");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at, correlation_id) \
+             VALUES ('op-dt', 'idem-op-dt', 'Volume', 'vol-dt', 'DetachVolume', 'Accepted', 6, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'vm=vm-dt:force=false')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed detach op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unimplemented(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::ok(""),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-dt", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-dt'")
+                .fetch_one(&pool)
+                .await
+                .expect("operation status");
+        assert_eq!(status, "Succeeded");
+        let (runtime, generation, health, attached): (String, i64, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT runtime_status, observed_generation, health_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-dt'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("volume observed state");
+        assert_eq!(runtime, "Detached");
+        assert_eq!(
+            generation, 6,
+            "the completion must stamp the detach generation"
+        );
+        assert_eq!(health, None, "a converged detach has no fabricated health");
+        assert_eq!(attached, None);
+    }
+
     /// R2-2 upgrade path: dispatch must backfill the agent's observed volume
     /// generation from the operation's caller value BEFORE the destroy, so a
     /// volume that predates the agent's generation recording can still delete.
@@ -8668,9 +8816,24 @@ mod tests {
 
         async fn detach_volume(
             &self,
-            _request: tonic::Request<proto::DetachVolumeRequest>,
+            request: tonic::Request<proto::DetachVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "volume detached".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn resize_volume(
@@ -9940,6 +10103,100 @@ mod tests {
             orchestrator.convergence_metrics.read().await.drift_count,
             1,
             "a volume whose observed generation lags its desired one is still drift"
+        );
+    }
+
+    /// #887/#876 review: the volume drift gauge must select through
+    /// `live_volumes`, exactly like VM drift uses `live_vms`. A succeeded
+    /// `DeleteVolume` leaves the `volumes`/desired rows as tombstones; a
+    /// stale observed row must not keep reporting drift forever after the
+    /// agent has (correctly) stopped reporting the deleted volume.
+    #[tokio::test]
+    async fn succeeded_delete_tombstone_is_excluded_from_volume_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_volume(&pool, "vol-tomb-drift", "node-a").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-tomb-drift', 42, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status) \
+             VALUES ('vol-tomb-drift', 7, 'Available')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert stale volume observed state");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at) \
+             VALUES ('op-vol-tomb', 'idem-op-vol-tomb', 'volume', 'vol-tomb-drift', \
+              'DeleteVolume', 'Succeeded', 42, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed succeeded delete op");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-887-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            0,
+            "a succeeded-delete volume tombstone must not contribute volume drift"
+        );
+    }
+
+    /// The tombstone exclusion must not swallow an in-flight delete: a
+    /// `DeleteVolume` that has not succeeded stays visible and its stale
+    /// observation is real drift the operator must see.
+    #[tokio::test]
+    async fn in_flight_volume_delete_still_counts_as_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_volume(&pool, "vol-inflight-drift", "node-a").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-inflight-drift', 42, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status) \
+             VALUES ('vol-inflight-drift', 7, 'Available')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert stale volume observed state");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at) \
+             VALUES ('op-vol-inflight', 'idem-op-vol-inflight', 'volume', 'vol-inflight-drift', \
+              'DeleteVolume', 'Running', 42, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed in-flight delete op");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-887b-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            1,
+            "an in-flight delete must remain visible as drift"
         );
     }
 

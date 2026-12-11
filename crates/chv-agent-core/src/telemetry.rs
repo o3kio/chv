@@ -241,60 +241,80 @@ pub fn network_state_reports_for_tick(
     reports
 }
 
-/// Build the volume-id → observed-generation map for one telemetry tick.
+/// One volume's state for a telemetry tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeTickState {
+    pub observed_generation: String,
+    pub runtime_status: &'static str,
+}
+
+/// Build the volume reports for one telemetry tick.
 ///
 /// #876: telemetry used to iterate only `volume_handles`, so a raw disk
 /// attached by `CreateVm` (present only in `vm_attachments`) never produced a
 /// `VolumeStateReport` and its control-plane observed row stayed absent —
-/// permanent drift. The union now also covers attachment-only volumes.
+/// permanent drift. A standalone `CreateVolume` also closes its provisioning
+/// session, so it is present only in `volume_generations`; reporting that
+/// union is what lets a created-but-never-attached volume converge.
 ///
 /// Generation precedence:
-/// 1. the volume's own applied generation (`volume_generations`), written by
-///    standalone create/attach;
-/// 2. the generation frozen when the VM attachment was first observed
-///    (`VmAttachmentState::volume_generations`), written by VM create and
-///    reconciliation;
-/// 3. the VM's current generation, the only value a pre-fix cache has for a
-///    raw disk.
+/// 1. the volume's own successfully applied generation
+///    (`volume_generations`);
+/// 2. the generation frozen when the VM attachment was observed
+///    (`VmAttachmentState::volume_generations`), written by VM create,
+///    attach and reconciliation.
 ///
-/// An unknown generation stays empty; the control plane records that as
-/// generation 0, which remains visible as drift rather than being hidden.
-pub fn volume_generations_for_tick(
+/// There is deliberately no fallback to the VM's current generation. A power
+/// op advances the VM without moving the disk's desired row, and a pre-fix
+/// cache would then report a too-high volume generation; the monotonic CP
+/// upsert would make that false convergence permanent. An unknown generation
+/// stays empty, the CP records generation 0, and the drift remains visible
+/// until a re-attach/reconcile records the real generation.
+pub fn volume_states_for_tick(
     volume_handles: &HashMap<String, String>,
     volume_generations: &HashMap<String, String>,
     vm_attachments: &HashMap<String, crate::cache::VmAttachmentState>,
-    vm_generations: &HashMap<String, String>,
-) -> std::collections::BTreeMap<String, String> {
+) -> std::collections::BTreeMap<String, VolumeTickState> {
     let mut reports = std::collections::BTreeMap::new();
-    for volume_id in volume_handles.keys() {
+
+    // Created volumes live only here once their provisioning session closes.
+    for (volume_id, generation) in volume_generations {
         reports.insert(
             volume_id.clone(),
-            volume_generations
-                .get(volume_id)
-                .cloned()
-                .unwrap_or_default(),
+            VolumeTickState {
+                observed_generation: generation.clone(),
+                runtime_status: "Available",
+            },
         );
     }
-    for (vm_id, state) in vm_attachments {
+    // A handle without a recorded generation still names a volume this node
+    // knows about; report it so the missing/old generation is visible drift.
+    for volume_id in volume_handles.keys() {
+        reports
+            .entry(volume_id.clone())
+            .or_insert_with(|| VolumeTickState {
+                observed_generation: volume_generations
+                    .get(volume_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                runtime_status: "Available",
+            });
+    }
+    // An attachment is the only local proof a volume is actually attached.
+    for state in vm_attachments.values() {
         for volume_id in &state.volume_ids {
             let generation = volume_generations
                 .get(volume_id)
                 .cloned()
                 .or_else(|| state.volume_generations.get(volume_id).cloned())
-                .or_else(|| vm_generations.get(vm_id).cloned())
                 .unwrap_or_default();
-            match reports.entry(volume_id.clone()) {
-                std::collections::btree_map::Entry::Occupied(mut existing) => {
-                    // A handle with no recorded generation can still be
-                    // backfilled from the VM that owns it (old cache).
-                    if existing.get().is_empty() {
-                        existing.insert(generation);
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(generation);
-                }
-            }
+            reports.insert(
+                volume_id.clone(),
+                VolumeTickState {
+                    observed_generation: generation,
+                    runtime_status: "Attached",
+                },
+            );
         }
     }
     reports
@@ -304,55 +324,137 @@ pub fn volume_generations_for_tick(
 mod tests {
     use super::*;
 
+    fn state(generation: &str) -> VolumeTickState {
+        VolumeTickState {
+            observed_generation: generation.to_string(),
+            runtime_status: "Available",
+        }
+    }
+
     #[test]
-    fn volume_tick_includes_attachment_only_volumes() {
+    fn volume_tick_unions_handles_attachments_and_created_volumes() {
         use crate::cache::VmAttachmentState;
 
         let volume_handles = HashMap::from([("vol-handle".to_string(), "h".to_string())]);
         let volume_generations = HashMap::from([
             ("vol-handle".to_string(), "5".to_string()),
             ("vol-attached".to_string(), "7".to_string()),
+            ("vol-created".to_string(), "11".to_string()),
         ]);
         let vm_attachments = HashMap::from([(
             "vm-1".to_string(),
             VmAttachmentState {
-                volume_ids: vec![
-                    "vol-attached".to_string(),
-                    "vol-fallback".to_string(),
-                    "vol-created".to_string(),
-                ],
-                volume_generations: HashMap::from([("vol-created".to_string(), "11".to_string())]),
+                volume_ids: vec!["vol-attached".to_string(), "vol-frozen".to_string()],
+                volume_generations: HashMap::from([("vol-frozen".to_string(), "13".to_string())]),
                 nics: Vec::new(),
             },
         )]);
-        let vm_generations = HashMap::from([("vm-1".to_string(), "9".to_string())]);
 
-        let reports = volume_generations_for_tick(
-            &volume_handles,
-            &volume_generations,
-            &vm_attachments,
-            &vm_generations,
+        let reports = volume_states_for_tick(&volume_handles, &volume_generations, &vm_attachments);
+
+        assert_eq!(
+            reports.get("vol-handle"),
+            Some(&state("5")),
+            "a handle-only volume is reportable"
+        );
+        assert_eq!(
+            reports.get("vol-attached"),
+            Some(&VolumeTickState {
+                observed_generation: "7".to_string(),
+                runtime_status: "Attached",
+            })
+        );
+        assert_eq!(
+            reports.get("vol-created"),
+            Some(&state("11")),
+            "a created-but-never-attached volume is reported (Available)"
+        );
+        assert_eq!(
+            reports.get("vol-frozen"),
+            Some(&VolumeTickState {
+                observed_generation: "13".to_string(),
+                runtime_status: "Attached",
+            }),
+            "the frozen attach generation wins over any VM generation"
+        );
+    }
+
+    #[test]
+    fn volume_tick_pre_fix_attachment_does_not_invent_the_vm_generation() {
+        use crate::cache::VmAttachmentState;
+
+        // A pre-fix cache: the attachment has no frozen per-disk generation,
+        // and the VM has since moved to generation 100 (a power op). The
+        // volume must report no generation — visible drift — rather than the
+        // VM's current generation, which the monotonic CP upsert would make
+        // permanently wrong.
+        let vm_attachments = HashMap::from([(
+            "vm-1".to_string(),
+            VmAttachmentState {
+                volume_ids: vec!["vol-legacy".to_string()],
+                volume_generations: HashMap::new(),
+                nics: Vec::new(),
+            },
+        )]);
+
+        let reports = volume_states_for_tick(&HashMap::new(), &HashMap::new(), &vm_attachments);
+
+        assert_eq!(
+            reports.get("vol-legacy"),
+            Some(&VolumeTickState {
+                observed_generation: String::new(),
+                runtime_status: "Attached",
+            }),
+            "an unknown attach generation must stay empty, never the VM's generation"
+        );
+    }
+
+    #[test]
+    fn detached_volume_is_available_not_attached() {
+        let mut cache = crate::cache::NodeCache::new("node-1");
+        cache.observe_generation("volume", "vol-1", "9");
+        cache.observe_vm_attachment_with_generation("vm-1", &["vol-1".to_string()], &[], "7");
+        let attached = volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert_eq!(
+            attached.get("vol-1").map(|state| state.runtime_status),
+            Some("Attached")
         );
 
-        assert_eq!(reports.get("vol-handle"), Some(&"5".to_string()));
-        // A volume known by its own attach generation wins.
-        assert_eq!(reports.get("vol-attached"), Some(&"7".to_string()));
-        // An attachment-only volume with no recorded generation falls back
-        // to the VM intent that attached it (#876).
-        assert_eq!(reports.get("vol-fallback"), Some(&"9".to_string()));
-        // The per-attachment create generation is authoritative for a raw
-        // disk and does not drift when the VM's power-op generation moves.
-        assert_eq!(reports.get("vol-created"), Some(&"11".to_string()));
+        cache.observe_vm_detachment("vm-1", &["vol-1".to_string()], &[]);
+        let detached = volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert_eq!(
+            detached.get("vol-1"),
+            Some(&state("9")),
+            "after detach the volume is still known but no longer Attached"
+        );
+        assert!(
+            cache.vm_attachment_state("vm-1").is_none(),
+            "the attachment record must not keep a detached disk's generation"
+        );
+
+        cache.forget_volume("vol-1");
+        let deleted = volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert!(
+            !deleted.contains_key("vol-1"),
+            "a deleted volume must stop being reported"
+        );
     }
 
     #[test]
     fn volume_tick_empty_cache_reports_nothing() {
-        let reports = volume_generations_for_tick(
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-        );
+        let reports = volume_states_for_tick(&HashMap::new(), &HashMap::new(), &HashMap::new());
         assert!(reports.is_empty());
     }
 

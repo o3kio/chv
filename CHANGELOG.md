@@ -174,12 +174,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rebuild preserves the last observed generation. Agent volume telemetry now
   reports raw disks that exist only in `vm_attachments`, freezing each disk's
   attach generation (including `CreateVm`) so a later VM power op cannot move
-  it. Succeeded `DeleteVm` converges retained volumes' observed rows at the
-  detach generation, and volume observed-state upserts reject stale
-  lower-generation reports. Regression tests cover healthy VM/volume
-  convergence, a genuinely lagging volume, create/start generation
-  propagation, restart preservation, attachment-only reporting, and
-  retained-volume deletion.
+  it. Telemetry also reports created-but-never-attached volumes, and a
+  confirmed detach/delete removes the volume from the attachment and reported
+  inventory before the agent acks. Succeeded `DetachVolume`, `DeleteVolume`,
+  and `DeleteVm` converge the volume's observed row at the mutation
+  generation (health cleared rather than fabricated), volume observed-state
+  upserts reject stale lower-generation reports and cannot resurrect a
+  succeeded-delete tombstone, and the ADR-009 volume drift gauge selects
+  through `live_volumes` so only succeeded-delete tombstones are excluded.
+  An unknown attach generation is reported empty (visible drift) instead of
+  falling back to the VM's current generation, because the monotonic upsert
+  would make that plausible-but-wrong value permanent. Regression tests cover
+  healthy VM/volume convergence, a genuinely lagging volume, create/start
+  generation propagation, restart preservation, attachment-only and
+  created-volume reporting, pre-fix caches plus a power op, detach/delete
+  convergence, tombstone exclusion and in-flight visibility, stale telemetry
+  resurrection, and retained-volume deletion.
 - **Succeeded `DeleteVm` no longer leaves permanent VM drift (#855).** The
   delete completion transaction now stamps the retained tombstone's
   `vm_observed_state` row (`runtime_status = 'Deleted'`, observed generation

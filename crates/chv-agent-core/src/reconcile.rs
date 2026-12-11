@@ -1573,6 +1573,9 @@ async fn prepare_vm_resources(
     stord: &mut StordClient,
     nwd: &mut NwdClient,
     vm_id: &str,
+    // The VM desired-state intent whose disks this call opens. Frozen as the
+    // volume's attach generation (#876); a later power op must not move it.
+    attach_generation: &str,
     vm_spec: &crate::spec::VmSpec,
     operation_id: &str,
     stord_backend: &crate::stord_backend::StordBackendInfo,
@@ -1930,7 +1933,12 @@ async fn prepare_vm_resources(
 
     if !volume_ids.is_empty() || !nic_attachments.is_empty() {
         let mut cache_guard = cache.lock().await;
-        cache_guard.observe_vm_attachment(vm_id, &volume_ids, &nic_attachments);
+        cache_guard.observe_vm_attachment_with_generation(
+            vm_id,
+            &volume_ids,
+            &nic_attachments,
+            attach_generation,
+        );
         drop(cache_guard);
         prepared.record_attachment_observed();
     }
@@ -2335,6 +2343,7 @@ async fn create_one_vm(
         &mut stord,
         &mut nwd,
         &vm_id,
+        &generation,
         &spec,
         &op_id,
         &stord_backend,
@@ -2573,6 +2582,7 @@ async fn reconcile_one_vm(
             &mut stord,
             &mut nwd,
             &vm_id,
+            &generation,
             &spec,
             &recover_op_id,
             &stord_backend,
@@ -2702,6 +2712,7 @@ async fn reconcile_one_vm(
                     &mut stord,
                     &mut nwd,
                     &vm_id,
+                    &generation,
                     &spec,
                     &recreate_op_id,
                     &stord_backend,

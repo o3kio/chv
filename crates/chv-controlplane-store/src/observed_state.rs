@@ -111,7 +111,7 @@ INSERT INTO volume_observed_state (
     observed_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     $3,
@@ -122,6 +122,16 @@ VALUES (
     CASE WHEN $8 IS NULL THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch') END,
     strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch')
+WHERE NOT EXISTS (
+    -- #887/#876: a volume whose DeleteVolume reached Succeeded is an
+    -- internal tombstone. Agent telemetry is at-least-once, so a report
+    -- captured before the delete must not recreate a `Running`/`Available`
+    -- row (or add one when none existed). The `volumes` row is required so
+    -- an unknown id still reaches the INSERT and surfaces the FK error.
+    SELECT 1
+    FROM volumes v
+    WHERE v.volume_id = $1
+      AND NOT EXISTS (SELECT 1 FROM live_volumes lv WHERE lv.volume_id = v.volume_id)
 )
 ON CONFLICT (volume_id) DO UPDATE SET
     observed_generation = EXCLUDED.observed_generation,
@@ -134,10 +144,13 @@ ON CONFLICT (volume_id) DO UPDATE SET
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at
 -- #876: observed generations are monotonic. A telemetry report already in
--- flight when a delete completes must not rewind the converged `Detached`
--- row (the agent stops reporting that volume afterwards, so the rewind
--- would be permanent drift). Equal generations still refresh status.
+-- flight when a delete/detach completes must not rewind the converged
+-- terminal row (the agent stops reporting that volume afterwards, so the
+-- rewind would be permanent drift). Equal generations still refresh status.
 WHERE volume_observed_state.observed_generation <= EXCLUDED.observed_generation
+  -- #887: never overwrite the terminal stamp on a succeeded-delete
+  -- tombstone, even for a newer generation.
+  AND EXISTS (SELECT 1 FROM live_volumes lv WHERE lv.volume_id = $1)
 "#;
 
 const INSERT_VM_METRICS_SQL: &str = r#"

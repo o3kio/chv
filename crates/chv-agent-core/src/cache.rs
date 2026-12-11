@@ -734,19 +734,47 @@ impl NodeCache {
         };
     }
 
+    /// Record a VM's attached volumes/NICs without claiming an attach
+    /// generation.
+    ///
+    /// Callers that know which intent opened the disks must use
+    /// [`Self::observe_vm_attachment_with_generation`]; this form is for
+    /// callers that only observed the attachment (lease renewal, an already
+    /// cached record) and must not invent a generation from the VM's current
+    /// one. #876 review: a plausible-but-wrong generation would be persisted
+    /// by the monotonic observed-state upsert and could not be corrected.
     pub fn observe_vm_attachment(
         &mut self,
         vm_id: &str,
         volume_ids: &[String],
         nics: &[VmNicAttachment],
     ) {
-        // #876: freeze the generation each raw disk was attached under at the
-        // moment the attachment is first observed. The legacy create path
-        // populates this map from reconciliation rather than from a projected
-        // fragment, and a later power op advances the VM generation — without
-        // a frozen value, telemetry would then report the VM's *current*
-        // generation for a volume whose desired row never moved.
-        let vm_generation = self.vm_generations.get(vm_id).cloned();
+        self.observe_vm_attachment_inner(vm_id, volume_ids, nics, None);
+    }
+
+    /// Record a VM's attached volumes/NICs and freeze the generation of the
+    /// intent that attached them (#876). The raw disks opened by `CreateVm`
+    /// or reconciliation have no per-volume mutation, so this is the only
+    /// generation telemetry can report for them. An existing entry is never
+    /// overwritten: a later VM power op must not move a volume whose desired
+    /// row never moved.
+    pub fn observe_vm_attachment_with_generation(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nics: &[VmNicAttachment],
+        generation: &str,
+    ) {
+        self.observe_vm_attachment_inner(vm_id, volume_ids, nics, Some(generation));
+    }
+
+    fn observe_vm_attachment_inner(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        nics: &[VmNicAttachment],
+        attach_generation: Option<&str>,
+    ) {
         let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
         for volume_id in volume_ids {
             if !state.volume_ids.contains(volume_id) {
@@ -770,8 +798,8 @@ impl NodeCache {
                 None => state.nics.push(nic.clone()),
             }
         }
-        if let Some(generation) = vm_generation {
-            self.observe_volume_attachment_generations(vm_id, volume_ids, &generation);
+        if let Some(generation) = attach_generation {
+            self.observe_volume_attachment_generations(vm_id, volume_ids, generation);
         }
     }
 
@@ -809,9 +837,38 @@ impl NodeCache {
             state
                 .volume_ids
                 .retain(|volume_id| !volume_ids.contains(volume_id));
+            state
+                .volume_generations
+                .retain(|volume_id, _| !volume_ids.contains(volume_id));
             state.nics.retain(|nic| !nic_ids.contains(&nic.nic_id));
             if state.volume_ids.is_empty() && state.nics.is_empty() {
                 self.vm_attachments.remove(vm_id);
+            }
+        }
+    }
+
+    /// Forget every local fact about a volume whose backing store is gone.
+    ///
+    /// A confirmed `DeleteVolume` destroys the backing file, so the volume
+    /// must disappear from telemetry (handle, attachment and created-volume
+    /// inventory) in the same cache write that acks the delete. Leaving any
+    /// of them behind would keep reporting a deleted volume forever.
+    pub fn forget_volume(&mut self, volume_id: &str) {
+        self.volume_handles.remove(volume_id);
+        self.volume_generations.remove(volume_id);
+        let attached_vms = self
+            .vm_attachments
+            .iter()
+            .filter(|(_, state)| state.volume_ids.iter().any(|id| id == volume_id))
+            .map(|(vm_id, _)| vm_id.clone())
+            .collect::<Vec<_>>();
+        for vm_id in attached_vms {
+            if let Some(state) = self.vm_attachments.get_mut(&vm_id) {
+                state.volume_ids.retain(|id| id != volume_id);
+                state.volume_generations.remove(volume_id);
+                if state.volume_ids.is_empty() && state.nics.is_empty() {
+                    self.vm_attachments.remove(&vm_id);
+                }
             }
         }
     }
@@ -1256,10 +1313,10 @@ impl NodeCache {
                 mac_address: network.mac_address.clone().unwrap_or_default(),
             })
             .collect::<Vec<_>>();
-        // `observe_vm_attachment` freezes this create generation for each
-        // raw disk (#876) so telemetry has a volume observed generation to
-        // report until the disk's own attach intent supersedes it.
-        self.observe_vm_attachment(vm_id, &volume_ids, &nics);
+        // Freeze the projected generation for each raw disk (#876): this is
+        // the create/projected intent that opened them, so it is the volume's
+        // observed generation until a per-volume mutation supersedes it.
+        self.observe_vm_attachment_with_generation(vm_id, &volume_ids, &nics, &generation);
     }
 
     /// Rebuild the compatibility VM axis of the cache from the Core store's
@@ -1302,8 +1359,17 @@ impl NodeCache {
                 "core-rebuild".to_string(),
                 "core".to_string(),
             );
-            if let Some(previous) = observed_attachment_generations.get(def.id.as_str()) {
-                if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
+            if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
+                // #876 review: Core's `resource_version` is not the legacy
+                // attach generation, so a rebuild must not freeze the
+                // projected value for a disk whose real attach generation is
+                // unknown. Start empty and restore only generations the
+                // persistent cache actually recorded; an unknown disk then
+                // reports no generation (visible drift) instead of a
+                // plausible-but-wrong one that the monotonic upsert would
+                // make permanent.
+                state.volume_generations.clear();
+                if let Some(previous) = observed_attachment_generations.get(def.id.as_str()) {
                     // Only carry generations for disks the rebuilt definition
                     // still attaches; a disk removed from Core is no longer
                     // reported and its entry would be dead weight.
@@ -1934,6 +2000,53 @@ mod tests {
         assert_eq!(
             cache.get_generation("network", "net-keep"),
             Some(&"2".to_string())
+        );
+    }
+
+    #[test]
+    fn rebuild_from_core_does_not_invent_attach_generations() {
+        // #876 review: a pre-fix cache has an attachment but no per-disk
+        // generation. Core's `resource_version` (or the VM's current
+        // generation after a power op) is NOT that generation: freezing it
+        // would persist a plausible-but-wrong value through the monotonic CP
+        // upsert and hide the real drift permanently.
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-a", &["vol-0".to_string()], &[]);
+        cache.observe_generation("vm", "vm-a", "42");
+        cache.observe_generation("vm", "vm-a", "43"); // a later power op
+
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert!(
+            state.volume_generations.is_empty(),
+            "an unknown attach generation must stay unknown after a rebuild"
+        );
+        let reports = crate::telemetry::volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        assert_eq!(
+            reports.get("vol-0").map(|s| s.observed_generation.as_str()),
+            Some(""),
+            "the tick must report no generation (visible drift), never the VM's"
+        );
+    }
+
+    #[test]
+    fn rebuild_from_core_preserves_a_known_per_disk_attach_generation() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment_with_generation("vm-a", &["vol-0".to_string()], &[], "41");
+        cache.observe_generation("vm", "vm-a", "43");
+
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+
+        let state = cache.vm_attachment_state("vm-a").expect("attachment");
+        assert_eq!(
+            state.volume_generations.get("vol-0"),
+            Some(&"41".to_string()),
+            "the real attach generation must survive a restart, not the VM's current one"
         );
     }
 
