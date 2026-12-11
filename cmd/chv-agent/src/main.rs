@@ -2888,6 +2888,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        // #876: the volume report set is derived from the VM report set as
+        // seen on this tick, so keep the VM generation keyed by id before
+        // `reported` is consumed below.
+        let vm_generations: std::collections::HashMap<String, String> = reported
+            .iter()
+            .map(|vm| (vm.vm_id.clone(), vm.observed_generation.clone()))
+            .collect();
         for vm in reported {
             let mut counters = control_plane_node_api::control_plane_node_api::VmStateReport {
                 node_id: node_id.clone(),
@@ -2951,18 +2958,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
 
-        let volume_generations: std::collections::HashMap<String, String> = {
+        let volume_generations = {
             let cache = cache.lock().await;
-            cache
-                .volume_handles
-                .keys()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        cache.volume_generations.get(k).cloned().unwrap_or_default(),
-                    )
-                })
-                .collect()
+            chv_agent_core::telemetry::volume_generations_for_tick(
+                &cache.volume_handles,
+                &cache.volume_generations,
+                &cache.vm_attachments,
+                &vm_generations,
+            )
         };
         for (volume_id, observed_generation) in volume_generations {
             let vol_report = reporter.volume_state_report(

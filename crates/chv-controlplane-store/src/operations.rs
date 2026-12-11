@@ -2,6 +2,7 @@ use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
+use sqlx::Row;
 
 const INSERT_OPERATION_SQL: &str = r#"
 INSERT INTO operations (
@@ -186,6 +187,42 @@ SET
     updated_by = $2,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
 WHERE attached_vm_id = $1
+RETURNING volume_id, desired_generation
+"#;
+
+/// #876: a succeeded `DeleteVm` detaches and retains the VM's volumes, but
+/// the agent removes them from both `volume_handles` and `vm_attachments`
+/// during cleanup, so it will never report observed state for them again.
+/// Converge each detached volume's observed row to the generation the detach
+/// itself just minted, in the same transaction. Without this a retained
+/// volume is permanent drift; with it the observed state truthfully says
+/// "detached, at this generation" and a later attach/delete still moves it.
+const CONVERGE_DETACHED_VOLUME_OBSERVED_STATE_SQL: &str = r#"
+INSERT INTO volume_observed_state (
+    volume_id,
+    observed_generation,
+    runtime_status,
+    health_status,
+    attached_vm_id,
+    observed_at,
+    updated_at
+)
+VALUES (
+    $1,
+    $2,
+    'Detached',
+    'healthy',
+    NULL,
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now')
+)
+ON CONFLICT (volume_id) DO UPDATE SET
+    observed_generation = EXCLUDED.observed_generation,
+    runtime_status = EXCLUDED.runtime_status,
+    health_status = EXCLUDED.health_status,
+    attached_vm_id = NULL,
+    observed_at = EXCLUDED.observed_at,
+    updated_at = EXCLUDED.updated_at
 "#;
 
 /// #855: a succeeded `DeleteVm` leaves the `vms` row as an internal
@@ -460,6 +497,12 @@ impl OperationRepository {
     /// observed row would leak `Running` state and the ADR-009 drift query
     /// would count that generation gap forever.
     ///
+    /// #876: each detached volume's `volume_observed_state` row is converged
+    /// to the generation the detach itself minted. The agent forgets the
+    /// volume during cleanup, so this is the only observation the control
+    /// plane will get for a retained volume; leaving it absent counted every
+    /// retained volume as permanent drift.
+    ///
     /// The volume data is deliberately retained: only the attachment
     /// pointer is cleared (plus the generation/updated_at bump every
     /// desired-state mutation carries). The backing files and volume rows
@@ -518,12 +561,25 @@ impl OperationRepository {
             return Ok(0);
         }
 
-        let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
+        let detached = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
             .bind(vm_id)
             .bind(&input.updated_by)
             .bind(input.updated_unix_ms)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
+
+        // #876: the agent drops detached volumes from every telemetry
+        // source during the same delete, so the control plane must converge
+        // their observed row to the generation the detach just minted.
+        for row in &detached {
+            let volume_id: String = row.try_get("volume_id")?;
+            let desired_generation: i64 = row.try_get("desired_generation")?;
+            sqlx::query(CONVERGE_DETACHED_VOLUME_OBSERVED_STATE_SQL)
+                .bind(&volume_id)
+                .bind(desired_generation)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         // #855: converge the retained tombstone's observed row so it cannot
         // leak `Running` and so the ADR-009 drift query sees the delete as
@@ -534,7 +590,7 @@ impl OperationRepository {
             .await?;
 
         tx.commit().await?;
-        Ok(cleared.rows_affected())
+        Ok(detached.len() as u64)
     }
 
     pub async fn mark_for_retry(
@@ -720,6 +776,16 @@ mod tests {
         .expect("read observed state")
     }
 
+    async fn volume_observed_state(pool: &StorePool) -> (String, i64, Option<String>) {
+        sqlx::query_as(
+            "SELECT runtime_status, observed_generation, health_status \
+             FROM volume_observed_state WHERE volume_id = 'vol-delete-guard'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read volume observed state")
+    }
+
     /// #792 review: a completion attempt against an operation that is no
     /// longer in a non-terminal source state must not detach volumes — that
     /// call did not win the terminal transition.
@@ -787,6 +853,38 @@ mod tests {
             observed_state(&pool).await,
             ("Deleted".to_string(), 42, None, None),
             "the tombstone's observed row is stamped and converged"
+        );
+        assert_eq!(
+            volume_observed_state(&pool).await,
+            ("Detached".to_string(), 6, Some("healthy".to_string())),
+            "the retained volume's observed row is converged to the detach generation (#876)"
+        );
+    }
+
+    /// #876: a pre-existing observed row for the retained volume is moved to
+    /// the detach generation too; a stale row must not leave permanent drift.
+    #[tokio::test]
+    async fn completion_converges_an_existing_volume_observed_row() {
+        let pool = create_test_pool().await;
+        seed_delete_case(&pool, "Running").await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status) \
+             VALUES ('vol-delete-guard', 2, 'Attached', 'Healthy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed stale volume observed state");
+        let repo = OperationRepository::new(pool.clone());
+
+        repo.complete_delete_vm_succeeded(&completion_input(), VM_ID)
+            .await
+            .expect("completion");
+
+        assert_eq!(
+            volume_observed_state(&pool).await,
+            ("Detached".to_string(), 6, Some("healthy".to_string())),
+            "the retained volume's stale observed row is converged"
         );
     }
 }

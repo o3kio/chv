@@ -657,6 +657,17 @@ impl AgentServer {
         }
     }
 
+    /// Record that a lifecycle intent was applied under the control plane's
+    /// generation (#860). Both readers must agree: legacy telemetry reports
+    /// the `VmRuntime` record while the Core projection reports the fragment,
+    /// so update the runtime record and the cache before the next tick.
+    async fn record_applied_vm_generation(&self, vm_id: &str, generation: &str) {
+        self.vm_runtime.observe_generation(vm_id, generation).await;
+        let mut cache = self.cache.lock().await;
+        cache.observe_vm_generation(vm_id, generation);
+        self.persist_cache(&cache).await;
+    }
+
     /// Reject a control-plane request whose asserted `node_id` is not this
     /// agent's identity, before any side effect.
     ///
@@ -2643,6 +2654,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     mac_address: nic.mac_address.clone(),
                 })
                 .collect::<Vec<_>>();
+            cache.observe_vm_generation(&vm.vm_id, &meta.desired_state_version);
+            // #876: the CreateVm carrier opens these raw disks, but there is
+            // no per-volume attach intent to record their generation.
+            // `observe_vm_attachment` freezes the create generation for the
+            // volume telemetry fallback.
             cache.observe_vm_attachment(&vm.vm_id, &volume_ids, &nics);
             self.persist_cache(&cache).await;
         }
@@ -3609,6 +3625,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         // An explicit, successful operator start is one of the only two ways
         // to lift a lease fence (the other is a successful reboot). A failed
         // start returns above and keeps the fence, and no automatic path
@@ -3695,6 +3713,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .stop_vm(&inner.vm_id, inner.force, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -3779,11 +3799,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        self.vm_runtime
+            .observe_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
+        cache.observe_vm_generation(&inner.vm_id, &meta.desired_state_version);
         // As with `StartVm`: only a successful explicit reboot lifts the
         // lease fence; a failure keeps it.
-        if cache.clear_lease_fence(&inner.vm_id) {
-            self.persist_cache(&cache).await;
-        }
+        cache.clear_lease_fence(&inner.vm_id);
+        self.persist_cache(&cache).await;
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -3920,6 +3943,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -4548,6 +4573,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .pause_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -4611,6 +4638,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .resume_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
+            .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {

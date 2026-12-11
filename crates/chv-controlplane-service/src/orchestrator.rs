@@ -9848,6 +9848,101 @@ mod tests {
         );
     }
 
+    /// #860/#876: a healthy live VM and its attached volume, both observed at
+    /// the control plane's generation, converge to zero drift. This is the
+    /// shape the agent now reports after create/start (telemetry carries the
+    /// CP generation, and attachment-only volumes are reported).
+    #[tokio::test]
+    async fn healthy_live_vm_and_attached_volume_report_zero_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-healthy", "node-a").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 42 \
+             WHERE vm_id = 'vm-healthy'",
+        )
+        .execute(&pool)
+        .await
+        .expect("bump vm desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-healthy', 42, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert vm observed state");
+        seed_volume(&pool, "vol-healthy", "node-a").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-healthy', 42, 'Attached', 'vm-healthy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status) \
+             VALUES ('vol-healthy', 42, 'Attached')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume observed state");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-860-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            0,
+            "a converged live VM and volume must not contribute drift"
+        );
+    }
+
+    /// #876: the new attachment coverage must not hide a genuinely divergent
+    /// volume — a real generation gap still counts.
+    #[tokio::test]
+    async fn volume_with_diverged_generation_still_counts_as_drift() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-volume-drift", "node-a").await;
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status) \
+             VALUES ('vm-volume-drift', 1, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert vm observed state");
+        seed_volume(&pool, "vol-diverged", "node-a").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-diverged', 5, 'Attached', 'vm-volume-drift')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status) \
+             VALUES ('vol-diverged', 2, 'Attached')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert lagging volume observed state");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-876-no-such-agent-{node_id}.sock");
+        orchestrator.tick().await.expect("tick");
+
+        assert_eq!(
+            orchestrator.convergence_metrics.read().await.drift_count,
+            1,
+            "a volume whose observed generation lags its desired one is still drift"
+        );
+    }
+
     fn delete_completion_input(operation_id: &str) -> OperationStatusUpdateInput {
         OperationStatusUpdateInput {
             operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),

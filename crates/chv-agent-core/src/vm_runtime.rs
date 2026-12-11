@@ -168,6 +168,23 @@ impl VmRuntime {
         );
     }
 
+    /// Advance the observed generation of an existing runtime record.
+    ///
+    /// #860: the control plane's lifecycle generation is the authority for
+    /// drift, so a successful Start/Reboot/Stop/Resume/Pause/Resize must move
+    /// the record past the generation it was created with. Returns `false`
+    /// when no record exists (nothing to report).
+    pub async fn observe_generation(&self, vm_id: &str, generation: impl Into<String>) -> bool {
+        let mut map = self.vms.write().await;
+        match map.get_mut(vm_id) {
+            Some(record) => {
+                record.observed_generation = generation.into();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub async fn stop_vm(
         &self,
         vm_id: &str,
@@ -579,6 +596,18 @@ mod tests {
         rt.record_adopted("vm-adopted", "9".to_string(), 4, 2048, "Created")
             .await;
         assert_eq!(rt.get("vm-adopted").await.unwrap().runtime_status, "Failed");
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_observe_generation_advances_an_existing_record() {
+        let (rt, _mock) = test_runtime();
+        rt.record_adopted("vm-gen", "9".to_string(), 2, 1024, "Running")
+            .await;
+        assert!(rt.observe_generation("vm-gen", "42").await);
+        assert_eq!(rt.get("vm-gen").await.unwrap().observed_generation, "42");
+        // An unknown VM has nothing to report, so the caller's telemetry
+        // stays honest instead of inventing a record.
+        assert!(!rt.observe_generation("vm-absent", "42").await);
     }
 
     #[test]

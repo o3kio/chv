@@ -531,6 +531,12 @@ struct LegacyFragment {
 struct LegacyAttachments {
     #[serde(default)]
     volume_ids: Vec<String>,
+    /// #876: per-attachment create generations for raw disks. The importer
+    /// derives VM/volume definitions from the spec and has no use for the
+    /// agent's observed generation, but `deny_unknown_fields` requires the
+    /// field be declared.
+    #[serde(default, rename = "volume_generations")]
+    _volume_generations: BTreeMap<String, String>,
     #[serde(default)]
     nics: Vec<LegacyNicAttachment>,
 }

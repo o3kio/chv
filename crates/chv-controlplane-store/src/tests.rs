@@ -1572,6 +1572,69 @@ async fn test_telemetry_missing_attached_vm() {
 }
 
 #[tokio::test]
+async fn test_upsert_volume_rejects_stale_lower_generation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let volume_id = ResourceId::new("vol-gen-stale").unwrap();
+
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+         VALUES ($1, 'vol', 1024)",
+    )
+    .bind(volume_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    repo.upsert_volume(&VolumeObservedStateInput {
+        volume_id: volume_id.clone(),
+        observed_generation: Generation::new(5),
+        runtime_status: "Attached".into(),
+        health_status: Some("healthy".into()),
+        attached_vm_id: None,
+        device_path: None,
+        export_path: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 1_000,
+    })
+    .await
+    .unwrap();
+
+    // #876: a report already in flight when a delete converges the volume
+    // must not rewind the observed generation. The agent forgets the volume
+    // after cleanup, so a rewind would be permanent drift.
+    repo.upsert_volume(&VolumeObservedStateInput {
+        volume_id: volume_id.clone(),
+        observed_generation: Generation::new(3),
+        runtime_status: "Attached".into(),
+        health_status: Some("degraded".into()),
+        attached_vm_id: None,
+        device_path: None,
+        export_path: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT observed_generation, runtime_status, health_status \
+         FROM volume_observed_state WHERE volume_id = $1",
+    )
+    .bind(volume_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let generation: i64 = sqlx::Row::get(&row, "observed_generation");
+    let runtime: String = sqlx::Row::get(&row, "runtime_status");
+    let health: Option<String> = sqlx::Row::get(&row, "health_status");
+    assert_eq!(generation, 5, "a stale lower generation must be ignored");
+    assert_eq!(runtime, "Attached");
+    assert_eq!(health.as_deref(), Some("healthy"));
+}
+
+#[tokio::test]
 async fn test_upsert_network_generation_zero_preserves_acked_generation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

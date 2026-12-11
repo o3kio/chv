@@ -99,10 +99,22 @@ impl ProjectingCoreRuntime {
         }
         let vm_id = authoritative_id.as_str();
         let (updated_at, updated_by) = attribution(entry);
+        // #860: a legacy control-plane lifecycle carries its own monotonic
+        // generation in the durable request metadata. That is the value the
+        // control plane compares against `vm_desired_state.desired_generation`,
+        // so the projection (and telemetry derived from it) must report it
+        // instead of the unrelated Core `resource_version`.
+        let legacy_generation = entry
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation)
+            .map(|generation| generation.to_string());
         match &request.command {
             MutationCommand::CreateVm { definition } => {
                 let mut cache = self.cache.lock().await;
-                cache.project_vm(definition, updated_at, updated_by);
+                let generation = legacy_generation
+                    .unwrap_or_else(|| definition.resource_version.get().to_string());
+                cache.project_vm_with_generation(definition, generation, updated_at, updated_by);
                 true
             }
             MutationCommand::DeleteVm { .. } => {
@@ -120,6 +132,9 @@ impl ProjectingCoreRuntime {
                     );
                     false
                 } else {
+                    if let Some(generation) = legacy_generation {
+                        cache.observe_vm_generation(vm_id, generation);
+                    }
                     cache.update_vm_desired_state(vm_id, "Running");
                     true
                 }
@@ -134,6 +149,9 @@ impl ProjectingCoreRuntime {
                     );
                     false
                 } else {
+                    if let Some(generation) = legacy_generation {
+                        cache.observe_vm_generation(vm_id, generation);
+                    }
                     cache.update_vm_desired_state(vm_id, "Stopped");
                     true
                 }
@@ -464,6 +482,70 @@ mod tests {
                 crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
                     .unwrap();
             assert_eq!(spec.desired_state, expected);
+            drop(cache);
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_lifecycle_reports_the_legacy_generation() {
+        // #860: the control plane compares its `vm_desired_state` generation
+        // against what telemetry reports. A Core power-op projection must
+        // therefore adopt the durable `legacy_generation`, not keep the
+        // unrelated `resource_version`.
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &definition("vm-a"),
+                "10".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+        }
+        for (kind, command, legacy_generation, expected_state) in [
+            (
+                OperationKind::StartVm,
+                MutationCommand::StartVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                42_u64,
+                "Running",
+            ),
+            (
+                OperationKind::StopVm,
+                MutationCommand::StopVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                43_u64,
+                "Stopped",
+            ),
+        ] {
+            let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+            let wrapper = Arc::new(ProjectingCoreRuntime::new(
+                stub,
+                f.cache.clone(),
+                f.cache_path.clone(),
+            ));
+            let mut journal = entry(kind, "vm-a", envelope(command));
+            journal.request_metadata = Some(OperationRequestMetadata {
+                requested_by: "cp".to_string(),
+                external_operation_id: "external-1".to_string(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: Some(legacy_generation),
+            });
+            wrapper.execute(journal).await.unwrap();
+
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").unwrap();
+            assert_eq!(frag.generation, legacy_generation.to_string());
+            assert_eq!(
+                cache.get_generation("vm", "vm-a"),
+                Some(&legacy_generation.to_string())
+            );
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!(spec.desired_state, expected_state);
             drop(cache);
         }
     }

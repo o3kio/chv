@@ -133,6 +133,11 @@ ON CONFLICT (volume_id) DO UPDATE SET
     last_transition_at = EXCLUDED.last_transition_at,
     observed_at = EXCLUDED.observed_at,
     updated_at = EXCLUDED.updated_at
+-- #876: observed generations are monotonic. A telemetry report already in
+-- flight when a delete completes must not rewind the converged `Detached`
+-- row (the agent stops reporting that volume afterwards, so the rewind
+-- would be permanent drift). Equal generations still refresh status.
+WHERE volume_observed_state.observed_generation <= EXCLUDED.observed_generation
 "#;
 
 const INSERT_VM_METRICS_SQL: &str = r#"

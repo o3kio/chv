@@ -241,9 +241,120 @@ pub fn network_state_reports_for_tick(
     reports
 }
 
+/// Build the volume-id → observed-generation map for one telemetry tick.
+///
+/// #876: telemetry used to iterate only `volume_handles`, so a raw disk
+/// attached by `CreateVm` (present only in `vm_attachments`) never produced a
+/// `VolumeStateReport` and its control-plane observed row stayed absent —
+/// permanent drift. The union now also covers attachment-only volumes.
+///
+/// Generation precedence:
+/// 1. the volume's own applied generation (`volume_generations`), written by
+///    standalone create/attach;
+/// 2. the generation frozen when the VM attachment was first observed
+///    (`VmAttachmentState::volume_generations`), written by VM create and
+///    reconciliation;
+/// 3. the VM's current generation, the only value a pre-fix cache has for a
+///    raw disk.
+///
+/// An unknown generation stays empty; the control plane records that as
+/// generation 0, which remains visible as drift rather than being hidden.
+pub fn volume_generations_for_tick(
+    volume_handles: &HashMap<String, String>,
+    volume_generations: &HashMap<String, String>,
+    vm_attachments: &HashMap<String, crate::cache::VmAttachmentState>,
+    vm_generations: &HashMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut reports = std::collections::BTreeMap::new();
+    for volume_id in volume_handles.keys() {
+        reports.insert(
+            volume_id.clone(),
+            volume_generations
+                .get(volume_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    for (vm_id, state) in vm_attachments {
+        for volume_id in &state.volume_ids {
+            let generation = volume_generations
+                .get(volume_id)
+                .cloned()
+                .or_else(|| state.volume_generations.get(volume_id).cloned())
+                .or_else(|| vm_generations.get(vm_id).cloned())
+                .unwrap_or_default();
+            match reports.entry(volume_id.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut existing) => {
+                    // A handle with no recorded generation can still be
+                    // backfilled from the VM that owns it (old cache).
+                    if existing.get().is_empty() {
+                        existing.insert(generation);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(generation);
+                }
+            }
+        }
+    }
+    reports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_tick_includes_attachment_only_volumes() {
+        use crate::cache::VmAttachmentState;
+
+        let volume_handles = HashMap::from([("vol-handle".to_string(), "h".to_string())]);
+        let volume_generations = HashMap::from([
+            ("vol-handle".to_string(), "5".to_string()),
+            ("vol-attached".to_string(), "7".to_string()),
+        ]);
+        let vm_attachments = HashMap::from([(
+            "vm-1".to_string(),
+            VmAttachmentState {
+                volume_ids: vec![
+                    "vol-attached".to_string(),
+                    "vol-fallback".to_string(),
+                    "vol-created".to_string(),
+                ],
+                volume_generations: HashMap::from([("vol-created".to_string(), "11".to_string())]),
+                nics: Vec::new(),
+            },
+        )]);
+        let vm_generations = HashMap::from([("vm-1".to_string(), "9".to_string())]);
+
+        let reports = volume_generations_for_tick(
+            &volume_handles,
+            &volume_generations,
+            &vm_attachments,
+            &vm_generations,
+        );
+
+        assert_eq!(reports.get("vol-handle"), Some(&"5".to_string()));
+        // A volume known by its own attach generation wins.
+        assert_eq!(reports.get("vol-attached"), Some(&"7".to_string()));
+        // An attachment-only volume with no recorded generation falls back
+        // to the VM intent that attached it (#876).
+        assert_eq!(reports.get("vol-fallback"), Some(&"9".to_string()));
+        // The per-attachment create generation is authoritative for a raw
+        // disk and does not drift when the VM's power-op generation moves.
+        assert_eq!(reports.get("vol-created"), Some(&"11".to_string()));
+    }
+
+    #[test]
+    fn volume_tick_empty_cache_reports_nothing() {
+        let reports = volume_generations_for_tick(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(reports.is_empty());
+    }
 
     #[test]
     fn telemetry_report_has_node_id() {

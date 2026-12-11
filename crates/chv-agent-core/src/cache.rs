@@ -212,6 +212,14 @@ pub struct VmNicAttachment {
 pub struct VmAttachmentState {
     #[serde(default)]
     pub volume_ids: Vec<String>,
+    /// #876: the generation of the intent that attached each raw disk. A
+    /// `CreateVm` opens its disks without a per-volume mutation, so this
+    /// captures the create generation the volume's control-plane desired row
+    /// was written with. Kept separate from `NodeCache::volume_generations`,
+    /// whose id set must exactly match `volume_fragments` (a migration
+    /// invariant): a VM-attached raw disk has no volume fragment.
+    #[serde(default)]
+    pub volume_generations: HashMap<String, String>,
     #[serde(default)]
     pub nics: Vec<VmNicAttachment>,
 }
@@ -629,6 +637,23 @@ impl NodeCache {
         };
     }
 
+    /// Record the control-plane generation a VM lifecycle intent applied.
+    ///
+    /// A power-op projection patches only the fragment's desired state, so
+    /// without this the fragment (and therefore telemetry) would keep
+    /// reporting the older Core/create generation while the control plane's
+    /// `vm_desired_state.desired_generation` advanced — the #860 scale
+    /// mismatch. Updating both the map and the projected fragment keeps the
+    /// two legacy-compatibility readers (`get_generation` and
+    /// `reported_vms`) on the same authority.
+    pub fn observe_vm_generation(&mut self, vm_id: &str, generation: impl Into<String>) {
+        let generation = generation.into();
+        if let Some(fragment) = self.vm_fragments.get_mut(vm_id) {
+            fragment.generation = generation.clone();
+        }
+        self.vm_generations.insert(vm_id.to_string(), generation);
+    }
+
     pub fn get_generation(&self, kind: &str, id: &str) -> Option<&String> {
         match kind {
             "vm" => self.vm_generations.get(id),
@@ -715,6 +740,13 @@ impl NodeCache {
         volume_ids: &[String],
         nics: &[VmNicAttachment],
     ) {
+        // #876: freeze the generation each raw disk was attached under at the
+        // moment the attachment is first observed. The legacy create path
+        // populates this map from reconciliation rather than from a projected
+        // fragment, and a later power op advances the VM generation — without
+        // a frozen value, telemetry would then report the VM's *current*
+        // generation for a volume whose desired row never moved.
+        let vm_generation = self.vm_generations.get(vm_id).cloned();
         let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
         for volume_id in volume_ids {
             if !state.volume_ids.contains(volume_id) {
@@ -737,6 +769,28 @@ impl NodeCache {
                 }
                 None => state.nics.push(nic.clone()),
             }
+        }
+        if let Some(generation) = vm_generation {
+            self.observe_volume_attachment_generations(vm_id, volume_ids, &generation);
+        }
+    }
+
+    /// Record the generation of the VM intent that attached each volume
+    /// (#876). Existing entries are preserved: a later power op must not move
+    /// the volume's reported generation, and a volume previously attached by
+    /// its own mutation keeps that mutation's generation.
+    pub fn observe_volume_attachment_generations(
+        &mut self,
+        vm_id: &str,
+        volume_ids: &[String],
+        generation: &str,
+    ) {
+        let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
+        for volume_id in volume_ids {
+            state
+                .volume_generations
+                .entry(volume_id.clone())
+                .or_insert_with(|| generation.to_string());
         }
     }
 
@@ -1099,6 +1153,29 @@ impl NodeCache {
         updated_at: String,
         updated_by: String,
     ) {
+        self.project_vm_with_generation(
+            def,
+            def.resource_version.get().to_string(),
+            updated_at,
+            updated_by,
+        );
+    }
+
+    /// Project a Core VM under an explicit observed generation.
+    ///
+    /// The generation recorded here is the value telemetry reports, not
+    /// necessarily the Core `resource_version`: a legacy control-plane
+    /// lifecycle carries its monotonic generation in operation metadata, and
+    /// #860 requires the agent to echo that value rather than the unrelated
+    /// Core counter. Rebuild callers pass the generation already observed in
+    /// the persistent cache so a restart does not regress a converged VM.
+    pub fn project_vm_with_generation(
+        &mut self,
+        def: &cellhv_core_types::VmDefinition,
+        generation: String,
+        updated_at: String,
+        updated_by: String,
+    ) {
         let vm_id = def.id.as_str();
         let desired_state = match def.requested_power_state {
             cellhv_core_types::RequestedPowerState::Running => "Running",
@@ -1151,7 +1228,6 @@ impl NodeCache {
             "cloud_init_userdata": def.cloud_init_userdata.clone(),
             "hypervisor_overrides": hypervisor_overrides,
         });
-        let generation = def.resource_version.get().to_string();
         self.store_fragment(
             "vm",
             vm_id,
@@ -1165,7 +1241,7 @@ impl NodeCache {
                 updated_by,
             },
         );
-        self.observe_generation("vm", vm_id, generation);
+        self.observe_generation("vm", vm_id, generation.clone());
         let volume_ids = def
             .storage
             .iter()
@@ -1180,6 +1256,9 @@ impl NodeCache {
                 mac_address: network.mac_address.clone().unwrap_or_default(),
             })
             .collect::<Vec<_>>();
+        // `observe_vm_attachment` freezes this create generation for each
+        // raw disk (#876) so telemetry has a volume observed generation to
+        // report until the disk's own attach intent supersedes it.
         self.observe_vm_attachment(vm_id, &volume_ids, &nics);
     }
 
@@ -1193,11 +1272,51 @@ impl NodeCache {
     /// entry is projected with `"core-rebuild"` attribution so a rebuilt entry
     /// is distinguishable from a live projection.
     pub fn rebuild_from_core(&mut self, vms: &[cellhv_core_types::VmDefinition]) {
+        // #860: the observed generation is a local fact (the last lifecycle
+        // intent this node applied), not a Core field. Preserve it for VMs
+        // that survive the rebuild; re-projecting `resource_version` here
+        // would undo a converged legacy lifecycle on every agent restart.
+        let observed_generations = self.vm_generations.clone();
+        // The per-volume attach generation is a separate local fact (the
+        // generation that opened the disk), so preserve it independently of
+        // the VM's current generation.
+        let observed_attachment_generations: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = self
+            .vm_attachments
+            .iter()
+            .map(|(vm_id, state)| (vm_id.clone(), state.volume_generations.clone()))
+            .collect();
         self.vm_fragments.clear();
         self.vm_generations.clear();
         self.vm_attachments.clear();
         for def in vms {
-            self.project_vm(def, "core-rebuild".to_string(), "core".to_string());
+            let generation = observed_generations
+                .get(def.id.as_str())
+                .cloned()
+                .unwrap_or_else(|| def.resource_version.get().to_string());
+            self.project_vm_with_generation(
+                def,
+                generation,
+                "core-rebuild".to_string(),
+                "core".to_string(),
+            );
+            if let Some(previous) = observed_attachment_generations.get(def.id.as_str()) {
+                if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
+                    // Only carry generations for disks the rebuilt definition
+                    // still attaches; a disk removed from Core is no longer
+                    // reported and its entry would be dead weight.
+                    let volume_ids = state.volume_ids.clone();
+                    for volume_id in volume_ids {
+                        if let Some(generation) = previous.get(&volume_id) {
+                            state
+                                .volume_generations
+                                .insert(volume_id, generation.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1705,6 +1824,69 @@ mod tests {
         assert_eq!(spec.nics[0].ip_address, "");
         assert_eq!(spec.nics[0].tap_name, "");
         assert_eq!(spec.nics[0].gateway, "");
+    }
+
+    #[test]
+    fn vm_generations_use_the_cp_authority_and_survive_rebuild() {
+        let mut cache = NodeCache::new("node-1");
+        // A legacy Core lifecycle carries the control-plane generation, which
+        // is unrelated to (and much larger than) `resource_version` (#860).
+        cache.project_vm_with_generation(
+            &projected_definition("vm-a"),
+            "1760000000000".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        assert_eq!(
+            cache.get_generation("vm", "vm-a"),
+            Some(&"1760000000000".to_string())
+        );
+        assert_eq!(
+            cache.get_fragment("vm", "vm-a").unwrap().generation,
+            "1760000000000"
+        );
+        // The raw disk's create generation is frozen at attach time (#876)
+        // so later VM power ops cannot move the volume report away from its
+        // volume desired generation.
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string())
+        );
+
+        cache.observe_vm_generation("vm-a", "1760000000001");
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string()),
+            "a VM power op must not rewrite the volume's attach generation"
+        );
+
+        // A restart rebuild must not regress the observed VM generation to
+        // the Core counter, and must retain the volume generation.
+        cache.rebuild_from_core(&[projected_definition("vm-a")]);
+        assert_eq!(
+            cache.get_generation("vm", "vm-a"),
+            Some(&"1760000000001".to_string())
+        );
+        assert_eq!(
+            cache.get_fragment("vm", "vm-a").unwrap().generation,
+            "1760000000001"
+        );
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"1760000000000".to_string())
+        );
     }
 
     #[test]

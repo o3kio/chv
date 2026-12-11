@@ -166,6 +166,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restored with `gh release edit v0.3.0 --latest`, without rewriting rc.16
   artifacts. The offline contract test
   `tests/scripts/release-latest-channel.sh` is wired into CI.
+- **VM and volume observed generations now track the control plane's
+  authority (#860, #876).** Legacy lifecycle acknowledgements (start, stop,
+  reboot, pause, resume, resize) and core-managed projections adopt the
+  dispatched `desired_state_version` instead of leaving the create-time value
+  or the unrelated Core `resource_version` in the cache, and an agent restart
+  rebuild preserves the last observed generation. Agent volume telemetry now
+  reports raw disks that exist only in `vm_attachments`, freezing each disk's
+  attach generation (including `CreateVm`) so a later VM power op cannot move
+  it. Succeeded `DeleteVm` converges retained volumes' observed rows at the
+  detach generation, and volume observed-state upserts reject stale
+  lower-generation reports. Regression tests cover healthy VM/volume
+  convergence, a genuinely lagging volume, create/start generation
+  propagation, restart preservation, attachment-only reporting, and
+  retained-volume deletion.
 - **Succeeded `DeleteVm` no longer leaves permanent VM drift (#855).** The
   delete completion transaction now stamps the retained tombstone's
   `vm_observed_state` row (`runtime_status = 'Deleted'`, observed generation
