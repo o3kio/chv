@@ -123,7 +123,7 @@ Web UI in package mode".
 /etc/chv/chv.yaml                   # reference config; type: config|noreplace
 ```
 
-**Depends:** `chv-controlplane`, plus `wireguard-tools`. On `.deb`, `wireguard-tools` is a hard dependency. On `.rpm`, it is a `recommends` (it is EPEL-only on EL distributions, and a hard requirement would break installs without EPEL).
+**Depends:** `chv-controlplane`, plus the `chv-node` runtime tools. On `.deb`: `wireguard-tools`, `dnsmasq-base`, `genisoimage`, and `qemu-utils` are hard dependencies. On `.rpm`: `dnsmasq` and `qemu-img` are hard; `wireguard-tools` and `genisoimage` are `recommends` because both are EPEL-only on EL distributions, and a hard requirement would break installs without EPEL (the postinstall warns when either is absent). `dnsmasq-base` ships the DHCP binary without enabling the distro `dnsmasq.service`, which would compete with `systemd-resolved` on port 53; CHV does not enable that unit. The VMM (`/usr/bin/cloud-hypervisor`) and firmware (`/var/lib/chv/hypervisor-fw`) remain pinned host artifacts provisioned by `scripts/install.sh`.
 
 > **Note:** `chvctl` is not included in `chv-node` to avoid file conflicts. Operators who want the CLI on a node should install `chvctl` separately.
 

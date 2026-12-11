@@ -265,7 +265,10 @@ sync_legacy_migrations "[monitoring]" /usr/share/chv/monitoring-migrations
 # install.sh provisions these — but make a missing prerequisite loud here so
 # the first VM boot is not the first signal.
 if [ -x /usr/bin/chv-agent ]; then
-    if [ ! -x /usr/bin/cloud-hypervisor ] && ! command -v cloud-hypervisor >/dev/null 2>&1; then
+    # The agent config hardcodes `/usr/bin/cloud-hypervisor`
+    # (chv-config `chv_binary_path`), so a copy elsewhere on PATH does not
+    # satisfy it — check the configured path only.
+    if [ ! -x /usr/bin/cloud-hypervisor ]; then
         echo "chv-node: WARNING: cloud-hypervisor is not installed at /usr/bin/cloud-hypervisor;" >&2
         echo "chv-node: VMs cannot start until the pinned VMM is installed (see docs/DEPLOYMENT.md)." >&2
     fi

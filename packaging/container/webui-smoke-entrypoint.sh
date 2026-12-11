@@ -160,7 +160,7 @@ ca_cert_path = "${CERT_DIR}/ca.crt"
 console_bind = "127.0.0.1:8444"
 jwt_secret = "${JWT_SECRET}"
 
-stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent"]
+stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
 
 stord_config_path = "${CHV_CONFIG_DIR}/stord.toml"
 nwd_config_path = "${CHV_CONFIG_DIR}/nwd.toml"
@@ -178,7 +178,7 @@ runtime_dir = "${CHV_DATA_DIR}/storage/localdisk"
 log_level = "info"
 # Dedicated Prometheus listener (unauthenticated, loopback).
 metrics_bind = "127.0.0.1:9101"
-path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent"]
+path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
 device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
 EOF
     chown root:chv-stord "${CHV_CONFIG_DIR}/stord.toml"

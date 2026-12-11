@@ -79,7 +79,7 @@ production = true
 # here so a respawned stord keeps the operator's posture. Must cover
 # the volume locator dir (storage_base_dir and the dirs the agent
 # passes as volume locators) and any image/seed dirs.
-stord_path_allowlist = ["/var/lib/chv/storage", "/var/lib/chv/agent"]
+stord_path_allowlist = ["/var/lib/chv/storage", "/var/lib/chv/agent/vms"]
 
 # Stord respawn config fidelity (#385). Point this at the operator's
 # stord.toml and a supervisor respawn execs chv-stord with THAT file

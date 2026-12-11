@@ -1497,5 +1497,55 @@ class CellHvCorePackagingTests(unittest.TestCase):
             self.assertEqual(pids, ["123", "127"], f"{relative}: matcher selected {pids}")
 
 
+    def test_node_package_declares_runtime_tools_without_widening_the_agent_root(self):
+        # The node package's external tools are not extras: agent/nwd/stord
+        # invoke them on the VM-create path. genisoimage and wireguard-tools
+        # are EPEL-only on EL, so rpm must keep them soft; deb can be hard.
+        nfpm = (ROOT / "packaging/nfpm/chv-node.yaml").read_text()
+        deb = nfpm.split("  deb:", 1)[1].split("  rpm:", 1)[0]
+        rpm = nfpm.split("  rpm:", 1)[1].split("contents:", 1)[0]
+        for tool in ("dnsmasq-base", "genisoimage", "qemu-utils"):
+            self.assertIn(f"      - {tool}\n", deb, f"deb must depend on {tool}")
+        for tool in ("dnsmasq", "qemu-img"):
+            self.assertIn(f"      - {tool}\n", rpm, f"rpm must depend on {tool}")
+        self.assertNotIn("      - genisoimage\n", rpm.split("    recommends:", 1)[0])
+        self.assertIn("      - genisoimage\n", rpm.split("    recommends:", 1)[1])
+        self.assertIn("      - wireguard-tools\n", rpm.split("    recommends:", 1)[1])
+
+        # stord's API-boundary allowlist must expose only the directory it
+        # materializes VM disks in, not the agent root that also holds
+        # identity private keys and the core DB.
+        for relative in (
+            "docs/examples/stord.toml",
+            "docs/examples/agent.toml",
+            "scripts/install.sh",
+            "scripts/quick-install.sh",
+            "packaging/container/webui-smoke-entrypoint.sh",
+            "scripts/integration/qual/deploy.sh",
+        ):
+            text = (ROOT / relative).read_text()
+            self.assertIn("agent/vms", text, f"{relative}: must allowlist agent/vms")
+            for pattern in (
+                '"/var/lib/chv/agent"]',
+                '"${CHV_DATA_DIR}/agent"]',
+                '["${agent_dir}",',
+            ):
+                self.assertNotIn(
+                    pattern, text, f"{relative}: allowlist must not expose the agent root"
+                )
+
+        # The postinstall must check the VMM where the agent config points,
+        # and the rpm smoke must install hard deps before `rpm -ivh` (which
+        # cannot fetch them).
+        postinstall = (ROOT / "packaging/scripts/postinstall.sh").read_text()
+        self.assertIn("[ ! -x /usr/bin/cloud-hypervisor ]", postinstall)
+        smoke = (ROOT / "scripts/package/smoke-rpm.sh").read_text()
+        self.assertLess(
+            smoke.index("dnf install -y dnsmasq qemu-img"),
+            smoke.index("rpm -ivh /packages/"),
+            "the rpm smoke must preinstall the hard dependencies",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

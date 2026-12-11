@@ -2089,7 +2089,7 @@ jwt_secret = "${JWT_SECRET}"
 # #376: preserve stord's path confinement across agent-supervisor
 # respawns — mirrors stord.toml's path_allowlist below so a respawned
 # stord keeps the operator's posture instead of running allow-all.
-stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent"]
+stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
 
 # #385: respawn config fidelity — when the agent's supervisor has to
 # respawn a dead stord, exec it with the operator's stord.toml below
@@ -2114,7 +2114,7 @@ runtime_dir = "${CHV_DATA_DIR}/storage/localdisk"
 log_level = "info"
 # Dedicated Prometheus listener (unauthenticated, loopback).
 metrics_bind = "127.0.0.1:9101"
-path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent"]
+path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
 device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
 EOF
     chmod 640 "$CHV_CONFIG_DIR/stord.toml"

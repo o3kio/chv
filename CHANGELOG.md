@@ -240,15 +240,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a missing `vms` row as `entity="vm"` even when the report still
   carries a valid `node_id`, instead of mislabeling it `node not found`.
 - **`chv-node` now declares the tools its daemons actually invoke, and the
-  packaged stord allowlist covers the agent runtime directory.** A package-only
-  install previously started `chv-agent`/`chv-nwd`/`chv-stord` without
-  `dnsmasq`, `genisoimage`, or `qemu-img`; VM creation failed on the seed ISO,
-  `dhcp_mode = "chv"` could not serve, and qcow2 seeding failed at the storage
-  daemon. The .deb/.rpm now depend on those tools, and the shipped
-  `stord.toml` allowlists `/var/lib/chv/agent` so stord can materialize a VM
-  disk under `vms/<vm_id>/`. The postinstall also warns when the external VMM
-  or `/var/lib/chv/hypervisor-fw` prerequisite is missing instead of leaving
-  the first VM boot to fail silently.
+  packaged stord allowlist covers the agent's VM disk directory.** A
+  package-only install previously started `chv-agent`/`chv-nwd`/`chv-stord`
+  without the external runtime tools, so VM creation silently produced a guest
+  with no cloud-init/network config (the seed-ISO builder warns and continues
+  rather than failing creation), `dhcp_mode = "chv"` could not serve, and
+  qcow2 seeding failed at the storage daemon. The .deb now hard-depends on
+  `dnsmasq-base`, `genisoimage`, and `qemu-utils`; the .rpm hard-depends on
+  `dnsmasq` and `qemu-img` and recommends `genisoimage`/`wireguard-tools`
+  because both are EPEL-only. `dnsmasq-base` avoids installing/enabling the
+  distro `dnsmasq.service` that competes with `systemd-resolved`. The shipped
+  `stord.toml` allowlists `/var/lib/chv/agent/vms` (not the whole agent data
+  directory, which also holds identity keys and the core DB) so stord can
+  materialize a VM disk under `vms/<vm_id>/`. The postinstall also warns when
+  the external VMM (checked at the configured `/usr/bin/cloud-hypervisor`), the
+  firmware, or a runtime tool is missing instead of leaving the first VM boot
+  to fail silently.
 - **The volume-lease supervisor tests no longer flake on the coverage
   lane.** Their condition helper now also waits for `spawn_blocking` cache
   persistence with a real-time deadline instead of exhausting a fixed yield
