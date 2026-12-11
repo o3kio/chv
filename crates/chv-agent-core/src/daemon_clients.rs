@@ -981,6 +981,8 @@ impl NwdClient {
                 dhcp_mode: l2.and_then(|l2| l2.dhcp_mode.clone()).unwrap_or_default(),
                 migratable: l2.is_some_and(|l2| l2.migratable),
                 role: l2.and_then(|l2| l2.role.clone()).unwrap_or_default(),
+                // Ownership is nwd-local and never asserted by the agent.
+                vlan_device_owned: false,
             }),
         };
         let span = tracing::info_span!(

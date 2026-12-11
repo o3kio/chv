@@ -17,6 +17,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Access-mode VLAN networks (cluster-1.0 E03, ADR-032).** A network can now
+  declare one VLAN on one uplink: `vlan_id` (1–4094, immutable), `uplink_iface`,
+  an optional `l2_segment_id`, `mtu` (1280–9000), `dhcp_mode`
+  (`external`/`chv`/`none`), `role`
+  (`management`/`migration`/`storage`/`tenant`), and `untagged`. nwd realizes
+  it per host as `<uplink>.<vlan>` enslaved to the deterministic
+  `br-<network_id>` bridge, with untagged VM taps; there is no trunking and no
+  VLAN-aware filtering. `network.vlan.enabled` remains default-off and
+  fail-closed. Uplinks must be declared in `[network.uplinks]` and are
+  validated at config load (reserved interfaces, roles, IFNAMSIZ) and live in
+  nwd (missing/administratively-down/`NO-CARRIER`, already-mastered,
+  IP-bearing, non-physical, or too-small-MTU links refuse). nwd records whether
+  it created the VLAN subinterface and deletes only its own devices; an
+  operator-created `<uplink>.<vlan>` survives teardown. Bridges carry a
+  `chv:network:<id>` alias that teardown verifies, including the journal-loss
+  path. Migration `0089_network_vlan_fields.sql` adds the fields and
+  active-only `(uplink, vlan)` / untagged-uplink indexes so a `Deleting`
+  tombstone no longer reserves a live L2 identity (delete → recreate works).
+  The control-plane fragment path now enforces the gate, the resolved shape,
+  and identity immutability, and the inventory advertises `vlan-access` and
+  per-uplink MTUs only when the gate is on, so placement fails closed against
+  a node that cannot realize the network. DHCP/DNS scopes derive from
+  `dhcp_mode`; `external`/`none` clear a stored CHV scope. **Upgrade note:**
+  `0089` defaults every pre-E03 row to the host-local behavior
+  (`migratable = 0`, `dhcp_mode = 'chv'`, `mtu = 1500`, untagged). A VM on a
+  legacy network that could be live-migrated before this release is refused
+  with `MIGRATION_UNSUPPORTED_NETWORK` until the operator declares the
+  network's shared L2 (`uplink_iface`, `l2_segment_id`), sets
+  `migratable = true`, and uses `external`/`none` DHCP. Enabling
+  `network.vlan.enabled` does not rewrite existing network intent.
+  `network.vlan.enabled` being disabled on restart preserves (does not
+  re-apply) journaled access topologies and keeps nwd serving. Verified by
+  workspace unit/handler tests and a root-only host fixture in a private
+  network namespace (5/5: tagged bond uplink, untagged uplink, untagged tap
+  ownership, operator-created device survival, alias-gated bridge teardown);
+  cross-host ping, real switch 802.1Q, real dnsmasq, VLAN live migration, and
+  KVM guest traffic are **not** run and are not claimed. Evidence:
+  [`docs/evidence/cluster-1.0/E03-vlan-networking.md`](docs/evidence/cluster-1.0/E03-vlan-networking.md).
 - **Shared-storage live migration, lab lane (cluster-1.0 E09).** A
   memory-only migration mode for `nfs` volumes an operator has marked
   migratable: `POST /v1/vms/mutate` `action: migrate` with

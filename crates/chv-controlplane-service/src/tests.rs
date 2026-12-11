@@ -4359,7 +4359,11 @@ async fn test_apply_network_desired_state_binds_access_mode_to_vlan_access_class
         EventRepository::new(pool.clone()),
         ObservedStateRepository::new(pool.clone()),
         OperationRepository::new(pool.clone()),
-    );
+    )
+    .with_network_features(chv_config::NetworkFeatures {
+        vlan: chv_config::FeatureGate { enabled: true },
+        ..Default::default()
+    });
 
     let spec_json = r#"{"network_class": "bridge", "vlan_id": 100, "uplink_iface": "eno1", "l2_segment_id": "rack-a/leaf1", "mtu": 9000, "dhcp_mode": "external", "untagged": false, "role": "tenant"}"#;
     let request = proto::ApplyNetworkDesiredStateRequest {

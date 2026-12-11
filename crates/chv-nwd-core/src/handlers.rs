@@ -69,6 +69,22 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Ownership is nwd's local fact, not control-plane intent: the CP never
+/// sends `vlan_device_owned`. Carry the stored bit forward on a same-identity
+/// re-ensure so the idempotency comparison and the journal rewrite cannot
+/// forget that nwd created the subinterface.
+fn preserve_vlan_device_ownership(existing: Option<&TopologyL2>, spec: &mut proto::TopologySpec) {
+    let Some(existing) = existing else {
+        return;
+    };
+    if existing.vlan_device_owned
+        && existing.vlan_id == spec.vlan_id
+        && existing.uplink_iface.as_deref() == non_empty_trimmed(&spec.uplink_iface).as_deref()
+    {
+        spec.vlan_device_owned = true;
+    }
+}
+
 pub struct NetworkServiceImpl<E: NetworkExecutor> {
     executor: Arc<E>,
     topologies: Arc<TopologyTable>,
@@ -323,15 +339,41 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
                 || !spec.uplink_iface.trim().is_empty()
                 || (!spec.role.trim().is_empty() && spec.role.trim() != "tenant");
             if cluster_l2 && !self.network_features.vlan.enabled {
-                let e = ChvError::FeatureDisabled {
-                    feature: "network.vlan".to_string(),
-                };
-                error!(
+                // F4 (E03 review): disabling the gate must not turn a restart
+                // into a crash/respawn loop. The existing host datapath is
+                // still present; rebuild the in-memory ownership row from the
+                // journal without re-applying it, warn loudly, and keep
+                // serving. New access-mode applies stay refused, and an
+                // explicit network delete still tears the topology down.
+                warn!(
                     network_id = %spec.network_id,
-                    error = %e,
-                    "refusing to recover access-mode topology while network.vlan is disabled"
+                    "network.vlan is disabled but a journaled access-mode topology exists; \
+                     preserving the existing datapath without re-applying it. New VLAN \
+                     networks will be refused until the gate is re-enabled"
                 );
-                failures.push(format!("{}: {e}", spec.network_id));
+                let applied = TopologyApplyResult {
+                    namespace_handle: spec.namespace_name.clone(),
+                    bridge_handle: spec.bridge_name.clone(),
+                    tenant_mtu: None,
+                    fabric_plan_generation: None,
+                    binding_generation: None,
+                    vlan_device_owned: spec.vlan_device_owned,
+                };
+                let state = Self::state_from_apply(&spec, &applied);
+                self.topologies.upsert(state.clone());
+                if let Err(e) = self.recover_policies(&spec.network_id, &state).await {
+                    // H4: this branch exists specifically so a disabled gate
+                    // cannot become a restart/respawn loop. Policy recovery is
+                    // best-effort here; a failure is loud but does not abort
+                    // startup, because the operator's explicit gate-off must
+                    // leave the daemon serving the preserved datapath.
+                    warn!(
+                        network_id = %spec.network_id,
+                        error = %e,
+                        "failed to recover journaled network policy while network.vlan is \
+                         disabled; preserving the existing topology and continuing"
+                    );
+                }
                 continue;
             }
             match self.executor.ensure_topology(&spec).await {
@@ -513,6 +555,7 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             } else {
                 spec.role.clone()
             },
+            vlan_device_owned: spec.vlan_device_owned,
         }
     }
 
@@ -644,6 +687,31 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
                     reason: format!("uplink {uplink:?} is not declared in [network] uplinks"),
                 });
             };
+            if features.is_reserved(&uplink) {
+                return Err(ChvError::Conflict {
+                    resource: "uplink".to_string(),
+                    id: format!(
+                        "uplink {uplink:?} is reserved for host management/migration \
+                         (network.reserved_interfaces) and must never carry guest L2"
+                    ),
+                });
+            }
+            // A tagged network derives `<uplink>.<vlan>`; both the uplink and
+            // the derived device are Linux interface names and must fit
+            // IFNAMSIZ (15 bytes, no trailing NUL on the Rust string).
+            if let Some(vlan_id) = spec.vlan_id {
+                let derived = format!("{uplink}.{vlan_id}");
+                if derived.len() > 15 {
+                    return Err(ChvError::InvalidArgument {
+                        field: "uplink_iface".to_string(),
+                        reason: format!(
+                            "derived VLAN interface name {derived:?} is {} bytes; Linux \
+                             interface names are limited to 15 bytes",
+                            derived.len()
+                        ),
+                    });
+                }
+            }
             if !declared.roles.is_empty() && !declared.roles.iter().any(|r| r == role) {
                 return Err(ChvError::InvalidArgument {
                     field: "uplink_iface".to_string(),
@@ -951,6 +1019,11 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         if _fabric_guard.is_some() {
             existing = self.topologies.get(&spec.network_id);
         }
+        // Ownership is nwd's local fact, not control-plane intent: the CP
+        // never sends `vlan_device_owned`. Carry the stored bit forward on a
+        // same-identity re-ensure so the idempotency comparison and the
+        // journal rewrite cannot forget that nwd created the subinterface.
+        preserve_vlan_device_ownership(existing.as_ref().map(|state| &state.l2), &mut spec);
         if let Some(existing) = existing.as_ref() {
             let new_fabric_generation = spec.fabric.as_ref().map(|f| f.plan_generation);
             if let (Some(applied_gen), Some(new_gen)) =
@@ -1096,6 +1169,11 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(applied) => {
                 if applied.fabric_plan_generation.is_some() {
                     self.metrics.increment_nwd_fabric_apply("success");
+                }
+                // Preserve/record local ownership of the derived subinterface
+                // so the journal and state agree with what is on the host.
+                if applied.vlan_device_owned {
+                    spec.vlan_device_owned = true;
                 }
                 // Guard the newly grafted consumer veth BEFORE persisting the
                 // topology (and before the MTU re-assert): if a concurrent
@@ -1338,11 +1416,28 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             // observed. Every local name is derived deterministically
             // from the network id, so run the local teardown by derived
             // names (existence-gated, warn-only), mirroring the fabric
-            // half's ownership-journal fallback above. Gated on fabric
-            // ownership being determinable: an ownership error above
-            // returns first (fail closed, residue stays observable).
+            // half's ownership-journal fallback above. The durable journal
+            // (removed later in this handler) still carries the access-mode
+            // L2 identity and ownership, so the fallback can also remove the
+            // VLAN subinterface nwd created instead of leaking it.
+            let fallback_l2 = match self.topology_store.as_ref() {
+                Some(store) => match store.load(&req.network_id).await {
+                    Ok(Some(spec)) => Some(Self::topology_l2_from_spec(&spec)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        warn!(
+                            network_id = %req.network_id,
+                            error = %e,
+                            "journal entry unreadable during derived-names teardown; \
+                             continuing without fallback L2 identity"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
             self.executor
-                .delete_local_topology_by_derived_names(&req.network_id)
+                .delete_local_topology_by_derived_names(&req.network_id, fallback_l2.as_ref())
                 .await;
         }
         // B9: remove the journal entry once the host topology is gone (or was
@@ -2431,6 +2526,7 @@ mod l2_validation_tests {
                 },
             ],
             default_uplink: None,
+            reserved_interfaces: Vec::new(),
         }
     }
 
@@ -2699,6 +2795,73 @@ mod l2_validation_tests {
     }
 
     #[test]
+    fn reserved_management_or_migration_interface_is_never_an_uplink() {
+        let mut reserved = features();
+        reserved.reserved_interfaces = vec!["eno1".to_string()];
+        let mut spec = tagged("net-reserved", 100);
+        let err = Impl::resolve_and_validate_l2(&reserved, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("reserved"), "got {err}");
+
+        // A different, unreserved declared uplink still works.
+        let mut ok = proto::TopologySpec {
+            uplink_iface: "eno2".to_string(),
+            role: "migration".to_string(),
+            ..tagged("net-reserved-ok", 100)
+        };
+        Impl::resolve_and_validate_l2(&reserved, &mut ok).unwrap();
+    }
+
+    #[test]
+    fn derived_vlan_interface_name_must_fit_ifnamsiz() {
+        let mut features = features();
+        features.uplinks.push(NetworkUplinkConfig {
+            name: "a-very-long-uplink".to_string(),
+            roles: vec!["tenant".to_string()],
+            mtu: Some(9000),
+        });
+        let mut spec = proto::TopologySpec {
+            uplink_iface: "a-very-long-uplink".to_string(),
+            ..tagged("net-long", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("15 bytes"), "got {err}");
+    }
+
+    #[test]
+    fn re_ensure_preserves_nwd_vlan_device_ownership() {
+        let owned = TopologyL2 {
+            vlan_id: Some(100),
+            uplink_iface: Some("eno1".to_string()),
+            ..TopologyL2::default()
+        };
+        let owned = TopologyL2 {
+            vlan_device_owned: true,
+            ..owned
+        };
+
+        // The control plane never sends the ownership bit; a same-identity
+        // re-ensure must carry the stored `true` forward so teardown still
+        // knows the device is CHV's to delete.
+        let mut same = tagged("net-owned", 100);
+        preserve_vlan_device_ownership(Some(&owned), &mut same);
+        assert!(same.vlan_device_owned);
+
+        // A different identity must not inherit the old network's ownership.
+        let mut other = tagged("net-owned", 200);
+        preserve_vlan_device_ownership(Some(&owned), &mut other);
+        assert!(!other.vlan_device_owned);
+
+        // An unowned (operator-created) device stays unowned.
+        let unowned = TopologyL2 {
+            vlan_device_owned: false,
+            ..owned
+        };
+        let mut reopened = tagged("net-owned", 100);
+        preserve_vlan_device_ownership(Some(&unowned), &mut reopened);
+        assert!(!reopened.vlan_device_owned);
+    }
+
+    #[test]
     fn l2_identity_is_immutable_after_apply_but_null_fields_may_fill_once() {
         let applied = TopologyL2 {
             vlan_id: Some(100),
@@ -2708,6 +2871,7 @@ mod l2_validation_tests {
             dhcp_mode: "external".to_string(),
             migratable: false,
             role: "tenant".to_string(),
+            vlan_device_owned: true,
         };
 
         // Same identity with a different MTU/DHCP/migratable is a normal

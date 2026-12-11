@@ -204,10 +204,16 @@ impl NetworkExecutor for FabricExecutor {
             tenant_mtu,
             fabric_plan_generation,
             binding_generation,
+            vlan_device_owned: false,
         })
     }
 
-    async fn delete_local_topology_by_derived_names(&self, _network_id: &str) {}
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        _network_id: &str,
+        _fallback_l2: Option<&chv_nwd_core::state::TopologyL2>,
+    ) {
+    }
 
     async fn delete_topology(
         &self,

@@ -281,6 +281,7 @@ pub async fn create_network(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    reject_unknown_network_fields(&payload)?;
     let name = payload
         .get("name")
         .and_then(|v| v.as_str())
@@ -352,8 +353,14 @@ pub async fn create_network(
     // external/none network must not record a CHV DHCP scope even if the
     // legacy caller defaulted `dhcp_enabled` to true.
     let dhcp_enabled = l2.dhcp_mode == "chv" && dhcp_enabled;
+    let dns_enabled = l2.dhcp_mode == "chv" && dns_enabled;
     let dhcp_scope_json = if l2.dhcp_mode == "chv" {
         dhcp_scope_json
+    } else {
+        None
+    };
+    let dns_scope_json = if l2.dhcp_mode == "chv" {
+        dns_scope_json
     } else {
         None
     };
@@ -648,6 +655,7 @@ pub async fn update_network(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    reject_unknown_network_fields(&payload)?;
     let network_id = payload
         .get("network_id")
         .and_then(|v| v.as_str())
@@ -868,9 +876,13 @@ pub async fn update_network(
     ensure_l2_uniqueness(&mut tx, &network_id, &resolved_l2).await?;
 
     // E03: a network that no longer uses CHV DHCP must not leave a CHV DHCP
-    // scope enabled (two DHCP servers on one L2 is forbidden).
-    let dhcp_enabled = if resolved_l2.dhcp_mode == "chv" {
-        dhcp_enabled
+    // scope enabled (two DHCP servers on one L2 is forbidden). The flag is
+    // derived from `dhcp_mode`, not the legacy `dhcp_enabled` bit: a mode
+    // switch is the authoritative intent, so switching to `chv` enables the
+    // child even when an older client omits `dhcp_enabled`.
+    let dhcp_enabled = Some(if resolved_l2.dhcp_mode == "chv" { 1 } else { 0 });
+    let dns_enabled = if resolved_l2.dhcp_mode == "chv" {
+        dns_enabled
     } else {
         Some(0)
     };
@@ -977,6 +989,31 @@ pub async fn update_network(
                 network_id
             ))
         })?;
+
+        // E03 M7: a DHCP/DNS scope is owned by CHV's dnsmasq child only in
+        // `dhcp_mode = chv`. Switching to external/none must CLEAR a stored
+        // scope (the COALESCE above preserves it when the request omits the
+        // field), otherwise the row would still describe a scope CHV must not
+        // serve. `dns_scope_json` is the same CHV-owned scope family.
+        if resolved_l2.dhcp_mode != "chv"
+            && (dhcp_scope_json.is_some()
+                || dns_scope_json.is_some()
+                || l2_overrides.dhcp_mode.is_some())
+        {
+            sqlx::query(
+                r#"
+                UPDATE network_desired_state
+                SET dhcp_scope_json = NULL, dns_scope_json = NULL
+                WHERE network_id = ?
+                "#,
+            )
+            .bind(&network_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to clear network DHCP/DNS scope: {e}"))
+            })?;
+        }
 
         // #355 PR 2 (DP1, the CreateVolume journaling precedent): a
         // firewall-field update journals an `UpdateNetworkPolicy`
@@ -1302,6 +1339,69 @@ fn l2_invalid(code: &str, message: impl Into<String>) -> BffError {
     }
 }
 
+/// Top-level keys accepted by `POST /v1/networks/create` and `/update`.
+/// Unknown keys are refused instead of silently ignored: a typo or an
+/// unsupported shape must never create a network that does not mean what the
+/// caller asked for. `trunk`/`vlan_ids`/`trunk_vlans` get a targeted refusal
+/// because access-mode E03 is one VLAN per network with untagged VM taps
+/// (ADR-032 §1); there is no trunking or VLAN-aware filtering.
+const NETWORK_TOP_LEVEL_KEYS: [&str; 22] = [
+    "network_id",
+    "name",
+    "cidr",
+    "gateway",
+    "bridge_name",
+    "dhcp_enabled",
+    "ipam_mode",
+    "is_default",
+    "firewall_rules",
+    "nat_rules",
+    "dhcp_scope",
+    "dns_enabled",
+    "dns_scope",
+    "vlan_id",
+    "uplink_iface",
+    "uplink",
+    "l2_segment_id",
+    "mtu",
+    "dhcp_mode",
+    "migratable",
+    "untagged",
+    "role",
+];
+
+fn reject_unknown_network_fields(payload: &Value) -> Result<(), BffError> {
+    let Some(object) = payload.as_object() else {
+        return Err(BffError::BadRequest(
+            "network payload must be a JSON object".into(),
+        ));
+    };
+    for key in object.keys() {
+        match key.as_str() {
+            "trunk" | "trunk_vlans" | "vlan_ids" | "tagged_vlans" => {
+                return Err(l2_invalid(
+                    "VLAN_TRUNK_UNSUPPORTED",
+                    format!(
+                        "field {key:?} requests VLAN trunking; E03 access-mode networks \
+                         carry exactly one VLAN per network and attach untagged VM taps"
+                    ),
+                ));
+            }
+            other if !NETWORK_TOP_LEVEL_KEYS.contains(&other) => {
+                return Err(l2_invalid(
+                    "INVALID_ARGUMENT",
+                    format!(
+                        "unknown network field {other:?}; allowed fields are {}",
+                        NETWORK_TOP_LEVEL_KEYS.join(", ")
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn l2_conflict(code: &str, message: impl Into<String>) -> BffError {
     BffError::ClusterApi {
         status: 409,
@@ -1500,6 +1600,16 @@ fn validate_resolved_l2(
             "an untagged cluster network must declare untagged=true",
         ));
     }
+    // A no-tag declaration that explicitly says `untagged=false` while naming
+    // an uplink is contradictory: nwd would realize the native VLAN but the
+    // row would claim a tag. Refuse instead of recording a lie.
+    if l2.vlan_id.is_none() && !l2.untagged && l2.uplink_iface.is_some() {
+        return Err(l2_invalid(
+            "VLAN_INVALID",
+            "untagged=false with no vlan_id is contradictory; omit untagged or set it true \
+             (an untagged access network uses the uplink's native VLAN)",
+        ));
+    }
     if l2.migratable && l2.l2_segment_id.is_none() {
         return Err(l2_invalid(
             "L2_SEGMENT_REQUIRED",
@@ -1585,7 +1695,12 @@ async fn ensure_l2_uniqueness(
     if let (Some(uplink), Some(vlan)) = (l2.uplink_iface.as_deref(), l2.vlan_id) {
         let conflict: Option<String> = sqlx::query_scalar(
             r#"SELECT network_id FROM networks
-               WHERE uplink_iface = ? AND vlan_id = ? AND network_id != ?"#,
+               WHERE uplink_iface = ? AND vlan_id = ? AND network_id != ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM network_desired_state nds
+                     WHERE nds.network_id = networks.network_id
+                       AND nds.desired_status = 'Deleting'
+                 )"#,
         )
         .bind(uplink)
         .bind(vlan as i64)
@@ -1608,7 +1723,12 @@ async fn ensure_l2_uniqueness(
         if l2.vlan_id.is_none() {
             let conflict: Option<String> = sqlx::query_scalar(
                 r#"SELECT network_id FROM networks
-                   WHERE uplink_iface = ? AND vlan_id IS NULL AND network_id != ?"#,
+                   WHERE uplink_iface = ? AND vlan_id IS NULL AND network_id != ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM network_desired_state nds
+                         WHERE nds.network_id = networks.network_id
+                           AND nds.desired_status = 'Deleting'
+                     )"#,
             )
             .bind(uplink)
             .bind(network_id)
@@ -1657,7 +1777,12 @@ async fn ensure_l2_uniqueness(
         if let Some(segment) = l2.l2_segment_id.as_deref() {
             let conflict: Option<String> = sqlx::query_scalar(
                 r#"SELECT network_id FROM networks
-                   WHERE dhcp_mode = 'chv' AND l2_segment_id = ? AND network_id != ?"#,
+                   WHERE dhcp_mode = 'chv' AND l2_segment_id = ? AND network_id != ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM network_desired_state nds
+                         WHERE nds.network_id = networks.network_id
+                           AND nds.desired_status = 'Deleting'
+                     )"#,
             )
             .bind(segment)
             .bind(network_id)
@@ -1679,7 +1804,12 @@ async fn ensure_l2_uniqueness(
         let conflict: Option<(String, String)> = sqlx::query_as(
             r#"SELECT network_id, role FROM networks
                WHERE l2_segment_id = ? AND network_id != ?
-                 AND (role = 'migration' OR ? = 'migration')"#,
+                 AND (role = 'migration' OR ? = 'migration')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM network_desired_state nds
+                     WHERE nds.network_id = networks.network_id
+                       AND nds.desired_status = 'Deleting'
+                 )"#,
         )
         .bind(segment)
         .bind(network_id)

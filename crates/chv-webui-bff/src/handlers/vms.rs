@@ -463,13 +463,26 @@ pub(crate) fn parse_placement_fields(
 /// placement never refuses on a guess. The full id/name resolution (and
 /// implicit network creation) still happens after placement, against the
 /// chosen node.
-pub(crate) async fn request_network_class(
+#[derive(Default)]
+pub(crate) struct RequestedNetworkBinding {
+    pub class: Option<String>,
+    pub uplink_iface: Option<String>,
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) async fn request_network_binding(
     conn: &mut sqlx::SqliteConnection,
     network_ref: &str,
-) -> Result<Option<String>, BffError> {
-    let by_id: Option<Option<String>> = sqlx::query_scalar(
+) -> Result<RequestedNetworkBinding, BffError> {
+    type BindingRow = (Option<String>, Option<String>);
+    let by_id: Option<BindingRow> = sqlx::query_as(
         r#"
-        SELECT n.network_class FROM networks n
+        SELECT n.network_class, n.uplink_iface FROM networks n
         LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
         WHERE n.network_id = ?
           AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
@@ -478,14 +491,17 @@ pub(crate) async fn request_network_class(
     .bind(network_ref)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(|e| BffError::Internal(format!("failed to resolve network class: {e}")))?;
-    if let Some(class) = by_id {
-        return Ok(class);
+    .map_err(|e| BffError::Internal(format!("failed to resolve network binding: {e}")))?;
+    if let Some((class, uplink)) = by_id {
+        return Ok(RequestedNetworkBinding {
+            class,
+            uplink_iface: non_empty(uplink),
+        });
     }
 
-    let classes: Vec<Option<String>> = sqlx::query_scalar(
+    let rows: Vec<BindingRow> = sqlx::query_as(
         r#"
-        SELECT n.network_class FROM networks n
+        SELECT n.network_class, n.uplink_iface FROM networks n
         LEFT JOIN network_desired_state nds ON nds.network_id = n.network_id
         WHERE n.display_name = ?
           AND (nds.desired_status IS NULL OR nds.desired_status != 'Deleting')
@@ -494,11 +510,13 @@ pub(crate) async fn request_network_class(
     .bind(network_ref)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| BffError::Internal(format!("failed to resolve network class: {e}")))?;
+    .map_err(|e| BffError::Internal(format!("failed to resolve network binding: {e}")))?;
 
-    let unique: std::collections::BTreeSet<&str> =
-        classes.iter().flatten().map(String::as_str).collect();
-    if !classes.is_empty() && (classes.iter().any(Option::is_none) || unique.len() != 1) {
+    let unique: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|(class, _)| class.as_deref())
+        .collect();
+    if !rows.is_empty() && (rows.iter().any(|(class, _)| class.is_none()) || unique.len() != 1) {
         // A name that maps to different classes (or one classed and one
         // unclassed row) cannot be bound safely. Require the id instead of
         // silently dropping the network constraint from placement.
@@ -507,8 +525,22 @@ pub(crate) async fn request_network_class(
             network_ref
         )));
     }
-    let resolved = unique.into_iter().next().map(str::to_string);
-    Ok(resolved)
+    let uplinks: std::collections::BTreeSet<String> = rows
+        .iter()
+        .filter_map(|(_, uplink)| non_empty(uplink.clone()))
+        .collect();
+    if uplinks.len() > 1 {
+        return Err(BffError::BadRequest(format!(
+            "network '{}' is ambiguous: matches name different uplink_iface values; \
+             reference it by id",
+            network_ref
+        )));
+    }
+    let class = unique.into_iter().next().map(str::to_string);
+    Ok(RequestedNetworkBinding {
+        class,
+        uplink_iface: uplinks.into_iter().next(),
+    })
 }
 
 /// Record the required placement metrics on the same registry the control
@@ -812,7 +844,7 @@ pub async fn create_vm(
 
     // cluster-1.0 E05: resolve the placement inside the transaction (after
     // quota, before any row is written). A refusal rolls back to zero rows.
-    let network_class = request_network_class(&mut tx, &network_id).await?;
+    let network_binding = request_network_binding(&mut tx, &network_id).await?;
     let placement_request = PlacementRequest {
         vm_id: vm_id.clone(),
         policy,
@@ -821,7 +853,8 @@ pub async fn create_vm(
         cpu_count,
         memory_bytes,
         storage_class: storage_class.clone(),
-        network_class,
+        network_class: network_binding.class,
+        network_uplink: network_binding.uplink_iface,
     };
     let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
         Ok(placement) => placement,

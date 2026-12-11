@@ -905,7 +905,8 @@ pub async fn build_service(
         event_repo.clone(),
         observed_state_repo.clone(),
         operation_repo.clone(),
-    );
+    )
+    .with_network_features(config.network.clone());
 
     let mut tls_config = None;
     if let (Some(cert_path), Some(key_path)) =

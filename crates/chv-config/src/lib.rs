@@ -169,25 +169,75 @@ pub struct NetworkFeatures {
     /// network that names neither this nor `uplink_iface` is refused.
     #[serde(default)]
     pub default_uplink: Option<String>,
+    /// Interfaces reserved for host management/migration or otherwise never
+    /// available to guest L2. This is deliberately explicit: CHV does not
+    /// infer the management NIC from the default route or an address (ADR-032
+    /// §5.2/§5.5). A name listed here cannot be declared as an uplink.
+    #[serde(default)]
+    pub reserved_interfaces: Vec<String>,
 }
 
 impl NetworkFeatures {
-    /// Validate the `[network]` section: unique, non-empty uplink names and
-    /// sane MTUs. Called by every config loader that already validates its
+    /// Validate the `[network]` section: unique, non-empty uplink names,
+    /// interface-name bounds, sane MTUs/roles, and reserved-interface
+    /// exclusion. Called by every config loader that already validates its
     /// feature sections.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // IFNAMSIZ includes the trailing NUL, so a Linux interface name is at
+        // most 15 bytes. Enforcing this before nwd creates a bridge or
+        // subinterface avoids a late `ip link` failure.
+        fn validate_ifname(label: &str, name: &str) -> Result<(), ConfigError> {
+            if name.is_empty() {
+                return Err(ConfigError::Invalid(format!("{label} must not be empty")));
+            }
+            if name.len() > 15 {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} {name:?} is longer than the 15-byte Linux interface-name limit"
+                )));
+            }
+            if name.chars().any(|c| c.is_whitespace() || c == '/') {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} {name:?} contains whitespace or '/'"
+                )));
+            }
+            Ok(())
+        }
+
+        const ROLES: [&str; 4] = ["management", "migration", "storage", "tenant"];
+        let mut reserved = std::collections::BTreeSet::new();
+        for name in &self.reserved_interfaces {
+            let name = name.trim();
+            validate_ifname("network.reserved_interfaces[]", name)?;
+            if !reserved.insert(name.to_string()) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.reserved_interfaces declares {name:?} more than once"
+                )));
+            }
+        }
+
         let mut seen = std::collections::BTreeSet::new();
         for uplink in &self.uplinks {
             let name = uplink.name.trim();
-            if name.is_empty() {
-                return Err(ConfigError::Invalid(
-                    "network.uplinks[].name must not be empty".to_string(),
-                ));
-            }
+            validate_ifname("network.uplinks[].name", name)?;
             if !seen.insert(name.to_string()) {
                 return Err(ConfigError::Invalid(format!(
                     "network.uplinks declares {name:?} more than once"
                 )));
+            }
+            if reserved.contains(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.uplinks[{name}] is also listed in network.reserved_interfaces; \
+                     a reserved management/migration interface must never carry guest L2"
+                )));
+            }
+            for role in &uplink.roles {
+                let role = role.trim();
+                if !ROLES.contains(&role) {
+                    return Err(ConfigError::Invalid(format!(
+                        "network.uplinks[{name}].roles contains unknown role {role:?}; expected \
+                         management/migration/storage/tenant"
+                    )));
+                }
             }
             if let Some(mtu) = uplink.mtu {
                 if !(1280..=9000).contains(&mtu) {
@@ -210,6 +260,14 @@ impl NetworkFeatures {
             }
         }
         Ok(())
+    }
+
+    /// Whether a declared uplink is explicitly reserved for host use.
+    pub fn is_reserved(&self, iface: &str) -> bool {
+        let iface = iface.trim();
+        self.reserved_interfaces
+            .iter()
+            .any(|reserved| reserved.trim() == iface)
     }
 }
 
@@ -4637,6 +4695,7 @@ roles = ["migration"]
             vlan: FeatureGate { enabled: true },
             uplinks,
             default_uplink: default.map(str::to_string),
+            reserved_interfaces: Vec::new(),
         };
 
         assert!(features(vec![uplink("eno1", Some(1500))], Some("eno1"))
@@ -4672,6 +4731,39 @@ roles = ["migration"]
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // A management/migration interface must never be declared as a guest
+        // uplink (ADR-032 §5.2).
+        let reserved = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![uplink("eno1", None)],
+            default_uplink: None,
+            reserved_interfaces: vec!["eno1".to_string()],
+        };
+        let err = reserved.validate().unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
+
+        // Unknown roles are a definition-time error, not an accepted no-op.
+        let mut bad_role = uplink("eno1", None);
+        bad_role.roles = vec!["management".to_string(), "wan".to_string()];
+        let err = features(vec![bad_role], None).validate().unwrap_err();
+        assert!(err.to_string().contains("unknown role"), "{err}");
+
+        // Linux interface names are 15 bytes at most, and a subinterface adds
+        // `.<vlan>` on top of the uplink name.
+        let err = features(vec![uplink("a-very-long-uplink-name", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("15-byte"), "{err}");
+        let err = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![],
+            default_uplink: None,
+            reserved_interfaces: vec!["bad/name".to_string()],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.to_string().contains("whitespace or '/'"), "{err}");
     }
 
     #[test]

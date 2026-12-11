@@ -174,6 +174,32 @@ tested as a passing path.
 - A migration that cannot be made additive blocks the release; the fallback is a
   maintenance-window upgrade with all agents stopped, explicitly approved.
 
+### 5.9 E03 access-mode network compatibility
+
+E03 (ADR-032, migration `0089_network_vlan_fields.sql`) is additive for the
+N-1 window: new nullable/defaulted columns, no rename, no drop, no NOT NULL
+without a default. A CP upgraded before its agents can commit access-mode
+network intent, but an N-1 nwd does not understand the new `TopologySpec`
+fields and must not be asked to realize it.
+
+- `network.vlan.enabled` is default-off, so an N-1 agent cannot be driven into
+  access mode by an upgraded CP unless the operator enables the gate.
+- The inventory advertises `vlan-access` and `vlan-uplink:<name>` only when the
+  gate is enabled and an uplink is declared. Placement therefore refuses an
+  access-mode request on a node whose agent has not advertised the capability,
+  instead of committing intent the agent cannot apply.
+- During a mixed-version window, do not enable `network.vlan` fleet-wide until
+  every agent is upgraded. Create/update access-mode networks only on
+  target-version nodes.
+- Pre-E03 rows keep the safe host-local defaults (`migratable = 0`,
+  `dhcp_mode = 'chv'`). A VM on such a network loses live-migration
+  eligibility until the network is given a shared L2 identity; the refusal is
+  actionable (`MIGRATION_UNSUPPORTED_NETWORK`), not a silent degradation.
+- There is no downgrade path that understands `vlan_id`: rollback follows §13
+  (restore the pre-rollout CP DB and reinstall the previous release), and the
+  compatibility matrix must record that an old CP/agent pair cannot express an
+  access-mode network.
+
 ## 6. State machines
 
 ### 6.1 Rollout

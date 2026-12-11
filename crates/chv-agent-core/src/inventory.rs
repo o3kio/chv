@@ -198,12 +198,19 @@ impl InventoryReporter {
 
         // A node always realizes ordinary bridge networks (nwd has done so
         // since before E03), so advertise that truthfully instead of leaving
-        // placement to guess. `vlan-access` is only advertised when the
-        // operator enabled the gate; a VLAN-class network is then never
-        // scheduled onto a node that would refuse it.
+        // placement to guess. `vlan-access` is advertised only when the
+        // operator both enabled the gate and declared at least one uplink:
+        // with no uplink nwd has nowhere to realize a VLAN network, so
+        // advertising the class would let placement schedule it and fail
+        // after commit. A declared uplink also advertises its name so the
+        // control plane can refuse a network that names an uplink this node
+        // does not have.
         let mut network_capabilities = vec!["bridge".to_string()];
-        if self.network_features.vlan.enabled {
+        if self.network_features.vlan.enabled && !self.network_features.uplinks.is_empty() {
             network_capabilities.push("vlan-access".to_string());
+            for uplink in &self.network_features.uplinks {
+                network_capabilities.push(format!("vlan-uplink:{}", uplink.name.trim()));
+            }
             // Declared uplink MTUs are the node's authoritative migration
             // fact (ADR-032 §7): preflight compares them against every
             // migratable network's MTU. Only declared values are advertised;
@@ -415,18 +422,19 @@ mod tests {
         let off = InventoryReporter::new("n", "h").build_inventory();
         assert_eq!(off.network_capabilities, vec!["bridge"]);
 
-        // Gate on but no declared uplinks: the access-mode class is still
-        // advertised (nwd can realize a default/unnamed uplink only when the
-        // operator declares one, so placement must see the class).
+        // Gate on but no declared uplinks: access-mode is NOT advertised.
+        // nwd has nowhere to realize a VLAN network, so advertising the class
+        // would let placement schedule it and fail after commit (E03 M2).
         let enabled = NetworkFeatures {
             vlan: FeatureGate { enabled: true },
             uplinks: vec![],
             default_uplink: None,
+            reserved_interfaces: Vec::new(),
         };
         let on = InventoryReporter::new("n", "h")
             .with_network_features(enabled)
             .build_inventory();
-        assert_eq!(on.network_capabilities, vec!["bridge", "vlan-access"]);
+        assert_eq!(on.network_capabilities, vec!["bridge"]);
 
         // Declared MTUs are advertised verbatim; an undeclared uplink MTU is
         // never invented (migration preflight fails closed on a missing fact).
@@ -445,13 +453,20 @@ mod tests {
                 },
             ],
             default_uplink: None,
+            reserved_interfaces: Vec::new(),
         };
         let advertised = InventoryReporter::new("n", "h")
             .with_network_features(with_uplinks)
             .build_inventory();
         assert_eq!(
             advertised.network_capabilities,
-            vec!["bridge", "vlan-access", "vlan-uplink:bond0:mtu=9000"]
+            vec![
+                "bridge",
+                "vlan-access",
+                "vlan-uplink:bond0",
+                "vlan-uplink:eno2",
+                "vlan-uplink:bond0:mtu=9000"
+            ]
         );
     }
 

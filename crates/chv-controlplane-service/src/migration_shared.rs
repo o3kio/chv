@@ -1284,8 +1284,12 @@ async fn shared_preflight_for(
             return Err(refusal(
                 "MIGRATION_UNSUPPORTED_NETWORK",
                 format!(
-                    "network {network_id} is not migratable; a VM on a host-local \
-                     network cannot be live-migrated"
+                    "network {network_id} is not migratable; a VM on a host-local bridge \
+                     cannot be live-migrated. To make it migratable, declare the network's \
+                     access-mode L2 identity (uplink_iface + l2_segment_id), set \
+                     migratable=true, and use external or none DHCP (ADR-032 §3-§7). A \
+                     network created before E03 keeps the safe host-local defaults until \
+                     an operator reconfigures it."
                 ),
             ));
         }
@@ -1329,7 +1333,10 @@ async fn shared_preflight_for(
     // ADR-032 §7: every migratable NIC network must fit the uplink MTU on
     // both hosts, and the two hosts must agree on that MTU. The facts come
     // from each node's `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`).
-    // An undeclared MTU is never guessed; the migration fails closed.
+    // Those values are DECLARED operator intent (`[network.uplinks].mtu`),
+    // not a live measurement: nwd checks the measured link MTU against the
+    // network MTU at realize time and refuses a too-small uplink. An
+    // undeclared MTU is never guessed; the migration fails closed.
     if !nic_rows.is_empty() {
         let source_uplinks = advertised_uplink_mtus(pool, &target.source_node_id).await?;
         let dest_uplinks = advertised_uplink_mtus(pool, &target.dest_node_id).await?;
@@ -2874,6 +2881,39 @@ mod tests {
     /// network whose identity is complete and whose uplink MTU fits on both
     /// hosts. Every missing/wrong fact is a deterministic refusal.
     #[tokio::test]
+    async fn a_pre_e03_default_network_refusal_is_actionable() {
+        // Upgrade pin (E03 review M4): 0089 gives pre-E03 rows the safe
+        // host-local defaults (migratable=0, dhcp_mode='chv'). A VM on such a
+        // network could migrate before E03 and cannot after — fail closed, but
+        // the refusal must tell the operator how to regain eligibility.
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES ('nic-a', 'vm-a', 'net-a', '02:00:00:00:00:01', '10.0.0.5')",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach nic");
+
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a pre-E03 host-local network must refuse migration");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(text.contains("not migratable"), "{text}");
+        assert!(
+            text.contains("uplink_iface") && text.contains("l2_segment_id"),
+            "the refusal must name the fields that make the network migratable: {text}"
+        );
+        assert!(
+            text.contains("before E03") || text.contains("host-local"),
+            "the refusal must explain the upgrade behavior: {text}"
+        );
+    }
+
+    #[tokio::test]
     async fn shared_preflight_refuses_incomplete_or_non_migratable_access_networks() {
         let pool = create_test_pool().await;
         let state = seed_valid_migration(&pool).await;
@@ -2913,6 +2953,13 @@ mod tests {
             .execute(&pool)
             .await
             .expect("drop uplink trigger for the defense-in-depth case");
+        // The 0089 identity-immutability trigger is the database backstop the
+        // API/nwd boundary normally relies on; this test deliberately mutates
+        // identity to prove preflight refuses independently of it.
+        sqlx::query("DROP TRIGGER IF EXISTS networks_l2_identity_immutable_update")
+            .execute(&pool)
+            .await
+            .expect("drop identity trigger for the defense-in-depth case");
 
         // CHV DHCP on a migratable network is a duplicate-server failure.
         sqlx::query("UPDATE networks SET dhcp_mode = 'chv' WHERE network_id = 'net-a'")

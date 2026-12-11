@@ -41,7 +41,7 @@ general scheduler; HA restart placement is E12.
 | least-allocated | lowest committed vCPU ratio, then memory ratio, then `node_id` ascending |
 | capacity | committed = `SUM` over `live_vms` using `COALESCE(vm_desired_state.target_node_id, vms.node_id)`; tombstones excluded; a live VM without a desired-state row fails placement closed instead of consuming zero |
 | storage | `node_offers_storage_class` (fail open on unreported classes) |
-| network | a requested `networks.network_class` is binding against a node's advertised list; an unreported (empty) list fails open because the agent does not populate it yet. An ambiguous network name that maps to different classes is a `400` rather than a silent drop |
+| network | a requested `networks.network_class` is binding against a node's advertised list; an empty/unreported list now fails a constrained request closed (E03), because the agent advertises `bridge`/`vlan-access` when the corresponding gates are enabled. An ambiguous network name that maps to different classes is a `400` rather than a silent drop |
 | anti-affinity | hard; membership joined against `live_vms` so tombstoned VMs do not block |
 | freshness | one predicate in `chv-controlplane-types::cluster`: D-CL3 heartbeat (suspect >15 s, unreachable >30 s, strict `>`) plus the 45 s inventory bound, also used by E06 observability and the orchestrator |
 
@@ -133,6 +133,8 @@ under E05 and are listed in the epic's test plan.
   and `chv_cluster_placement_refusals_total{code}` through the same metrics
   facade/registry the control plane scrapes; the durable
   `placement_decisions` row remains the per-decision audit source.
-- The agent inventory still reports `network_capabilities: []`, so a request
-  that names a non-null network class is refused until inventory advertises
-  real capabilities. Default networks carry a null class and are unaffected.
+- The agent now advertises real `network_capabilities` when `network.vlan` is
+  enabled and uplinks are declared (`vlan-access`, `vlan-uplink:<name>`, and
+  `vlan-uplink:<name>:mtu=<n>`); with the gate off the list stays empty and a
+  request that names a non-null network class is still refused. Default
+  networks carry a null class and are unaffected.

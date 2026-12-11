@@ -10,6 +10,10 @@ pub struct TopologyL2 {
     pub dhcp_mode: String,
     pub migratable: bool,
     pub role: String,
+    /// True when nwd created the derived `<uplink>.<vlan>` device. Teardown
+    /// deletes only an owned subinterface; an operator-created device that
+    /// nwd validated and reused must survive network deletion.
+    pub vlan_device_owned: bool,
 }
 
 impl Default for TopologyL2 {
@@ -22,6 +26,7 @@ impl Default for TopologyL2 {
             dhcp_mode: "chv".to_string(),
             migratable: false,
             role: "tenant".to_string(),
+            vlan_device_owned: false,
         }
     }
 }

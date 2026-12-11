@@ -6402,3 +6402,196 @@ fn tcp_endpoint_requires_both_parts_and_a_valid_port() {
         assert_eq!(incomplete.tcp_endpoint(), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// E03 (ADR-032) store-boundary pins: identity reuse after delete, identity
+// immutability, additive-fragment preservation, and normalization.
+// ---------------------------------------------------------------------------
+
+async fn insert_access_network(
+    pool: &StorePool,
+    network_id: &str,
+    uplink: &str,
+    vlan: Option<i64>,
+) {
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name, network_class, uplink_iface, vlan_id) \
+         VALUES ($1, $1, 'vlan-access', $2, $3)",
+    )
+    .bind(network_id)
+    .bind(uplink)
+    .bind(vlan)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_desired_state (network_id, desired_generation, desired_status) \
+         VALUES ($1, 1, 'Pending')",
+    )
+    .bind(network_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_deleting_network_frees_its_l2_identity_for_recreate() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+
+    insert_access_network(&pool, "net-tag-a", "eno1", Some(100)).await;
+    let duplicate = sqlx::query(
+        "INSERT INTO networks (network_id, display_name, uplink_iface, vlan_id) \
+         VALUES ('net-tag-b', 'net-tag-b', 'eno1', 100)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "two live networks must not share (uplink, vlan)"
+    );
+
+    // Deleting net-tag-a must free the identity: the tombstone keeps every
+    // audit field but stops reserving a live datapath identity.
+    sqlx::query(
+        "UPDATE network_desired_state SET desired_status = 'Deleting' \
+         WHERE network_id = 'net-tag-a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let active: i64 = sqlx::query_scalar(
+        "SELECT l2_identity_active FROM networks WHERE network_id = 'net-tag-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0, "a tombstone must not reserve its L2 identity");
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name, uplink_iface, vlan_id) \
+         VALUES ('net-tag-b', 'net-tag-b', 'eno1', 100)",
+    )
+    .execute(&pool)
+    .await
+    .expect("delete -> recreate with the same (uplink, vlan) must succeed");
+}
+
+#[tokio::test]
+async fn a_deleting_network_frees_the_untagged_uplink_slot() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+
+    insert_access_network(&pool, "net-native-a", "eno1", None).await;
+    let duplicate = sqlx::query(
+        "INSERT INTO networks (network_id, display_name, uplink_iface, vlan_id) \
+         VALUES ('net-native-b', 'net-native-b', 'eno1', NULL)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "two live untagged access networks must not share an uplink"
+    );
+
+    sqlx::query(
+        "UPDATE network_desired_state SET desired_status = 'Deleting' \
+         WHERE network_id = 'net-native-a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name, uplink_iface, vlan_id) \
+         VALUES ('net-native-b', 'net-native-b', 'eno1', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("delete -> recreate the untagged uplink slot must succeed");
+}
+
+#[tokio::test]
+async fn l2_identity_columns_are_immutable_at_the_database_boundary() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    insert_access_network(&pool, "net-immutable", "eno1", Some(100)).await;
+
+    for (sql, needle) in [
+        (
+            "UPDATE networks SET vlan_id = 200 WHERE network_id = 'net-immutable'",
+            "immutable",
+        ),
+        (
+            "UPDATE networks SET uplink_iface = 'eno2' WHERE network_id = 'net-immutable'",
+            "immutable",
+        ),
+        (
+            "UPDATE networks SET role = 'storage' WHERE network_id = 'net-immutable'",
+            "immutable",
+        ),
+    ] {
+        let err = sqlx::query(sql).execute(&pool).await.unwrap_err();
+        assert!(err.to_string().contains(needle), "{sql}: {err}");
+    }
+
+    // A NULL identity may be filled exactly once (legacy-row upgrade path).
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name, vlan_id, uplink_iface) \
+         VALUES ('net-fill', 'net-fill', NULL, NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE networks SET uplink_iface = 'eno1' WHERE network_id = 'net-fill'")
+        .execute(&pool)
+        .await
+        .expect("filling a NULL uplink once is allowed");
+}
+
+#[tokio::test]
+async fn additive_network_fragments_preserve_class_and_normalize_identity() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_nds_network(&pool, "net-additive", 1, Some("Pending")).await;
+
+    let mut first = fragment_input("net-additive", 2);
+    first.network_class = Some("vlan-access".into());
+    first.l2 = NetworkL2Input {
+        vlan_id: Some(100),
+        uplink_iface: Some("  eno1  ".into()),
+        l2_segment_id: Some("  rack-a/leaf1 ".into()),
+        mtu: Some(9000),
+        dhcp_mode: Some("external".into()),
+        migratable: Some(true),
+        untagged: Some(false),
+        role: Some("tenant".into()),
+    };
+    repo.upsert_network_with_exposures(&first, &[], None)
+        .await
+        .expect("first fragment applies");
+
+    // An older/policy-only writer omits network_class and every L2 field; it
+    // must not clobber the recorded identity or class.
+    let mut second = fragment_input("net-additive", 3);
+    second.network_class = None;
+    second.l2 = NetworkL2Input::default();
+    repo.upsert_network_with_exposures(&second, &[], None)
+        .await
+        .expect("additive fragment applies");
+
+    let row: (Option<String>, Option<String>, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT network_class, uplink_iface, vlan_id, l2_segment_id \
+         FROM networks WHERE network_id = 'net-additive'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("vlan-access"), "class must survive");
+    assert_eq!(
+        row.1.as_deref(),
+        Some("eno1"),
+        "store boundary trims/skips blank uplink"
+    );
+    assert_eq!(row.2, Some(100));
+    assert_eq!(row.3.as_deref(), Some("rack-a/leaf1"));
+}
