@@ -6,10 +6,10 @@
 
 use async_trait::async_trait;
 use cellhv_core_operations::{
-    AttemptToken, ClaimResult, ExecutionHandle, OperationJournalEntry, RestartDisposition,
-    TerminalOutcome,
+    AttemptToken, CanonicalRequest, ClaimResult, ExecutionHandle, OperationJournalEntry,
+    RestartDisposition, TerminalOutcome,
 };
-use cellhv_core_types::{canonical_json, OperationId, OperationStatus, VmId};
+use cellhv_core_types::{canonical_json, OperationId, OperationStatus, OperationSubject, VmId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -98,9 +98,17 @@ impl ExecutionFailureCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionFailure {
     pub operation_id: Option<OperationId>,
-    /// The VM the failed operation targeted (quarantine + operator context).
-    pub vm_id: VmId,
+    /// The operation subject the failed operation targeted (quarantine +
+    /// operator context). VM operations quarantine their VM; volume
+    /// operations quarantine only their volume.
+    pub subject: OperationSubject,
     pub code: ExecutionFailureCode,
+}
+
+impl ExecutionFailure {
+    pub fn vm_id(&self) -> Option<&VmId> {
+        self.subject.vm_id()
+    }
 }
 
 /// Why the executor terminated and can no longer execute anything: a task
@@ -137,14 +145,41 @@ pub struct RestartScheduleReport {
 
 struct Work {
     operation_id: OperationId,
-    vm_id: VmId,
+    subject: OperationSubject,
+    /// Every subject whose single-writer lock this work holds. A clone holds
+    /// both its target and its source volume, not just the journal subject.
+    locks: Vec<OperationSubject>,
     attempt_token: AttemptToken,
     _permit: OwnedSemaphorePermit,
 }
 
+/// The lock set an entry needs: the canonical command's subjects (a clone
+/// includes its source) plus the journal subject as a safety union when the
+/// request envelope cannot be parsed.
+///
+/// The fallback locks only the journal subject (a clone's target). That is
+/// safe today because the runtime returns `Unsupported` for
+/// `SnapshotVolume`/`CloneVolume`/`SnapshotVm` before any effect, so no work
+/// reads the source under a lock set this fallback derived. **Before enabling
+/// a clone execution path, this fallback must be revisited**: an unparseable
+/// clone envelope must not let an effect run that reads the source without
+/// holding the source lock.
+fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubject> {
+    let mut locks = match CanonicalRequest::try_from_value(&entry.request) {
+        Ok(Some(request)) => request.command.lock_subjects(),
+        _ => vec![entry.operation.subject.clone()],
+    };
+    if !locks.contains(&entry.operation.subject) {
+        locks.push(entry.operation.subject.clone());
+    }
+    locks
+}
+
 type TokenFactory = Arc<dyn Fn() -> AttemptToken + Send + Sync>;
 
-/// Failure containment for VMs, split by lifetime:
+/// Failure containment by operation subject, split by lifetime. VM subjects
+/// keep the existing per-VM quarantine; volume subjects (snapshot/clone)
+/// quarantine only that volume and never serialize behind unrelated VMs.
 ///
 /// - `failure` is sticky: an ambiguous claim/finish must never be retried
 ///   in-process. An entry is released only when its operation reached a
@@ -163,9 +198,9 @@ type TokenFactory = Arc<dyn Fn() -> AttemptToken + Send + Sync>;
 ///   scan instead of poisoning it for the process lifetime.
 #[derive(Default)]
 struct QuarantineState {
-    failure: Mutex<HashMap<VmId, Vec<OperationId>>>,
-    sticky: Mutex<HashSet<VmId>>,
-    inspect: Mutex<HashSet<VmId>>,
+    failure: Mutex<HashMap<OperationSubject, Vec<OperationId>>>,
+    sticky: Mutex<HashSet<OperationSubject>>,
+    inspect: Mutex<HashSet<OperationSubject>>,
 }
 
 /// One `QuarantineState` failure entry's release rule, evaluated by
@@ -209,28 +244,28 @@ fn failure_entry_keeps(
 }
 
 impl QuarantineState {
-    fn contains(&self, vm: &VmId) -> bool {
+    fn contains(&self, subject: &OperationSubject) -> bool {
         self.sticky
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(vm)
+            .contains(subject)
             || self
                 .failure
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(vm)
+                .contains_key(subject)
             || self
                 .inspect
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(vm)
+                .contains(subject)
     }
 
-    fn record_failure(&self, vm: VmId, operation_id: Option<OperationId>) {
+    fn record_failure(&self, subject: OperationSubject, operation_id: Option<OperationId>) {
         match operation_id {
             Some(operation_id) => {
                 let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-                let entries = failure.entry(vm).or_default();
+                let entries = failure.entry(subject).or_default();
                 if !entries.contains(&operation_id) {
                     entries.push(operation_id);
                 }
@@ -239,7 +274,7 @@ impl QuarantineState {
                 self.sticky
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(vm);
+                    .insert(subject);
             }
         }
     }
@@ -264,15 +299,15 @@ impl QuarantineState {
         statuses: &HashMap<OperationId, OperationStatus>,
     ) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-        failure.retain(|_vm, entries| {
+        failure.retain(|_subject, entries| {
             entries
                 .retain(|operation_id| failure_entry_keeps(operation_id, dispositions, statuses));
             !entries.is_empty()
         });
     }
 
-    fn set_inspect(&self, vms: HashSet<VmId>) {
-        *self.inspect.lock().unwrap_or_else(|e| e.into_inner()) = vms;
+    fn set_inspect(&self, subjects: HashSet<OperationSubject>) {
+        *self.inspect.lock().unwrap_or_else(|e| e.into_inner()) = subjects;
     }
 }
 
@@ -386,7 +421,7 @@ impl JournalExecutor {
         // production poller would grow `scheduled` unboundedly over the
         // lifetime of the node.
         let mut ready_ids: HashSet<OperationId> = HashSet::new();
-        let mut inspect_vms: HashSet<VmId> = HashSet::new();
+        let mut inspect_subjects: HashSet<OperationSubject> = HashSet::new();
         let mut dispositions: HashMap<OperationId, RestartDisposition> = HashMap::new();
         for restart in &restart_snapshot {
             dispositions.insert(restart.entry.operation.id.clone(), restart.disposition);
@@ -395,7 +430,9 @@ impl JournalExecutor {
                     ready_ids.insert(restart.entry.operation.id.clone());
                 }
                 RestartDisposition::InspectRequired => {
-                    inspect_vms.insert(restart.entry.operation.vm_id.clone());
+                    for subject in lock_subjects_for_entry(&restart.entry) {
+                        inspect_subjects.insert(subject);
+                    }
                     report
                         .inspect_required
                         .push(restart.entry.operation.id.clone());
@@ -419,19 +456,20 @@ impl JournalExecutor {
         }
         self.quarantined
             .reconcile_failures(&dispositions, &statuses);
-        // Re-derive the restart quarantine from the current snapshot: a VM is
-        // quarantined exactly while it has an unresolved InspectRequired
-        // operation, so an operator resolution un-quarantines the VM on the
-        // next scan. (An in-flight operation of the live process is not
+        // Re-derive the restart quarantine from the current snapshot: a
+        // subject is quarantined exactly while it has an unresolved
+        // InspectRequired operation, so an operator resolution un-quarantines
+        // the subject on the next scan. (An in-flight operation of the live process is not
         // classified InspectRequired — see OperationService::restart_operations
         // — so this cannot quarantine a VM whose operation is executing.)
-        self.quarantined.set_inspect(inspect_vms);
+        self.quarantined.set_inspect(inspect_subjects);
         for restart in restart_snapshot {
             match restart.disposition {
                 RestartDisposition::Ready => {
                     let id = restart.entry.operation.id.clone();
-                    let vm_id = restart.entry.operation.vm_id;
-                    if self.quarantined.contains(&vm_id) {
+                    let subject = restart.entry.operation.subject.clone();
+                    let locks = lock_subjects_for_entry(&restart.entry);
+                    if locks.iter().any(|lock| self.quarantined.contains(lock)) {
                         report.quarantined.push(id);
                         continue;
                     }
@@ -450,7 +488,7 @@ impl JournalExecutor {
                             break;
                         }
                     };
-                    self.schedule(id.clone(), vm_id, permit)?;
+                    self.schedule(id.clone(), subject, locks, permit)?;
                     report.scheduled.push(id);
                 }
                 RestartDisposition::InspectRequired => {
@@ -469,7 +507,8 @@ impl JournalExecutor {
     fn schedule(
         &self,
         operation_id: OperationId,
-        vm_id: VmId,
+        subject: OperationSubject,
+        locks: Vec<OperationSubject>,
         permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let sender = self.sender.as_ref().ok_or(ExecutorError::Closed)?;
@@ -479,7 +518,8 @@ impl JournalExecutor {
         }
         let work = Work {
             operation_id: operation_id.clone(),
-            vm_id,
+            subject,
+            locks,
             attempt_token: (self.token_factory)(),
             _permit: permit,
         };
@@ -611,12 +651,16 @@ async fn run_scheduler(
     } = state;
     let mut report = ExecutionReport::default();
     let mut pending = VecDeque::new();
-    let mut active_vms = HashSet::new();
+    // Serialization is per lock subject set: two operations sharing any VM or
+    // volume lock serialize (a clone holds its target *and* source volume),
+    // but unrelated subjects run in parallel.
+    let mut active_subjects = HashSet::new();
     let mut tasks = JoinSet::new();
     let mut task_owners = std::collections::HashMap::new();
-    // Task id → owning VM, so a task that panics (whose return value is
-    // lost) still reports the VM it was executing for.
-    let mut task_vms: std::collections::HashMap<tokio::task::Id, VmId> =
+    // Task id → held locks, so a task that panics (whose return value is
+    // lost) still releases and quarantines every subject it was executing
+    // for.
+    let mut task_subjects: std::collections::HashMap<tokio::task::Id, Vec<OperationSubject>> =
         std::collections::HashMap::new();
     let mut ingress_closed = false;
 
@@ -624,7 +668,7 @@ async fn run_scheduler(
         while tasks.len() < concurrency {
             let mut dropped_by_quarantine = Vec::new();
             pending.retain(|work: &Work| {
-                if quarantined.contains(&work.vm_id) {
+                if work.locks.iter().any(|lock| quarantined.contains(lock)) {
                     dropped_by_quarantine.push(work.operation_id.clone());
                     false
                 } else {
@@ -642,25 +686,26 @@ async fn run_scheduler(
                     scheduled.remove(&operation_id);
                 }
             }
-            let Some(index) = pending
-                .iter()
-                .position(|work: &Work| !active_vms.contains(&work.vm_id))
-            else {
+            let Some(index) = pending.iter().position(|work: &Work| {
+                !work.locks.iter().any(|lock| active_subjects.contains(lock))
+            }) else {
                 break;
             };
             let work = pending.remove(index).expect("pending index exists");
-            active_vms.insert(work.vm_id.clone());
+            for lock in &work.locks {
+                active_subjects.insert(lock.clone());
+            }
             let execution = execution.clone();
             let runtime = runtime.clone();
             let operation_id = work.operation_id.clone();
-            let work_vm_id = work.vm_id.clone();
+            let work_locks = work.locks.clone();
             let task = tasks.spawn(async move {
-                let vm_id = work.vm_id.clone();
+                let locks = work.locks.clone();
                 let result = execute_one(work, execution, runtime).await;
-                (vm_id, result)
+                (locks, result)
             });
             task_owners.insert(task.id(), operation_id);
-            task_vms.insert(task.id(), work_vm_id);
+            task_subjects.insert(task.id(), work_locks);
         }
 
         if ingress_closed && pending.is_empty() && tasks.is_empty() {
@@ -671,10 +716,12 @@ async fn run_scheduler(
             completed = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(completed) = completed {
                     match completed {
-                        Ok((task_id, (vm_id, outcome))) => {
+                        Ok((task_id, (locks, outcome))) => {
                             task_owners.remove(&task_id);
-                            task_vms.remove(&task_id);
-                            active_vms.remove(&vm_id);
+                            task_subjects.remove(&task_id);
+                            for lock in &locks {
+                                active_subjects.remove(lock);
+                            }
                             if let WorkOutcome::Failure(failure) = &outcome {
                                 // Every `Failure` outcome failure-quarantines
                                 // the VM (a claim replay is the idempotent-
@@ -714,29 +761,50 @@ async fn run_scheduler(
                                         .mark_operation_abandoned(operation_id.clone(), code)
                                         .await;
                                 }
-                                // Failure-quarantine the VM against the
-                                // ambiguous operation.
+                                // Failure-quarantine every lock subject held by
+                                // the ambiguous operation: a VM keeps the
+                                // per-VM rule, and a clone quarantines both
+                                // its target and its (read) source so no
+                                // overlapping snapshot/clone observes the
+                                // in-doubt pair. Released once the operation
+                                // reaches a terminal status.
                                 if outcome.quarantines() {
-                                    quarantined.record_failure(
-                                        vm_id,
-                                        failure.operation_id.clone(),
-                                    );
+                                    for lock in &locks {
+                                        quarantined.record_failure(
+                                            lock.clone(),
+                                            failure.operation_id.clone(),
+                                        );
+                                    }
                                 }
                             }
                             merge_outcome(&mut report, outcome);
                         }
                         Err(error) => {
                             let operation_id = task_owners.remove(&error.id());
-                            let vm_id = task_vms.remove(&error.id()).unwrap_or_else(|| {
+                            let locks = task_subjects.remove(&error.id()).unwrap_or_else(|| {
                                 // A spawned task always has an owner entry;
                                 // fall back to the null VM rather than
                                 // panicking in the scheduler loop.
-                                VmId::new("vm-unknown").expect("fallback vm id is valid")
+                                vec![OperationSubject::Vm(
+                                    VmId::new("vm-unknown").expect("fallback vm id is valid"),
+                                )]
                             });
+                            for lock in &locks {
+                                active_subjects.remove(lock);
+                            }
+                            let subject = locks
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    OperationSubject::Vm(
+                                        VmId::new("vm-unknown")
+                                            .expect("fallback vm id is valid"),
+                                    )
+                                });
                             let code = if error.is_cancelled() { ExecutionFailureCode::TaskCancelled } else { ExecutionFailureCode::TaskPanicked };
                             report.failures.push(ExecutionFailure {
                                 operation_id: operation_id.clone(),
-                                vm_id: vm_id.clone(),
+                                subject: subject.clone(),
                                 code,
                             });
                             // The containment below is the single-effector
@@ -801,7 +869,7 @@ async fn execute_one(
         Err(_) => {
             return WorkOutcome::Failure(ExecutionFailure {
                 operation_id: Some(work.operation_id),
-                vm_id: work.vm_id.clone(),
+                subject: work.subject.clone(),
                 code: ExecutionFailureCode::ClaimAmbiguous,
             })
         }
@@ -821,7 +889,7 @@ async fn execute_one(
         Ok(_) => {
             return WorkOutcome::Failure(ExecutionFailure {
                 operation_id: Some(work.operation_id),
-                vm_id: work.vm_id.clone(),
+                subject: work.subject.clone(),
                 code: ExecutionFailureCode::ResultInvalid,
             })
         }
@@ -837,7 +905,7 @@ async fn execute_one(
         Ok(_) => WorkOutcome::AcquiredCompleted,
         Err(_) => WorkOutcome::Failure(ExecutionFailure {
             operation_id: Some(work.operation_id),
-            vm_id: work.vm_id,
+            subject: work.subject,
             code: ExecutionFailureCode::FinishAmbiguous,
         }),
     }

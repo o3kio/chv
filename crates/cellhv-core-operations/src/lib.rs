@@ -16,8 +16,8 @@ pub use cellhv_core_store::{
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, IdempotencyKey, ObservedPowerState, Operation, OperationEvent,
-    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, RequestedPowerState,
-    ResourceVersion, VmDefinition, VmId, LEGACY_OPERATION_ID_PREFIX,
+    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
+    RequestedPowerState, ResourceVersion, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -91,12 +91,34 @@ pub enum MutationCommand {
         vm_id: VmId,
         attachment_id: String,
     },
+    SnapshotVolume {
+        volume_id: VolumeId,
+        snapshot_name: String,
+        source_generation: ResourceVersion,
+    },
+    CloneVolume {
+        source_volume_id: VolumeId,
+        target_volume_id: VolumeId,
+        snapshot_name: String,
+        source_generation: ResourceVersion,
+    },
+    SnapshotVm {
+        vm_id: VmId,
+        snapshot_name: String,
+    },
 }
 
 impl MutationCommand {
-    pub fn vm_id(&self) -> &VmId {
+    /// The journal subject for this command.
+    ///
+    /// A clone is journaled against its **target** volume: the target is the
+    /// object the operation creates and idempotency scope must key on. The
+    /// source is still bound by the canonical fingerprint.
+    pub fn subject(&self) -> OperationSubject {
         match self {
-            Self::CreateVm { definition } | Self::UpdateVm { definition } => &definition.id,
+            Self::CreateVm { definition } | Self::UpdateVm { definition } => {
+                OperationSubject::Vm(definition.id.clone())
+            }
             Self::DeleteVm { vm_id }
             | Self::StartVm { vm_id }
             | Self::StopVm { vm_id }
@@ -104,7 +126,67 @@ impl MutationCommand {
             | Self::AttachVolume { vm_id, .. }
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
-            | Self::DetachNetwork { vm_id, .. } => vm_id,
+            | Self::DetachNetwork { vm_id, .. }
+            | Self::SnapshotVm { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
+            Self::SnapshotVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
+            Self::CloneVolume {
+                target_volume_id, ..
+            } => OperationSubject::Volume(target_volume_id.clone()),
+        }
+    }
+
+    /// VM identity when the command has a VM subject. Volume-only commands
+    /// return `None`; callers must not assume every command targets a VM.
+    pub fn vm_id(&self) -> Option<&VmId> {
+        match self {
+            Self::CreateVm { definition } | Self::UpdateVm { definition } => Some(&definition.id),
+            Self::DeleteVm { vm_id }
+            | Self::StartVm { vm_id }
+            | Self::StopVm { vm_id }
+            | Self::RebootVm { vm_id }
+            | Self::AttachVolume { vm_id, .. }
+            | Self::DetachVolume { vm_id, .. }
+            | Self::AttachNetwork { vm_id, .. }
+            | Self::DetachNetwork { vm_id, .. }
+            | Self::SnapshotVm { vm_id, .. } => Some(vm_id),
+            Self::SnapshotVolume { .. } | Self::CloneVolume { .. } => None,
+        }
+    }
+
+    /// Volume generation the command was authored against, when applicable.
+    pub fn source_generation(&self) -> Option<ResourceVersion> {
+        match self {
+            Self::SnapshotVolume {
+                source_generation, ..
+            }
+            | Self::CloneVolume {
+                source_generation, ..
+            } => Some(*source_generation),
+            _ => None,
+        }
+    }
+
+    /// Every subject whose single-writer lock this command needs.
+    ///
+    /// [`Self::subject`] is the idempotency/journal key (the clone target).
+    /// Execution additionally needs the **source** volume lock for a clone
+    /// (it reads the source read-only while another operation could mutate
+    /// it) and the volume lock for a snapshot. The executor serializes and
+    /// quarantine-keys on this set, never on the journal subject alone.
+    pub fn lock_subjects(&self) -> Vec<OperationSubject> {
+        match self {
+            Self::CloneVolume {
+                source_volume_id,
+                target_volume_id,
+                ..
+            } => vec![
+                OperationSubject::Volume(target_volume_id.clone()),
+                OperationSubject::Volume(source_volume_id.clone()),
+            ],
+            Self::SnapshotVolume { volume_id, .. } => {
+                vec![OperationSubject::Volume(volume_id.clone())]
+            }
+            _ => vec![self.subject()],
         }
     }
 
@@ -120,6 +202,9 @@ impl MutationCommand {
             Self::DetachVolume { .. } => OperationKind::DetachVolume,
             Self::AttachNetwork { .. } => OperationKind::AttachNetwork,
             Self::DetachNetwork { .. } => OperationKind::DetachNetwork,
+            Self::SnapshotVolume { .. } => OperationKind::SnapshotVolume,
+            Self::CloneVolume { .. } => OperationKind::CloneVolume,
+            Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
 }
@@ -167,7 +252,10 @@ pub struct SubmitMutation {
     pub operation_id: OperationId,
     pub idempotency_scope: String,
     pub idempotency_key: IdempotencyKey,
-    pub expected_vm_version: ResourceVersion,
+    /// Expected VM version for VM-subject commands. Volume-subject commands
+    /// must carry `None` and bind their source generation in the command
+    /// itself (`source_generation`).
+    pub expected_vm_version: Option<ResourceVersion>,
     pub metadata: OperationRequestMetadata,
     pub command: MutationCommand,
 }
@@ -390,6 +478,7 @@ impl OperationService {
                 "legacy-provenance operation requires a legacy generation".to_owned(),
             ));
         }
+        validate_submission_subject(&submission)?;
         let request = canonical_request(&submission.command, submission.expected_vm_version);
         let fingerprint = canonical_request_fingerprint(&request)?;
         if let Some(replay) = self.store.resolve_idempotency(
@@ -400,11 +489,12 @@ impl OperationService {
         )? {
             return Ok(replay);
         }
+        let subject = submission.command.subject();
         let desired = self.desired_state(&submission)?;
         let operation = Operation {
             id: submission.operation_id,
             kind: submission.command.kind(),
-            vm_id: submission.command.vm_id().clone(),
+            subject,
             status: OperationStatus::Accepted,
             request_fingerprint: fingerprint,
             attempt_count: 0,
@@ -554,26 +644,23 @@ impl OperationService {
         for record in self.store.list_incomplete_execution_operations()? {
             let operation_id = record.entry.operation.id.clone();
             let recovery_assessment = self.store.latest_recovery_assessment(&operation_id)?;
-            let disposition = match record.entry.operation.status {
-                OperationStatus::Accepted => RestartDisposition::Ready,
-                // A `running` operation is only restart-pending when it
-                // carries the durable restart-interruption marker (written
-                // once by `classify_restart_interrupted_operations` at
-                // composition start, before the executor can claim). Without
-                // the marker the operation was claimed by the live executor
-                // of this process and must not be re-classified: treating an
-                // in-flight operation as `InspectRequired` would quarantine
-                // its VM for the process lifetime.
-                OperationStatus::Running => {
-                    if recovery_assessment.is_some() {
-                        RestartDisposition::InspectRequired
-                    } else {
-                        continue;
-                    }
+            // E04 PR1 defines the subject/kind-aware restart policy. No
+            // snapshot or clone executes yet, so there is no durable paused
+            // marker producer; running operations remain in-doubt and are
+            // never retried blindly. A future executor passes the paused
+            // marker here to select the best-effort resume-then-inspect arm.
+            let disposition = match record
+                .entry
+                .operation
+                .restart_policy(recovery_assessment.is_some(), false)
+            {
+                cellhv_core_types::OperationRestartPolicy::Ready => RestartDisposition::Ready,
+                cellhv_core_types::OperationRestartPolicy::InFlight => continue,
+                cellhv_core_types::OperationRestartPolicy::InspectRequired
+                | cellhv_core_types::OperationRestartPolicy::ResumePausedVmSnapshotThenInspect => {
+                    RestartDisposition::InspectRequired
                 }
-                OperationStatus::Succeeded
-                | OperationStatus::Failed
-                | OperationStatus::Unsupported => RestartDisposition::Terminal,
+                cellhv_core_types::OperationRestartPolicy::Terminal => RestartDisposition::Terminal,
             };
             operations.push(RestartOperation {
                 disposition,
@@ -706,7 +793,15 @@ impl OperationService {
     }
 
     fn desired_state(&self, submission: &SubmitMutation) -> Result<Option<VmDefinition>> {
-        let expected = submission.expected_vm_version;
+        if matches!(submission.command.subject(), OperationSubject::Volume(_)) {
+            validate_volume_command(&submission.command)?;
+            return Ok(None);
+        }
+        let expected = submission.expected_vm_version.ok_or_else(|| {
+            OperationServiceError::Invalid(
+                "VM operations require an expected VM resource version".to_owned(),
+            )
+        })?;
         match &submission.command {
             MutationCommand::CreateVm { definition } => {
                 definition
@@ -809,13 +904,112 @@ impl OperationService {
                     power_desired(&self.store, vm_id, expected, RequestedPowerState::Running)?;
                 Ok(Some(current))
             }
+            MutationCommand::SnapshotVm {
+                vm_id,
+                snapshot_name,
+            } => {
+                validate_snapshot_name(snapshot_name)?;
+                // Snapshotting does not change desired state or the VM
+                // resource version, but the journal must not accept a stale
+                // or missing generation: the store re-checks the same
+                // predicate while holding its write lock.
+                let current = self.store.get_vm(vm_id)?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
+                Ok(None)
+            }
+            MutationCommand::SnapshotVolume { .. } | MutationCommand::CloneVolume { .. } => {
+                // Volume commands are validated and accepted without any
+                // desired VM (see the early subject branch above).
+                Ok(None)
+            }
         }
     }
 }
 
+fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
+    if snapshot_name.trim().is_empty() {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_name must not be empty".to_owned(),
+        ));
+    }
+    if snapshot_name.len() > 255 {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_name must be at most 255 bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_volume_command(command: &MutationCommand) -> Result<()> {
+    match command {
+        MutationCommand::SnapshotVolume {
+            snapshot_name,
+            source_generation,
+            ..
+        } => {
+            validate_snapshot_name(snapshot_name)?;
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        MutationCommand::CloneVolume {
+            source_volume_id,
+            target_volume_id,
+            snapshot_name,
+            source_generation,
+        } => {
+            validate_snapshot_name(snapshot_name)?;
+            if source_volume_id == target_volume_id {
+                return Err(OperationServiceError::Invalid(
+                    "clone source and target volume must differ".to_owned(),
+                ));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
+    match submission.command.subject() {
+        OperationSubject::Vm(_) => {
+            if submission.expected_vm_version.is_none() {
+                return Err(OperationServiceError::Invalid(
+                    "VM operations require an expected VM resource version".to_owned(),
+                ));
+            }
+        }
+        OperationSubject::Volume(_) => {
+            if submission.expected_vm_version.is_some() {
+                return Err(OperationServiceError::Invalid(
+                    "volume operations must not carry an expected VM resource version".to_owned(),
+                ));
+            }
+            validate_volume_command(&submission.command)?;
+        }
+    }
+    Ok(())
+}
+
 fn canonical_request(
     command: &MutationCommand,
-    expected_vm_version: ResourceVersion,
+    expected_vm_version: Option<ResourceVersion>,
 ) -> serde_json::Value {
     serde_json::json!({
         "command": command,
@@ -857,7 +1051,7 @@ mod tests {
         let command = MutationCommand::CreateVm {
             definition: vm("roundtrip"),
         };
-        let request = canonical_request(&command, version(7));
+        let request = canonical_request(&command, Some(version(7)));
         let parsed = CanonicalRequest::try_from_value(&request).unwrap().unwrap();
         assert_eq!(parsed.command, command);
         assert_eq!(parsed.expected_vm_version, serde_json::json!(7));
@@ -954,7 +1148,7 @@ mod tests {
             operation_id: OperationId::new(operation).unwrap(),
             idempotency_scope: "local-api".to_owned(),
             idempotency_key: IdempotencyKey::new(key).unwrap(),
-            expected_vm_version: version(expected),
+            expected_vm_version: Some(version(expected)),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1002,6 +1196,77 @@ mod tests {
                 legacy_generation: None,
             })
         );
+    }
+
+    /// #706/E04 review: `SnapshotVm` does not change desired state, but the
+    /// journal must still refuse a stale or missing generation at the service
+    /// boundary (the store re-checks under its write lock). Neither rejection
+    /// may journal an operation.
+    #[test]
+    fn snapshot_vm_rejects_stale_or_missing_vm_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-1",
+                "create-key",
+                1,
+            ))
+            .unwrap();
+
+        let stale = service
+            .submit(submission(
+                MutationCommand::SnapshotVm {
+                    vm_id: VmId::new("a").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                },
+                "snap-stale",
+                "snap-stale-key",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                OperationServiceError::Store(StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "expected stale-version rejection, got {stale:?}"
+        );
+
+        let missing = service
+            .submit(submission(
+                MutationCommand::SnapshotVm {
+                    vm_id: VmId::new("missing").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                },
+                "snap-missing",
+                "snap-missing-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing,
+                OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+            ),
+            "expected missing-VM rejection, got {missing:?}"
+        );
+
+        for operation in ["snap-stale", "snap-missing"] {
+            assert!(
+                service
+                    .operation(&OperationId::new(operation).unwrap())
+                    .is_err(),
+                "{operation} must not be journaled after a subject check failure"
+            );
+        }
     }
 
     #[test]
@@ -2025,5 +2290,122 @@ mod tests {
             .operation(&OperationId::new("op-1").unwrap())
             .unwrap();
         assert_eq!(original.operation.status, OperationStatus::Failed);
+    }
+
+    fn volume_submission(command: MutationCommand, operation: &str, key: &str) -> SubmitMutation {
+        SubmitMutation {
+            operation_id: OperationId::new(operation).unwrap(),
+            idempotency_scope: "local-api".to_owned(),
+            idempotency_key: IdempotencyKey::new(key).unwrap(),
+            expected_vm_version: None,
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-test".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command,
+        }
+    }
+
+    #[test]
+    fn volume_operation_idempotency_scope_uses_target() {
+        let (_dir, _path, mut service) = service();
+        let source = VolumeId::new("vol-source").unwrap();
+        let target = VolumeId::new("vol-target").unwrap();
+        let command = MutationCommand::CloneVolume {
+            source_volume_id: source.clone(),
+            target_volume_id: target.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(3),
+        };
+        assert_eq!(
+            command.subject(),
+            OperationSubject::Volume(target.clone()),
+            "a clone is journaled against its target volume"
+        );
+
+        let accepted = service
+            .submit(volume_submission(command.clone(), "clone-1", "clone-key"))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(target.clone())
+        );
+        assert!(accepted.operation.vm_id().is_none());
+        assert_eq!(accepted.accepted_resource_version, version(1));
+
+        // Same target + identical request is an idempotent replay.
+        let replay = service
+            .submit(volume_submission(command, "clone-2", "clone-key"))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+    }
+
+    #[test]
+    fn clone_replay_with_different_source_conflicts() {
+        let (_dir, _path, mut service) = service();
+        let target = VolumeId::new("vol-target").unwrap();
+        let first = MutationCommand::CloneVolume {
+            source_volume_id: VolumeId::new("vol-source-a").unwrap(),
+            target_volume_id: target.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(3),
+        };
+        service
+            .submit(volume_submission(first, "clone-1", "clone-key"))
+            .unwrap();
+        // Same idempotency key/target, different source: the canonical
+        // fingerprint binds the source, so this can never replay the first.
+        let conflicting = MutationCommand::CloneVolume {
+            source_volume_id: VolumeId::new("vol-source-b").unwrap(),
+            target_volume_id: target,
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(3),
+        };
+        let error = service
+            .submit(volume_submission(conflicting, "clone-2", "clone-key"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+            ),
+            "expected idempotency conflict, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn volume_command_has_no_vm_subject() {
+        let source = VolumeId::new("vol-source").unwrap();
+        let target = VolumeId::new("vol-target").unwrap();
+        let snapshot = MutationCommand::SnapshotVolume {
+            volume_id: source.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(2),
+        };
+        assert_eq!(snapshot.subject(), OperationSubject::Volume(source));
+        assert!(snapshot.vm_id().is_none());
+
+        let clone = MutationCommand::CloneVolume {
+            source_volume_id: VolumeId::new("vol-source").unwrap(),
+            target_volume_id: target.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(2),
+        };
+        assert_eq!(clone.subject(), OperationSubject::Volume(target));
+        assert!(clone.vm_id().is_none());
+
+        let snapshot_vm = MutationCommand::SnapshotVm {
+            vm_id: VmId::new("vm-a").unwrap(),
+            snapshot_name: "snap-1".to_owned(),
+        };
+        assert_eq!(
+            snapshot_vm.subject(),
+            OperationSubject::Vm(VmId::new("vm-a").unwrap())
+        );
+        assert_eq!(snapshot_vm.vm_id(), Some(&VmId::new("vm-a").unwrap()));
     }
 }

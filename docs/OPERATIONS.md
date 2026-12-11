@@ -958,7 +958,7 @@ grpcurl -unix /run/chv/agent/api.sock \
       "requested_by": "operator-name"
     },
     "operation_id": "<from /v1/operations>",
-    "vm_id": "<the operation's vm_id>",
+    "vm_id": "<the operation's vm_id; empty for a volume operation>",
     "disposition": "succeeded",
     "note": "VM is running and healthy; start completed before the crash"
   }'
@@ -987,7 +987,7 @@ grpcurl \
       "target_node_id": "<owning node id>"
     },
     "operation_id": "<from /v1/operations>",
-    "vm_id": "<the operation's vm_id>",
+    "vm_id": "<the operation's vm_id; empty for a volume operation>",
     "disposition": "succeeded",
     "note": "VM is running and healthy; start completed before the crash"
   }'
@@ -995,7 +995,11 @@ grpcurl \
 
 Use `"disposition": "succeeded"` when the real-world state matches the
 operation's intent (e.g. the VM is actually running after a stuck start), and
-`"failed"` when it does not. The resolution terminal-persists the operation
+`"failed"` when it does not. Volume snapshot/clone operations have no VM
+identity, so send `"vm_id": ""`; `operation_id` is authoritative and the
+agent resolves the subject from its journal. For a VM-subject operation the
+`vm_id` must be non-empty and match the journaled subject. The resolution
+terminal-persists the operation
 under its original attempt token, is replay-idempotent (safe to retry), and
 the VM is un-quarantined on the next executor scan. The note must state what
 was observed and how it was verified — it is recorded in the journal.

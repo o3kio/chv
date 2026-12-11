@@ -30,7 +30,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
         operation_id: OperationId::new(op).unwrap(),
         idempotency_scope: "test".into(),
         idempotency_key: IdempotencyKey::new(op).unwrap(),
-        expected_vm_version: ResourceVersion::new(1).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
         metadata: OperationRequestMetadata {
             requested_by: "test-requester".to_owned(),
             external_operation_id: "external-test".to_owned(),
@@ -64,7 +64,7 @@ fn submit_start(vm: &str, op: &str) -> SubmitMutation {
         operation_id: OperationId::new(op).unwrap(),
         idempotency_scope: "test".into(),
         idempotency_key: IdempotencyKey::new(op).unwrap(),
-        expected_vm_version: ResourceVersion::new(1).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
         metadata: OperationRequestMetadata {
             requested_by: "test-requester".to_owned(),
             external_operation_id: "external-test".to_owned(),
@@ -104,7 +104,7 @@ async fn replay_quarantines_later_same_vm_work() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -159,7 +159,7 @@ async fn claim_ambiguity_quarantines_queued_successor() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -375,7 +375,7 @@ async fn finish_ambiguity_does_not_launch_same_vm_successor() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -505,7 +505,7 @@ async fn complete_snapshot_quarantines_before_capacity_admission() {
             operation_id: OperationId::new("running-a").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("running-a").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -756,7 +756,7 @@ async fn unsupported_runtime_outcome_is_persisted_as_unsupported() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_vm_is_ordered_while_different_vms_overlap() {
     struct Concurrent {
-        active: Mutex<std::collections::HashMap<VmId, usize>>,
+        active: Mutex<std::collections::HashMap<OperationSubject, usize>>,
         entered: Mutex<Vec<String>>,
         count: AtomicUsize,
         two: tokio::sync::Notify,
@@ -776,7 +776,7 @@ async fn same_vm_is_ordered_while_different_vms_overlap() {
             self.max_total.fetch_max(total, Ordering::SeqCst);
             {
                 let mut active = self.active.lock().unwrap();
-                let current = active.entry(op.operation.vm_id.clone()).or_default();
+                let current = active.entry(op.operation.subject.clone()).or_default();
                 *current += 1;
                 self.max_same.fetch_max(*current, Ordering::SeqCst);
             }
@@ -792,7 +792,7 @@ async fn same_vm_is_ordered_while_different_vms_overlap() {
             self.release.acquire().await.unwrap().forget();
             {
                 let mut active = self.active.lock().unwrap();
-                *active.get_mut(&op.operation.vm_id).unwrap() -= 1;
+                *active.get_mut(&op.operation.subject).unwrap() -= 1;
             }
             self.active_total.fetch_sub(1, Ordering::SeqCst);
             Ok(Some(serde_json::json!({"ok":true})))
@@ -805,7 +805,7 @@ async fn same_vm_is_ordered_while_different_vms_overlap() {
             operation_id: OperationId::new("a2").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("a2").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1351,13 +1351,15 @@ fn reconcile_failures_releases_only_resolved_entries() {
     let interrupted = OperationId::new("interrupted").unwrap();
     let claimable = OperationId::new("claimable").unwrap();
     let unmarked = OperationId::new("unmarked").unwrap();
-    state.record_failure(vm.clone(), Some(resolved.clone()));
-    state.record_failure(vm.clone(), Some(interrupted.clone()));
-    state.record_failure(vm.clone(), Some(claimable.clone()));
-    state.record_failure(vm.clone(), Some(unmarked.clone()));
-    state.record_failure(VmId::new("b").unwrap(), None);
-    assert!(state.contains(&vm));
-    assert!(state.contains(&VmId::new("b").unwrap()));
+    let vm_subject = OperationSubject::Vm(vm.clone());
+    let vm_b_subject = OperationSubject::Vm(VmId::new("b").unwrap());
+    state.record_failure(vm_subject.clone(), Some(resolved.clone()));
+    state.record_failure(vm_subject.clone(), Some(interrupted.clone()));
+    state.record_failure(vm_subject.clone(), Some(claimable.clone()));
+    state.record_failure(vm_subject.clone(), Some(unmarked.clone()));
+    state.record_failure(vm_b_subject.clone(), None);
+    assert!(state.contains(&vm_subject));
+    assert!(state.contains(&vm_b_subject));
 
     let dispositions = HashMap::from([
         (interrupted.clone(), RestartDisposition::InspectRequired),
@@ -1376,11 +1378,11 @@ fn reconcile_failures_releases_only_resolved_entries() {
     state.reconcile_failures(&dispositions, &statuses);
     // `interrupted`, `claimable` and `unmarked` keep VM "a" quarantined.
     assert!(
-        state.contains(&vm),
+        state.contains(&vm_subject),
         "unresolved entries must keep the quarantine"
     );
     // The vm-only entry is never released in-process.
-    assert!(state.contains(&VmId::new("b").unwrap()));
+    assert!(state.contains(&vm_b_subject));
 
     // The interrupted op resolves (absent from the snapshot, terminal).
     let dispositions = HashMap::from([(claimable.clone(), RestartDisposition::Ready)]);
@@ -1396,19 +1398,22 @@ fn reconcile_failures_releases_only_resolved_entries() {
         ),
     ]);
     state.reconcile_failures(&dispositions, &statuses);
-    assert!(state.contains(&vm), "claimable and unmarked entries remain");
+    assert!(
+        state.contains(&vm_subject),
+        "claimable and unmarked entries remain"
+    );
 
     // Same snapshot, but the unmarked op is now resolved too: only the
     // claimable entry (ambiguous claim, op still Ready) remains.
     let statuses = HashMap::from([(unmarked, cellhv_core_types::OperationStatus::Unsupported)]);
     state.reconcile_failures(&dispositions, &statuses);
-    assert!(state.contains(&vm), "the claimable entry remains");
+    assert!(state.contains(&vm_subject), "the claimable entry remains");
 
     // POSITIVE release pin (the keep-side asserts above cannot distinguish
     // a correct reconcile from one that never releases anything): VM "c"
     // has exactly one failure entry, and once that op is terminal the VM
     // must be RELEASED — contains() goes false.
-    let vm_c = VmId::new("c").unwrap();
+    let vm_c = OperationSubject::Vm(VmId::new("c").unwrap());
     let solo = OperationId::new("solo").unwrap();
     state.record_failure(vm_c.clone(), Some(solo.clone()));
     assert!(state.contains(&vm_c), "vm c starts quarantined");
@@ -1485,7 +1490,10 @@ async fn resolution_releases_failure_quarantine_and_readmits_dropped_work() {
     // drains and logs at its boundary.
     let events = executor.drain_failure_events();
     assert_eq!(events.len(), 1, "exactly one failure event was recorded");
-    assert_eq!(events[0].vm_id, VmId::new("a").unwrap());
+    assert_eq!(
+        events[0].subject,
+        OperationSubject::Vm(VmId::new("a").unwrap())
+    );
     assert_eq!(
         events[0].operation_id,
         Some(OperationId::new("one").unwrap())
@@ -1537,7 +1545,7 @@ async fn tombstone_fence_refuses_a_create_without_executing_or_quarantining() {
             operation_id: OperationId::new("delete").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("delete").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1580,5 +1588,340 @@ async fn tombstone_fence_refuses_a_create_without_executing_or_quarantining() {
             .and_then(serde_json::Value::as_str),
         Some("VM_TOMBSTONED")
     );
+    stop(f).await;
+}
+
+fn submit_snapshot_volume(volume: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::SnapshotVolume {
+            volume_id: cellhv_core_types::VolumeId::new(volume).unwrap(),
+            snapshot_name: format!("snap-{op}"),
+            source_generation: ResourceVersion::new(3).unwrap(),
+        },
+    }
+}
+
+fn submit_clone_volume(source: &str, target: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::CloneVolume {
+            source_volume_id: cellhv_core_types::VolumeId::new(source).unwrap(),
+            target_volume_id: cellhv_core_types::VolumeId::new(target).unwrap(),
+            snapshot_name: format!("snap-{op}"),
+            source_generation: ResourceVersion::new(3).unwrap(),
+        },
+    }
+}
+
+/// #706/E04 review: a clone reads its source, so it must hold the source
+/// volume's single-writer lock too — not just the target it journals. Without
+/// the source lock this clone overlaps the source snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clone_serializes_with_its_source_volume() {
+    struct MaxTotal {
+        active: AtomicUsize,
+        max: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for MaxTotal {
+        async fn execute(
+            &self,
+            _op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let total = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(total, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    f.authority
+        .submit(submit_clone_volume("vol-a", "vol-new", "clone-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "snap-1"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(MaxTotal {
+        active: AtomicUsize::new(0),
+        max: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 2).unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2);
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        runtime.max.load(Ordering::SeqCst),
+        1,
+        "a clone must serialize against an operation on its source volume"
+    );
+    stop(f).await;
+}
+
+/// #706/E04 review: an unresolved clone has no trustworthy source/target
+/// state, so both volume locks are restart-quarantined. Resolving the clone
+/// must un-quarantine both, or a single ambiguous clone would block every
+/// later snapshot of its source and target for the process lifetime.
+#[tokio::test]
+async fn resolving_inspect_required_clone_unquarantines_source_and_target() {
+    let f = fixture();
+    f.authority
+        .submit(submit_clone_volume("vol-a", "vol-new", "clone-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "snap-src"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-new", "snap-tgt"))
+        .await
+        .unwrap();
+    f.execution
+        .claim_attempt(
+            OperationId::new("clone-1").unwrap(),
+            AttemptToken::new("prior").unwrap(),
+        )
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: Some(serde_json::json!({"ok": true})),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let blocked = executor.scan_ready().await.unwrap();
+    assert_eq!(
+        blocked.inspect_required,
+        vec![OperationId::new("clone-1").unwrap()]
+    );
+    assert_eq!(blocked.quarantined.len(), 2, "both clone subjects are held");
+    assert!(blocked
+        .quarantined
+        .contains(&OperationId::new("snap-src").unwrap()));
+    assert!(blocked
+        .quarantined
+        .contains(&OperationId::new("snap-tgt").unwrap()));
+
+    // Operator inspection resolves the ambiguous clone as failed.
+    let resolved = f
+        .authority
+        .resolve_inspect_required(
+            OperationId::new("clone-1").unwrap(),
+            false,
+            "operator verified the clone never started".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.entry.operation.status,
+        cellhv_core_types::OperationStatus::Failed
+    );
+
+    // The next scan releases both the source and target subject.
+    let scan = executor.scan_ready().await.unwrap();
+    assert!(scan.inspect_required.is_empty());
+    assert!(scan.quarantined.is_empty());
+    assert_eq!(
+        scan.scheduled.len(),
+        2,
+        "both queued snapshots must be admitted after resolution"
+    );
+    assert!(scan
+        .scheduled
+        .contains(&OperationId::new("snap-src").unwrap()));
+    assert!(scan
+        .scheduled
+        .contains(&OperationId::new("snap-tgt").unwrap()));
+    executor.shutdown().await.unwrap();
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 2);
+    stop(f).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_operations_serialize_by_volume() {
+    struct VolumeConcurrency {
+        active: Mutex<std::collections::HashMap<OperationSubject, usize>>,
+        active_total: AtomicUsize,
+        max_total: AtomicUsize,
+        max_same: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for VolumeConcurrency {
+        async fn execute(
+            &self,
+            op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let total = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_total.fetch_max(total, Ordering::SeqCst);
+            {
+                let mut active = self.active.lock().unwrap();
+                let current = active.entry(op.operation.subject.clone()).or_default();
+                *current += 1;
+                self.max_same.fetch_max(*current, Ordering::SeqCst);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            {
+                let mut active = self.active.lock().unwrap();
+                *active.get_mut(&op.operation.subject).unwrap() -= 1;
+            }
+            self.active_total.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "a1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "a2"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-b", "b1"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(VolumeConcurrency {
+        active: Mutex::new(std::collections::HashMap::new()),
+        active_total: AtomicUsize::new(0),
+        max_total: AtomicUsize::new(0),
+        max_same: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 3).unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 3);
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        runtime.max_same.load(Ordering::SeqCst),
+        1,
+        "operations on the same volume must never overlap"
+    );
+    assert_eq!(
+        runtime.max_total.load(Ordering::SeqCst),
+        2,
+        "different volumes must execute independently"
+    );
+    stop(f).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn different_volumes_do_not_share_vm_quarantine() {
+    struct SubjectRuntime {
+        completed: AtomicUsize,
+        notify: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for SubjectRuntime {
+        async fn execute(
+            &self,
+            op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let result = if op.operation.id.as_str() == "vfail" {
+                Ok(Some(serde_json::Value::String("not-object".into())))
+            } else {
+                Ok(None)
+            };
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            result
+        }
+    }
+
+    let f = fixture();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "vfail"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-b", "vok"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit("vm-a", "create-a"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(SubjectRuntime {
+        completed: AtomicUsize::new(0),
+        notify: tokio::sync::Notify::new(),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 3, 4).unwrap();
+    executor.scan_ready().await.unwrap();
+    while runtime.completed.load(Ordering::SeqCst) < 3 {
+        runtime.notify.notified().await;
+    }
+    // The scheduler records the failure event after the task returns; wait
+    // for that bookkeeping before the next scan observes the quarantine.
+    let mut events = Vec::new();
+    for _ in 0..200 {
+        events = executor.drain_failure_events();
+        if !events.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(events.len(), 1, "only the failing volume op failed");
+    assert_eq!(
+        events[0].subject,
+        OperationSubject::Volume(cellhv_core_types::VolumeId::new("vol-a").unwrap())
+    );
+
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "v2"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_volume("vol-b", "v3"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start("vm-a", "vm-start"))
+        .await
+        .unwrap();
+    let report = executor.scan_ready().await.unwrap();
+    assert!(
+        report
+            .quarantined
+            .contains(&OperationId::new("v2").unwrap()),
+        "the failed volume must stay quarantined: {report:?}"
+    );
+    assert!(
+        report.scheduled.contains(&OperationId::new("v3").unwrap()),
+        "a different volume must not inherit the quarantine: {report:?}"
+    );
+    assert!(
+        report
+            .scheduled
+            .contains(&OperationId::new("vm-start").unwrap()),
+        "an unrelated VM must not inherit a volume quarantine: {report:?}"
+    );
+    assert!(!report.scheduled.contains(&OperationId::new("v2").unwrap()));
+    executor.shutdown().await.unwrap();
     stop(f).await;
 }

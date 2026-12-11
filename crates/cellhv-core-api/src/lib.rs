@@ -342,7 +342,7 @@ async fn submit(
             operation_id,
             idempotency_scope: LOCAL_SCOPE.to_owned(),
             idempotency_key: key,
-            expected_vm_version,
+            expected_vm_version: Some(expected_vm_version),
             metadata: OperationRequestMetadata {
                 requested_by: NATIVE_REQUESTER.to_owned(),
                 external_operation_id: request_id.clone(),

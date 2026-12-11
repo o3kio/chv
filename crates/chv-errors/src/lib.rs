@@ -87,6 +87,36 @@ pub enum ChvError {
     #[error("stale generation refused by peer: {reason}")]
     StaleGenerationRefused { reason: String },
 
+    /// E04 snapshot refusal: the source volume is attached to a running VM
+    /// that is not paused, so a consistent snapshot cannot be taken. Maps to
+    /// the contract's `SNAPSHOT_IN_USE` code (HTTP 409).
+    #[error("snapshot source volume {volume_id} is in use: {reason}")]
+    SnapshotInUse { volume_id: String, reason: String },
+
+    /// E04 snapshot refusal: the backend cannot produce a snapshot (for
+    /// example a remote class). Maps to `SNAPSHOT_UNSUPPORTED_BACKEND` (HTTP
+    /// 501, gRPC `UNIMPLEMENTED`).
+    #[error("snapshot unsupported by backend {backend} for {volume_id}: {reason}")]
+    SnapshotUnsupportedBackend {
+        volume_id: String,
+        backend: String,
+        reason: String,
+    },
+
+    /// E04 clone refusal: the destination lacks capacity for the copy. Maps
+    /// to `CLONE_CAPACITY` (gRPC `RESOURCE_EXHAUSTED`, HTTP 429).
+    #[error("clone capacity exceeded for {volume_id}: {reason}")]
+    CloneCapacity { volume_id: String, reason: String },
+
+    /// E04 in-doubt operation: restart found a non-terminal operation whose
+    /// external side effects are unknown. Never retried blindly; surfaced for
+    /// operator inspection. Maps to `OPERATION_IN_DOUBT` (HTTP 409).
+    #[error("operation {operation_id} is in doubt: {reason}")]
+    OperationInDoubt {
+        operation_id: String,
+        reason: String,
+    },
+
     /// A control-plane volume-lease refusal or authority-loss signal (D-CL1).
     ///
     /// `code` is always the contract code the control plane (or stord) sent —
@@ -179,6 +209,10 @@ impl ErrorCode {
     pub const CONFLICT: &str = "CONFLICT";
     pub const FAILED_PRECONDITION: &str = "FAILED_PRECONDITION";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
+    pub const SNAPSHOT_IN_USE: &str = "SNAPSHOT_IN_USE";
+    pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
+    pub const CLONE_CAPACITY: &str = "CLONE_CAPACITY";
+    pub const OPERATION_IN_DOUBT: &str = "OPERATION_IN_DOUBT";
     pub const NFS_LEASE: &str = "NFS_LEASE";
     /// E09 (ADR-033 §3 / `chv-live-migration-v1` §5.1): `pause_first=true`
     /// was sent with `mode=shared_storage_memory`. Request-validation
@@ -211,6 +245,10 @@ impl ChvError {
             ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
+            ChvError::SnapshotInUse { .. } => ErrorCode::SNAPSHOT_IN_USE,
+            ChvError::SnapshotUnsupportedBackend { .. } => ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
+            ChvError::CloneCapacity { .. } => ErrorCode::CLONE_CAPACITY,
+            ChvError::OperationInDoubt { .. } => ErrorCode::OPERATION_IN_DOUBT,
             ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
             ChvError::ControlPlaneUnavailable { .. } => ErrorCode::CONTROL_PLANE_UNAVAILABLE,
             ChvError::GrpcStatus { code, .. } => match code {
@@ -293,6 +331,23 @@ impl From<ChvError> for tonic::Status {
                 );
                 status
             }
+            ChvError::SnapshotInUse { volume_id, reason } => {
+                tonic::Status::aborted(format!("{volume_id}: {reason}"))
+            }
+            ChvError::SnapshotUnsupportedBackend {
+                volume_id,
+                backend,
+                reason,
+            } => tonic::Status::unimplemented(format!(
+                "{volume_id}: backend {backend} cannot snapshot: {reason}"
+            )),
+            ChvError::CloneCapacity { volume_id, reason } => {
+                tonic::Status::resource_exhausted(format!("{volume_id}: {reason}"))
+            }
+            ChvError::OperationInDoubt {
+                operation_id,
+                reason,
+            } => tonic::Status::aborted(format!("{operation_id}: {reason}")),
             ChvError::LeaseRefused {
                 code,
                 volume_id,
@@ -408,6 +463,49 @@ mod tests {
                 .unwrap(),
             STALE_GENERATION_REFUSAL
         );
+    }
+
+    /// E04: snapshot/clone refusals keep their contract code through the
+    /// structured error code and map to the documented gRPC status class.
+    #[test]
+    fn e04_snapshot_clone_errors_preserve_contract_codes() {
+        let in_use = ChvError::SnapshotInUse {
+            volume_id: "vol-a".to_string(),
+            reason: "attached to a running VM".to_string(),
+        };
+        assert_eq!(in_use.error_code(), ErrorCode::SNAPSHOT_IN_USE);
+        assert_eq!(tonic::Status::from(in_use).code(), tonic::Code::Aborted);
+
+        let unsupported = ChvError::SnapshotUnsupportedBackend {
+            volume_id: "vol-a".to_string(),
+            backend: "remote".to_string(),
+            reason: "no snapshot primitive".to_string(),
+        };
+        assert_eq!(
+            unsupported.error_code(),
+            ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+        assert_eq!(
+            tonic::Status::from(unsupported).code(),
+            tonic::Code::Unimplemented
+        );
+
+        let capacity = ChvError::CloneCapacity {
+            volume_id: "vol-b".to_string(),
+            reason: "destination full".to_string(),
+        };
+        assert_eq!(capacity.error_code(), ErrorCode::CLONE_CAPACITY);
+        assert_eq!(
+            tonic::Status::from(capacity).code(),
+            tonic::Code::ResourceExhausted
+        );
+
+        let in_doubt = ChvError::OperationInDoubt {
+            operation_id: "op-1".to_string(),
+            reason: "restart found an unknown side effect".to_string(),
+        };
+        assert_eq!(in_doubt.error_code(), ErrorCode::OPERATION_IN_DOUBT);
+        assert_eq!(tonic::Status::from(in_doubt).code(), tonic::Code::Aborted);
     }
 
     /// E00: a built-but-disabled cluster feature is `FEATURE_DISABLED`, not

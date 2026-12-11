@@ -521,7 +521,12 @@ impl CloudHypervisorCoreRuntime {
         // by authority construction, but keeping the map keyed on the operation
         // makes the runtime robust to an inconsistent journal).
         map.insert(
-            operation.operation.vm_id.as_str().to_string(),
+            operation
+                .operation
+                .require_vm_id()
+                .map_err(|_| RuntimeFailure::InvalidRequest)?
+                .as_str()
+                .to_string(),
             VmSideEffects {
                 volumes: opened_volumes,
                 nics: attached_nic_ids,
@@ -1119,7 +1124,11 @@ impl CloudHypervisorCoreRuntime {
     ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
         // Key the drain by the operation's authoritative `vm_id` (the same key
         // the CreateVm arm inserts under).
-        let vm_id = operation.operation.vm_id.as_str();
+        let vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?
+            .as_str();
         let mut delete_result = self.adapter.delete_vm(vm_id, Some(op_id)).await;
         // Idempotent delete: the force-stop path removes the adapter's map
         // entry by design (pre-existing force-stop semantics), so a delete
@@ -1237,7 +1246,11 @@ impl CloudHypervisorCoreRuntime {
         operation: &OperationJournalEntry,
         op_id: &str,
     ) -> std::result::Result<(), RuntimeFailure> {
-        let vm_id = operation.operation.vm_id.as_str();
+        let vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?
+            .as_str();
         if let Some(oracle) = &self.lease_fence {
             if let Some(reason) = oracle.start_refusal(vm_id, op_id).await {
                 warn!(
@@ -1290,7 +1303,15 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::StopVm => {
                 // Stop without force (matches the legacy lifecycle contract).
                 self.adapter
-                    .stop_vm(operation.operation.vm_id.as_str(), false, Some(op_id))
+                    .stop_vm(
+                        operation
+                            .operation
+                            .require_vm_id()
+                            .map_err(|_| RuntimeFailure::InvalidRequest)?
+                            .as_str(),
+                        false,
+                        Some(op_id),
+                    )
                     .await
                     .map_err(Self::map_err)?;
                 Ok(None)
@@ -1308,7 +1329,10 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             | OperationKind::AttachVolume
             | OperationKind::DetachVolume
             | OperationKind::AttachNetwork
-            | OperationKind::DetachNetwork => Err(RuntimeFailure::Unsupported),
+            | OperationKind::DetachNetwork
+            | OperationKind::SnapshotVolume
+            | OperationKind::CloneVolume
+            | OperationKind::SnapshotVm => Err(RuntimeFailure::Unsupported),
         }
     }
 }

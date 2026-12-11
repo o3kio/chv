@@ -150,7 +150,7 @@ mod tests {
                 operation_id: OperationId::new(format!("op-create-{vm_id}")).unwrap(),
                 idempotency_scope: "test".to_owned(),
                 idempotency_key: IdempotencyKey::new(format!("key-{vm_id}")).unwrap(),
-                expected_vm_version: ResourceVersion::new(1).unwrap(),
+                expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
                 metadata: OperationRequestMetadata {
                     requested_by: "test".to_owned(),
                     external_operation_id: "test".to_owned(),
@@ -206,7 +206,7 @@ mod tests {
                 operation_id: OperationId::new("op-delete-vm-a").unwrap(),
                 idempotency_scope: "test".to_owned(),
                 idempotency_key: IdempotencyKey::new("key-delete-vm-a").unwrap(),
-                expected_vm_version: ResourceVersion::new(1).unwrap(),
+                expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
                 metadata: OperationRequestMetadata {
                     requested_by: "test".to_owned(),
                     external_operation_id: "test".to_owned(),

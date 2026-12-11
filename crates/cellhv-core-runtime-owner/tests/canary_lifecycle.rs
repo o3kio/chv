@@ -38,7 +38,7 @@ fn base_submission(vm_id: &str, op_id: &str, command: MutationCommand) -> Submit
         operation_id: OperationId::new(op_id).unwrap(),
         idempotency_scope: format!("canary/{vm_id}"),
         idempotency_key: IdempotencyKey::new(op_id).unwrap(),
-        expected_vm_version: version(1),
+        expected_vm_version: Some(version(1)),
         metadata: OperationRequestMetadata {
             requested_by: "canary-requester".to_owned(),
             external_operation_id: "external-canary".to_owned(),

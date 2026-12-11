@@ -81,14 +81,19 @@ impl ProjectingCoreRuntime {
     /// whose VM id disagrees with the durable operation id — in which case no
     /// save happens and the returned `Result` is still unchanged.
     async fn project(&self, entry: &OperationJournalEntry, request: &CanonicalRequest) -> bool {
+        // Only VM-subject operations project onto the VM axis. A volume-subject
+        // snapshot/clone has no VM to converge and must never call
+        // `command.vm_id()` unconditionally.
+        let Some(authoritative_id) = entry.operation.vm_id() else {
+            return false;
+        };
         // The durable journal's operation VM id is authoritative for which VM the
         // effector acted on (the executor keys every side effect on it). The
         // envelope command must agree; if it does not, the request row is
         // internally inconsistent and projecting to either id could hit the
         // wrong VM — so warn and skip rather than write a wrong-axis entry.
         let envelope_id = request.command.vm_id();
-        let authoritative_id = &entry.operation.vm_id;
-        if envelope_id != authoritative_id {
+        if envelope_id != Some(authoritative_id) {
             warn!(
                 operation_id = %entry.operation.id,
                 envelope_vm_id = ?envelope_id,
@@ -163,7 +168,10 @@ impl ProjectingCoreRuntime {
             | MutationCommand::AttachVolume { .. }
             | MutationCommand::DetachVolume { .. }
             | MutationCommand::AttachNetwork { .. }
-            | MutationCommand::DetachNetwork { .. } => false,
+            | MutationCommand::DetachNetwork { .. }
+            | MutationCommand::SnapshotVm { .. }
+            | MutationCommand::SnapshotVolume { .. }
+            | MutationCommand::CloneVolume { .. } => false,
         }
     }
 }
@@ -293,7 +301,7 @@ mod tests {
             operation: Operation {
                 id: OperationId::new("op-1").unwrap(),
                 kind,
-                vm_id: VmId::new(vm_id).unwrap(),
+                subject: cellhv_core_types::OperationSubject::Vm(VmId::new(vm_id).unwrap()),
                 status: OperationStatus::Succeeded,
                 request_fingerprint: "fingerprint".to_string(),
                 attempt_count: 1,
@@ -597,7 +605,7 @@ mod tests {
             operation_id: OperationId::new("end-to-end").unwrap(),
             idempotency_scope: "test".to_string(),
             idempotency_key: IdempotencyKey::new("end-to-end").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "integration-requester".to_string(),
                 external_operation_id: "integration-external".to_string(),
@@ -808,7 +816,7 @@ mod tests {
             operation_id: OperationId::new("fault-p4").unwrap(),
             idempotency_scope: "test".to_string(),
             idempotency_key: IdempotencyKey::new("fault-p4").unwrap(),
-            expected_vm_version: ResourceVersion::new(1).unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
             metadata: OperationRequestMetadata {
                 requested_by: "integration-requester".to_string(),
                 external_operation_id: "integration-external".to_string(),
@@ -925,5 +933,104 @@ mod tests {
         executor.shutdown().await.unwrap();
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
+    }
+
+    fn volume_envelope(command: MutationCommand) -> serde_json::Value {
+        serde_json::json!({
+            "command": command,
+            "expected_vm_version": null,
+        })
+    }
+
+    fn volume_entry(
+        kind: OperationKind,
+        volume_id: &str,
+        request: serde_json::Value,
+    ) -> OperationJournalEntry {
+        let mut entry = entry(kind, "unused-vm", request);
+        entry.operation.subject = cellhv_core_types::OperationSubject::Volume(
+            cellhv_core_types::VolumeId::new(volume_id).unwrap(),
+        );
+        entry
+    }
+
+    #[tokio::test]
+    async fn volume_commands_skip_vm_projection() {
+        let f = fixture();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(volume_entry(
+                OperationKind::SnapshotVolume,
+                "vol-a",
+                volume_envelope(MutationCommand::SnapshotVolume {
+                    volume_id: cellhv_core_types::VolumeId::new("vol-a").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                    source_generation: ResourceVersion::new(2).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(stub.calls(), 1);
+        // A volume-subject operation never touches the VM axis: a skipped
+        // projection writes no cache snapshot.
+        assert!(
+            !f.cache_path.exists(),
+            "volume projection must not save the VM cache"
+        );
+        let cache = f.cache.lock().await;
+        assert!(cache.get_fragment("vm", "vol-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn vm_snapshot_still_requires_matching_vm_subject() {
+        let valid = entry(
+            OperationKind::SnapshotVm,
+            "vm-a",
+            envelope(MutationCommand::SnapshotVm {
+                vm_id: VmId::new("vm-a").unwrap(),
+                snapshot_name: "snap-1".to_owned(),
+            }),
+        );
+        assert!(valid.operation.validate().is_ok());
+
+        // A SnapshotVm journaled against a volume subject is structurally
+        // invalid and must never project.
+        let wrong_class = volume_entry(
+            OperationKind::SnapshotVm,
+            "vol-a",
+            envelope(MutationCommand::SnapshotVm {
+                vm_id: VmId::new("vm-a").unwrap(),
+                snapshot_name: "snap-1".to_owned(),
+            }),
+        );
+        assert!(wrong_class.operation.validate().is_err());
+
+        // A matching VM subject still skips projection when the envelope
+        // names a different VM (the projection never guesses the axis).
+        let wrong_envelope = entry(
+            OperationKind::SnapshotVm,
+            "vm-a",
+            envelope(MutationCommand::SnapshotVm {
+                vm_id: VmId::new("vm-b").unwrap(),
+                snapshot_name: "snap-1".to_owned(),
+            }),
+        );
+        let f = fixture();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.execute(wrong_class).await.unwrap();
+        wrapper.execute(wrong_envelope).await.unwrap();
+        assert_eq!(stub.calls(), 2);
+        assert!(!f.cache_path.exists());
     }
 }
