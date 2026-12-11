@@ -202,7 +202,7 @@ durable check refuses:
 | no live ticket → refusal, row untouched, caller records `NeedsAttention` with the code | `migration_shared::tests::forward_recovery_refuses_without_a_live_ticket` |
 | restart wiring: forward attempt precedes the NeedsAttention fallback and the reason records both | `migration::tests::restart_recovery_attempts_forward_recovery_before_needs_attention` |
 | pre-send reap resolves a shared row to `RolledBack`, releases its ticket, and never queues a resume | `migration_reaper::tests::shared_pre_send_reap_rolls_back_and_releases_the_ticket` |
-| orphan sweep releases tickets of terminal/missing migrations and never a live attempt's ticket | `migration_shared::tests::orphan_sweep_releases_only_terminal_migrations_tickets` |
+| orphan sweep releases tickets of terminal/missing migrations and never a live attempt's ticket — including when a replay left a second, terminal row for the same operation id | `migration_shared::tests::orphan_sweep_releases_only_terminal_migrations_tickets` |
 
 ## 4. Deviations (lab-only, must not ship)
 

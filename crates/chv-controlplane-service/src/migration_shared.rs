@@ -1910,13 +1910,16 @@ pub(crate) async fn release_orphaned_handoff_tickets(
     let operations: Vec<(String,)> = match sqlx::query_as(
         r#"SELECT DISTINCT l.handoff_operation_id
              FROM volume_lease l
-             LEFT JOIN migrations m ON m.operation_id = l.handoff_operation_id
             WHERE l.released_unix_ms IS NULL
               AND l.state = 'handoff_prepared'
               AND l.handoff_released_unix_ms IS NULL
               AND l.handoff_operation_id IS NOT NULL
-              AND (m.operation_id IS NULL
-                   OR m.phase IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention'))"#,
+              AND NOT EXISTS (
+                    SELECT 1 FROM migrations m
+                     WHERE m.operation_id = l.handoff_operation_id
+                       AND m.phase NOT IN
+                           ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+              )"#,
     )
     .fetch_all(pool)
     .await
@@ -3021,9 +3024,23 @@ mod tests {
             .expect("insert migration");
         }
 
+        // A replay can leave a second migration row for the same operation id
+        // (one terminal, one live). The live row must protect the ticket, so
+        // the sweep asks "is any row for this operation non-terminal?" rather
+        // than joining to a single row.
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, mode)
+               VALUES ('mig-op-live-earlier', 'op-live', 'vm-a', 'node-a',
+                       'node-b', 'RolledBack', 'shared_storage_memory')"#,
+        )
+        .execute(&pool)
+        .await
+        .expect("insert terminal predecessor row");
+
         let released = release_orphaned_handoff_tickets(&pool).await;
         assert_eq!(released, 1, "exactly the orphaned ticket is released");
-
         let orphan = repo
             .get(&ResourceId::new("vol-orphan").unwrap())
             .await
