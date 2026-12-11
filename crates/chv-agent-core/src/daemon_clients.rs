@@ -947,6 +947,7 @@ impl NwdClient {
         bridge_name: &str,
         subnet_cidr: &str,
         gateway_ip: &str,
+        l2: Option<&chv_hypervisor_api::resources::NetworkL2Spec>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let req = EnsureNetworkTopologyRequest {
@@ -969,6 +970,17 @@ impl NwdClient {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                vlan_id: l2.and_then(|l2| l2.vlan_id),
+                uplink_iface: l2
+                    .and_then(|l2| l2.uplink_iface.clone())
+                    .unwrap_or_default(),
+                l2_segment_id: l2
+                    .and_then(|l2| l2.l2_segment_id.clone())
+                    .unwrap_or_default(),
+                mtu: l2.and_then(|l2| l2.mtu).unwrap_or(0),
+                dhcp_mode: l2.and_then(|l2| l2.dhcp_mode.clone()).unwrap_or_default(),
+                migratable: l2.is_some_and(|l2| l2.migratable),
+                role: l2.and_then(|l2| l2.role.clone()).unwrap_or_default(),
             }),
         };
         let span = tracing::info_span!(

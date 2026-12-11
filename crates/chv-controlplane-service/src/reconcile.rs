@@ -3,8 +3,9 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkDesiredStateInput,
-    NetworkExposureInput, NodeRepository, NodeStatePatchInput, ObservedStateRepository,
-    OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput, VolumeDesiredStateInput,
+    NetworkExposureInput, NetworkL2Input, NodeRepository, NodeStatePatchInput,
+    ObservedStateRepository, OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput,
+    VolumeDesiredStateInput,
 };
 use chv_controlplane_types::constants::STATUS_OK;
 use chv_controlplane_types::domain::{
@@ -697,6 +698,31 @@ impl ReconcileService for ReconcileServiceImplementation {
                 ControlPlaneServiceError::Internal(format!("failed to serialize dns_scope: {e}"))
             })?;
 
+        // E03: the placement class follows the L2 identity, exactly like the
+        // BFF create/update path. A fragment that declares VLAN/uplink/L2
+        // metadata must bind to the `vlan-access` capability; otherwise a
+        // VLAN-incapable node could be selected and nwd would fail at apply.
+        // Legacy fragments keep their own class unchanged.
+        let access_mode = spec.vlan_id.is_some()
+            || spec
+                .uplink_iface
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            || spec
+                .l2_segment_id
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            || spec.migratable.unwrap_or(false)
+            || spec
+                .role
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty() && r.trim() != "tenant");
+        let network_class = if access_mode {
+            Some("vlan-access".to_string())
+        } else {
+            spec.network_class.clone()
+        };
+
         if let Err(e) = self
             .desired_state_repo
             .upsert_network_with_exposures(
@@ -704,7 +730,17 @@ impl ReconcileService for ReconcileServiceImplementation {
                     network_id: network_id.clone(),
                     node_id: Some(node_id.clone()),
                     display_name: fragment.id.clone(),
-                    network_class: spec.network_class,
+                    network_class,
+                    l2: NetworkL2Input {
+                        vlan_id: spec.vlan_id,
+                        uplink_iface: spec.uplink_iface,
+                        l2_segment_id: spec.l2_segment_id,
+                        mtu: spec.mtu,
+                        dhcp_mode: spec.dhcp_mode,
+                        migratable: spec.migratable,
+                        untagged: spec.untagged,
+                        role: spec.role,
+                    },
                     desired_generation: generation,
                     desired_status: None,
                     requested_by: Self::normalize_requested_by(&meta),

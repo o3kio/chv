@@ -10,10 +10,10 @@
 use crate::VmSpec;
 use cellhv_core_operations::{MutationCommand, SubmitMutation};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HypervisorTuning, IdempotencyKey, NetworkAttachmentRef, NicAddressing,
-    ObservedPowerState, OperationId, OperationRequestMetadata, RequestedPowerState,
-    ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec,
-    LEGACY_OPERATION_ID_PREFIX,
+    BootSpec, ComputeSpec, HypervisorTuning, IdempotencyKey, NetworkAttachmentL2,
+    NetworkAttachmentRef, NicAddressing, ObservedPowerState, OperationId, OperationRequestMetadata,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+    VsockDeviceSpec, LEGACY_OPERATION_ID_PREFIX,
 };
 use cellhv_nodecache_migration::{legacy_network_attachment_id, legacy_storage_attachment_id};
 use chv_errors::ChvError;
@@ -386,6 +386,21 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     // through; the executor's attach path resolves
                     // those to the DP4 baseline, #355 PR 3.)
                     firewall_policy_json: nic.firewall_policy_json.filter(|p| !p.trim().is_empty()),
+                    l2: {
+                        let l2 = NetworkAttachmentL2 {
+                            vlan_id: nic.vlan_id,
+                            uplink_iface: nic.uplink_iface,
+                            l2_segment_id: nic.l2_segment_id,
+                            mtu: nic.mtu,
+                            dhcp_mode: nic.dhcp_mode,
+                            migratable: nic.migratable.unwrap_or(false),
+                            role: nic.role,
+                        };
+                        // All-absent (including a bare `migratable: Some(false)`)
+                        // is the historical topology; normalizing keeps the
+                        // serialized definition byte-identical.
+                        NetworkAttachmentL2::normalize(l2)
+                    },
                 }
             })
             .collect(),
@@ -674,6 +689,13 @@ mod tests {
             cidr: String::new(),
             gateway: String::new(),
             firewall_policy_json: None,
+            vlan_id: None,
+            uplink_iface: None,
+            l2_segment_id: None,
+            mtu: None,
+            dhcp_mode: None,
+            migratable: None,
+            role: None,
         });
         assert!(adapt_legacy_vm_mutation(
             &create_meta,
@@ -729,6 +751,13 @@ mod tests {
             firewall_policy_json: Some(
                 r#"[{"direction":"inbound","action":"accept","protocol":"icmp"}]"#.into(),
             ),
+            vlan_id: None,
+            uplink_iface: None,
+            l2_segment_id: None,
+            mtu: None,
+            dhcp_mode: None,
+            migratable: None,
+            role: None,
         });
         spec.cloud_init_userdata = Some("#cloud-config".into());
         spec.hypervisor_overrides = Some(chv_common::hypervisor::HypervisorOverrides {
@@ -993,6 +1022,13 @@ mod tests {
             cidr: String::new(),
             gateway: String::new(),
             firewall_policy_json: None,
+            vlan_id: None,
+            uplink_iface: None,
+            l2_segment_id: None,
+            mtu: None,
+            dhcp_mode: None,
+            migratable: None,
+            role: None,
         });
         let intent = adapt_legacy_vm_mutation(
             &meta(),

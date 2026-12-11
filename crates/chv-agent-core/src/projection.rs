@@ -626,6 +626,7 @@ mod tests {
                         mac_address: None,
                         addressing: None,
                         firewall_policy_json: None,
+                        l2: None,
                     }];
                     def
                 },
@@ -720,6 +721,7 @@ mod tests {
                         mac_address: None,
                         addressing: None,
                         firewall_policy_json: None,
+                        l2: None,
                     },
                 },
             ),

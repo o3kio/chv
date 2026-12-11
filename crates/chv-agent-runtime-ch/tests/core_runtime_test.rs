@@ -47,6 +47,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             mac_address: Some(format!("02:00:00:00:00:{i:02x}")),
             addressing: None,
             firewall_policy_json: None,
+            l2: None,
         })
         .collect();
     VmDefinition {
@@ -1972,6 +1973,7 @@ async fn update_attach_detach_are_unsupported() {
                     mac_address: None,
                     addressing: None,
                     firewall_policy_json: None,
+                    l2: None,
                 },
             },
         ),

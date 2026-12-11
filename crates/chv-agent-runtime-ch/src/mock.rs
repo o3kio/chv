@@ -254,6 +254,7 @@ impl HostResourceController for MockHostResourceController {
         _bridge_name: &str,
         _subnet_cidr: &str,
         _gateway_ip: &str,
+        _l2: Option<&chv_hypervisor_api::resources::NetworkL2Spec>,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         self.begin_step("ensure")?;

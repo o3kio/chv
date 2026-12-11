@@ -28,6 +28,7 @@ use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
+use chv_hypervisor_api::resources::NetworkL2Spec;
 use chv_hypervisor_api::resources::ObservedAttachmentSource;
 use chv_hypervisor_api::resources::ObservedVmAttachments;
 use chv_hypervisor_api::resources::VmNicAttachmentRef;
@@ -256,6 +257,7 @@ impl HostResourceController for AgentResourceController {
         bridge_name: &str,
         subnet_cidr: &str,
         gateway_ip: &str,
+        l2: Option<&NetworkL2Spec>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let mut client = NwdClient::connect(&self.nwd_socket).await?;
@@ -265,6 +267,7 @@ impl HostResourceController for AgentResourceController {
                 bridge_name,
                 subnet_cidr,
                 gateway_ip,
+                l2,
                 operation_id,
             )
             .await

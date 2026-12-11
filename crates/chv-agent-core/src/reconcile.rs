@@ -6,7 +6,7 @@ use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{VolumeLeaseManager, REASON_RECONCILE_REPAIR, REASON_VM_DELETE};
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::ChvError;
-use chv_hypervisor_api::{VmConfig, VmDiskConfig, VmNicConfig};
+use chv_hypervisor_api::{NetworkL2Spec, VmConfig, VmDiskConfig, VmNicConfig};
 use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -740,6 +740,7 @@ impl Reconciler {
             network_cidrs,
             network_gateways,
             network_bridges,
+            network_l2,
             network_firewall_rules,
             network_nat_enabled,
             network_nat_rules,
@@ -762,6 +763,8 @@ impl Reconciler {
             let mut network_gateways: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let mut network_bridges: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut network_l2: std::collections::HashMap<String, NetworkL2Spec> =
                 std::collections::HashMap::new();
             let mut network_firewall_rules: std::collections::HashMap<String, serde_json::Value> =
                 std::collections::HashMap::new();
@@ -847,6 +850,38 @@ impl Reconciler {
                 if let Some(scope) = spec.as_ref().and_then(|v| v.get("dns_scope").cloned()) {
                     network_dns_scopes.insert(net_id.clone(), scope);
                 }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("vlan_id")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.vlan_id = value.as_u64().map(|v| v as u32);
+                }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("uplink_iface")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.uplink_iface = value.as_str().map(str::to_string);
+                }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("l2_segment_id")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.l2_segment_id = value.as_str().map(str::to_string);
+                }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("mtu")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.mtu = value.as_u64().map(|v| v as u32);
+                }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("dhcp_mode")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.dhcp_mode = value.as_str().map(str::to_string);
+                }
+                if let Some(value) = spec
+                    .as_ref()
+                    .and_then(|v| v.get("migratable"))
+                    .and_then(|v| v.as_bool())
+                {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.migratable = value;
+                }
+                if let Some(value) = spec.as_ref().and_then(|v| v.get("role")).cloned() {
+                    let l2 = network_l2.entry(net_id.clone()).or_default();
+                    l2.role = value.as_str().map(str::to_string);
+                }
                 network_cidrs.insert(net_id.clone(), cidr);
                 network_gateways.insert(net_id.clone(), gateway);
                 network_bridges.insert(net_id.clone(), bridge);
@@ -857,6 +892,7 @@ impl Reconciler {
                 network_cidrs,
                 network_gateways,
                 network_bridges,
+                network_l2,
                 network_firewall_rules,
                 network_nat_enabled,
                 network_nat_rules,
@@ -883,9 +919,10 @@ impl Reconciler {
                 .map(|s| s.as_str())
                 .unwrap_or("");
             let op_id = format!("reconcile-network-ensure-{}", net_id);
+            let l2 = network_l2.get(net_id);
             debug!(network_id = %net_id, bridge = %bridge, "reconcile_networks: calling ensure_network_topology");
             if let Err(e) = nwd
-                .ensure_network_topology(net_id, &bridge, cidr, gateway, Some(&op_id))
+                .ensure_network_topology(net_id, &bridge, cidr, gateway, l2, Some(&op_id))
                 .await
             {
                 warn!(network_id = %net_id, error = %e, "failed to ensure network topology");
@@ -1898,12 +1935,23 @@ async fn prepare_vm_resources(
         } else {
             bridge_name_for_network(&nic.network_id)
         };
+        let l2 = NetworkL2Spec {
+            vlan_id: nic.vlan_id,
+            uplink_iface: nic.uplink_iface.clone(),
+            l2_segment_id: nic.l2_segment_id.clone(),
+            mtu: nic.mtu,
+            dhcp_mode: nic.dhcp_mode.clone(),
+            migratable: nic.migratable.unwrap_or(false),
+            role: nic.role.clone(),
+        };
+        let l2 = (l2 != NetworkL2Spec::default()).then_some(l2);
         if let Err(e) = nwd
             .ensure_network_topology(
                 &nic.network_id,
                 &bridge,
                 &nic_cidr,
                 &nic_gateway,
+                l2.as_ref(),
                 Some(&nic_op_id),
             )
             .await

@@ -150,6 +150,7 @@ fn test_app_state(pool: StorePool) -> chv_webui_bff::AppState {
         desired_state_repo.clone(),
     ));
     chv_webui_bff::AppState {
+        network_vlan_enabled: false,
         pool,
         node_repo,
         operation_repo,
@@ -4336,6 +4337,76 @@ async fn test_apply_network_desired_state_with_exposures() {
     assert_eq!(network_id, "net-1");
     assert_eq!(service_name, "web");
     assert_eq!(listen_port, 80);
+}
+
+/// E03: an architecture fragment that declares access-mode L2 identity must
+/// bind placement to the `vlan-access` capability even if its stale
+/// `network_class` still says `bridge`. Otherwise placement could pick a node
+/// whose agent never advertised VLAN support and nwd would fail after commit.
+#[tokio::test]
+async fn test_apply_network_desired_state_binds_access_mode_to_vlan_access_class() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-net-e03', 'host-net-e03', 'host-net-e03')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let service = ReconcileServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+    );
+
+    let spec_json = r#"{"network_class": "bridge", "vlan_id": 100, "uplink_iface": "eno1", "l2_segment_id": "rack-a/leaf1", "mtu": 9000, "dhcp_mode": "external", "untagged": false, "role": "tenant"}"#;
+    let request = proto::ApplyNetworkDesiredStateRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "".into(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-net-e03".into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-net-e03".into(),
+        network_id: "net-e03".into(),
+        fragment: Some(proto::DesiredStateFragment {
+            id: "net-e03".into(),
+            kind: "Network".into(),
+            generation: "1".into(),
+            spec_json: spec_json.as_bytes().to_vec(),
+            policy_json: vec![],
+            updated_at: "2024-01-01T00:00:00Z".into(),
+            updated_by: "test-user".into(),
+        }),
+    };
+
+    service
+        .apply_network_desired_state(request, None)
+        .await
+        .expect("access-mode fragment applies");
+
+    let row = sqlx::query(
+        "SELECT network_class, vlan_id, uplink_iface, l2_segment_id, mtu, dhcp_mode \
+         FROM networks WHERE network_id = 'net-e03'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let class: Option<String> = sqlx::Row::get(&row, "network_class");
+    let vlan_id: Option<i64> = sqlx::Row::get(&row, "vlan_id");
+    let uplink: Option<String> = sqlx::Row::get(&row, "uplink_iface");
+    let segment: Option<String> = sqlx::Row::get(&row, "l2_segment_id");
+    let mtu: i64 = sqlx::Row::get(&row, "mtu");
+    let dhcp: String = sqlx::Row::get(&row, "dhcp_mode");
+    assert_eq!(class.as_deref(), Some("vlan-access"));
+    assert_eq!(vlan_id, Some(100));
+    assert_eq!(uplink.as_deref(), Some("eno1"));
+    assert_eq!(segment.as_deref(), Some("rack-a/leaf1"));
+    assert_eq!(mtu, 9000);
+    assert_eq!(dhcp, "external");
 }
 
 #[tokio::test]

@@ -1963,6 +1963,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .with_stord_backend(stord_backend.clone())
                         .with_authority_mode(config.authority_mode.clone())
                         .with_agent_grpc(config.agent.grpc.clone())
+                        .with_network_features(config.network.clone())
                         .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
                     // Best-effort fabric identity (ADR-021): nwd may not be
                     // up yet during enrollment; the empty identity is
@@ -2502,6 +2503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_stord_backend(stord_backend.clone())
         .with_authority_mode(config.authority_mode.clone())
         .with_agent_grpc(config.agent.grpc.clone())
+        .with_network_features(config.network.clone())
         .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
     let mut tick_count = 0u64;
     let mut consecutive_health_failures = 0u32;
@@ -3472,6 +3474,7 @@ mod tests {
                 mac_address: None,
                 addressing: None,
                 firewall_policy_json: None,
+                l2: None,
             }],
             requested_power_state: RequestedPowerState::Running,
             observed_power_state: ObservedPowerState::Unknown,

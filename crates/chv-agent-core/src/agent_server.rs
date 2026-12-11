@@ -11,7 +11,7 @@ use crate::volume_lease_client::{
 };
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
 use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
-use chv_hypervisor_api::VmConfig;
+use chv_hypervisor_api::{NetworkL2Spec, VmConfig};
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -28,6 +28,39 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::controlplane_identity::ControlPlaneIdentity;
+
+/// E03: decode the access-mode L2 identity from a cached network fragment.
+/// Returns `None` when the fragment carries the historical tenant topology.
+fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
+    let l2 = NetworkL2Spec {
+        vlan_id: spec
+            .get("vlan_id")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        uplink_iface: spec
+            .get("uplink_iface")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        l2_segment_id: spec
+            .get("l2_segment_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        mtu: spec.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
+        dhcp_mode: spec
+            .get("dhcp_mode")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        migratable: spec
+            .get("migratable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        role: spec
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
+    (l2 != NetworkL2Spec::default()).then_some(l2)
+}
 
 /// Report a terminal source/destination migration outcome to the control
 /// plane.
@@ -1771,6 +1804,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .and_then(|v| v.as_str())
                 .unwrap_or("10.0.0.0/24");
             let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
+            let l2 = network_l2_from_fragment(&spec);
 
             let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
                 .await
@@ -1781,6 +1815,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 bridge,
                 cidr,
                 gateway,
+                l2.as_ref(),
                 Some(&meta.operation_id),
             )
             .await
@@ -2598,12 +2633,23 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 };
                 let nic_gateway = nic.gateway.clone();
                 let bridge = bridge_name_for_network(&nic.network_id);
+                let l2 = NetworkL2Spec {
+                    vlan_id: nic.vlan_id,
+                    uplink_iface: nic.uplink_iface.clone(),
+                    l2_segment_id: nic.l2_segment_id.clone(),
+                    mtu: nic.mtu,
+                    dhcp_mode: nic.dhcp_mode.clone(),
+                    migratable: nic.migratable.unwrap_or(false),
+                    role: nic.role.clone(),
+                };
+                let l2 = (l2 != NetworkL2Spec::default()).then_some(l2);
                 if let Err(e) = nwd
                     .ensure_network_topology(
                         &nic.network_id,
                         &bridge,
                         &nic_cidr,
                         &nic_gateway,
+                        l2.as_ref(),
                         Some(op_id),
                     )
                     .await
@@ -5090,6 +5136,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .and_then(|v| v.as_str())
             .unwrap_or("10.0.0.0/24");
         let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
+        let l2 = network_l2_from_fragment(&spec);
         drop(cache);
 
         let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
@@ -5101,6 +5148,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             bridge,
             cidr,
             gateway,
+            l2.as_ref(),
             Some(&meta.operation_id),
         )
         .await
@@ -5198,6 +5246,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .and_then(|v| v.as_str())
             .unwrap_or("10.0.0.0/24");
         let gateway = spec.get("gateway").and_then(|v| v.as_str()).unwrap_or("");
+        let l2 = network_l2_from_fragment(&spec);
         drop(cache);
 
         let mut nwd = crate::daemon_clients::NwdClient::connect(&self.nwd_socket)
@@ -5212,6 +5261,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             bridge,
             cidr,
             gateway,
+            l2.as_ref(),
             Some(&meta.operation_id),
         )
         .await

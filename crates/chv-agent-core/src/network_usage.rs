@@ -132,6 +132,7 @@ mod tests {
                     mac_address: None,
                     addressing: None,
                     firewall_policy_json: None,
+                    l2: None,
                 })
                 .collect(),
             requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
