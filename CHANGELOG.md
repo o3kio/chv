@@ -31,9 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compares it to the current volume generation inside the tombstone
   transaction, journals it on the operation (migration
   `0083_operations_expected_generation.sql`), and the agent requires equality
-  with its last observation. A tombstoned (`Deleting`) volume refuses new
-  lease acquisition in the grant transaction (`NFS_VOLUME_DELETING`), closing
-  the acquire-vs-destroy race. A standalone create closes its provisioning
+  with its last observation; dispatch backfills that observation over the
+  side-effect-free `ObserveVolumeGeneration` RPC for volumes created or
+  attached before the agent recorded generations. A tombstoned (`Deleting`)
+  volume refuses new lease acquisition **and renewal** in the grant/extension
+  transaction (`NFS_VOLUME_DELETING`), closing the acquire- and
+  renew-after-dispatch races. A standalone create closes its provisioning
   session and releases its lease instead of leaving the volume leased to the
   creation node. Implemented and unit/integration-tested only: no real NFS
   export was mounted, no 3-node/5-node KVM lane ran, attach/detach still has
