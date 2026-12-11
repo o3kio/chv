@@ -122,6 +122,11 @@ pub struct AppState {
     /// timing deterministically. Wired in Phase 4 of Architecture Designer for
     /// `expires_at` computation on `POST /v1/architectures/plan`.
     pub clock: Arc<dyn Clock>,
+    /// E03 (ADR-032): the `[network.vlan] enabled` gate, fail-closed. When
+    /// false, any request that carries access-mode VLAN fields is refused
+    /// with `FEATURE_DISABLED` (501) rather than silently ignored. The
+    /// untagged legacy path is unaffected.
+    pub network_vlan_enabled: bool,
 }
 
 /// The BFF's `/v1` surface WITHOUT the audit, metrics, and correlation

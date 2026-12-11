@@ -67,6 +67,7 @@ fn definition(vm_id: &str) -> VmDefinition {
             mac_address: Some("02:00:00:00:00:01".to_string()),
             addressing: None,
             firewall_policy_json: None,
+            l2: None,
         }],
         requested_power_state: RequestedPowerState::Stopped,
         observed_power_state: ObservedPowerState::Unknown,

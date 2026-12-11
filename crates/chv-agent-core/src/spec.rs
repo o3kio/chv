@@ -351,6 +351,22 @@ pub struct NicSpec {
     /// anymore.
     #[serde(default)]
     pub firewall_policy_json: Option<String>,
+    /// E03 access-mode L2 identity (ADR-032), echoed from the network row on
+    /// every NIC. All-absent keeps the historical tenant topology.
+    #[serde(default)]
+    pub vlan_id: Option<u32>,
+    #[serde(default)]
+    pub uplink_iface: Option<String>,
+    #[serde(default)]
+    pub l2_segment_id: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub dhcp_mode: Option<String>,
+    #[serde(default)]
+    pub migratable: Option<bool>,
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 impl VmSpec {
@@ -978,6 +994,13 @@ mod tests {
                 cidr: "".to_string(),
                 gateway: "".to_string(),
                 firewall_policy_json: None,
+                vlan_id: None,
+                uplink_iface: None,
+                l2_segment_id: None,
+                mtu: None,
+                dhcp_mode: None,
+                migratable: None,
+                role: None,
             }],
             desired_state: "Running".to_string(),
             cloud_init_userdata: None,

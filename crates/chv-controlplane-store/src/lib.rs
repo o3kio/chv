@@ -77,9 +77,9 @@ pub use db::{
 };
 pub use desired_state::{
     CloneTargetMaterialization, CloneTargetSpec, DesiredStateRepository, NetworkDesiredStateInput,
-    NetworkStatusPatchInput, VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput,
-    VolumeAttachmentPatchInput, VolumeDesiredStateInput, VolumeResizePatchInput,
-    VolumeSnapshotPatchInput, VolumeSummaryRow,
+    NetworkL2Input, NetworkStatusPatchInput, VmDesiredStateInput, VmPowerStatePatchInput,
+    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeDesiredStateInput,
+    VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use events::{EventAppendInput, EventRepository};
 pub use hypervisor_settings::{HypervisorSettingsRepository, HypervisorSettingsRow};

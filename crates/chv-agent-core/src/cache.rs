@@ -1834,6 +1834,7 @@ mod tests {
                 mac_address: Some("02:00:00:00:00:01".to_string()),
                 addressing: None,
                 firewall_policy_json: None,
+                l2: None,
             }],
             requested_power_state: RequestedPowerState::Running,
             observed_power_state: ObservedPowerState::Unknown,
@@ -1904,6 +1905,7 @@ mod tests {
                 mac_address: None,
                 addressing: None,
                 firewall_policy_json: None,
+                l2: None,
             },
             NetworkAttachmentRef {
                 attachment_id: "nic-1".to_string(),
@@ -1911,6 +1913,7 @@ mod tests {
                 mac_address: None,
                 addressing: None,
                 firewall_policy_json: None,
+                l2: None,
             },
         ];
         let mut cache = NodeCache::new("node-1");
@@ -1963,6 +1966,7 @@ mod tests {
                 gateway: "10.200.0.1".to_string(),
             }),
             firewall_policy_json: None,
+            l2: None,
         }];
         def.cloud_init_userdata = Some("#cloud-config".to_string());
         def.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
@@ -2042,6 +2046,7 @@ mod tests {
             mac_address: None,
             addressing: None,
             firewall_policy_json: None,
+            l2: None,
         }];
         let mut cache = NodeCache::new("node-1");
         cache.project_vm(&def, "core-rebuild".to_string(), "core".to_string());

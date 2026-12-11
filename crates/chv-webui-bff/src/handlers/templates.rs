@@ -407,7 +407,7 @@ pub async fn clone_vm_template(
 
     // Resolve one placement before any row is written. A refusal rolls back
     // to zero rows, exactly like `POST /v1/vms`.
-    let network_class = super::vms::request_network_class(&mut tx, &network_id).await?;
+    let network_binding = super::vms::request_network_binding(&mut tx, &network_id).await?;
     let placement_request = PlacementRequest {
         vm_id: vm_id.clone(),
         policy,
@@ -416,7 +416,9 @@ pub async fn clone_vm_template(
         cpu_count: template.cpu_count,
         memory_bytes: template.memory_bytes,
         storage_class: None,
-        network_class,
+        network_class: network_binding.class,
+        network_uplink: network_binding.uplink_iface,
+        network_legacy_compatible: network_binding.legacy_compatible,
     };
     let placement = match PlacementRepository::decide_on(&mut tx, &placement_request).await {
         Ok(placement) => placement,

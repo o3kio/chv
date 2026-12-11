@@ -138,12 +138,137 @@ impl StorageFeatures {
     }
 }
 
+/// One operator-declared uplink that may carry access-mode VLAN subinterfaces
+/// (ADR-032 §2, E03). `roles` limits which network roles may use it: nwd
+/// refuses a network whose role is not listed (an empty list means "any").
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct NetworkUplinkConfig {
+    /// Host interface name (physical NIC or bond).
+    pub name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Optional declared MTU. nwd measures the live MTU; this is an
+    /// operator-intent assertion checked against it.
+    #[serde(default)]
+    pub mtu: Option<u32>,
+}
+
 /// `[network]` feature gates. `[network.vlan] enabled = true` opts into
 /// access-mode VLAN networks (ADR-032/E03).
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct NetworkFeatures {
     #[serde(default)]
     pub vlan: FeatureGate,
+    /// Uplinks that may carry VLAN subinterfaces (`[[network.uplinks]]`).
+    /// Empty is valid and means no VLAN network can be realized on this host
+    /// (fail closed): the control plane still records intent, and nwd refuses
+    /// realization with `UPLINK_MISSING`.
+    #[serde(default)]
+    pub uplinks: Vec<NetworkUplinkConfig>,
+    /// Uplink used when a VLAN network does not name one. Optional; a tagged
+    /// network that names neither this nor `uplink_iface` is refused.
+    #[serde(default)]
+    pub default_uplink: Option<String>,
+    /// Interfaces reserved for host management/migration or otherwise never
+    /// available to guest L2. This is deliberately explicit: CHV does not
+    /// infer the management NIC from the default route or an address (ADR-032
+    /// §5.2/§5.5). A name listed here cannot be declared as an uplink.
+    #[serde(default)]
+    pub reserved_interfaces: Vec<String>,
+}
+
+impl NetworkFeatures {
+    /// Validate the `[network]` section: unique, non-empty uplink names,
+    /// interface-name bounds, sane MTUs/roles, and reserved-interface
+    /// exclusion. Called by every config loader that already validates its
+    /// feature sections.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        // IFNAMSIZ includes the trailing NUL, so a Linux interface name is at
+        // most 15 bytes. Enforcing this before nwd creates a bridge or
+        // subinterface avoids a late `ip link` failure.
+        fn validate_ifname(label: &str, name: &str) -> Result<(), ConfigError> {
+            if name.is_empty() {
+                return Err(ConfigError::Invalid(format!("{label} must not be empty")));
+            }
+            if name.len() > 15 {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} {name:?} is longer than the 15-byte Linux interface-name limit"
+                )));
+            }
+            if name.chars().any(|c| c.is_whitespace() || c == '/') {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} {name:?} contains whitespace or '/'"
+                )));
+            }
+            Ok(())
+        }
+
+        const ROLES: [&str; 4] = ["management", "migration", "storage", "tenant"];
+        let mut reserved = std::collections::BTreeSet::new();
+        for name in &self.reserved_interfaces {
+            let name = name.trim();
+            validate_ifname("network.reserved_interfaces[]", name)?;
+            if !reserved.insert(name.to_string()) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.reserved_interfaces declares {name:?} more than once"
+                )));
+            }
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        for uplink in &self.uplinks {
+            let name = uplink.name.trim();
+            validate_ifname("network.uplinks[].name", name)?;
+            if !seen.insert(name.to_string()) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.uplinks declares {name:?} more than once"
+                )));
+            }
+            if reserved.contains(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.uplinks[{name}] is also listed in network.reserved_interfaces; \
+                     a reserved management/migration interface must never carry guest L2"
+                )));
+            }
+            for role in &uplink.roles {
+                let role = role.trim();
+                if !ROLES.contains(&role) {
+                    return Err(ConfigError::Invalid(format!(
+                        "network.uplinks[{name}].roles contains unknown role {role:?}; expected \
+                         management/migration/storage/tenant"
+                    )));
+                }
+            }
+            if let Some(mtu) = uplink.mtu {
+                if !(1280..=9000).contains(&mtu) {
+                    return Err(ConfigError::Invalid(format!(
+                        "network.uplinks[{name}].mtu {mtu} is outside 1280-9000"
+                    )));
+                }
+            }
+        }
+        if let Some(default) = self.default_uplink.as_deref().map(str::trim) {
+            if default.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "network.default_uplink must not be empty (omit it instead)".to_string(),
+                ));
+            }
+            if !seen.contains(default) {
+                return Err(ConfigError::Invalid(format!(
+                    "network.default_uplink {default:?} is not declared in network.uplinks"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a declared uplink is explicitly reserved for host use.
+    pub fn is_reserved(&self, iface: &str) -> bool {
+        let iface = iface.trim();
+        self.reserved_interfaces
+            .iter()
+            .any(|reserved| reserved.trim() == iface)
+    }
 }
 
 /// `[migration]` feature gates for node-local consumers. The control plane
@@ -1321,6 +1446,7 @@ pub fn load_nwd_config(path: Option<&Path>) -> Result<NwdConfig, ConfigError> {
         let text = std::fs::read_to_string(p)?;
         cfg = toml::from_str(&text)?;
     }
+    cfg.network.validate()?;
     Ok(cfg)
 }
 
@@ -1626,6 +1752,7 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     cfg.validate_secrets()?;
     cfg.validate_deployment()?;
     cfg.storage.validate()?;
+    cfg.network.validate()?;
     cfg.validate_migration()?;
     Ok(cfg)
 }
@@ -3088,6 +3215,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     cfg.validate_secrets()?;
     cfg.deployment.validate_control_plane(cfg.grpc_bind)?;
     cfg.storage.validate()?;
+    cfg.network.validate()?;
     cfg.migration.validate()?;
     cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
@@ -4521,6 +4649,121 @@ jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
             cfg.migration.parsed_advertise_address().unwrap(),
             Some(std::net::Ipv4Addr::new(10, 44, 0, 2))
         );
+    }
+
+    #[test]
+    fn network_uplinks_parse_and_validate() {
+        let cfg: NwdConfig = toml::from_str(
+            r#"
+socket_path = "/run/chv/nwd/api.sock"
+runtime_dir = "/run/chv/nwd"
+log_level = "info"
+[network]
+default_uplink = "bond0"
+[network.vlan]
+enabled = true
+[[network.uplinks]]
+name = "bond0"
+roles = ["tenant", "storage"]
+mtu = 9000
+[[network.uplinks]]
+name = "eno2"
+roles = ["migration"]
+"#,
+        )
+        .expect("parse nwd config with uplinks");
+        assert!(cfg.network.vlan.enabled);
+        assert_eq!(cfg.network.default_uplink.as_deref(), Some("bond0"));
+        assert_eq!(cfg.network.uplinks.len(), 2);
+        assert_eq!(cfg.network.uplinks[0].name, "bond0");
+        assert_eq!(cfg.network.uplinks[0].mtu, Some(9000));
+        assert_eq!(cfg.network.uplinks[0].roles, vec!["tenant", "storage"]);
+        assert_eq!(cfg.network.uplinks[1].mtu, None);
+
+        // The default (fail-closed) section is valid and empty.
+        NetworkFeatures::default().validate().unwrap();
+    }
+
+    #[test]
+    fn network_uplink_config_validation_fails_closed() {
+        let uplink = |name: &str, mtu: Option<u32>| NetworkUplinkConfig {
+            name: name.to_string(),
+            roles: Vec::new(),
+            mtu,
+        };
+        let features = |uplinks: Vec<NetworkUplinkConfig>, default: Option<&str>| NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks,
+            default_uplink: default.map(str::to_string),
+            reserved_interfaces: Vec::new(),
+        };
+
+        assert!(features(vec![uplink("eno1", Some(1500))], Some("eno1"))
+            .validate()
+            .is_ok());
+
+        // Duplicate names (after trimming) are ambiguous.
+        let err = features(vec![uplink("eno1", None), uplink(" eno1 ", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+
+        // An empty name is not a host interface.
+        let err = features(vec![uplink("  ", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // MTU outside the supported range.
+        for mtu in [1279, 9001] {
+            let err = features(vec![uplink("eno1", Some(mtu))], None)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("mtu"), "{err}");
+        }
+
+        // The default uplink must be declared; an empty value is not "unset".
+        let err = features(vec![uplink("eno1", None)], Some("eno2"))
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("not declared"), "{err}");
+        let err = features(vec![uplink("eno1", None)], Some("  "))
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // A management/migration interface must never be declared as a guest
+        // uplink (ADR-032 §5.2).
+        let reserved = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![uplink("eno1", None)],
+            default_uplink: None,
+            reserved_interfaces: vec!["eno1".to_string()],
+        };
+        let err = reserved.validate().unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
+
+        // Unknown roles are a definition-time error, not an accepted no-op.
+        let mut bad_role = uplink("eno1", None);
+        bad_role.roles = vec!["management".to_string(), "wan".to_string()];
+        let err = features(vec![bad_role], None).validate().unwrap_err();
+        assert!(err.to_string().contains("unknown role"), "{err}");
+
+        // Linux interface names are 15 bytes at most, and a subinterface adds
+        // `.<vlan>` on top of the uplink name.
+        let err = features(vec![uplink("a-very-long-uplink-name", None)], None)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("15-byte"), "{err}");
+        let err = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![],
+            default_uplink: None,
+            reserved_interfaces: vec!["bad/name".to_string()],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.to_string().contains("whitespace or '/'"), "{err}");
     }
 
     #[test]

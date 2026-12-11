@@ -152,6 +152,7 @@ async fn build_state() -> AppState {
         .expect("run migrations");
 
     AppState {
+        network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),
@@ -250,8 +251,8 @@ async fn seed_node(state: &AppState) {
     .expect("seed node observed state");
     sqlx::query(
         "INSERT INTO node_inventory \
-         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
-         VALUES ('n-1', 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+         (node_id, architecture, cpu_count, memory_bytes, network_capabilities, last_reported_at) \
+         VALUES ('n-1', 'x86_64', 8, 17179869184, '[\"bridge\",\"vlan-access\"]', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .execute(&state.pool)
     .await

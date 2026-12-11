@@ -750,7 +750,7 @@ async fn network_delete_clears_exposure_journal() {
     assert!(store.path_for(&network_id).exists());
 
     executor
-        .delete_local_topology_by_derived_names(&network_id)
+        .delete_local_topology_by_derived_names(&network_id, None)
         .await;
     assert!(
         !store.path_for(&network_id).exists(),

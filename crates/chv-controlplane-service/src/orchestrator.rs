@@ -3229,10 +3229,8 @@ impl Orchestrator {
             })
             .collect();
 
-        let mut network_configs: std::collections::HashMap<
-            String,
-            (String, String, Option<String>),
-        > = std::collections::HashMap::new();
+        let mut network_configs: std::collections::HashMap<String, NetworkNicConfig> =
+            std::collections::HashMap::new();
         let unique_network_ids: Vec<&str> = nic_rows
             .iter()
             .map(|n| n.network_id.as_str())
@@ -3246,7 +3244,12 @@ impl Orchestrator {
                 .collect::<Vec<_>>()
                 .join(",");
             let query_str = format!(
-                "SELECT network_id, cidr, gateway, firewall_rules_json FROM network_desired_state WHERE network_id IN ({})",
+                "SELECT nds.network_id, nds.cidr, nds.gateway, nds.firewall_rules_json, \
+                 n.vlan_id, n.uplink_iface, n.l2_segment_id, n.mtu, n.dhcp_mode, \
+                 n.migratable, n.role \
+                 FROM network_desired_state nds \
+                 LEFT JOIN networks n ON n.network_id = nds.network_id \
+                 WHERE nds.network_id IN ({})",
                 placeholders
             );
             let mut query = sqlx::query_as::<_, NetworkDesiredStateWithIdRow>(sqlx::AssertSqlSafe(
@@ -3262,11 +3265,30 @@ impl Orchestrator {
                     reason: format!("failed to query network desired states: {e}"),
                 })?;
             for nr in net_rows {
+                // E03: the proto/agent default for DHCP depends on whether an
+                // L2 identity is present (`external` for access mode, `chv`
+                // for the historical bridge topology). An explicit `chv` on a
+                // host-local VLAN must therefore be carried, not elided as if
+                // it were the universal default.
+                let access_mode = nr.vlan_id.is_some()
+                    || nr
+                        .uplink_iface
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    || nr
+                        .l2_segment_id
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    || nr.migratable.unwrap_or(0) != 0
+                    || nr
+                        .role
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "tenant");
                 network_configs.insert(
                     nr.network_id,
-                    (
-                        nr.cidr.unwrap_or_default(),
-                        nr.gateway.unwrap_or_default(),
+                    NetworkNicConfig {
+                        cidr: nr.cidr.unwrap_or_default(),
+                        gateway: nr.gateway.unwrap_or_default(),
                         // #355 DP4: the snapshot rides the spec AS-IS —
                         // an empty ruleset (`[]` = no user rules) is no
                         // longer filtered out here; the Core executor's
@@ -3275,8 +3297,26 @@ impl Orchestrator {
                         // default-deny, so a rule-less network gets a
                         // filtered boundary at materialization instead
                         // of the pre-DP4 unfiltered skip.
-                        nr.firewall_rules_json,
-                    ),
+                        firewall_policy_json: nr.firewall_rules_json,
+                        // E03: only non-default L2 identity is emitted, so
+                        // a pre-E03 network's serialized spec stays
+                        // byte-identical.
+                        vlan_id: nr.vlan_id.map(|v| v as u32),
+                        uplink_iface: nr
+                            .uplink_iface
+                            .and_then(|v| (!v.trim().is_empty()).then_some(v)),
+                        l2_segment_id: nr
+                            .l2_segment_id
+                            .and_then(|v| (!v.trim().is_empty()).then_some(v)),
+                        mtu: nr.mtu.and_then(|v| (v != 1500).then_some(v as u32)),
+                        dhcp_mode: if access_mode {
+                            nr.dhcp_mode
+                        } else {
+                            nr.dhcp_mode.filter(|v| v != "chv")
+                        },
+                        migratable: nr.migratable.unwrap_or(0) != 0,
+                        role: nr.role.filter(|v| v != "tenant"),
+                    },
                 );
             }
         }
@@ -3284,7 +3324,7 @@ impl Orchestrator {
         let nics: Vec<AgentNicSpec> = nic_rows
             .into_iter()
             .map(|n| {
-                let (cidr, gateway, firewall_policy_json) = network_configs
+                let network = network_configs
                     .get(&n.network_id)
                     .cloned()
                     .unwrap_or_default();
@@ -3292,9 +3332,16 @@ impl Orchestrator {
                     network_id: n.network_id,
                     mac_address: n.mac_address.unwrap_or_default(),
                     ip_address: n.ip_address.unwrap_or_default(),
-                    cidr,
-                    gateway,
-                    firewall_policy_json,
+                    cidr: network.cidr,
+                    gateway: network.gateway,
+                    firewall_policy_json: network.firewall_policy_json,
+                    vlan_id: network.vlan_id,
+                    uplink_iface: network.uplink_iface,
+                    l2_segment_id: network.l2_segment_id,
+                    mtu: network.mtu,
+                    dhcp_mode: network.dhcp_mode,
+                    migratable: network.migratable.then_some(true),
+                    role: network.role,
                 }
             })
             .collect();
@@ -3593,6 +3640,29 @@ struct NetworkDesiredStateWithIdRow {
     cidr: Option<String>,
     gateway: Option<String>,
     firewall_rules_json: Option<String>,
+    vlan_id: Option<i64>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: Option<i64>,
+    dhcp_mode: Option<String>,
+    migratable: Option<i64>,
+    role: Option<String>,
+}
+
+/// The network fields a NIC needs at dispatch time, including the E03
+/// access-mode L2 identity from the physical `networks` row.
+#[derive(Default, Clone)]
+struct NetworkNicConfig {
+    cidr: String,
+    gateway: String,
+    firewall_policy_json: Option<String>,
+    vlan_id: Option<u32>,
+    uplink_iface: Option<String>,
+    l2_segment_id: Option<String>,
+    mtu: Option<u32>,
+    dhcp_mode: Option<String>,
+    migratable: bool,
+    role: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -3673,6 +3743,22 @@ struct AgentNicSpec {
     /// ruleset would engage default-deny with no allows and cut the
     /// network's guests off entirely.
     firewall_policy_json: Option<String>,
+    /// E03 access-mode identity (ADR-032), omitted for the historical
+    /// untagged/CHV-DHCP/tenant topology so pre-E03 specs stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vlan_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uplink_iface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    l2_segment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtu: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dhcp_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migratable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
 }
 
 fn now_unix_ms() -> i64 {

@@ -571,6 +571,7 @@ pub async fn build_service(
     );
 
     let bff_state = chv_webui_bff::AppState {
+        network_vlan_enabled: config.network.vlan.enabled,
         pool: pool.clone(),
         node_repo: node_repo.clone(),
         operation_repo: operation_repo.clone(),
@@ -904,7 +905,8 @@ pub async fn build_service(
         event_repo.clone(),
         observed_state_repo.clone(),
         operation_repo.clone(),
-    );
+    )
+    .with_network_features(config.network.clone());
 
     let mut tls_config = None;
     if let (Some(cert_path), Some(key_path)) =

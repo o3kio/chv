@@ -530,6 +530,37 @@ pub struct NetworkAttachmentRef {
     /// binaries (carrying this field) are rejected by older binaries
     /// (`deny_unknown_fields`); old entries without it keep parsing.
     pub firewall_policy_json: Option<String>,
+    /// E03 access-mode L2 identity (ADR-032). Absent for the historical
+    /// untagged, CHV-DHCP, MTU-default tenant topology; omitted from the
+    /// serialized bytes when absent so pre-E03 definitions stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2: Option<NetworkAttachmentL2>,
+}
+
+/// E03 access-mode identity carried on every NIC attached to the network.
+///
+/// This is network-scoped data echoed on the NIC because the Core runtime's
+/// per-NIC attach is the only place it realizes topology in core-managed
+/// mode. Empty strings normalize to `None`, matching the existing
+/// [`NetworkAttachmentRef::firewall_policy_json`] convention.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkAttachmentL2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_iface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migratable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Addressing assigned by the control plane for one NIC: the VM's address in
@@ -556,6 +587,99 @@ impl NetworkAttachmentRef {
         if let Some(addressing) = &self.addressing {
             require_non_empty("network.addressing.ip_address", &addressing.ip_address)?;
         }
+        if let Some(l2) = &self.l2 {
+            l2.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl NetworkAttachmentL2 {
+    pub fn normalize(mut self) -> Option<Self> {
+        let normalize = |value: Option<String>| {
+            value.and_then(|value| (!value.trim().is_empty()).then(|| value.trim().to_string()))
+        };
+        self.uplink_iface = normalize(self.uplink_iface);
+        self.l2_segment_id = normalize(self.l2_segment_id);
+        self.dhcp_mode = normalize(self.dhcp_mode);
+        self.role = normalize(self.role);
+        let empty = self.vlan_id.is_none()
+            && self.uplink_iface.is_none()
+            && self.l2_segment_id.is_none()
+            && self.mtu.is_none()
+            && self.dhcp_mode.is_none()
+            && !self.migratable
+            && self.role.is_none();
+        (!empty).then_some(self)
+    }
+
+    pub fn validate(&self) -> Result<(), ChvError> {
+        if let Some(vlan_id) = self.vlan_id {
+            if !(1..=4094).contains(&vlan_id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.l2.vlan_id".to_string(),
+                    reason: "must be within 1-4094".to_string(),
+                });
+            }
+        }
+        if let Some(mtu) = self.mtu {
+            if !(1280..=9000).contains(&mtu) {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.l2.mtu".to_string(),
+                    reason: "must be within 1280-9000".to_string(),
+                });
+            }
+        }
+        for (field, value) in [
+            ("network.l2.uplink_iface", self.uplink_iface.as_deref()),
+            ("network.l2.l2_segment_id", self.l2_segment_id.as_deref()),
+            ("network.l2.dhcp_mode", self.dhcp_mode.as_deref()),
+            ("network.l2.role", self.role.as_deref()),
+        ] {
+            if let Some(value) = value {
+                require_non_empty(field, value)?;
+            }
+        }
+        let needs_uplink = self.vlan_id.is_some()
+            || self.migratable
+            || self.l2_segment_id.is_some()
+            || self.role.as_deref().is_some_and(|role| role != "tenant");
+        if needs_uplink && self.uplink_iface.is_none() {
+            return Err(ChvError::InvalidArgument {
+                field: "network.l2.uplink_iface".to_string(),
+                reason: "an access-mode/cluster network requires an uplink".to_string(),
+            });
+        }
+        if self.migratable && self.l2_segment_id.is_none() {
+            return Err(ChvError::InvalidArgument {
+                field: "network.l2.l2_segment_id".to_string(),
+                reason: "a migratable network requires an L2 segment id".to_string(),
+            });
+        }
+        if let Some(mode) = self.dhcp_mode.as_deref() {
+            if !matches!(mode, "external" | "chv" | "none") {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.l2.dhcp_mode".to_string(),
+                    reason: "must be external, chv, or none".to_string(),
+                });
+            }
+            // CHV dnsmasq is single-host only. A migratable NIC or a declared
+            // shared segment must never be materialized with it (ADR-032 §5).
+            if mode == "chv" && (self.migratable || self.l2_segment_id.is_some()) {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.l2.dhcp_mode".to_string(),
+                    reason: "chv DHCP cannot be used with a migratable/shared L2".to_string(),
+                });
+            }
+        }
+        if let Some(role) = self.role.as_deref() {
+            if !matches!(role, "management" | "migration" | "storage" | "tenant") {
+                return Err(ChvError::InvalidArgument {
+                    field: "network.l2.role".to_string(),
+                    reason: "must be management, migration, storage, or tenant".to_string(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -570,6 +694,8 @@ struct RawNetworkAttachmentRef {
     addressing: Option<NicAddressing>,
     #[serde(default)]
     firewall_policy_json: Option<String>,
+    #[serde(default)]
+    l2: Option<NetworkAttachmentL2>,
 }
 
 impl TryFrom<RawNetworkAttachmentRef> for NetworkAttachmentRef {
@@ -585,6 +711,7 @@ impl TryFrom<RawNetworkAttachmentRef> for NetworkAttachmentRef {
             // normalize here so the durable definition never carries
             // Some("") sentinel values.
             firewall_policy_json: raw.firewall_policy_json.filter(|p| !p.trim().is_empty()),
+            l2: raw.l2.and_then(NetworkAttachmentL2::normalize),
         };
         value.validate()?;
         Ok(value)
@@ -1401,6 +1528,7 @@ mod tests {
                     gateway: "10.200.0.1".to_string(),
                 }),
                 firewall_policy_json: None,
+                l2: None,
             }],
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
@@ -1695,6 +1823,7 @@ mod tests {
             mac_address: None,
             addressing: None,
             firewall_policy_json: None,
+            l2: None,
         });
         assert!(definition.validate().is_err());
         assert!(
@@ -1829,6 +1958,93 @@ mod tests {
             reserialized["networks"][0]["firewall_policy_json"],
             serde_json::json!(policy)
         );
+    }
+
+    #[test]
+    fn network_attachment_l2_is_serde_additive_and_fail_closed() {
+        // Absent (pre-E03 journal entries) parses as None and reserializes
+        // without an `l2` key, keeping pre-E03 definitions byte-identical.
+        let base = serde_json::json!({
+            "attachment_id": "nic-0", "network_ref": "network-1", "mac_address": null
+        });
+        let parsed = serde_json::from_value::<NetworkAttachmentRef>(base.clone())
+            .expect("pre-E03 shape must parse");
+        assert_eq!(parsed.l2, None);
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            reserialized.get("l2").is_none(),
+            "an absent L2 identity must be omitted from the serialized bytes"
+        );
+
+        // Empty/whitespace strings normalize away; an all-default object is
+        // dropped entirely rather than persisted as a `Some` sentinel.
+        let empty = serde_json::json!({
+            "attachment_id": "nic-0", "network_ref": "network-1", "mac_address": null,
+            "l2": {
+                "uplink_iface": "  ", "l2_segment_id": "",
+                "dhcp_mode": " ", "role": ""
+            }
+        });
+        let parsed = serde_json::from_value::<NetworkAttachmentRef>(empty)
+            .expect("empty strings are normalized, not rejected");
+        assert_eq!(parsed.l2, None);
+
+        // A real identity round-trips verbatim.
+        let full = serde_json::json!({
+            "attachment_id": "nic-0", "network_ref": "network-1", "mac_address": null,
+            "l2": {
+                "vlan_id": 100, "uplink_iface": "eno1", "l2_segment_id": "rack-a",
+                "mtu": 9000, "dhcp_mode": "external", "migratable": true,
+                "role": "tenant"
+            }
+        });
+        let parsed =
+            serde_json::from_value::<NetworkAttachmentRef>(full.clone()).expect("valid l2 parses");
+        let l2 = parsed.l2.clone().expect("l2 retained");
+        assert_eq!(l2.vlan_id, Some(100));
+        assert_eq!(l2.uplink_iface.as_deref(), Some("eno1"));
+        assert!(l2.migratable);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["l2"],
+            full["l2"],
+            "a valid identity must round-trip verbatim"
+        );
+
+        // Out-of-range tags/MTUs and incomplete cluster identities fail
+        // closed at the type boundary.
+        for bad in [
+            serde_json::json!({"vlan_id": 0}),
+            serde_json::json!({"vlan_id": 4095}),
+            serde_json::json!({"mtu": 1279}),
+            serde_json::json!({"mtu": 9001}),
+            // tagged without an uplink
+            serde_json::json!({"vlan_id": 100}),
+            // an untagged cluster identity without an uplink
+            serde_json::json!({"l2_segment_id": "rack-a"}),
+            serde_json::json!({"role": "migration"}),
+            // migratable without a segment
+            serde_json::json!({"migratable": true, "uplink_iface": "eno1"}),
+            // CHV DHCP on a shared/migratable L2
+            serde_json::json!({
+                "uplink_iface": "eno1", "l2_segment_id": "rack-a", "dhcp_mode": "chv"
+            }),
+            serde_json::json!({
+                "vlan_id": 100, "uplink_iface": "eno1", "l2_segment_id": "rack-a",
+                "dhcp_mode": "chv", "migratable": true
+            }),
+            // unknown enums
+            serde_json::json!({"dhcp_mode": "rogue"}),
+            serde_json::json!({"role": "admin"}),
+        ] {
+            let candidate = serde_json::json!({
+                "attachment_id": "nic-0", "network_ref": "network-1",
+                "mac_address": null, "l2": bad
+            });
+            assert!(
+                serde_json::from_value::<NetworkAttachmentRef>(candidate).is_err(),
+                "bad l2 identity {bad} must be refused"
+            );
+        }
     }
 
     #[test]

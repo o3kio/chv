@@ -76,10 +76,20 @@ pub struct PlacementRequest {
     pub memory_bytes: i64,
     pub storage_class: Option<String>,
     /// The requested network's class (`networks.network_class`), when the
-    /// reference resolves unambiguously. Advisory-but-binding like storage:
-    /// a node that reported capabilities must advertise it; an unreported
-    /// node fails open.
+    /// reference resolves unambiguously. Binding: the node must advertise it
+    /// (an empty capability list fails closed).
     pub network_class: Option<String>,
+    /// The requested network's `uplink_iface`, when known. A node must
+    /// advertise `vlan-uplink:<name>` so a VLAN network is never placed on a
+    /// host that does not have that physical/bond uplink.
+    pub network_uplink: Option<String>,
+    /// True only when the network row is genuinely pre-E03-compatible:
+    /// class `bridge` (or unclassed), `dhcp_mode` chv/NULL, MTU 1500/NULL,
+    /// role tenant/NULL, not migratable, no `l2_segment_id`, no VLAN, and no
+    /// uplink. A pre-E03 agent ignores every post-E03 field, so an empty
+    /// capability list may only accept this shape; otherwise it could realize
+    /// CHV DHCP (or the wrong MTU/role) after placement allowed it.
+    pub network_legacy_compatible: bool,
 }
 
 /// One candidate as evaluated for the decision record.
@@ -477,26 +487,52 @@ fn is_valid_group_id(group_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
-/// The network-capability binding, mirroring [`node_offers_storage_class`]'s
-/// fail-open discipline: no requested class or no reported capabilities is
-/// `None` (unconstrained); a reported list that omits a requested class is
-/// `Some(false)`. Comparison is trim + ASCII-lowercase so a probe's casing
+/// The network-capability binding. No requested class is unconstrained
+/// (`Some(true)`) on a post-E03 node. A pre-E03 agent persists an empty
+/// capability list; it can realize only the historical bridge datapath, so an
+/// empty list admits `bridge` **and** a genuinely legacy-compatible network
+/// shape (see [`PlacementRequest::network_legacy_compatible`]). A bridge row
+/// that carries post-E03 intent (`dhcp_mode=external`, MTU 9000, a non-tenant
+/// role, a segment, migratable, a VLAN, or an uplink) is still refused: the old
+/// agent ignores those fields and would run the wrong datapath/DHCP.
+/// `vlan-access`/`vlan-uplink:*` stay fail-closed. A non-empty list is binding
+/// for every class. Comparison is trim + ASCII-lowercase so a probe's casing
 /// cannot create a spurious refusal.
-fn node_offers_network_class(advertised: &[String], requested: Option<&str>) -> Option<bool> {
-    let Some(requested) = requested.map(str::trim).filter(|class| !class.is_empty()) else {
+fn node_offers_network_class(
+    advertised: &[String],
+    requested: Option<&str>,
+    legacy_compatible: bool,
+) -> Option<bool> {
+    let requested = requested.map(str::trim).filter(|class| !class.is_empty());
+    if advertised.is_empty() {
+        // CP-first rolling upgrade, pre-E03 agent: NULL/empty capabilities
+        // means the legacy bridge-only datapath. Refusing a default bridge
+        // network here would break VM create until every agent upgrades.
+        let is_bridge = requested.is_none_or(|class| class.eq_ignore_ascii_case("bridge"));
+        return Some(is_bridge && legacy_compatible);
+    }
+    let Some(requested) = requested else {
         return Some(true);
     };
-    if advertised.is_empty() {
-        // Unreported capabilities are "unknown", not "cannot serve": the
-        // agent does not populate this field yet, and treating it as an
-        // affirmative no would refuse every classed network. A node that
-        // does advertise a list is still held to it.
-        return None;
-    }
     Some(
         advertised
             .iter()
             .any(|class| class.trim().eq_ignore_ascii_case(requested)),
+    )
+}
+
+/// The network names an uplink, so the node must affirmatively advertise that
+/// exact uplink name (`vlan-uplink:<name>`). Without this, `vlan-access` on a
+/// node with a different physical layout passes placement and fails in nwd.
+fn node_offers_network_uplink(advertised: &[String], requested: Option<&str>) -> Option<bool> {
+    let Some(requested) = requested.map(str::trim).filter(|uplink| !uplink.is_empty()) else {
+        return Some(true);
+    };
+    let wanted = format!("vlan-uplink:{requested}");
+    Some(
+        advertised
+            .iter()
+            .any(|cap| cap.trim().eq_ignore_ascii_case(&wanted)),
     )
 }
 
@@ -604,8 +640,13 @@ fn evaluate_candidate(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
-    let network_class_missing =
-        node_offers_network_class(&advertised_network, request.network_class.as_deref())
+    let network_class_missing = node_offers_network_class(
+        &advertised_network,
+        request.network_class.as_deref(),
+        request.network_legacy_compatible,
+    ) == Some(false);
+    let network_uplink_missing =
+        node_offers_network_uplink(&advertised_network, request.network_uplink.as_deref())
             == Some(false);
     let mut schedulable = true;
     let mut refusal: Option<PlacementRefusal> = None;
@@ -670,11 +711,42 @@ fn evaluate_candidate(
                 ),
             });
         } else if network_class_missing {
+            let reason = if advertised_network.is_empty() {
+                match request
+                    .network_class
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|class| !class.is_empty() && !class.eq_ignore_ascii_case("bridge"))
+                {
+                    Some(class) => format!(
+                        "node {} is a legacy bridge-only agent and cannot offer network class \
+                         {class}; upgrade the agent",
+                        row.node_id
+                    ),
+                    None => format!(
+                        "node {} is a legacy bridge-only agent and the network carries post-E03 \
+                         intent (dhcp_mode, mtu, role, l2_segment_id, migratable, vlan, or an \
+                         uplink); upgrade the agent",
+                        row.node_id
+                    ),
+                }
+            } else {
+                format!(
+                    "node {} does not offer network class {} (advertised: {})",
+                    row.node_id,
+                    request.network_class.as_deref().unwrap_or(""),
+                    advertised_network.join(", ")
+                )
+            };
+            refusal = Some(PlacementRefusal::PlacementUnsatisfiable { reason });
+        } else if network_uplink_missing {
             refusal = Some(PlacementRefusal::PlacementUnsatisfiable {
                 reason: format!(
-                    "node {} does not offer network class {}",
+                    "node {} does not advertise uplink {} required by the network \
+                     (advertised: {})",
                     row.node_id,
-                    request.network_class.as_deref().unwrap_or("")
+                    request.network_uplink.as_deref().unwrap_or(""),
+                    advertised_network.join(", ")
                 ),
             });
         } else if anti_affinity_conflict {
@@ -898,6 +970,8 @@ mod tests {
             memory_bytes: 1024,
             storage_class: None,
             network_class: None,
+            network_uplink: None,
+            network_legacy_compatible: true,
         }
     }
 
@@ -1263,21 +1337,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_advertised_network_list_is_binding_but_unreported_fails_open() {
+    async fn empty_capabilities_mean_legacy_bridge_only() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        let repo = PlacementRepository::new(pool.clone());
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+
+        // CP-first rolling upgrade: a pre-E03 agent persists no capabilities
+        // and realizes the historical bridge network. `bridge` must remain
+        // placeable or default-network VM create breaks until every agent is
+        // upgraded (rolling-upgrade spec §5.6/§5.9).
+        placement.network_class = Some("bridge".into());
+        repo.decide(&placement)
+            .await
+            .expect("legacy bridge network must place on an empty-capability agent");
+
+        // A bridge row carrying post-E03 intent is not legacy-compatible: the
+        // old agent would ignore it and run the wrong MTU/DHCP/role.
+        placement.network_legacy_compatible = false;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("post-E03 intent"), "{error}");
+        placement.network_legacy_compatible = true;
+
+        // Access-mode classes stay fail-closed on that same legacy agent.
+        placement.network_class = Some("vlan-access".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("network class"), "{error}");
+
+        // A post-E03 bridge-only advertisement still refuses vlan-access.
+        set_network_capabilities(&pool, "n-a", &["bridge"]).await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("network class"), "{error}");
+
+        set_network_capabilities(&pool, "n-a", &["vlan-access"]).await;
+        repo.decide(&placement).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_e03_node_accepts_a_bridge_with_non_default_intent() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_network_capabilities(&pool, "n-a", &["bridge", "vlan-access"]).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+        placement.network_class = Some("bridge".into());
+        // An external/none-DHCP, non-default-MTU, or otherwise post-E03 bridge
+        // network is placeable once the agent advertises the bridge datapath;
+        // only the legacy empty-capability agent is restricted.
+        placement.network_legacy_compatible = false;
+        repo.decide(&placement)
+            .await
+            .expect("a post-E03 bridge-capable agent can realize non-default intent");
+    }
+
+    #[tokio::test]
+    async fn a_named_uplink_must_be_advertised_by_the_node() {
         let pool = test_pool().await;
         seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
         let repo = PlacementRepository::new(pool.clone());
         let mut placement = request(PlacementPolicy::Explicit);
         placement.node_id = Some("n-a".into());
         placement.network_class = Some("vlan-access".into());
-        // No capabilities reported: unknown, so the class is not enforced.
-        repo.decide(&placement).await.unwrap();
+        placement.network_uplink = Some("bond0".into());
 
-        set_network_capabilities(&pool, "n-a", &["bridge"]).await;
+        set_network_capabilities(&pool, "n-a", &["bridge", "vlan-access"]).await;
         let error = repo.decide(&placement).await.unwrap_err();
-        assert!(error.to_string().contains("network class"), "{error}");
+        assert!(error.to_string().contains("uplink"), "{error}");
 
-        set_network_capabilities(&pool, "n-a", &["vlan-access"]).await;
+        // A different declared uplink must not satisfy the request.
+        set_network_capabilities(
+            &pool,
+            "n-a",
+            &[
+                "bridge",
+                "vlan-access",
+                "vlan-uplink:eno2",
+                "vlan-uplink:eno2:mtu=9000",
+            ],
+        )
+        .await;
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("uplink"), "{error}");
+
+        set_network_capabilities(
+            &pool,
+            "n-a",
+            &[
+                "bridge",
+                "vlan-access",
+                "vlan-uplink:bond0",
+                "vlan-uplink:bond0:mtu=9000",
+            ],
+        )
+        .await;
         repo.decide(&placement).await.unwrap();
     }
 

@@ -160,6 +160,7 @@ async fn build_state() -> AppState {
         .expect("run migrations");
 
     AppState {
+        network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),
@@ -258,8 +259,8 @@ async fn seed_node(state: &AppState) {
     .expect("seed node observed state");
     sqlx::query(
         "INSERT INTO node_inventory \
-         (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
-         VALUES ('n-1', 'x86_64', 8, 17179869184, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+         (node_id, architecture, cpu_count, memory_bytes, network_capabilities, last_reported_at) \
+         VALUES ('n-1', 'x86_64', 8, 17179869184, '[\"bridge\",\"vlan-access\"]', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .execute(&state.pool)
     .await
@@ -928,6 +929,7 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
                 node_id: None,
                 display_name: format!("resurrected-{net_id}"),
                 network_class: Some("bridge".into()),
+                l2: Default::default(),
                 desired_generation: Generation::new(wall_clock as u64),
                 desired_status: None,
                 requested_by: Some("agent".into()),
@@ -986,4 +988,204 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
             .await
             .expect("count exposures");
     assert_eq!(exposures, 0, "no exposure row may land for a tombstone");
+}
+
+// ---------------------------------------------------------------------------
+// E03 review M3/M6/M7: network create/update route validation.
+// These belong to the same BFF network-route harness even though the file
+// name predates the access-mode work.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn network_create_refuses_trunking_and_unknown_fields() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"trunked","cidr":"10.44.0.0/24","trunk":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "VLAN_TRUNK_UNSUPPORTED", "{body}");
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"typo","cidr":"10.44.0.0/24","vlan":100}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "INVALID_ARGUMENT", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown network field"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn contradictory_untagged_flag_is_refused_on_the_route() {
+    let mut state = build_state().await;
+    state.network_vlan_enabled = true;
+    let token = seed_jwt(&state).await;
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"native","cidr":"10.45.0.0/24","uplink_iface":"eno1","untagged":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "VLAN_INVALID", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("contradictory"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn non_chv_dhcp_never_records_a_chv_scope() {
+    let mut state = build_state().await;
+    state.network_vlan_enabled = true;
+    let token = seed_jwt(&state).await;
+
+    let scope = r#"{"range_start":"10.46.0.10","range_end":"10.46.0.20"}"#;
+    let dns_scope = r#"{"forwarders":["1.1.1.1"],"static_records":{}}"#;
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        &format!(
+            r#"{{"name":"ext","cidr":"10.46.0.0/24","uplink_iface":"eno1","untagged":true,
+                "dhcp_mode":"external","dhcp_enabled":true,
+                "dhcp_scope":{scope},"dns_scope":{dns_scope}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let network_id = body["network_id"].as_str().unwrap().to_string();
+
+    let (dhcp_enabled, dhcp_scope, dns_scope): (i64, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT dhcp_enabled, dhcp_scope_json, dns_scope_json \
+             FROM network_desired_state WHERE network_id = ?",
+        )
+        .bind(&network_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("fetch desired state");
+    assert_eq!(
+        dhcp_enabled, 0,
+        "external DHCP must not leave the legacy dhcp_enabled on"
+    );
+    assert!(
+        dhcp_scope.is_none(),
+        "external DHCP must not record a CHV scope"
+    );
+    assert!(
+        dns_scope.is_none(),
+        "external DHCP must not record a CHV DNS scope"
+    );
+
+    // Switching to CHV DHCP records the scope.
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}","dhcp_mode":"chv","dhcp_scope":{scope}}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (dhcp_enabled, dhcp_scope): (i64, Option<String>) = sqlx::query_as(
+        "SELECT dhcp_enabled, dhcp_scope_json FROM network_desired_state WHERE network_id = ?",
+    )
+    .bind(&network_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("fetch desired state");
+    assert_eq!(dhcp_enabled, 1);
+    assert!(dhcp_scope.is_some(), "chv DHCP must keep the scope");
+
+    // Switching back to external CLEARS the stored scope (a COALESCE-only
+    // update would leave it behind and keep describing a server CHV must not
+    // run).
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}","dhcp_mode":"external"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (dhcp_enabled, dhcp_scope, dns_scope): (i64, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT dhcp_enabled, dhcp_scope_json, dns_scope_json \
+             FROM network_desired_state WHERE network_id = ?",
+        )
+        .bind(&network_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("fetch desired state");
+    assert_eq!(dhcp_enabled, 0);
+    assert!(
+        dhcp_scope.is_none(),
+        "external must clear the CHV DHCP scope"
+    );
+    assert!(dns_scope.is_none(), "external must clear the CHV DNS scope");
+}
+
+/// E03 review M6: the read model must expose the resolved `untagged` truth
+/// (not the raw/absent request field) so a client can tell a native-VLAN
+/// network from a tagged one.
+#[tokio::test]
+async fn network_read_model_reports_the_resolved_untagged_flag() {
+    let mut state = build_state().await;
+    state.network_vlan_enabled = true;
+    let token = seed_jwt(&state).await;
+
+    let (status, native) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"native-read","cidr":"10.47.0.0/24","uplink_iface":"eno1","untagged":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native}");
+    let native_id = native["network_id"].as_str().unwrap().to_string();
+
+    let (status, tagged) = post_with_token(
+        state.clone(),
+        "/v1/networks/create",
+        &token,
+        r#"{"name":"tagged-read","cidr":"10.48.0.0/24","uplink_iface":"eno1","vlan_id":100}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tagged}");
+    let tagged_id = tagged["network_id"].as_str().unwrap().to_string();
+
+    for (network_id, expected) in [(native_id, true), (tagged_id, false)] {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/networks/get",
+            &token,
+            &format!(r#"{{"network_id":"{network_id}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["detail"]["untagged"].as_bool(),
+            Some(expected),
+            "read model must report untagged={expected} for {network_id}: {body}"
+        );
+    }
 }

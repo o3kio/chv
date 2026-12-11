@@ -1,7 +1,7 @@
 use crate::ebpf::{self, EbpfManager};
 use crate::executor::{FabricOwnership, NetworkExecutor, OverlayStatusInfo, TopologyApplyResult};
 use crate::policy_store::{PolicyStore, StoredPolicies};
-use crate::state::{TopologyState, TopologyTable};
+use crate::state::{TopologyL2, TopologyState, TopologyTable};
 use crate::topology_store::TopologyStore;
 use chv_errors::ChvError;
 use chv_nwd_api::chv_nwd_api as proto;
@@ -64,6 +64,27 @@ fn durable_snapshot(applied: &AppliedPolicies) -> StoredPolicies {
     }
 }
 
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Ownership is nwd's local fact, not control-plane intent: the CP never
+/// sends `vlan_device_owned`. Carry the stored bit forward on a same-identity
+/// re-ensure so the idempotency comparison and the journal rewrite cannot
+/// forget that nwd created the subinterface.
+fn preserve_vlan_device_ownership(existing: Option<&TopologyL2>, spec: &mut proto::TopologySpec) {
+    let Some(existing) = existing else {
+        return;
+    };
+    if existing.vlan_device_owned
+        && existing.vlan_id == spec.vlan_id
+        && existing.uplink_iface.as_deref() == non_empty_trimmed(&spec.uplink_iface).as_deref()
+    {
+        spec.vlan_device_owned = true;
+    }
+}
+
 pub struct NetworkServiceImpl<E: NetworkExecutor> {
     executor: Arc<E>,
     topologies: Arc<TopologyTable>,
@@ -90,6 +111,10 @@ pub struct NetworkServiceImpl<E: NetworkExecutor> {
     /// ensure path's fabric apply) so one operation's guard-refresh rollback
     /// cannot tear down a concurrent operation's overlay.
     fabric_ops: AsyncMutex<()>,
+    /// E03: `[network]` config (feature gate + declared uplinks). Default is
+    /// the fail-closed empty configuration, so a composition that does not
+    /// opt in refuses every access-mode VLAN request.
+    network_features: chv_config::NetworkFeatures,
 }
 
 impl<E: NetworkExecutor> NetworkServiceImpl<E> {
@@ -108,7 +133,15 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             policy_store: None,
             policy_persist: AsyncMutex::new(()),
             fabric_ops: AsyncMutex::new(()),
+            network_features: chv_config::NetworkFeatures::default(),
         }
+    }
+
+    /// E03: opt into access-mode VLAN realization with the operator's
+    /// `[network]` section. Omitting this call leaves the gate off and no
+    /// declared uplinks, so every tagged/cluster request fails closed.
+    pub fn set_network_features(&mut self, features: chv_config::NetworkFeatures) {
+        self.network_features = features;
     }
 
     /// Opt into the durable bridge-only topology journal. Production wiring
@@ -298,6 +331,51 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
                 );
                 continue;
             }
+            // E03 fail-closed replay: a journal written while access-mode was
+            // enabled must not be realized after the operator turned it off.
+            let cluster_l2 = spec.vlan_id.is_some()
+                || spec.migratable
+                || !spec.l2_segment_id.trim().is_empty()
+                || !spec.uplink_iface.trim().is_empty()
+                || (!spec.role.trim().is_empty() && spec.role.trim() != "tenant");
+            if cluster_l2 && !self.network_features.vlan.enabled {
+                // F4 (E03 review): disabling the gate must not turn a restart
+                // into a crash/respawn loop. The existing host datapath is
+                // still present; rebuild the in-memory ownership row from the
+                // journal without re-applying it, warn loudly, and keep
+                // serving. New access-mode applies stay refused, and an
+                // explicit network delete still tears the topology down.
+                warn!(
+                    network_id = %spec.network_id,
+                    "network.vlan is disabled but a journaled access-mode topology exists; \
+                     preserving the existing datapath without re-applying it. New VLAN \
+                     networks will be refused until the gate is re-enabled"
+                );
+                let applied = TopologyApplyResult {
+                    namespace_handle: spec.namespace_name.clone(),
+                    bridge_handle: spec.bridge_name.clone(),
+                    tenant_mtu: None,
+                    fabric_plan_generation: None,
+                    binding_generation: None,
+                    vlan_device_owned: spec.vlan_device_owned,
+                };
+                let state = Self::state_from_apply(&spec, &applied);
+                self.topologies.upsert(state.clone());
+                if let Err(e) = self.recover_policies(&spec.network_id, &state).await {
+                    // H4: this branch exists specifically so a disabled gate
+                    // cannot become a restart/respawn loop. Policy recovery is
+                    // best-effort here; a failure is loud but does not abort
+                    // startup, because the operator's explicit gate-off must
+                    // leave the daemon serving the preserved datapath.
+                    warn!(
+                        network_id = %spec.network_id,
+                        error = %e,
+                        "failed to recover journaled network policy while network.vlan is \
+                         disabled; preserving the existing topology and continuing"
+                    );
+                }
+                continue;
+            }
             match self.executor.ensure_topology(&spec).await {
                 Ok(applied) => {
                     let state = Self::state_from_apply(&spec, &applied);
@@ -460,6 +538,253 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
         Ok(())
     }
 
+    fn topology_l2_from_spec(spec: &proto::TopologySpec) -> TopologyL2 {
+        TopologyL2 {
+            vlan_id: spec.vlan_id,
+            uplink_iface: non_empty_trimmed(&spec.uplink_iface),
+            l2_segment_id: non_empty_trimmed(&spec.l2_segment_id),
+            mtu: if spec.mtu == 0 { 1500 } else { spec.mtu },
+            dhcp_mode: if spec.dhcp_mode.is_empty() {
+                "chv".to_string()
+            } else {
+                spec.dhcp_mode.clone()
+            },
+            migratable: spec.migratable,
+            role: if spec.role.is_empty() {
+                "tenant".to_string()
+            } else {
+                spec.role.clone()
+            },
+            vlan_device_owned: spec.vlan_device_owned,
+        }
+    }
+
+    /// E03 definition-time validation and defaulting of the additive
+    /// access-mode fields. Runs before any host command and before the
+    /// idempotency comparison so a stale/ambiguous request can never reach
+    /// the datapath. The resolved values are written back into `spec`, which
+    /// is what the executor and the durable journal record.
+    fn resolve_and_validate_l2(
+        features: &chv_config::NetworkFeatures,
+        spec: &mut proto::TopologySpec,
+    ) -> Result<(), ChvError> {
+        let cluster = spec.vlan_id.is_some()
+            || spec.migratable
+            || !spec.l2_segment_id.trim().is_empty()
+            || !spec.uplink_iface.trim().is_empty()
+            || (!spec.role.trim().is_empty() && spec.role.trim() != "tenant");
+        if cluster && !features.vlan.enabled {
+            return Err(ChvError::FeatureDisabled {
+                feature: "network.vlan".to_string(),
+            });
+        }
+
+        if let Some(vlan) = spec.vlan_id {
+            if !(1..=4094).contains(&vlan) {
+                return Err(ChvError::InvalidArgument {
+                    field: "vlan_id".to_string(),
+                    reason: format!("vlan_id {vlan} is outside the valid range 1-4094"),
+                });
+            }
+        }
+        if spec.mtu != 0 && !(1280..=9000).contains(&spec.mtu) {
+            return Err(ChvError::InvalidArgument {
+                field: "mtu".to_string(),
+                reason: format!("mtu {} is outside the valid range 1280-9000", spec.mtu),
+            });
+        }
+        let dhcp_mode = if spec.dhcp_mode.is_empty() {
+            if spec.vlan_id.is_some() || spec.migratable || !spec.l2_segment_id.trim().is_empty() {
+                "external"
+            } else {
+                "chv"
+            }
+        } else {
+            spec.dhcp_mode.as_str()
+        };
+        if !matches!(dhcp_mode, "external" | "chv" | "none") {
+            return Err(ChvError::InvalidArgument {
+                field: "dhcp_mode".to_string(),
+                reason: format!("dhcp_mode {dhcp_mode:?} is not one of external/chv/none"),
+            });
+        }
+        let role = if spec.role.trim().is_empty() {
+            "tenant"
+        } else {
+            spec.role.trim()
+        };
+        if !matches!(role, "management" | "migration" | "storage" | "tenant") {
+            return Err(ChvError::InvalidArgument {
+                field: "role".to_string(),
+                reason: format!("role {role:?} is not one of management/migration/storage/tenant"),
+            });
+        }
+
+        if spec.fabric.is_some() && cluster {
+            return Err(ChvError::InvalidArgument {
+                field: "fabric".to_string(),
+                reason: "a stretched-L2 fabric overlay and access-mode VLAN identity are \
+                         mutually exclusive"
+                    .to_string(),
+            });
+        }
+        if spec.migratable && spec.l2_segment_id.trim().is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "l2_segment_id".to_string(),
+                reason: "a migratable network requires an operator-declared l2_segment_id"
+                    .to_string(),
+            });
+        }
+        if dhcp_mode == "chv" && spec.migratable {
+            return Err(ChvError::Precondition {
+                code: "DHCP_MULTI_HOST_FORBIDDEN".to_string(),
+                reason: "a migratable network cannot use CHV DHCP; two hosts on one L2 \
+                         would run duplicate servers"
+                    .to_string(),
+            });
+        }
+        // A declared l2_segment_id is the operator's proof that this L2 is
+        // cluster-scoped (ADR-032 §5). nwd cannot count schedulable nodes, so
+        // it refuses to start a second potential dnsmasq on a declared shared
+        // segment even when the CP missed a stale definition (cluster spec
+        // §5.9.2). Host-local networks leave the segment unset and keep CHV
+        // DHCP unchanged.
+        if dhcp_mode == "chv" && !spec.l2_segment_id.trim().is_empty() {
+            return Err(ChvError::Precondition {
+                code: "DHCP_MULTI_HOST_FORBIDDEN".to_string(),
+                reason: "a network declaring l2_segment_id is cluster-scoped and must use \
+                         external or none DHCP; CHV dnsmasq is single-host only"
+                    .to_string(),
+            });
+        }
+
+        let needs_uplink = spec.vlan_id.is_some()
+            || spec.migratable
+            || !spec.l2_segment_id.trim().is_empty()
+            || role != "tenant";
+        let mut uplink = spec.uplink_iface.trim().to_string();
+        if needs_uplink && uplink.is_empty() {
+            if let Some(default) = features.default_uplink.as_deref() {
+                uplink = default.trim().to_string();
+            }
+        }
+        if needs_uplink && uplink.is_empty() {
+            return Err(ChvError::Precondition {
+                code: "UPLINK_MISSING".to_string(),
+                reason: "an access-mode VLAN/cluster network requires an uplink_iface \
+                         (or [network] default_uplink)"
+                    .to_string(),
+            });
+        }
+        if !uplink.is_empty() {
+            let declared = features
+                .uplinks
+                .iter()
+                .find(|declared| declared.name.trim() == uplink);
+            let Some(declared) = declared else {
+                return Err(ChvError::Precondition {
+                    code: "UPLINK_MISSING".to_string(),
+                    reason: format!("uplink {uplink:?} is not declared in [network] uplinks"),
+                });
+            };
+            if features.is_reserved(&uplink) {
+                return Err(ChvError::Conflict {
+                    resource: "uplink".to_string(),
+                    id: format!(
+                        "uplink {uplink:?} is reserved for host management/migration \
+                         (network.reserved_interfaces) and must never carry guest L2"
+                    ),
+                });
+            }
+            // A tagged network derives `<uplink>.<vlan>`; both the uplink and
+            // the derived device are Linux interface names and must fit
+            // IFNAMSIZ (15 bytes, no trailing NUL on the Rust string).
+            if let Some(vlan_id) = spec.vlan_id {
+                let derived = format!("{uplink}.{vlan_id}");
+                if derived.len() > 15 {
+                    return Err(ChvError::InvalidArgument {
+                        field: "uplink_iface".to_string(),
+                        reason: format!(
+                            "derived VLAN interface name {derived:?} is {} bytes; Linux \
+                             interface names are limited to 15 bytes",
+                            derived.len()
+                        ),
+                    });
+                }
+            }
+            if !declared.roles.is_empty() && !declared.roles.iter().any(|r| r == role) {
+                return Err(ChvError::InvalidArgument {
+                    field: "uplink_iface".to_string(),
+                    reason: format!(
+                        "uplink {uplink:?} is declared for roles {:?}, not {role:?}",
+                        declared.roles
+                    ),
+                });
+            }
+            // The declared MTU is the operator's promise that this uplink can
+            // carry the network's frames; the executor separately measures the
+            // live MTU. Refuse a definition the declaration already disproves
+            // (ADR-032 §7), rather than realizing an interface that can never
+            // forward the network's MTU.
+            if let Some(declared_mtu) = declared.mtu {
+                let effective_mtu = if spec.mtu == 0 { 1500 } else { spec.mtu };
+                if declared_mtu < effective_mtu {
+                    return Err(ChvError::Precondition {
+                        code: "MTU_MISMATCH".to_string(),
+                        reason: format!(
+                            "network MTU {effective_mtu} exceeds declared uplink {uplink:?} \
+                             MTU {declared_mtu}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        if cluster {
+            let derived_bridge = chv_common::bridge_name_for_network(&spec.network_id);
+            if spec.bridge_name != derived_bridge {
+                return Err(ChvError::InvalidArgument {
+                    field: "bridge_name".to_string(),
+                    reason: format!(
+                        "access-mode network {} must use the deterministic bridge {derived_bridge:?}, \
+                         not {:?}",
+                        spec.network_id, spec.bridge_name
+                    ),
+                });
+            }
+        }
+
+        spec.uplink_iface = uplink;
+        if spec.mtu == 0 {
+            spec.mtu = 1500;
+        }
+        spec.dhcp_mode = dhcp_mode.to_string();
+        spec.role = role.to_string();
+        Ok(())
+    }
+
+    /// E03 identity immutability at the datapath boundary (ADR-032 §1,
+    /// network model §7.5). The API refuses a VLAN/segment/role change, but
+    /// nwd is the last gate before interfaces exist and must not bridge two
+    /// tags together if a direct/legacy writer asks. `uplink_iface` and
+    /// `l2_segment_id` may be filled in once from `None` (the legacy row
+    /// gaining access-mode metadata) but never repointed afterwards.
+    fn l2_identity_change(existing: &TopologyL2, wanted: &TopologyL2) -> Option<&'static str> {
+        if existing.vlan_id != wanted.vlan_id {
+            return Some("vlan_id");
+        }
+        if existing.uplink_iface.is_some() && existing.uplink_iface != wanted.uplink_iface {
+            return Some("uplink_iface");
+        }
+        if existing.l2_segment_id.is_some() && existing.l2_segment_id != wanted.l2_segment_id {
+            return Some("l2_segment_id");
+        }
+        if existing.role != wanted.role {
+            return Some("role");
+        }
+        None
+    }
+
     fn state_from_apply(
         spec: &proto::TopologySpec,
         applied: &TopologyApplyResult,
@@ -477,6 +802,7 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             tenant_mtu: applied.tenant_mtu,
             fabric_plan_generation: applied.fabric_plan_generation,
             binding_generation: applied.binding_generation,
+            l2: Self::topology_l2_from_spec(spec),
         }
     }
 
@@ -585,6 +911,35 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             reason: "missing".to_string(),
         })
     }
+
+    /// Defence in depth for direct/legacy callers that bypass the agent: a
+    /// network whose resolved `dhcp_mode` is not `chv` has no CHV dnsmasq, so
+    /// a DHCP or DNS scope for it is a contradiction. An unknown network is
+    /// also refused (typed not-found): a scope cannot exist without a
+    /// topology, and silently accepting one would hide a lost/replayed apply.
+    fn refuse_scope_for_non_chv_dhcp(&self, network_id: &str) -> Result<(), ChvError> {
+        let Some(state) = self.topologies.get(network_id) else {
+            return Err(ChvError::NotFound {
+                resource: "network".to_string(),
+                id: network_id.to_string(),
+            });
+        };
+        let mode = if state.l2.dhcp_mode.is_empty() {
+            "chv"
+        } else {
+            state.l2.dhcp_mode.as_str()
+        };
+        if mode != "chv" {
+            return Err(ChvError::Precondition {
+                code: "DHCP_SCOPE_NOT_CHV".to_string(),
+                reason: format!(
+                    "network {network_id} uses dhcp_mode {mode}; a CHV DHCP/DNS scope \
+                     is not applicable"
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -602,10 +957,16 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
-        let spec = match Self::map_topology_spec(req.topology) {
+        let mut spec = match Self::map_topology_spec(req.topology) {
             Ok(s) => s,
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
+
+        // E03: validate/default the additive access-mode fields before any
+        // host command or journal/idempotency decision.
+        if let Err(e) = Self::resolve_and_validate_l2(&self.network_features, &mut spec) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
 
         // The id becomes a journal file name (and already appears in nwd's
         // runtime file names); reject traversal/injection before any host
@@ -687,6 +1048,11 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         if _fabric_guard.is_some() {
             existing = self.topologies.get(&spec.network_id);
         }
+        // Ownership is nwd's local fact, not control-plane intent: the CP
+        // never sends `vlan_device_owned`. Carry the stored bit forward on a
+        // same-identity re-ensure so the idempotency comparison and the
+        // journal rewrite cannot forget that nwd created the subinterface.
+        preserve_vlan_device_ownership(existing.as_ref().map(|state| &state.l2), &mut spec);
         if let Some(existing) = existing.as_ref() {
             let new_fabric_generation = spec.fabric.as_ref().map(|f| f.plan_generation);
             if let (Some(applied_gen), Some(new_gen)) =
@@ -714,6 +1080,19 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 .as_ref()
                 .map(|f| f.tenant_mtu > 0 && existing.tenant_mtu != Some(f.tenant_mtu))
                 .unwrap_or(false);
+            let new_l2 = Self::topology_l2_from_spec(&spec);
+            if let Some(field) = Self::l2_identity_change(&existing.l2, &new_l2) {
+                let e = ChvError::Conflict {
+                    resource: "network".to_string(),
+                    id: format!(
+                        "network {} changes {field}; the access-mode L2 identity \
+                         (vlan_id/uplink_iface/l2_segment_id/role) is immutable — \
+                         create a new network instead",
+                        spec.network_id
+                    ),
+                };
+                return Ok(Response::new(Self::err_result(&e)));
+            }
             if existing.bridge_name == spec.bridge_name
                 && existing.namespace_name == spec.namespace_name
                 && existing.subnet_cidr == spec.subnet_cidr
@@ -721,6 +1100,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 && existing.fabric_plan_generation == new_fabric_generation
                 && existing.vni == new_vni
                 && existing.binding_generation == new_binding_generation
+                && existing.l2 == new_l2
                 && !explicit_mtu_changed
             {
                 // B9: the table can already hold the topology while the
@@ -818,6 +1198,11 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(applied) => {
                 if applied.fabric_plan_generation.is_some() {
                     self.metrics.increment_nwd_fabric_apply("success");
+                }
+                // Preserve/record local ownership of the derived subinterface
+                // so the journal and state agree with what is on the host.
+                if applied.vlan_device_owned {
+                    spec.vlan_device_owned = true;
                 }
                 // Guard the newly grafted consumer veth BEFORE persisting the
                 // topology (and before the MTU re-assert): if a concurrent
@@ -1060,11 +1445,28 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             // observed. Every local name is derived deterministically
             // from the network id, so run the local teardown by derived
             // names (existence-gated, warn-only), mirroring the fabric
-            // half's ownership-journal fallback above. Gated on fabric
-            // ownership being determinable: an ownership error above
-            // returns first (fail closed, residue stays observable).
+            // half's ownership-journal fallback above. The durable journal
+            // (removed later in this handler) still carries the access-mode
+            // L2 identity and ownership, so the fallback can also remove the
+            // VLAN subinterface nwd created instead of leaking it.
+            let fallback_l2 = match self.topology_store.as_ref() {
+                Some(store) => match store.load(&req.network_id).await {
+                    Ok(Some(spec)) => Some(Self::topology_l2_from_spec(&spec)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        warn!(
+                            network_id = %req.network_id,
+                            error = %e,
+                            "journal entry unreadable during derived-names teardown; \
+                             continuing without fallback L2 identity"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
             self.executor
-                .delete_local_topology_by_derived_names(&req.network_id)
+                .delete_local_topology_by_derived_names(&req.network_id, fallback_l2.as_ref())
                 .await;
         }
         // B9: remove the journal entry once the host topology is gone (or was
@@ -1197,6 +1599,38 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             }
         };
 
+        // E03 fail-closed bridge ownership: an access-mode/cluster network's
+        // tap may only attach to the deterministic per-network bridge. A
+        // corrupted or spoofed topology row must not be able to place a guest
+        // tap on another network's L2.
+        let derived_bridge = chv_common::bridge_name_for_network(&nic.network_id);
+        let cluster_l2 = state.l2.vlan_id.is_some()
+            || state.l2.uplink_iface.is_some()
+            || state.l2.migratable
+            || state.l2.l2_segment_id.is_some()
+            || state.l2.role != "tenant";
+        if cluster_l2 && state.bridge_name != derived_bridge {
+            let e = ChvError::Conflict {
+                resource: "bridge".to_string(),
+                id: format!(
+                    "network {} is realized on {:?}, expected {:?}",
+                    nic.network_id, state.bridge_name, derived_bridge
+                ),
+            };
+            return Ok(Response::new(proto::AttachVmNicResponse {
+                result: Some(Self::err_result(&e)),
+                namespace_handle: String::new(),
+                tap_handle: String::new(),
+            }));
+        }
+        let tap_mtu = state.tenant_mtu.or_else(|| {
+            (state.l2.vlan_id.is_some()
+                || state.l2.uplink_iface.is_some()
+                || state.l2.migratable
+                || state.l2.l2_segment_id.is_some())
+            .then_some(state.l2.mtu)
+        });
+
         match self
             .executor
             .attach_vm_nic(
@@ -1204,7 +1638,7 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 &nic.nic_id,
                 &nic.vm_id,
                 &state.bridge_name,
-                state.tenant_mtu,
+                tap_mtu,
                 &nic.mac_address,
                 &nic.ip_address,
             )
@@ -1468,6 +1902,20 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             }
         };
 
+        // E03 (ADR-032 §4): NAT is conntrack state on one host and is refused
+        // for a migratable network. Reject the desired state before journaling
+        // it, so a restart cannot replay an unapplicable NAT policy.
+        if state.l2.migratable {
+            let e = ChvError::Precondition {
+                code: "NETWORK_UNSUPPORTED_FOR_MIGRATION".to_string(),
+                reason: format!(
+                    "network {} is migratable; NAT is refused for migratable networks",
+                    req.network_id
+                ),
+            };
+            return Ok(Response::new(Self::err_result(&e)));
+        }
+
         // Reject an unapplicable NAT payload before journaling it (see
         // set_firewall_policy): the journal is replayed fail-closed at
         // startup, so a permanently unapplicable entry would crash-loop nwd.
@@ -1530,6 +1978,10 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
 
+        if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
+
         match self
             .executor
             .ensure_dhcp_scope(
@@ -1566,6 +2018,10 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
             Ok(s) => s,
             Err(e) => return Ok(Response::new(Self::err_result(&e))),
         };
+
+        if let Err(e) = self.refuse_scope_for_non_chv_dhcp(&scope.network_id) {
+            return Ok(Response::new(Self::err_result(&e)));
+        }
 
         let fw: Vec<&str> = scope.forwarders.iter().map(|s| s.as_str()).collect();
         let static_records: std::collections::HashMap<String, String> =
@@ -2081,5 +2537,443 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
                 underlay_mtu: 0,
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod l2_validation_tests {
+    use super::*;
+    use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
+
+    type Impl = NetworkServiceImpl<crate::executor::LinuxExecutor>;
+
+    fn features() -> NetworkFeatures {
+        NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![
+                NetworkUplinkConfig {
+                    name: "eno1".to_string(),
+                    roles: vec!["tenant".to_string()],
+                    mtu: Some(9000),
+                },
+                NetworkUplinkConfig {
+                    name: "eno2".to_string(),
+                    roles: vec!["migration".to_string()],
+                    mtu: Some(9000),
+                },
+            ],
+            default_uplink: None,
+            reserved_interfaces: Vec::new(),
+        }
+    }
+
+    fn spec(network_id: &str) -> proto::TopologySpec {
+        proto::TopologySpec {
+            network_id: network_id.to_string(),
+            bridge_name: chv_common::bridge_name_for_network(network_id),
+            subnet_cidr: "10.30.0.0/24".to_string(),
+            gateway_ip: "10.30.0.1".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn tagged(network_id: &str, vlan: u32) -> proto::TopologySpec {
+        proto::TopologySpec {
+            vlan_id: Some(vlan),
+            uplink_iface: "eno1".to_string(),
+            l2_segment_id: "rack-a/leaf1".to_string(),
+            ..spec(network_id)
+        }
+    }
+
+    #[test]
+    fn gate_off_refuses_every_access_mode_shape() {
+        let off = NetworkFeatures::default();
+        let mut tagged_spec = tagged("net-1", 100);
+        let err = Impl::resolve_and_validate_l2(&off, &mut tagged_spec).unwrap_err();
+        assert!(
+            matches!(err, ChvError::FeatureDisabled { .. }),
+            "got {err:?}"
+        );
+
+        // Even a bare uplink or non-tenant role is cluster-scoped.
+        let mut migratable = spec("net-1");
+        migratable.migratable = true;
+        assert!(matches!(
+            Impl::resolve_and_validate_l2(&off, &mut migratable).unwrap_err(),
+            ChvError::FeatureDisabled { .. }
+        ));
+        let mut role = spec("net-1");
+        role.role = "migration".to_string();
+        assert!(matches!(
+            Impl::resolve_and_validate_l2(&off, &mut role).unwrap_err(),
+            ChvError::FeatureDisabled { .. }
+        ));
+    }
+
+    #[test]
+    fn historical_tenant_spec_needs_no_vlan_features() {
+        // A spec with no E03 fields must keep resolving to the old defaults
+        // even when the gate is off.
+        let off = NetworkFeatures::default();
+        let mut bare = spec("net-legacy");
+        Impl::resolve_and_validate_l2(&off, &mut bare).unwrap();
+        assert_eq!(bare.mtu, 1500);
+        assert_eq!(bare.dhcp_mode, "chv");
+        assert_eq!(bare.role, "tenant");
+        assert_eq!(bare.uplink_iface, "");
+    }
+
+    #[test]
+    fn tagged_spec_defaults_to_external_dhcp_and_declared_uplink() {
+        let mut spec = tagged("net-tagged", 100);
+        Impl::resolve_and_validate_l2(&features(), &mut spec).unwrap();
+        assert_eq!(spec.vlan_id, Some(100));
+        assert_eq!(spec.uplink_iface, "eno1");
+        assert_eq!(spec.dhcp_mode, "external");
+        assert_eq!(spec.mtu, 1500);
+        assert_eq!(spec.role, "tenant");
+    }
+
+    #[test]
+    fn default_uplink_is_used_only_when_the_network_names_none() {
+        let mut features = features();
+        features.default_uplink = Some("eno1".to_string());
+        let mut spec = proto::TopologySpec {
+            vlan_id: Some(200),
+            ..spec("net-default")
+        };
+        Impl::resolve_and_validate_l2(&features, &mut spec).unwrap();
+        assert_eq!(spec.uplink_iface, "eno1");
+
+        // An explicitly named undeclared uplink is never silently replaced by
+        // the default.
+        let mut wrong = tagged("net-wrong", 201);
+        wrong.uplink_iface = "eno9".to_string();
+        let err = Impl::resolve_and_validate_l2(&features, &mut wrong).unwrap_err();
+        assert!(err.to_string().contains("UPLINK_MISSING"), "got {err}");
+    }
+
+    #[test]
+    fn tagged_spec_without_any_uplink_is_refused() {
+        let mut features = features();
+        features.default_uplink = None;
+        let mut spec = proto::TopologySpec {
+            vlan_id: Some(100),
+            l2_segment_id: "seg".to_string(),
+            ..spec("net-no-uplink")
+        };
+        let err = Impl::resolve_and_validate_l2(&features, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("UPLINK_MISSING"), "got {err}");
+    }
+
+    #[test]
+    fn vlan_and_mtu_ranges_are_enforced() {
+        for vlan in [0_u32, 4095, 5000] {
+            let mut spec = tagged("net-range", vlan);
+            assert!(
+                Impl::resolve_and_validate_l2(&features(), &mut spec).is_err(),
+                "vlan {vlan} must be refused"
+            );
+        }
+        for mtu in [1279_u32, 9001] {
+            let mut spec = proto::TopologySpec {
+                mtu,
+                ..tagged("net-mtu", 100)
+            };
+            assert!(
+                Impl::resolve_and_validate_l2(&features(), &mut spec).is_err(),
+                "mtu {mtu} must be refused"
+            );
+        }
+        // 0 is the proto "unspecified" sentinel, not an out-of-range value.
+        let mut unspecified = proto::TopologySpec {
+            mtu: 0,
+            ..tagged("net-mtu-unset", 100)
+        };
+        Impl::resolve_and_validate_l2(&features(), &mut unspecified).unwrap();
+        assert_eq!(unspecified.mtu, 1500);
+        let mut ok = proto::TopologySpec {
+            mtu: 9000,
+            ..tagged("net-mtu-ok", 100)
+        };
+        Impl::resolve_and_validate_l2(&features(), &mut ok).unwrap();
+        assert_eq!(ok.mtu, 9000);
+    }
+
+    #[test]
+    fn declared_uplink_mtu_below_the_network_is_refused() {
+        let mut too_small = features();
+        too_small.uplinks[0].mtu = Some(1500);
+        let mut spec = proto::TopologySpec {
+            mtu: 9000,
+            ..tagged("net-mtu-declared", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&too_small, &mut spec).unwrap_err();
+        assert!(
+            err.to_string().contains("MTU_MISMATCH"),
+            "declared uplink MTU must bound the network: {err}"
+        );
+
+        // The largest declared MTU that still fits is accepted; the executor
+        // separately measures the live device.
+        let mut exact = features();
+        exact.uplinks[0].mtu = Some(9000);
+        let mut spec = proto::TopologySpec {
+            mtu: 9000,
+            ..tagged("net-mtu-exact", 100)
+        };
+        Impl::resolve_and_validate_l2(&exact, &mut spec).expect("9000 fits a declared 9000");
+    }
+
+    #[test]
+    fn dhcp_and_role_enums_are_enforced() {
+        let mut spec = proto::TopologySpec {
+            dhcp_mode: "bogus".to_string(),
+            ..tagged("net-dhcp", 100)
+        };
+        assert!(Impl::resolve_and_validate_l2(&features(), &mut spec).is_err());
+
+        let mut spec = proto::TopologySpec {
+            role: "bogus".to_string(),
+            ..tagged("net-role", 100)
+        };
+        assert!(Impl::resolve_and_validate_l2(&features(), &mut spec).is_err());
+    }
+
+    #[test]
+    fn migratable_requires_segment_and_forbids_chv_dhcp() {
+        let mut no_segment = proto::TopologySpec {
+            migratable: true,
+            vlan_id: Some(100),
+            uplink_iface: "eno1".to_string(),
+            ..spec("net-mig")
+        };
+        let err = Impl::resolve_and_validate_l2(&features(), &mut no_segment).unwrap_err();
+        assert!(err.to_string().contains("l2_segment_id"), "got {err}");
+
+        let mut chv = proto::TopologySpec {
+            migratable: true,
+            l2_segment_id: "seg".to_string(),
+            dhcp_mode: "chv".to_string(),
+            ..tagged("net-mig", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features(), &mut chv).unwrap_err();
+        assert!(
+            err.to_string().contains("DHCP_MULTI_HOST_FORBIDDEN"),
+            "got {err}"
+        );
+
+        // A non-migratable network that still declares a cluster-scoped
+        // segment must not get a per-host dnsmasq either (cluster spec §5.9).
+        let mut shared = proto::TopologySpec {
+            l2_segment_id: "seg".to_string(),
+            dhcp_mode: "chv".to_string(),
+            ..tagged("net-shared", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features(), &mut shared).unwrap_err();
+        assert!(
+            err.to_string().contains("DHCP_MULTI_HOST_FORBIDDEN"),
+            "got {err}"
+        );
+
+        // Without a declared segment a single-host VLAN may still keep CHV
+        // DHCP; that path must continue to work.
+        let mut host_local = proto::TopologySpec {
+            dhcp_mode: "chv".to_string(),
+            ..tagged("net-host-local", 100)
+        };
+        host_local.l2_segment_id.clear();
+        Impl::resolve_and_validate_l2(&features(), &mut host_local)
+            .expect("host-local VLAN keeps CHV DHCP");
+    }
+
+    #[test]
+    fn fabric_and_access_mode_are_mutually_exclusive() {
+        let mut spec = proto::TopologySpec {
+            fabric: Some(proto::FabricPlan::default()),
+            ..tagged("net-fabric", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features(), &mut spec).unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"), "got {err}");
+    }
+
+    #[test]
+    fn access_mode_network_requires_the_deterministic_bridge() {
+        let mut spec = proto::TopologySpec {
+            bridge_name: "br-chosen-by-caller".to_string(),
+            ..tagged("net-bridge", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features(), &mut spec).unwrap_err();
+        assert!(
+            err.to_string().contains("deterministic bridge"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn uplink_role_assignment_is_enforced() {
+        let mut spec = proto::TopologySpec {
+            role: "migration".to_string(),
+            ..tagged("net-roles", 100)
+        };
+        // eno1 is declared for tenant only.
+        let err = Impl::resolve_and_validate_l2(&features(), &mut spec).unwrap_err();
+        assert!(err.to_string().contains("declared for roles"), "got {err}");
+
+        // eno2 is declared for migration, so it is accepted.
+        let mut ok = proto::TopologySpec {
+            role: "migration".to_string(),
+            uplink_iface: "eno2".to_string(),
+            ..tagged("net-roles-ok", 100)
+        };
+        Impl::resolve_and_validate_l2(&features(), &mut ok).unwrap();
+        assert_eq!(ok.uplink_iface, "eno2");
+    }
+
+    #[test]
+    fn reserved_management_or_migration_interface_is_never_an_uplink() {
+        let mut reserved = features();
+        reserved.reserved_interfaces = vec!["eno1".to_string()];
+        let mut spec = tagged("net-reserved", 100);
+        let err = Impl::resolve_and_validate_l2(&reserved, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("reserved"), "got {err}");
+
+        // A different, unreserved declared uplink still works.
+        let mut ok = proto::TopologySpec {
+            uplink_iface: "eno2".to_string(),
+            role: "migration".to_string(),
+            ..tagged("net-reserved-ok", 100)
+        };
+        Impl::resolve_and_validate_l2(&reserved, &mut ok).unwrap();
+    }
+
+    #[test]
+    fn derived_vlan_interface_name_must_fit_ifnamsiz() {
+        let mut features = features();
+        features.uplinks.push(NetworkUplinkConfig {
+            name: "a-very-long-uplink".to_string(),
+            roles: vec!["tenant".to_string()],
+            mtu: Some(9000),
+        });
+        let mut spec = proto::TopologySpec {
+            uplink_iface: "a-very-long-uplink".to_string(),
+            ..tagged("net-long", 100)
+        };
+        let err = Impl::resolve_and_validate_l2(&features, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("15 bytes"), "got {err}");
+    }
+
+    #[test]
+    fn re_ensure_preserves_nwd_vlan_device_ownership() {
+        let owned = TopologyL2 {
+            vlan_id: Some(100),
+            uplink_iface: Some("eno1".to_string()),
+            ..TopologyL2::default()
+        };
+        let owned = TopologyL2 {
+            vlan_device_owned: true,
+            ..owned
+        };
+
+        // The control plane never sends the ownership bit; a same-identity
+        // re-ensure must carry the stored `true` forward so teardown still
+        // knows the device is CHV's to delete.
+        let mut same = tagged("net-owned", 100);
+        preserve_vlan_device_ownership(Some(&owned), &mut same);
+        assert!(same.vlan_device_owned);
+
+        // A different identity must not inherit the old network's ownership.
+        let mut other = tagged("net-owned", 200);
+        preserve_vlan_device_ownership(Some(&owned), &mut other);
+        assert!(!other.vlan_device_owned);
+
+        // An unowned (operator-created) device stays unowned.
+        let unowned = TopologyL2 {
+            vlan_device_owned: false,
+            ..owned
+        };
+        let mut reopened = tagged("net-owned", 100);
+        preserve_vlan_device_ownership(Some(&unowned), &mut reopened);
+        assert!(!reopened.vlan_device_owned);
+    }
+
+    #[test]
+    fn l2_identity_is_immutable_after_apply_but_null_fields_may_fill_once() {
+        let applied = TopologyL2 {
+            vlan_id: Some(100),
+            uplink_iface: Some("eno1".to_string()),
+            l2_segment_id: Some("seg".to_string()),
+            mtu: 1500,
+            dhcp_mode: "external".to_string(),
+            migratable: false,
+            role: "tenant".to_string(),
+            vlan_device_owned: true,
+        };
+
+        // Same identity with a different MTU/DHCP/migratable is a normal
+        // update, not an identity change.
+        let updated = TopologyL2 {
+            mtu: 9000,
+            dhcp_mode: "none".to_string(),
+            migratable: true,
+            ..applied.clone()
+        };
+        assert_eq!(Impl::l2_identity_change(&applied, &updated), None);
+
+        for (field, changed) in [
+            (
+                "vlan_id",
+                TopologyL2 {
+                    vlan_id: Some(200),
+                    ..applied.clone()
+                },
+            ),
+            (
+                "uplink_iface",
+                TopologyL2 {
+                    uplink_iface: Some("eno2".to_string()),
+                    ..applied.clone()
+                },
+            ),
+            (
+                "l2_segment_id",
+                TopologyL2 {
+                    l2_segment_id: Some("other".to_string()),
+                    ..applied.clone()
+                },
+            ),
+            (
+                "role",
+                TopologyL2 {
+                    role: "storage".to_string(),
+                    ..applied.clone()
+                },
+            ),
+        ] {
+            assert_eq!(
+                Impl::l2_identity_change(&applied, &changed),
+                Some(field),
+                "changing {field} must be refused"
+            );
+        }
+
+        // A legacy row (NULL uplink/segment) may gain metadata once; clearing
+        // a previously stored value is a change, not a fill.
+        let legacy = TopologyL2::default();
+        let filled = TopologyL2 {
+            uplink_iface: Some("eno1".to_string()),
+            l2_segment_id: Some("seg".to_string()),
+            ..legacy.clone()
+        };
+        assert_eq!(Impl::l2_identity_change(&legacy, &filled), None);
+        let cleared = TopologyL2 {
+            uplink_iface: None,
+            ..applied.clone()
+        };
+        assert_eq!(
+            Impl::l2_identity_change(&applied, &cleared),
+            Some("uplink_iface")
+        );
     }
 }

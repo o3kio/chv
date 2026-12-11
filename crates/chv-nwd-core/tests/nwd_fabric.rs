@@ -204,10 +204,16 @@ impl NetworkExecutor for FabricExecutor {
             tenant_mtu,
             fabric_plan_generation,
             binding_generation,
+            vlan_device_owned: false,
         })
     }
 
-    async fn delete_local_topology_by_derived_names(&self, _network_id: &str) {}
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        _network_id: &str,
+        _fallback_l2: Option<&chv_nwd_core::state::TopologyL2>,
+    ) {
+    }
 
     async fn delete_topology(
         &self,
@@ -533,6 +539,7 @@ fn fabric_topology_spec(network_id: &str, generation: u64) -> TopologySpec {
         vtep_endpoints: vec![],
         overlay_type: OverlayType::OverlayVxlan as i32,
         fabric: fabric_plan(generation, 0),
+        ..Default::default()
     }
 }
 
@@ -2366,6 +2373,7 @@ async fn get_overlay_status_reports_truthful_down_when_not_owned() {
         tenant_mtu: Some(1380),
         fabric_plan_generation: Some(1),
         binding_generation: Some(1),
+        l2: chv_nwd_core::TopologyL2::default(),
     });
 
     let status = service
@@ -2399,6 +2407,7 @@ async fn get_overlay_status_reports_down_when_provider_disabled() {
         tenant_mtu: Some(1380),
         fabric_plan_generation: Some(1),
         binding_generation: Some(1),
+        l2: chv_nwd_core::TopologyL2::default(),
     });
 
     let status = service

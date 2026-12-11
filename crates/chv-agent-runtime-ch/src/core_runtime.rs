@@ -712,8 +712,27 @@ impl CloudHypervisorCoreRuntime {
             ),
             None => (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new()),
         };
+        let l2 = network
+            .l2
+            .as_ref()
+            .map(|l2| chv_hypervisor_api::resources::NetworkL2Spec {
+                vlan_id: l2.vlan_id,
+                uplink_iface: l2.uplink_iface.clone(),
+                l2_segment_id: l2.l2_segment_id.clone(),
+                mtu: l2.mtu,
+                dhcp_mode: l2.dhcp_mode.clone(),
+                migratable: l2.migratable,
+                role: l2.role.clone(),
+            });
         self.resources
-            .ensure_network_topology(network_id, &bridge, &cidr, &gateway, Some(op_id))
+            .ensure_network_topology(
+                network_id,
+                &bridge,
+                &cidr,
+                &gateway,
+                l2.as_ref(),
+                Some(op_id),
+            )
             .await?;
         // Attach-time policy application (#355): every network gets a
         // filtered boundary BEFORE the NIC attaches so no guest traffic

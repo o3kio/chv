@@ -3,8 +3,9 @@ use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
 use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkDesiredStateInput,
-    NetworkExposureInput, NodeRepository, NodeStatePatchInput, ObservedStateRepository,
-    OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput, VolumeDesiredStateInput,
+    NetworkExposureInput, NetworkL2Input, NodeRepository, NodeStatePatchInput,
+    ObservedStateRepository, OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput,
+    VolumeDesiredStateInput,
 };
 use chv_controlplane_types::constants::STATUS_OK;
 use chv_controlplane_types::domain::{
@@ -15,6 +16,9 @@ use chv_controlplane_types::fragment::{NetworkSpec, NodeSpec, VmSpec, VolumeSpec
 use control_plane_node_api::control_plane_node_api as proto;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `(vlan_id, uplink_iface, l2_segment_id, role)` read from `networks`.
+type NetworkL2Row = (Option<i64>, Option<String>, Option<String>, String);
 
 #[async_trait]
 pub trait ReconcileService: Send + Sync {
@@ -73,6 +77,10 @@ pub struct ReconcileServiceImplementation {
     event_repo: EventRepository,
     observed_state_repo: ObservedStateRepository,
     operation_repo: OperationRepository,
+    /// Control-plane `[network]` declaration. The fragment apply path is the
+    /// last CP gate before desired state is committed, so it must enforce the
+    /// same feature gate and resolved-shape invariants as the BFF.
+    network_features: chv_config::NetworkFeatures,
 }
 
 struct EventContext {
@@ -121,7 +129,16 @@ impl ReconcileServiceImplementation {
             event_repo,
             observed_state_repo,
             operation_repo,
+            network_features: chv_config::NetworkFeatures::default(),
         }
+    }
+
+    /// Wire the control plane's `[network]` declaration into the fragment
+    /// apply gate. Tests/embedders that never call this keep the fail-closed
+    /// default (VLAN disabled).
+    pub fn with_network_features(mut self, features: chv_config::NetworkFeatures) -> Self {
+        self.network_features = features;
+        self
     }
 
     fn now_ms() -> i64 {
@@ -214,6 +231,213 @@ impl ReconcileServiceImplementation {
     async fn emit_event(&self, ctx: EventContext) -> Result<(), ControlPlaneServiceError> {
         self.event_repo.append(&ctx.into_input()).await?;
         Ok(())
+    }
+}
+
+impl ReconcileServiceImplementation {
+    /// An access-mode identity declaration: any field that asserts the L2 is
+    /// carried by a host NIC/uplink rather than a host-local bridge.
+    fn network_fragment_is_access_mode(spec: &NetworkSpec) -> bool {
+        spec.vlan_id.is_some()
+            || spec
+                .uplink_iface
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            || spec
+                .l2_segment_id
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            || spec.migratable.unwrap_or(false)
+            || spec
+                .role
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty() && r.trim() != "tenant")
+    }
+
+    /// Resolve the fragment's effective DHCP mode exactly once, so validation
+    /// and the store write agree (E03 review M2 round 2). An access-mode
+    /// fragment that omits `dhcp_mode` means `external` — never the store's
+    /// historical `chv` default, which would trip the segment/migratable
+    /// refusal as an after-commit `Internal` error. A legacy fragment keeps
+    /// `None` ("match whatever the row already has").
+    fn resolved_fragment_dhcp_mode(spec: &NetworkSpec, access_mode: bool) -> Option<&str> {
+        match spec.dhcp_mode.as_deref() {
+            Some(mode) => Some(mode),
+            None => access_mode.then_some("external"),
+        }
+    }
+
+    /// Definition-time gate for the network fragment path (E03 review M1).
+    /// The BFF already validates, but a direct/legacy fragment writer reaches
+    /// this RPC without passing through it. Refuse an access-mode declaration
+    /// while `network.vlan` is disabled and reject shapes that nwd would
+    /// reject after the intent was already committed.
+    fn validate_network_fragment_l2(
+        spec: &NetworkSpec,
+        features: &chv_config::NetworkFeatures,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let access_mode = Self::network_fragment_is_access_mode(spec);
+        if access_mode && !features.vlan.enabled {
+            return Err(ControlPlaneServiceError::FailedPrecondition(
+                "network.vlan is disabled on the control plane; access-mode VLAN \
+                 fragments are refused (enable [network.vlan])"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(vlan) = spec.vlan_id {
+            if !(1..=4094).contains(&vlan) {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "vlan_id {vlan} is outside the valid range 1-4094"
+                )));
+            }
+        }
+        if let Some(mtu) = spec.mtu {
+            if !(1280..=9000).contains(&mtu) {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "mtu {mtu} is outside the valid range 1280-9000"
+                )));
+            }
+        }
+        let dhcp_mode = Self::resolved_fragment_dhcp_mode(spec, access_mode).unwrap_or("chv");
+        if !matches!(dhcp_mode, "external" | "chv" | "none") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "dhcp_mode {dhcp_mode:?} is not one of external/chv/none"
+            )));
+        }
+        let role = spec.role.as_deref().unwrap_or("tenant");
+        if !matches!(role, "management" | "migration" | "storage" | "tenant") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "role {role:?} is not one of management/migration/storage/tenant"
+            )));
+        }
+        let uplink = spec
+            .uplink_iface
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let segment = spec
+            .l2_segment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let migratable = spec.migratable.unwrap_or(false);
+        let untagged = spec.untagged.unwrap_or(spec.vlan_id.is_none());
+
+        if spec.vlan_id.is_some() && untagged {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "untagged=true is only valid when vlan_id is null".to_string(),
+            ));
+        }
+        // A no-tag declaration that explicitly says untagged=false while
+        // naming an uplink is contradictory: nwd would realize the native
+        // VLAN but the row would claim a tag. Refuse instead of guessing.
+        if spec.vlan_id.is_none() && !untagged && uplink.is_some() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "untagged=false with no vlan_id is contradictory; omit untagged or set it true"
+                    .to_string(),
+            ));
+        }
+        if spec.vlan_id.is_some() && uplink.is_none() {
+            return Err(ControlPlaneServiceError::FailedPrecondition(
+                "a tagged network requires uplink_iface".to_string(),
+            ));
+        }
+        let needs_uplink =
+            spec.vlan_id.is_some() || migratable || segment.is_some() || role != "tenant";
+        if needs_uplink && uplink.is_none() {
+            return Err(ControlPlaneServiceError::FailedPrecondition(
+                "an access-mode/cluster network requires uplink_iface".to_string(),
+            ));
+        }
+        if migratable && segment.is_none() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "a migratable network requires an operator-declared l2_segment_id".to_string(),
+            ));
+        }
+        if dhcp_mode == "chv" && (migratable || segment.is_some()) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(
+                "a migratable/cluster-scoped network cannot use CHV DHCP".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a fragment that changes the L2 identity of an existing network.
+    /// `vlan_id`/`role` are never mutable; `uplink_iface`/`l2_segment_id` may
+    /// be filled exactly once from NULL (legacy row gaining metadata). An
+    /// omitted field is "no intent to change" (additive fragments from older
+    /// writers), so it preserves what the row already recorded.
+    async fn enforce_network_fragment_identity(
+        &self,
+        network_id: &ResourceId,
+        spec: &NetworkSpec,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let existing: Option<NetworkL2Row> = sqlx::query_as(
+            "SELECT vlan_id, uplink_iface, l2_segment_id, role FROM networks \
+                 WHERE network_id = ?",
+        )
+        .bind(network_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("failed to read network L2 identity: {e}"))
+        })?;
+        let Some((vlan, uplink, segment, role)) = existing else {
+            return Ok(());
+        };
+        if let Some(reason) = Self::network_fragment_identity_violation(
+            (vlan, uplink.as_deref(), segment.as_deref(), &role),
+            spec,
+        ) {
+            return Err(ControlPlaneServiceError::Conflict(reason.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Pure identity-immutability decision, split out so the additive-fragment
+    /// semantics are testable without a database.
+    fn network_fragment_identity_violation(
+        existing: (Option<i64>, Option<&str>, Option<&str>, &str),
+        spec: &NetworkSpec,
+    ) -> Option<&'static str> {
+        let (vlan, uplink, segment, role) = existing;
+        if let Some(incoming) = spec.vlan_id {
+            if vlan.is_some() && vlan != Some(i64::from(incoming)) {
+                return Some("vlan_id is immutable; create a new network and migrate VMs instead");
+            }
+        }
+        let incoming_uplink = spec
+            .uplink_iface
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let (Some(current), Some(incoming)) = (uplink, incoming_uplink) {
+            if current != incoming {
+                return Some("uplink_iface is part of the network identity and is immutable");
+            }
+        }
+        let incoming_segment = spec
+            .l2_segment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let (Some(current), Some(incoming)) = (segment, incoming_segment) {
+            if current != incoming {
+                return Some("l2_segment_id is part of the network identity and is immutable");
+            }
+        }
+        let incoming_role = spec
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(incoming) = incoming_role {
+            if role != incoming {
+                return Some("role is immutable after creation");
+            }
+        }
+        None
     }
 }
 
@@ -643,7 +867,30 @@ impl ReconcileService for ReconcileServiceImplementation {
             ControlPlaneServiceError::InvalidArgument(format!("invalid spec_json: {}", e))
         })?;
 
+        // E03 (review M1): enforce the gate, the resolved access-mode shape,
+        // and L2 identity immutability before any desired state is written.
+        Self::validate_network_fragment_l2(&spec, &self.network_features)?;
+        self.enforce_network_fragment_identity(&network_id, &spec)
+            .await?;
+
         let now = Self::now_ms();
+
+        // E03: the placement class follows the L2 identity, exactly like the
+        // BFF create/update path. A fragment that declares VLAN/uplink/L2
+        // metadata must bind to the `vlan-access` capability; otherwise a
+        // VLAN-incapable node could be selected and nwd would fail at apply.
+        // Legacy fragments keep their own class unchanged (and a fragment
+        // that omits the class no longer clobbers an existing one because the
+        // upsert COALESCEs it).
+        let access_mode = Self::network_fragment_is_access_mode(&spec);
+        let network_class = if access_mode {
+            Some("vlan-access".to_string())
+        } else {
+            spec.network_class.clone()
+        };
+        // Resolve once, before any `spec` field is moved into the store input.
+        let resolved_dhcp_mode =
+            Self::resolved_fragment_dhcp_mode(&spec, access_mode).map(str::to_string);
 
         let exposures: Vec<NetworkExposureInput> = spec
             .exposures
@@ -704,7 +951,17 @@ impl ReconcileService for ReconcileServiceImplementation {
                     network_id: network_id.clone(),
                     node_id: Some(node_id.clone()),
                     display_name: fragment.id.clone(),
-                    network_class: spec.network_class,
+                    network_class,
+                    l2: NetworkL2Input {
+                        vlan_id: spec.vlan_id,
+                        uplink_iface: spec.uplink_iface,
+                        l2_segment_id: spec.l2_segment_id,
+                        mtu: spec.mtu,
+                        dhcp_mode: resolved_dhcp_mode,
+                        migratable: spec.migratable,
+                        untagged: spec.untagged,
+                        role: spec.role,
+                    },
                     desired_generation: generation,
                     desired_status: None,
                     requested_by: Self::normalize_requested_by(&meta),
@@ -914,5 +1171,178 @@ impl ReconcileService for ReconcileServiceImplementation {
                 receiver_url: String::new(),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod network_fragment_tests {
+    use super::*;
+    use chv_config::{FeatureGate, NetworkFeatures};
+
+    fn spec(json: serde_json::Value) -> NetworkSpec {
+        serde_json::from_value(json).expect("network spec")
+    }
+
+    fn gated(enabled: bool) -> NetworkFeatures {
+        NetworkFeatures {
+            vlan: FeatureGate { enabled },
+            ..NetworkFeatures::default()
+        }
+    }
+
+    #[test]
+    fn gate_off_refuses_an_access_mode_fragment_but_accepts_legacy() {
+        let legacy = spec(serde_json::json!({
+            "network_class": "bridge",
+            "exposures": null
+        }));
+        ReconcileServiceImplementation::validate_network_fragment_l2(&legacy, &gated(false))
+            .expect("a legacy bridge fragment stays valid with the gate off");
+
+        let tagged = spec(serde_json::json!({
+            "network_class": "vlan-access",
+            "exposures": null,
+            "vlan_id": 100,
+            "uplink_iface": "eno1"
+        }));
+        let err =
+            ReconcileServiceImplementation::validate_network_fragment_l2(&tagged, &gated(false))
+                .unwrap_err();
+        assert!(err.to_string().contains("network.vlan"), "{err}");
+
+        ReconcileServiceImplementation::validate_network_fragment_l2(&tagged, &gated(true))
+            .expect("the same fragment is valid once the gate is on");
+    }
+
+    #[test]
+    fn resolved_shape_invariants_are_enforced_at_the_fragment_boundary() {
+        let cases = [
+            (
+                serde_json::json!({"network_class": null, "exposures": null, "vlan_id": 100}),
+                "requires uplink_iface",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "vlan_id": 100, "uplink_iface": "eno1", "untagged": true
+                }),
+                "untagged=true",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "uplink_iface": "eno1", "untagged": false
+                }),
+                "contradictory",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "vlan_id": 100, "uplink_iface": "eno1", "migratable": true
+                }),
+                "l2_segment_id",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "vlan_id": 100, "uplink_iface": "eno1", "mtu": 9001
+                }),
+                "1280-9000",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "vlan_id": 100, "uplink_iface": "eno1", "dhcp_mode": "bogus"
+                }),
+                "external/chv/none",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null,
+                    "vlan_id": 100, "uplink_iface": "eno1", "role": "bogus"
+                }),
+                "management/migration/storage/tenant",
+            ),
+        ];
+        for (json, needle) in cases {
+            let err = ReconcileServiceImplementation::validate_network_fragment_l2(
+                &spec(json.clone()),
+                &gated(true),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(needle), "{json}: {err}");
+        }
+
+        // A valid untagged access network (native VLAN) is accepted.
+        ReconcileServiceImplementation::validate_network_fragment_l2(
+            &spec(serde_json::json!({
+                "network_class": null, "exposures": null,
+                "uplink_iface": "eno1", "untagged": true
+            })),
+            &gated(true),
+        )
+        .expect("native-VLAN access network is valid");
+    }
+
+    #[test]
+    fn l2_identity_is_immutable_and_omitted_fields_are_preserved() {
+        let existing = (Some(100_i64), Some("eno1"), Some("seg-a"), "tenant");
+
+        let unchanged = spec(serde_json::json!({
+            "network_class": null, "exposures": null,
+            "vlan_id": 100, "uplink_iface": "eno1", "l2_segment_id": "seg-a",
+            "role": "tenant", "mtu": 9000
+        }));
+        assert_eq!(
+            ReconcileServiceImplementation::network_fragment_identity_violation(
+                existing, &unchanged
+            ),
+            None
+        );
+
+        // An additive fragment that omits the identity (an older policy-only
+        // writer) must not be mistaken for a change.
+        let partial = spec(serde_json::json!({
+            "network_class": null, "exposures": null,
+            "firewall_rules": []
+        }));
+        assert_eq!(
+            ReconcileServiceImplementation::network_fragment_identity_violation(existing, &partial),
+            None
+        );
+
+        for (json, needle) in [
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null, "vlan_id": 200
+                }),
+                "vlan_id",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null, "uplink_iface": "eno2"
+                }),
+                "uplink_iface",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null, "l2_segment_id": "seg-b"
+                }),
+                "l2_segment_id",
+            ),
+            (
+                serde_json::json!({
+                    "network_class": null, "exposures": null, "role": "storage"
+                }),
+                "role",
+            ),
+        ] {
+            let violation = ReconcileServiceImplementation::network_fragment_identity_violation(
+                existing,
+                &spec(json.clone()),
+            )
+            .unwrap_or_else(|| panic!("{json} must be refused"));
+            assert!(violation.contains(needle), "{json}: {violation}");
+        }
     }
 }

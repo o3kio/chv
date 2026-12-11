@@ -23,7 +23,7 @@
 use crate::domain::VmDefinition;
 use crate::resources::AgentResourceController;
 use chv_errors::ChvError;
-use chv_hypervisor_api::resources::HostResourceController;
+use chv_hypervisor_api::resources::{HostResourceController, NetworkL2Spec};
 use chv_hypervisor_api::DEFAULT_NIC_CIDR;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -36,6 +36,9 @@ pub struct ReplayTopology {
     pub bridge_name: String,
     pub cidr: String,
     pub gateway: String,
+    /// E03 access-mode identity echoed from the attachment; `None` keeps the
+    /// historical tenant topology.
+    pub l2: Option<NetworkL2Spec>,
 }
 
 /// Bounded retry budget for a topology replay. `chv-nwd.service` is ordered
@@ -68,6 +71,15 @@ pub fn topologies_from_vms(vms: &[VmDefinition]) -> Vec<ReplayTopology> {
                 None => (DEFAULT_NIC_CIDR.to_string(), String::new()),
             };
 
+            let l2 = network.l2.as_ref().map(|l2| NetworkL2Spec {
+                vlan_id: l2.vlan_id,
+                uplink_iface: l2.uplink_iface.clone(),
+                l2_segment_id: l2.l2_segment_id.clone(),
+                mtu: l2.mtu,
+                dhcp_mode: l2.dhcp_mode.clone(),
+                migratable: l2.migratable,
+                role: l2.role.clone(),
+            });
             let entry = topologies
                 .entry(network.network_ref.clone())
                 .or_insert_with(|| ReplayTopology {
@@ -75,6 +87,7 @@ pub fn topologies_from_vms(vms: &[VmDefinition]) -> Vec<ReplayTopology> {
                     bridge_name: chv_common::bridge_name_for_network(&network.network_ref),
                     cidr: cidr.clone(),
                     gateway: gateway.clone(),
+                    l2: l2.clone(),
                 });
 
             if entry.cidr == DEFAULT_NIC_CIDR && cidr != DEFAULT_NIC_CIDR {
@@ -82,6 +95,9 @@ pub fn topologies_from_vms(vms: &[VmDefinition]) -> Vec<ReplayTopology> {
             }
             if entry.gateway.is_empty() && !gateway.is_empty() {
                 entry.gateway = gateway;
+            }
+            if entry.l2.is_none() && l2.is_some() {
+                entry.l2 = l2;
             }
         }
     }
@@ -155,6 +171,7 @@ pub async fn replay_network_topologies(
                     &topology.bridge_name,
                     &topology.cidr,
                     &topology.gateway,
+                    topology.l2.as_ref(),
                     Some("startup-network-replay"),
                 )
                 .await
@@ -240,6 +257,7 @@ mod tests {
             mac_address: None,
             addressing,
             firewall_policy_json: None,
+            l2: None,
         }
     }
 
@@ -276,6 +294,7 @@ mod tests {
                 ),
                 cidr: "10.200.0.0/24".to_string(),
                 gateway: "10.200.0.1".to_string(),
+                l2: None,
             }]
         );
     }

@@ -38,6 +38,7 @@ impl NetworkExecutor for MockExecutor {
             tenant_mtu: None,
             fabric_plan_generation: None,
             binding_generation: None,
+            vlan_device_owned: false,
         })
     }
 
@@ -51,7 +52,12 @@ impl NetworkExecutor for MockExecutor {
         })
     }
 
-    async fn delete_local_topology_by_derived_names(&self, _network_id: &str) {}
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        _network_id: &str,
+        _fallback_l2: Option<&chv_nwd_core::state::TopologyL2>,
+    ) {
+    }
 
     async fn health(&self, _network_id: &str, _state: &TopologyState) -> Result<String, ChvError> {
         Ok("healthy".to_string())
@@ -238,11 +244,21 @@ impl NetworkExecutor for RecordingExecutor {
         })
     }
 
-    async fn delete_local_topology_by_derived_names(&self, network_id: &str) {
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        network_id: &str,
+        fallback_l2: Option<&chv_nwd_core::state::TopologyL2>,
+    ) {
         self.calls
             .lock()
             .unwrap()
             .push(format!("derived_teardown:{network_id}"));
+        if let Some(l2) = fallback_l2 {
+            self.calls.lock().unwrap().push(format!(
+                "derived_teardown_l2:{network_id}:owned={}:vlan={:?}:uplink={:?}",
+                l2.vlan_device_owned, l2.vlan_id, l2.uplink_iface
+            ));
+        }
     }
 
     async fn health(&self, _network_id: &str, _state: &TopologyState) -> Result<String, ChvError> {
@@ -451,6 +467,7 @@ fn recovered_topology_state(network_id: &str, fabric_backed: bool) -> TopologySt
         tenant_mtu: fabric_backed.then_some(1380),
         fabric_plan_generation: fabric_backed.then_some(1),
         binding_generation: fabric_backed.then_some(1),
+        l2: chv_nwd_core::TopologyL2::default(),
     }
 }
 
@@ -483,6 +500,105 @@ async fn handler_recover_exposures_excludes_fabric_backed_topology() {
         "only the recovered bridge-only topology may be eligible: {recovery_calls:?}"
     );
     assert_eq!(recovery_calls[0], "recover_exposures:net-bridge");
+}
+
+/// E03 low (round 2): a direct/legacy caller must not be able to start a CHV
+/// dnsmasq or DNS scope for a network resolved to external/none DHCP, even
+/// though the agent normally gates it. Defence in depth on the handler.
+#[tokio::test]
+async fn dhcp_and_dns_scope_refuse_when_topology_dhcp_mode_is_not_chv() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService as _;
+
+    let table = Arc::new(TopologyTable::new());
+    let mut external = recovered_topology_state("net-external", false);
+    external.l2.dhcp_mode = "external".to_string();
+    table.upsert(external);
+    let mut chv = recovered_topology_state("net-chv", false);
+    chv.l2.dhcp_mode = "chv".to_string();
+    table.upsert(chv);
+
+    let service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        table,
+        Arc::new(Metrics::new()),
+    );
+
+    let dhcp = |network_id: &str| EnsureDhcpScopeRequest {
+        meta: None,
+        scope: Some(DhcpScope {
+            network_id: network_id.to_string(),
+            cidr: "10.0.9.0/24".to_string(),
+            range_start: "10.0.9.50".to_string(),
+            range_end: "10.0.9.100".to_string(),
+            dns_servers: vec!["10.0.9.1".to_string()],
+            mtu: 0,
+        }),
+    };
+    let dns = |network_id: &str| EnsureDnsScopeRequest {
+        meta: None,
+        scope: Some(DnsScope {
+            network_id: network_id.to_string(),
+            forwarders: vec!["8.8.8.8".to_string()],
+            static_records: Default::default(),
+        }),
+    };
+
+    let refused = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-external")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refused.status, "OK");
+    assert!(refused.human_summary.contains("dhcp_mode"), "{refused:?}");
+
+    let refused = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-external")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refused.status, "OK");
+    assert!(refused.human_summary.contains("dhcp_mode"), "{refused:?}");
+
+    // A CHV-mode topology still passes the guard and reaches the executor.
+    let allowed = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-chv")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed.status, "OK", "{allowed:?}");
+    let allowed_dns = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-chv")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed_dns.status, "OK", "{allowed_dns:?}");
+
+    // An absent topology is refused rather than silently accepted: there is
+    // no applied network that could own a scope.
+    let unknown = service
+        .ensure_dhcp_scope(TonicRequest::new(dhcp("net-unknown")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(unknown.status, "OK");
+    assert_eq!(unknown.error_code, "NOT_FOUND", "{unknown:?}");
+    assert!(unknown.human_summary.contains("not found"), "{unknown:?}");
+
+    let unknown_dns = service
+        .ensure_dns_scope(TonicRequest::new(dns("net-unknown")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(unknown_dns.status, "OK");
+    assert_eq!(unknown_dns.error_code, "NOT_FOUND", "{unknown_dns:?}");
+    assert!(
+        unknown_dns.human_summary.contains("not found"),
+        "{unknown_dns:?}"
+    );
 }
 
 async fn make_channel(socket: PathBuf) -> tonic::transport::Channel {
@@ -632,6 +748,7 @@ async fn ensure_and_delete_topology_idempotent() {
             vtep_endpoints: vec![],
             overlay_type: 0,
             fabric: None,
+            ..Default::default()
         }),
     };
 
@@ -734,6 +851,7 @@ async fn all_network_handlers_smoke() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -945,6 +1063,7 @@ async fn firewall_nat_and_exposure_smoke() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1044,6 +1163,7 @@ async fn attach_refreshes_policy_guard_scope() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1146,6 +1266,7 @@ async fn concurrent_fw_nat_applies_persist_both_halves() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1301,6 +1422,7 @@ async fn delete_without_state_row_runs_derived_names_local_teardown() {
                 vtep_endpoints: vec![],
                 overlay_type: 0,
                 fabric: None,
+                ..Default::default()
             }),
         })
         .await
@@ -1330,6 +1452,152 @@ async fn delete_without_state_row_runs_derived_names_local_teardown() {
 // rc.8 blocker B9: durable topology journal / restart recovery
 // ---------------------------------------------------------------------------
 
+/// An access-mode journal entry carries the L2 identity and the ownership bit
+/// even when the in-memory state row is gone. A journal-backed delete must
+/// pass that fallback to the local teardown so the VLAN subinterface CHV
+/// created is not leaked (E03 review M5).
+#[tokio::test]
+async fn journaled_access_topology_delete_passes_owned_l2_to_the_fallback() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let mut spec = bridge_only_spec("net-gone-l2");
+    spec.vlan_id = Some(100);
+    spec.uplink_iface = "eno1".to_string();
+    spec.vlan_device_owned = true;
+    spec.mtu = 9000;
+    spec.dhcp_mode = "external".to_string();
+    store.persist(&spec).await.unwrap();
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: calls.clone(),
+            reject_firewall: false,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        Arc::new(TopologyTable::new()),
+        Arc::new(Metrics::new()),
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+
+    let deleted = service
+        .delete_network_topology(TonicRequest::new(DeleteNetworkTopologyRequest {
+            meta: None,
+            network_id: "net-gone-l2".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.status, "OK");
+    assert!(
+        calls.lock().unwrap().iter().any(|call| {
+            call.starts_with("derived_teardown_l2:net-gone-l2:owned=true:vlan=Some(100)")
+        }),
+        "the journaled ownership must reach the derived-names teardown: {:?}",
+        calls.lock().unwrap()
+    );
+    assert!(
+        !store.path_for("net-gone-l2").exists(),
+        "a successful delete must still remove the journal entry"
+    );
+}
+
+/// E03 review H4: when the gate is off and a journaled policy cannot be
+/// re-applied (for example the host namespace/policy surface is gone), the
+/// daemon must still not abort into a respawn loop. It warns, preserves the
+/// topology record, and keeps serving.
+#[tokio::test]
+async fn gate_off_replay_does_not_abort_on_policy_recovery_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let topologies = TopologyStore::new(dir.path().join("topologies"));
+    let policies = PolicyStore::new(dir.path().join("policies"));
+    let mut spec = bridge_only_spec("net-gate-off-poison");
+    spec.vlan_id = Some(100);
+    spec.uplink_iface = "eno1".to_string();
+    spec.vlan_device_owned = true;
+    spec.mtu = 9000;
+    spec.dhcp_mode = "external".to_string();
+    topologies.persist(&spec).await.unwrap();
+    policies
+        .persist(
+            "net-gate-off-poison",
+            &StoredPolicies {
+                firewall: Some(b"[]".to_vec()),
+                firewall_version: Some("v1".to_string()),
+                nat: None,
+                nat_version: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let table = Arc::new(TopologyTable::new());
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: true,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        table.clone(),
+        Arc::new(Metrics::new()),
+    );
+    service.set_topology_store(Arc::new(topologies));
+    service.set_policy_store(Arc::new(policies));
+    service.set_network_features(chv_config::NetworkFeatures::default());
+
+    service
+        .recover_topologies()
+        .await
+        .expect("gate-off replay must not abort on a policy recovery failure");
+    assert!(
+        table.get("net-gate-off-poison").is_some(),
+        "the preserved topology row must still be present"
+    );
+}
+
+/// E03 review H4: disabling `network.vlan` must not turn a restart into a
+/// crash/respawn loop. A journaled access-mode topology is preserved from the
+/// journal (no re-apply), warned about, and the daemon keeps serving.
+#[tokio::test]
+async fn gate_off_replay_preserves_an_access_topology_without_reapplying() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let mut spec = bridge_only_spec("net-gate-off");
+    spec.vlan_id = Some(100);
+    spec.uplink_iface = "eno1".to_string();
+    spec.vlan_device_owned = true;
+    spec.mtu = 9000;
+    spec.dhcp_mode = "external".to_string();
+    store.persist(&spec).await.unwrap();
+
+    let table = Arc::new(TopologyTable::new());
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(MockExecutor),
+        table.clone(),
+        Arc::new(Metrics::new()),
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+    service.set_network_features(chv_config::NetworkFeatures::default());
+
+    service
+        .recover_topologies()
+        .await
+        .expect("gate-off replay must warn/preserve, never abort startup");
+
+    let recovered = table
+        .get("net-gate-off")
+        .expect("the existing journaled topology must be preserved");
+    assert_eq!(recovered.l2.vlan_id, Some(100));
+    assert_eq!(recovered.l2.uplink_iface.as_deref(), Some("eno1"));
+    assert!(
+        recovered.l2.vlan_device_owned,
+        "the state must be rebuilt from the journal, not from an ensure that \
+         does not know the ownership bit"
+    );
+}
+
 fn bridge_only_spec(network_id: &str) -> TopologySpec {
     TopologySpec {
         network_id: network_id.to_string(),
@@ -1343,6 +1611,7 @@ fn bridge_only_spec(network_id: &str) -> TopologySpec {
         vtep_endpoints: vec![],
         overlay_type: 0,
         fabric: None,
+        ..Default::default()
     }
 }
 

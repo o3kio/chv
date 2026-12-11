@@ -73,6 +73,10 @@ pub struct InventoryReporter {
     /// this node refuse with `MIGRATION_NETWORK_UNISOLATED`; the management
     /// address is never substituted.
     migration_advertise_addr: Option<std::net::Ipv4Addr>,
+    /// E03 `[network]` declaration. Advertised as `vlan-access` in
+    /// `network_capabilities` when enabled so placement can schedule VLAN
+    /// networks only on nodes whose nwd realizes them.
+    network_features: chv_config::NetworkFeatures,
 }
 
 impl InventoryReporter {
@@ -84,7 +88,17 @@ impl InventoryReporter {
             authority_mode: AgentAuthorityMode::default(),
             agent_grpc: None,
             migration_advertise_addr: None,
+            network_features: chv_config::NetworkFeatures::default(),
         }
+    }
+
+    /// Set the agent's `[network]` declaration (E03). When VLAN access mode is
+    /// enabled the inventory advertises `vlan-access`; otherwise it does not,
+    /// so a VLAN-scoped network is never placed on a node that cannot realize
+    /// it.
+    pub fn with_network_features(mut self, features: chv_config::NetworkFeatures) -> Self {
+        self.network_features = features;
+        self
     }
 
     /// Set the parsed `[migration] advertise_address` (E09 §5.7) reported to
@@ -182,6 +196,33 @@ impl InventoryReporter {
             None => (proto::AgentTransport::Unix, String::new(), 0),
         };
 
+        // A node always realizes ordinary bridge networks (nwd has done so
+        // since before E03), so advertise that truthfully instead of leaving
+        // placement to guess. `vlan-access` is advertised only when the
+        // operator both enabled the gate and declared at least one uplink:
+        // with no uplink nwd has nowhere to realize a VLAN network, so
+        // advertising the class would let placement schedule it and fail
+        // after commit. A declared uplink also advertises its name so the
+        // control plane can refuse a network that names an uplink this node
+        // does not have.
+        let mut network_capabilities = vec!["bridge".to_string()];
+        if self.network_features.vlan.enabled && !self.network_features.uplinks.is_empty() {
+            network_capabilities.push("vlan-access".to_string());
+            for uplink in &self.network_features.uplinks {
+                network_capabilities.push(format!("vlan-uplink:{}", uplink.name.trim()));
+            }
+            // Declared uplink MTUs are the node's authoritative migration
+            // fact (ADR-032 §7): preflight compares them against every
+            // migratable network's MTU. Only declared values are advertised;
+            // an undeclared MTU is never guessed.
+            for uplink in &self.network_features.uplinks {
+                if let Some(mtu) = uplink.mtu {
+                    network_capabilities
+                        .push(format!("vlan-uplink:{}:mtu={mtu}", uplink.name.trim()));
+                }
+            }
+        }
+
         proto::NodeInventory {
             node_id: self.node_id.clone(),
             hostname: self.hostname.clone(),
@@ -196,7 +237,7 @@ impl InventoryReporter {
             // is gone: it reported "localdisk" on LVM nodes and invented
             // an "nfs" class no stord backend serves.
             storage_classes,
-            network_capabilities: vec![],
+            network_capabilities,
             labels: std::collections::HashMap::new(),
             hypervisor_capabilities,
             vtep_ip: "".to_string(),
@@ -370,6 +411,63 @@ mod tests {
         });
         let inventory = reporter.build_inventory();
         assert_eq!(inventory.storage_classes, vec!["lvm"]);
+    }
+
+    #[test]
+    fn network_capabilities_advertise_vlan_access_and_declared_uplink_mtus() {
+        use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
+
+        // A node always realizes bridge networks; access-mode is fail-closed
+        // until the operator enables it.
+        let off = InventoryReporter::new("n", "h").build_inventory();
+        assert_eq!(off.network_capabilities, vec!["bridge"]);
+
+        // Gate on but no declared uplinks: access-mode is NOT advertised.
+        // nwd has nowhere to realize a VLAN network, so advertising the class
+        // would let placement schedule it and fail after commit (E03 M2).
+        let enabled = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![],
+            default_uplink: None,
+            reserved_interfaces: Vec::new(),
+        };
+        let on = InventoryReporter::new("n", "h")
+            .with_network_features(enabled)
+            .build_inventory();
+        assert_eq!(on.network_capabilities, vec!["bridge"]);
+
+        // Declared MTUs are advertised verbatim; an undeclared uplink MTU is
+        // never invented (migration preflight fails closed on a missing fact).
+        let with_uplinks = NetworkFeatures {
+            vlan: FeatureGate { enabled: true },
+            uplinks: vec![
+                NetworkUplinkConfig {
+                    name: "bond0".to_string(),
+                    roles: vec!["tenant".to_string()],
+                    mtu: Some(9000),
+                },
+                NetworkUplinkConfig {
+                    name: "eno2".to_string(),
+                    roles: vec!["migration".to_string()],
+                    mtu: None,
+                },
+            ],
+            default_uplink: None,
+            reserved_interfaces: Vec::new(),
+        };
+        let advertised = InventoryReporter::new("n", "h")
+            .with_network_features(with_uplinks)
+            .build_inventory();
+        assert_eq!(
+            advertised.network_capabilities,
+            vec![
+                "bridge",
+                "vlan-access",
+                "vlan-uplink:bond0",
+                "vlan-uplink:eno2",
+                "vlan-uplink:bond0:mtu=9000"
+            ]
+        );
     }
 
     #[test]

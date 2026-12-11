@@ -145,6 +145,7 @@ impl TestCluster {
                 node_id: Some(NodeId::new(node_id).unwrap()),
                 display_name: format!("Test Network {network_id}"),
                 network_class: Some("overlay".to_string()),
+                l2: Default::default(),
                 desired_generation: Generation::new(1),
                 desired_status: Some("active".to_string()),
                 requested_by: Some("test".to_string()),

@@ -187,6 +187,7 @@ async fn build_state_with_pool(pool: sqlx::sqlite::SqlitePool) -> AppState {
         .expect("run migrations");
 
     AppState {
+        network_vlan_enabled: false,
         pool: pool.clone(),
         node_repo: NodeRepository::new(pool.clone()),
         operation_repo: OperationRepository::new(pool.clone()),

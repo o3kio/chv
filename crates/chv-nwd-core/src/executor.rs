@@ -54,6 +54,10 @@ pub struct TopologyApplyResult {
     /// stale-binding fencing on later updates. `None` for bridge-only
     /// topologies.
     pub binding_generation: Option<u64>,
+    /// True when this apply CREATED the derived `<uplink>.<vlan>` device.
+    /// A device that already existed (operator-created) is reused but never
+    /// marked owned, so teardown preserves it (ADR-032 §5.6).
+    pub vlan_device_owned: bool,
 }
 
 /// Overlay status as observed by the stretched-L2 fabric path (ADR-021).
@@ -124,7 +128,11 @@ pub trait NetworkExecutor: Send + Sync + 'static {
     /// no-op for a network that never materialized on this node; every
     /// failure is warned and skipped (fail-open for teardown only, exactly
     /// like the state-row path).
-    async fn delete_local_topology_by_derived_names(&self, network_id: &str);
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        network_id: &str,
+        fallback_l2: Option<&crate::state::TopologyL2>,
+    );
 
     async fn health(
         &self,
@@ -536,6 +544,416 @@ impl LinuxExecutor {
             .iter()
             .map(|dev| string_args(&["link", "set", "dev", dev, "mtu", mtu.as_str()]))
             .collect()
+    }
+
+    /// Deterministic access-mode VLAN subinterface name: `<uplink>.<vlan_id>`
+    /// (kernel convention, ADR-032 §2). Refuses names that would exceed
+    /// IFNAMSIZ; the caller gets a definition-time error instead of a
+    /// truncated host interface.
+    fn vlan_subinterface_name(uplink: &str, vlan_id: u32) -> Result<String, ChvError> {
+        let name = format!("{uplink}.{vlan_id}");
+        if name.len() > 15 {
+            return Err(ChvError::InvalidArgument {
+                field: "uplink_iface".to_string(),
+                reason: format!(
+                    "VLAN subinterface name {name:?} exceeds IFNAMSIZ (15 chars); \
+                     choose a shorter uplink name"
+                ),
+            });
+        }
+        Ok(name)
+    }
+
+    fn parse_ip_link_mtu(output: &str) -> Option<u32> {
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0] == "mtu")
+            .and_then(|pair| pair[1].parse().ok())
+    }
+
+    /// Parent device from the `name@parent:` header `ip -o link show` prints
+    /// for a VLAN subinterface. Reusing a same-named device whose parent is a
+    /// different uplink would silently realize the wrong L2, so the caller
+    /// verifies this too.
+    fn parse_ip_link_parent(output: &str) -> Option<&str> {
+        let header = output
+            .split_whitespace()
+            .find(|token| token.contains('@') && token.ends_with(':'))?;
+        let (_, parent) = header.split_once('@')?;
+        Some(parent.trim_end_matches(':'))
+    }
+
+    /// Parse `vlan protocol 802.1Q id <id>` from `ip -d -o link show`.
+    fn parse_ip_link_vlan_id(output: &str) -> Option<u32> {
+        let tokens: Vec<&str> = output.split_whitespace().collect();
+        let vlan = tokens.iter().position(|token| *token == "vlan")?;
+        tokens[vlan..]
+            .windows(2)
+            .find(|pair| pair[0] == "id")
+            .and_then(|pair| pair[1].parse().ok())
+    }
+
+    /// Coarse link kind from `ip -d -o link show`. Used only to refuse
+    /// obviously-wrong uplinks (bridge/tap/veth/vlan); `None` means "not one
+    /// of the kinds nwd must refuse".
+    fn parse_ip_link_kind(output: &str) -> Option<&'static str> {
+        // Explicitly named virtual kinds that can never be the physical/bond
+        // uplink ADR-032 requires. `bond` is deliberately absent: a bond is a
+        // legal uplink. Unknown/omitted kinds are treated as physical, which
+        // is how iproute2 prints an ordinary NIC.
+        [
+            "vlan",
+            "bridge",
+            "veth",
+            "tun",
+            "tap",
+            "dummy",
+            "macvlan",
+            "ipvlan",
+            "vxlan",
+            "gre",
+            "gretap",
+            "wireguard",
+            "team",
+            "vrf",
+            "ifb",
+            "vcan",
+        ]
+        .into_iter()
+        .find(|kind| output.split_whitespace().any(|token| token == *kind))
+    }
+
+    /// Current bridge master of a link (`master <dev>`), if any. Used to
+    /// refuse stealing a port from another bridge.
+    fn parse_ip_link_master(output: &str) -> Option<&str> {
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0] == "master")
+            .map(|pair| pair[1])
+    }
+
+    /// Link alias from `ip -d -o link show` (`alias chv:network:<id>`), if any.
+    fn parse_ip_link_alias(output: &str) -> Option<&str> {
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0] == "alias")
+            .map(|pair| pair[1])
+    }
+
+    /// Administrative link state from `ip -d -o link show` (`state DOWN`).
+    /// `UNKNOWN` is the kernel's ordinary answer for several virtual devices
+    /// and is not evidence of a down link, so only an explicit DOWN refuses.
+    fn parse_ip_link_is_down(output: &str) -> bool {
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair[0] == "state" && pair[1] == "DOWN")
+    }
+
+    /// Whether `ip -o addr show` reports any globally routable address on the
+    /// device. IPv4 addresses (including link-local 169.254/16) and non
+    /// link-local IPv6 addresses mean the interface is already carrying host
+    /// L3 — management/migration — and must never be repurposed as a guest
+    /// uplink. The auto-assigned `fe80::/10` IPv6 address is not host L3 and
+    /// is ignored.
+    fn has_host_address(addr_output: &str) -> bool {
+        for line in addr_output.lines() {
+            let mut tokens = line.split_whitespace();
+            while let Some(token) = tokens.next() {
+                if token == "inet" {
+                    // IPv4, including 169.254/16: still host configuration.
+                    return true;
+                }
+                if token == "inet6" {
+                    let Some(address) = tokens.next() else {
+                        continue;
+                    };
+                    let lower = address.to_ascii_lowercase();
+                    if !lower.starts_with("fe80:") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Enslave `link` to `bridge` only when it is free or already enslaved
+    /// there. A port owned by another bridge is never silently reparented:
+    /// that would move another network's (or the host's management) L2.
+    async fn enslave_exclusively(link: &str, bridge: &str) -> Result<(), ChvError> {
+        let detail = match Self::link_detail(link).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                return Err(ChvError::NotFound {
+                    resource: "interface".to_string(),
+                    id: link.to_string(),
+                })
+            }
+        };
+        if let Some(master) = Self::parse_ip_link_master(&detail) {
+            if master != bridge {
+                return Err(ChvError::Conflict {
+                    resource: "bridge".to_string(),
+                    id: format!(
+                        "{link} is already enslaved to {master}, not {bridge}; \
+                         refusing to steal another network's port"
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        Self::run_ip(&["link", "set", "dev", link, "master", bridge]).await
+    }
+
+    async fn link_detail(name: &str) -> Result<String, ChvError> {
+        let out = Command::new("ip")
+            .args(["-d", "-o", "link", "show", "dev", name])
+            .output()
+            .await
+            .map_err(|e| ChvError::Io {
+                path: "ip".to_string(),
+                source: e,
+            })?;
+        if !out.status.success() {
+            return Err(ChvError::NotFound {
+                resource: "interface".to_string(),
+                id: name.to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    async fn link_exists(name: &str) -> bool {
+        Command::new("ip")
+            .args(["link", "show", "dev", name])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Host-side uplink gate (ADR-032 §5.2/§7): the uplink must exist, be UP,
+    /// be a physical/bond device (never a bridge/tap/veth/VLAN), carry no
+    /// host address (a management/migration NIC), not already belong to a
+    /// different bridge, and carry at least the network MTU. A smaller MTU is
+    /// a refusal naming both values, never a silent clamp.
+    ///
+    /// `allowed_master` is the current bridge only on the untagged access
+    /// re-ensure path (the uplink is deliberately enslaved to it); a tagged
+    /// uplink must never be a bridge port.
+    async fn validate_vlan_uplink(
+        uplink: &str,
+        network_mtu: u32,
+        allowed_master: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let detail = match Self::link_detail(uplink).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                return Err(ChvError::Precondition {
+                    code: "UPLINK_MISSING".to_string(),
+                    reason: format!("uplink {uplink:?} does not exist on this host"),
+                })
+            }
+        };
+        let addresses = Command::new("ip")
+            .args(["-o", "addr", "show", "dev", uplink])
+            .output()
+            .await
+            .map_err(|e| ChvError::Io {
+                path: "ip".to_string(),
+                source: e,
+            })?;
+        let addresses = String::from_utf8_lossy(&addresses.stdout);
+        Self::validate_uplink_detail(&detail, &addresses, uplink, network_mtu, allowed_master)
+    }
+
+    /// Pure decision half of [`Self::validate_vlan_uplink`]: reject a
+    /// non-physical, down, mastered, or IP-bearing uplink and a too-small MTU
+    /// without touching the host.
+    fn validate_uplink_detail(
+        detail: &str,
+        addresses: &str,
+        uplink: &str,
+        network_mtu: u32,
+        allowed_master: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if let Some(kind) = Self::parse_ip_link_kind(detail) {
+            return Err(ChvError::InvalidArgument {
+                field: "uplink_iface".to_string(),
+                reason: format!(
+                    "uplink {uplink:?} is a {kind} device; access-mode VLANs require a \
+                     physical/bond uplink"
+                ),
+            });
+        }
+        if Self::parse_ip_link_is_down(detail) {
+            return Err(ChvError::Precondition {
+                code: "UPLINK_DOWN".to_string(),
+                reason: format!(
+                    "uplink {uplink:?} is administratively down; bring the physical link up \
+                     before realizing a VLAN network on it"
+                ),
+            });
+        }
+        if let Some(master) = Self::parse_ip_link_master(detail) {
+            if Some(master) != allowed_master {
+                return Err(ChvError::Conflict {
+                    resource: "uplink".to_string(),
+                    id: format!(
+                        "uplink {uplink:?} is already enslaved to {master}; refusing to carry \
+                         guest L2 on a bridge port"
+                    ),
+                });
+            }
+        }
+        if Self::has_host_address(addresses) {
+            return Err(ChvError::Conflict {
+                resource: "uplink".to_string(),
+                id: format!(
+                    "uplink {uplink:?} carries a host IP address (management/migration NIC); \
+                     declare a dedicated physical/bond uplink instead"
+                ),
+            });
+        }
+        let uplink_mtu = Self::parse_ip_link_mtu(detail).unwrap_or(1500);
+        if uplink_mtu < network_mtu {
+            return Err(ChvError::Precondition {
+                code: "MTU_MISMATCH".to_string(),
+                reason: format!(
+                    "network MTU {network_mtu} exceeds uplink {uplink:?} MTU {uplink_mtu}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Pure decision half of the existing-subinterface check: a wrong tag is
+    /// drift and a non-VLAN device is a conflict; neither is silently reused.
+    fn validate_existing_vlan(
+        detail: &str,
+        subinterface: &str,
+        uplink: &str,
+        vlan_id: u32,
+    ) -> Result<(), ChvError> {
+        match Self::parse_ip_link_vlan_id(detail) {
+            Some(existing) if existing != vlan_id => Err(ChvError::Conflict {
+                resource: "vlan".to_string(),
+                id: format!(
+                    "{subinterface} already exists with VLAN tag {existing}, expected {vlan_id}"
+                ),
+            }),
+            Some(_) => match Self::parse_ip_link_parent(detail) {
+                Some(parent) if parent != uplink => Err(ChvError::Conflict {
+                    resource: "vlan".to_string(),
+                    id: format!(
+                        "{subinterface} is a VLAN on uplink {parent}, not {uplink}; \
+                         refusing to reuse the wrong L2"
+                    ),
+                }),
+                Some(_) => Ok(()),
+                None => Err(ChvError::Conflict {
+                    resource: "vlan".to_string(),
+                    id: format!(
+                        "{subinterface} exists with the expected tag but its parent uplink \
+                         cannot be proven; refusing to reuse it"
+                    ),
+                }),
+            },
+            None => Err(ChvError::Conflict {
+                resource: "vlan".to_string(),
+                id: format!("{subinterface} already exists but is not a VLAN subinterface"),
+            }),
+        }
+    }
+
+    /// Create or reuse `<uplink>.<vlan_id>`, refusing a pre-existing device
+    /// with the wrong tag (drift is a health failure, never a silent repin).
+    /// Returns `true` only when this call created the device, which is the
+    /// ownership bit teardown uses to decide whether deleting it is safe.
+    async fn ensure_vlan_subinterface(
+        subinterface: &str,
+        uplink: &str,
+        vlan_id: u32,
+        mtu: u32,
+    ) -> Result<bool, ChvError> {
+        let created = if Self::link_exists(subinterface).await {
+            let detail = Self::link_detail(subinterface).await?;
+            Self::validate_existing_vlan(&detail, subinterface, uplink, vlan_id)?;
+            false
+        } else {
+            let vlan = vlan_id.to_string();
+            Self::run_ip(&[
+                "link",
+                "add",
+                "link",
+                uplink,
+                "name",
+                subinterface,
+                "type",
+                "vlan",
+                "id",
+                &vlan,
+            ])
+            .await?;
+            true
+        };
+        let mtu_str = mtu.to_string();
+        Self::run_ip(&["link", "set", "dev", subinterface, "mtu", &mtu_str]).await?;
+        Self::run_ip(&["link", "set", "dev", subinterface, "up"]).await?;
+        Ok(created)
+    }
+
+    /// Alias stamped on a CHV-created/adopted bridge. Teardown only deletes a
+    /// bridge carrying this network's alias, so a journal-loss delete cannot
+    /// destroy an operator bridge that happens to share the derived name.
+    fn bridge_alias(network_id: &str) -> String {
+        format!("chv:network:{network_id}")
+    }
+
+    /// Whether an existing derived-name link may be adopted/stamped as this
+    /// network's bridge. `None` means yes; `Some((code, reason))` is a
+    /// fail-closed refusal. Adopting an operator bridge is supported, but only
+    /// when it really is a bridge and does not already carry another
+    /// network's CHV alias.
+    fn bridge_adoption_refusal(
+        detail: &str,
+        bridge_name: &str,
+        network_id: &str,
+    ) -> Option<(&'static str, String)> {
+        if Self::parse_ip_link_kind(detail) != Some("bridge") {
+            return Some((
+                "BRIDGE_NAME_CONFLICT",
+                format!("refusing to adopt {bridge_name}: the existing link is not a Linux bridge"),
+            ));
+        }
+        let alias = Self::bridge_alias(network_id);
+        if let Some(existing) = Self::parse_ip_link_alias(detail) {
+            if existing != alias && existing.starts_with("chv:network:") {
+                return Some((
+                    "BRIDGE_OWNED_BY_OTHER_NETWORK",
+                    format!(
+                        "refusing to adopt {bridge_name}: it already carries another \
+                         network's CHV ownership alias"
+                    ),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Verify the link is a Linux bridge carrying this network's CHV alias.
+    fn bridge_owned_by_network(detail: &str, network_id: &str) -> bool {
+        let alias = Self::bridge_alias(network_id);
+        Self::parse_ip_link_kind(detail) == Some("bridge")
+            && Self::parse_ip_link_alias(detail) == Some(alias.as_str())
     }
 
     async fn run_ip(args: &[&str]) -> Result<(), ChvError> {
@@ -1317,14 +1735,104 @@ impl NetworkExecutor for LinuxExecutor {
             }
         }
 
-        // Bridge
-        if !Self::bridge_exists(&spec.bridge_name).await {
+        // E03 (ADR-032): access-mode VLAN identity. Overlay and access-mode
+        // are mutually exclusive, and a tagged topology must never reach the
+        // bridge before its uplink and tag have been validated on this host.
+        let vlan_id = spec.vlan_id;
+        let requested_mtu = if spec.mtu == 0 { 1500 } else { spec.mtu };
+        let dhcp_mode = if spec.dhcp_mode.is_empty() {
+            "chv"
+        } else {
+            spec.dhcp_mode.as_str()
+        };
+        // Defence in depth with the handler's cluster-DHCP refusal: a declared
+        // shared segment must never get a CHV gateway/dnsmasq even if this
+        // executor is driven without re-validation.
+        let owns_gateway =
+            dhcp_mode == "chv" && !spec.migratable && spec.l2_segment_id.trim().is_empty();
+        let uplink = spec.uplink_iface.trim();
+        let cluster_l2 = vlan_id.is_some()
+            || spec.migratable
+            || !spec.l2_segment_id.trim().is_empty()
+            || !uplink.is_empty();
+        if spec.fabric.is_some() && cluster_l2 {
+            return Err(ChvError::InvalidArgument {
+                field: "fabric".to_string(),
+                reason: "a stretched-L2 fabric overlay and access-mode VLAN identity are \
+                         mutually exclusive"
+                    .to_string(),
+            });
+        }
+        if let Some(vlan) = vlan_id {
+            if !(1..=4094).contains(&vlan) {
+                return Err(ChvError::InvalidArgument {
+                    field: "vlan_id".to_string(),
+                    reason: format!("vlan_id {vlan} is outside the valid range 1-4094"),
+                });
+            }
+            if uplink.is_empty() {
+                return Err(ChvError::Precondition {
+                    code: "UPLINK_MISSING".to_string(),
+                    reason: "a tagged network requires an uplink_iface".to_string(),
+                });
+            }
+            Self::validate_vlan_uplink(uplink, requested_mtu, None).await?;
+        } else if !uplink.is_empty() {
+            // The untagged path may already have the uplink enslaved to this
+            // network's bridge from a prior apply; that master is the only
+            // allowed one.
+            Self::validate_vlan_uplink(uplink, requested_mtu, Some(&spec.bridge_name)).await?;
+        }
+
+        // Bridge. Adopting a pre-existing derived-name link is only safe when
+        // it really is a bridge owned by nobody else; refusing here keeps a
+        // name collision from stamping CHV ownership onto (and later deleting)
+        // an operator's unrelated device.
+        let bridge_existed = Self::bridge_exists(&spec.bridge_name).await;
+        if !bridge_existed {
             Self::run_ip(&["link", "add", &spec.bridge_name, "type", "bridge"]).await?;
         }
+        // Ownership marker: created or adopted here, the bridge is CHV's.
+        let alias = Self::bridge_alias(&spec.network_id);
+        if bridge_existed {
+            let detail = Self::link_detail(&spec.bridge_name).await?;
+            if let Some((code, reason)) =
+                Self::bridge_adoption_refusal(&detail, &spec.bridge_name, &spec.network_id)
+            {
+                return Err(ChvError::Precondition {
+                    code: code.to_string(),
+                    reason,
+                });
+            }
+        }
         Self::run_ip(&["link", "set", &spec.bridge_name, "up"]).await?;
+        Self::run_ip(&["link", "set", "dev", &spec.bridge_name, "alias", &alias]).await?;
 
-        // Assign gateway IP to bridge
-        if !spec.gateway_ip.is_empty() && !spec.subnet_cidr.is_empty() {
+        // Access-mode realization: create/reuse the tagged subinterface (or
+        // enslave the uplink directly for an untagged access network), set
+        // the network MTU on bridge/subinterface, and enslave it. VM taps
+        // stay untagged on this bridge (ADR-032 §2); no VLAN-aware filtering.
+        if vlan_id.is_some() || !uplink.is_empty() {
+            let mtu_str = requested_mtu.to_string();
+            Self::run_ip(&["link", "set", "dev", &spec.bridge_name, "mtu", &mtu_str]).await?;
+        }
+        let mut vlan_device_owned = false;
+        if let Some(vlan) = vlan_id {
+            let subinterface = Self::vlan_subinterface_name(uplink, vlan)?;
+            vlan_device_owned =
+                Self::ensure_vlan_subinterface(&subinterface, uplink, vlan, requested_mtu).await?;
+            Self::enslave_exclusively(&subinterface, &spec.bridge_name).await?;
+        } else if !uplink.is_empty() {
+            // Untagged access network: the uplink carries the native VLAN and
+            // is enslaved directly to the per-network bridge.
+            Self::enslave_exclusively(uplink, &spec.bridge_name).await?;
+        }
+
+        // Assign the gateway IP to the bridge only when CHV owns L3/DHCP. A
+        // migratable/external-DHCP network must use an external router
+        // (ADR-032 §4); assigning CHV's gateway there would duplicate the
+        // router's address across hosts.
+        if owns_gateway && !spec.gateway_ip.is_empty() && !spec.subnet_cidr.is_empty() {
             let prefix = spec.subnet_cidr.split('/').nth(1).unwrap_or("24");
             if let Err(e) = Self::run_ip(&[
                 "addr",
@@ -1347,6 +1855,18 @@ impl NetworkExecutor for LinuxExecutor {
                     );
                 }
             }
+        } else if !owns_gateway && !spec.gateway_ip.is_empty() && !spec.subnet_cidr.is_empty() {
+            // Best-effort removal of a previously CHV-owned gateway when the
+            // network moved to external/none DHCP. Absent is success.
+            let prefix = spec.subnet_cidr.split('/').nth(1).unwrap_or("24");
+            let _ = Self::run_ip(&[
+                "addr",
+                "del",
+                &format!("{}/{}", spec.gateway_ip, prefix),
+                "dev",
+                &spec.bridge_name,
+            ])
+            .await;
         }
 
         // Stretched-L2 fabric (ADR-021): realize the fabric plan BEFORE
@@ -1382,13 +1902,10 @@ impl NetworkExecutor for LinuxExecutor {
             binding_generation = Some(applied.binding_generation);
         }
 
-        // Start dnsmasq for DHCP. This is a hard failure: a topology that
-        // reports success while the DHCP server never bound is exactly the
-        // silent-success class that let rc.6/rc.7 claim a working network
-        // profile with no DHCP (B4, and its incomplete fix exposed by B8).
-        // The apply is idempotent, so the caller's retry is safe once the
-        // cause (capability, port conflict, missing binary) is cleared.
-        if !spec.subnet_cidr.is_empty() && !spec.gateway_ip.is_empty() {
+        // Start dnsmasq for DHCP only when CHV owns L3. An external/none DHCP
+        // cluster network must never get a CHV dnsmasq child (ADR-032 §5):
+        // two hosts on one L2 would hand out conflicting leases.
+        if owns_gateway && !spec.subnet_cidr.is_empty() && !spec.gateway_ip.is_empty() {
             Self::start_dnsmasq(
                 &spec.network_id,
                 &spec.bridge_name,
@@ -1397,6 +1914,12 @@ impl NetworkExecutor for LinuxExecutor {
                 tenant_mtu,
             )
             .await?;
+        } else {
+            // Moving to external/none DHCP or a migratable network must also
+            // stop a CHV dnsmasq left over from the previous intent: leaving
+            // it running would keep handing out leases on a shared L2.
+            // Idempotent when nothing is running.
+            Self::stop_dnsmasq(&spec.network_id).await;
         }
 
         // Namespace
@@ -1413,6 +1936,7 @@ impl NetworkExecutor for LinuxExecutor {
             tenant_mtu,
             fabric_plan_generation,
             binding_generation,
+            vlan_device_owned,
         })
     }
 
@@ -1482,8 +2006,47 @@ impl NetworkExecutor for LinuxExecutor {
         }
 
         if Self::bridge_exists(&state.bridge_name).await {
-            if let Err(e) = Self::run_ip(&["link", "del", "dev", &state.bridge_name]).await {
-                warn!(error = %e, "failed to delete bridge");
+            match Self::link_detail(&state.bridge_name).await {
+                Ok(detail) if Self::bridge_owned_by_network(&detail, network_id) => {
+                    if let Err(e) = Self::run_ip(&["link", "del", "dev", &state.bridge_name]).await
+                    {
+                        warn!(error = %e, "failed to delete bridge");
+                    }
+                }
+                Ok(_) => warn!(
+                    bridge = %state.bridge_name,
+                    "refusing to delete a bridge without this network's CHV ownership alias"
+                ),
+                Err(e) => warn!(
+                    bridge = %state.bridge_name,
+                    error = %e,
+                    "could not verify bridge ownership; leaving it in place"
+                ),
+            }
+        }
+
+        // E03: remove the access-mode subinterface after the bridge releases
+        // it. Only an interface CHV actually created is deleted: a
+        // pre-existing operator device that nwd validated and reused is not
+        // CHV's to remove (ADR-032 §5.6).
+        if let (Some(uplink), Some(vlan)) = (state.l2.uplink_iface.as_deref(), state.l2.vlan_id) {
+            if state.l2.vlan_device_owned {
+                if let Ok(subinterface) = Self::vlan_subinterface_name(uplink, vlan) {
+                    if Self::link_exists(&subinterface).await {
+                        if let Err(e) = Self::run_ip(&["link", "del", "dev", &subinterface]).await {
+                            warn!(
+                                subinterface = %subinterface,
+                                error = %e,
+                                "failed to delete VLAN subinterface"
+                            );
+                        }
+                    }
+                }
+            } else if let Ok(subinterface) = Self::vlan_subinterface_name(uplink, vlan) {
+                info!(
+                    subinterface = %subinterface,
+                    "preserving VLAN subinterface nwd did not create (operator-owned)"
+                );
             }
         }
 
@@ -1499,18 +2062,25 @@ impl NetworkExecutor for LinuxExecutor {
         Ok(DeleteOutcome { fabric_removed })
     }
 
-    async fn delete_local_topology_by_derived_names(&self, network_id: &str) {
+    async fn delete_local_topology_by_derived_names(
+        &self,
+        network_id: &str,
+        fallback_l2: Option<&crate::state::TopologyL2>,
+    ) {
         // Same local teardown as `delete_topology`, with every name DERIVED
         // from `network_id` because no TopologyState row survives the nwd
         // restart that got us here: namespace `ns-{network_id}` (the
         // executor's own convention, see `attach_vm_nic`), bridge via the
         // shared `bridge_name_for_network` (the same formula the agent
         // used when it ensured the topology), dnsmasq and the nft table
-        // already keyed by `network_id`. Existence-gated and warn-only: a
-        // network that never materialized on this node is a no-op, and a
-        // teardown failure is residue (loud), never an outage. The nft
-        // lock mirrors the state-row path so a concurrent firewall apply
-        // cannot race the table delete.
+        // already keyed by `network_id`. `fallback_l2` is the journaled
+        // access-mode identity the handler loads when available, so a
+        // journal-backed delete can still remove the VLAN subinterface CHV
+        // created; without it only the deterministic names are touched.
+        // Existence-gated and warn-only: a network that never materialized
+        // on this node is a no-op, and a teardown failure is residue
+        // (loud), never an outage. The nft lock mirrors the state-row path
+        // so a concurrent firewall apply cannot race the table delete.
         let _guard = self.nft_lock.lock().await;
         info!(
             network_id = %network_id,
@@ -1537,8 +2107,52 @@ impl NetworkExecutor for LinuxExecutor {
 
         let bridge_name = chv_common::bridge_name_for_network(network_id);
         if Self::bridge_exists(&bridge_name).await {
-            if let Err(e) = Self::run_ip(&["link", "del", "dev", &bridge_name]).await {
-                warn!(network_id, error = %e, "derived-names teardown: failed to delete bridge");
+            match Self::link_detail(&bridge_name).await {
+                Ok(detail) if Self::bridge_owned_by_network(&detail, network_id) => {
+                    if let Err(e) = Self::run_ip(&["link", "del", "dev", &bridge_name]).await {
+                        warn!(
+                            network_id,
+                            error = %e,
+                            "derived-names teardown: failed to delete bridge"
+                        );
+                    }
+                }
+                Ok(_) => warn!(
+                    network_id,
+                    bridge = %bridge_name,
+                    "derived-names teardown: bridge has no CHV ownership alias; leaving it in \
+                     place rather than deleting an operator device"
+                ),
+                Err(e) => warn!(
+                    network_id,
+                    bridge = %bridge_name,
+                    error = %e,
+                    "derived-names teardown: could not verify bridge ownership; leaving it"
+                ),
+            }
+        }
+
+        // A journaled access-mode topology carries the L2 identity and the
+        // ownership bit even when the in-memory state row is gone. Delete the
+        // derived subinterface only when nwd created it.
+        if let Some(l2) = fallback_l2 {
+            if l2.vlan_device_owned {
+                if let (Some(uplink), Some(vlan)) = (l2.uplink_iface.as_deref(), l2.vlan_id) {
+                    if let Ok(subinterface) = Self::vlan_subinterface_name(uplink, vlan) {
+                        if Self::link_exists(&subinterface).await {
+                            if let Err(e) =
+                                Self::run_ip(&["link", "del", "dev", &subinterface]).await
+                            {
+                                warn!(
+                                    network_id,
+                                    subinterface = %subinterface,
+                                    error = %e,
+                                    "derived-names teardown: failed to delete VLAN subinterface"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1566,17 +2180,52 @@ impl NetworkExecutor for LinuxExecutor {
     ) -> Result<String, ChvError> {
         let bridge_ok = Self::bridge_exists(&state.bridge_name).await;
         let ns_ok = Self::namespace_exists(&state.namespace_name).await;
+        let mut vlan_ok = true;
+        let mut vlan_reason = String::new();
+        if let (Some(uplink), Some(vlan)) = (state.l2.uplink_iface.as_deref(), state.l2.vlan_id) {
+            vlan_ok = false;
+            if let Ok(subinterface) = Self::vlan_subinterface_name(uplink, vlan) {
+                match Self::link_detail(&subinterface).await {
+                    Ok(detail) => match Self::parse_ip_link_vlan_id(&detail) {
+                        Some(actual) if actual == vlan => vlan_ok = true,
+                        Some(actual) => {
+                            vlan_reason = format!("VLAN tag drift: expected {vlan}, found {actual}")
+                        }
+                        None => vlan_reason = format!("{subinterface} is not a VLAN subinterface"),
+                    },
+                    Err(_) => vlan_reason = format!("missing subinterface {subinterface}"),
+                }
+            }
+        } else if let Some(uplink) = state.l2.uplink_iface.as_deref() {
+            // Untagged access network: the physical uplink must stay enslaved
+            // to the per-network bridge.
+            vlan_ok = match Self::link_detail(uplink).await {
+                Ok(detail) => Self::parse_ip_link_master(&detail)
+                    .is_some_and(|master| master == state.bridge_name),
+                Err(_) => false,
+            };
+            if !vlan_ok {
+                vlan_reason = format!("uplink {uplink} is not enslaved to {}", state.bridge_name);
+            }
+        }
 
-        if bridge_ok && ns_ok {
+        if bridge_ok && ns_ok && vlan_ok {
             return Ok("healthy".to_string());
         }
 
         let mut missing = Vec::new();
         if !bridge_ok {
-            missing.push("bridge");
+            missing.push("bridge".to_string());
         }
         if !ns_ok {
-            missing.push("namespace");
+            missing.push("namespace".to_string());
+        }
+        if !vlan_ok {
+            missing.push(if vlan_reason.is_empty() {
+                "vlan".to_string()
+            } else {
+                vlan_reason
+            });
         }
         Ok(format!("degraded: missing {}", missing.join(", ")))
     }
@@ -1604,7 +2253,9 @@ impl NetworkExecutor for LinuxExecutor {
         if !tap_exists {
             Self::run_ip(&["tuntap", "add", "dev", &tap_name, "mode", "tap"]).await?;
         }
-        Self::run_ip(&["link", "set", "dev", &tap_name, "master", bridge_name]).await?;
+        // Fail closed when an existing tap is enslaved to a different bridge:
+        // silently reparenting would attach the guest to another network's L2.
+        Self::enslave_exclusively(&tap_name, bridge_name).await?;
         Self::run_ip(&["link", "set", "dev", &tap_name, "up"]).await?;
 
         // Fabric-backed topologies carry the tenant MTU onto the TAP so
@@ -2115,6 +2766,270 @@ mod tests {
         }
     }
 
+    /// Physical uplink detail (`ip -d -o link show eno1` shape).
+    fn physical_uplink(mtu: u32) -> String {
+        format!(
+            "2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu {mtu} qdisc mq state UP \
+             mode DEFAULT group default qlen 1000\\    link/ether 00:11:22:33:44:55 brd \
+             ff:ff:ff:ff:ff:ff promiscuity 0 allmulti 0 minmtu 68 maxmtu 9702"
+        )
+    }
+
+    #[test]
+    fn vlan_subinterface_name_is_deterministic_and_fits_ifnamsiz() {
+        assert_eq!(
+            LinuxExecutor::vlan_subinterface_name("eno1", 100).unwrap(),
+            "eno1.100"
+        );
+        // 15 chars is the Linux IFNAMSIZ limit (including NUL), so a name of
+        // exactly 15 chars is accepted and anything longer is refused.
+        let fifteen = "abcdefghij.4094"; // 10 + 1 + 4 = 15
+        assert_eq!(fifteen.len(), 15);
+        assert!(LinuxExecutor::vlan_subinterface_name("abcdefghij", 4094).is_ok());
+        let err = LinuxExecutor::vlan_subinterface_name("abcdefghijk", 4094).unwrap_err();
+        assert!(
+            err.to_string().contains("IFNAMSIZ"),
+            "an over-long subinterface name must be refused, got {err}"
+        );
+    }
+
+    #[test]
+    fn parses_mtu_vlan_tag_kind_and_master() {
+        let vlan_detail = "5: eno1.100@eno1: <BROADCAST,MULTICAST,UP> mtu 9000 qdisc \
+                           noqueue state UP\\    link/ether 00:11:22:33:44:55 brd \
+                           ff:ff:ff:ff:ff:ff\\    vlan protocol 802.1Q id 100 \
+                           <REORDER_HDR> numtxqueues 1";
+        assert_eq!(LinuxExecutor::parse_ip_link_mtu(vlan_detail), Some(9000));
+        assert_eq!(LinuxExecutor::parse_ip_link_vlan_id(vlan_detail), Some(100));
+        assert_eq!(LinuxExecutor::parse_ip_link_kind(vlan_detail), Some("vlan"));
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_parent(vlan_detail),
+            Some("eno1")
+        );
+
+        let bridged = "9: tap-abc: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc fq_codel \
+                       master br-net state UP\\    link/ether aa:bb:cc:dd:ee:ff brd \
+                       ff:ff:ff:ff:ff:ff";
+        assert_eq!(LinuxExecutor::parse_ip_link_kind(bridged), None);
+        assert_eq!(LinuxExecutor::parse_ip_link_master(bridged), Some("br-net"));
+        assert_eq!(LinuxExecutor::parse_ip_link_vlan_id(bridged), None);
+
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_kind(&physical_uplink(9000)),
+            None
+        );
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_master(&physical_uplink(9000)),
+            None
+        );
+    }
+
+    #[test]
+    fn uplink_gate_refuses_bridge_and_small_mtu() {
+        // A physical uplink with enough MTU is accepted.
+        assert!(LinuxExecutor::validate_uplink_detail(
+            &physical_uplink(9000),
+            "",
+            "eno1",
+            1500,
+            None
+        )
+        .is_ok());
+        assert!(LinuxExecutor::validate_uplink_detail(
+            &physical_uplink(1500),
+            "",
+            "eno1",
+            1500,
+            None
+        )
+        .is_ok());
+
+        // A bridge/VLAN/tap is never a legal access-mode uplink.
+        let bridge_detail = "3: br0: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue \
+                             state UP\\    link/ether 00:11:22:33:44:55 brd \
+                             ff:ff:ff:ff:ff:ff\\    bridge forward_delay 1500";
+        let err = LinuxExecutor::validate_uplink_detail(bridge_detail, "", "br0", 1500, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("bridge"), "got {err}");
+
+        // Other virtual kinds are refused the same way; only a physical NIC or
+        // a bond may carry an access-mode subinterface.
+        let dummy_detail = "4: dummy0: <BROADCAST,NOARP,UP> mtu 9000 qdisc noqueue \
+                            state UNKNOWN\\    link/ether 5a:11:22:33:44:55 brd \
+                            ff:ff:ff:ff:ff:ff\\    dummy numtxqueues 1";
+        let err = LinuxExecutor::validate_uplink_detail(dummy_detail, "", "dummy0", 1500, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("dummy"), "got {err}");
+        assert!(
+            LinuxExecutor::validate_uplink_detail(
+                "7: bond0: <BROADCAST,MULTICAST,UP> mtu 9000 qdisc noqueue state UP\\    \
+                 link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    bond mode 802.3ad",
+                "",
+                "bond0",
+                9000,
+                None
+            )
+            .is_ok(),
+            "a bond is a legal access-mode uplink"
+        );
+
+        // A down link has nowhere to forward frames.
+        let down = "2: eno1: <BROADCAST,MULTICAST> mtu 9000 qdisc mq state DOWN mode \
+                    DEFAULT group default qlen 1000\\    \
+                    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff";
+        let err = LinuxExecutor::validate_uplink_detail(down, "", "eno1", 1500, None).unwrap_err();
+        assert!(err.to_string().contains("UPLINK_DOWN"), "got {err}");
+
+        // An already-mastered interface belongs to another L2.
+        let mastered = "2: eno1: <BROADCAST,MULTICAST,UP> mtu 9000 qdisc mq master br-mgmt \
+                        state UP\\    link/ether 00:11:22:33:44:55 brd \
+                        ff:ff:ff:ff:ff:ff";
+        let err =
+            LinuxExecutor::validate_uplink_detail(mastered, "", "eno1", 1500, None).unwrap_err();
+        assert!(err.to_string().contains("already enslaved"), "got {err}");
+        // The untagged re-ensure path may see its own bridge as master.
+        assert!(
+            LinuxExecutor::validate_uplink_detail(mastered, "", "eno1", 1500, Some("br-mgmt"))
+                .is_ok()
+        );
+
+        // An IP-bearing uplink is a management/migration NIC: host L3 must
+        // never be repurposed as guest L2. IPv6 link-local is auto-assigned
+        // and is not host configuration.
+        let ipv4 = "2: eno1    inet 192.0.2.10/24 brd 192.0.2.255 scope global eno1\n";
+        let err =
+            LinuxExecutor::validate_uplink_detail(&physical_uplink(9000), ipv4, "eno1", 1500, None)
+                .unwrap_err();
+        assert!(err.to_string().contains("host IP address"), "got {err}");
+        let ipv6 = "2: eno1    inet6 2001:db8::10/64 scope global\n";
+        let err =
+            LinuxExecutor::validate_uplink_detail(&physical_uplink(9000), ipv6, "eno1", 1500, None)
+                .unwrap_err();
+        assert!(err.to_string().contains("host IP address"), "got {err}");
+        let link_local = "2: eno1    inet6 fe80::1/64 scope link\n";
+        assert!(LinuxExecutor::validate_uplink_detail(
+            &physical_uplink(9000),
+            link_local,
+            "eno1",
+            1500,
+            None
+        )
+        .is_ok());
+
+        // An uplink smaller than the network MTU is refused, naming both.
+        let err =
+            LinuxExecutor::validate_uplink_detail(&physical_uplink(1400), "", "eno1", 9000, None)
+                .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("9000") && text.contains("1400"), "got {text}");
+        assert!(text.contains("MTU_MISMATCH"), "got {text}");
+    }
+
+    #[test]
+    fn bridge_ownership_requires_the_network_alias() {
+        let owned = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                     link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                     alias chv:network:net numtxqueues 1\\    bridge forward_delay 1500";
+        assert!(LinuxExecutor::bridge_owned_by_network(owned, "net"));
+        assert!(!LinuxExecutor::bridge_owned_by_network(owned, "other"));
+        let foreign = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                       link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                       bridge forward_delay 1500";
+        assert!(!LinuxExecutor::bridge_owned_by_network(foreign, "net"));
+    }
+
+    #[test]
+    fn bridge_adoption_requires_a_real_bridge_and_no_foreign_alias() {
+        let bridge = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                      link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                      bridge forward_delay 1500";
+        // An operator bridge with no CHV alias is adoptable.
+        assert_eq!(
+            LinuxExecutor::bridge_adoption_refusal(bridge, "br-net", "net"),
+            None
+        );
+        // The same bridge already stamped for this network is still adoptable.
+        let own = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                   link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                   alias chv:network:net numtxqueues 1\\    bridge forward_delay 1500";
+        assert_eq!(
+            LinuxExecutor::bridge_adoption_refusal(own, "br-net", "net"),
+            None
+        );
+        // Another network's alias must never be overwritten.
+        let foreign = "3: br-net: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                       link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    \
+                       alias chv:network:other numtxqueues 1\\    bridge forward_delay 1500";
+        let (code, reason) =
+            LinuxExecutor::bridge_adoption_refusal(foreign, "br-net", "net").unwrap();
+        assert_eq!(code, "BRIDGE_OWNED_BY_OTHER_NETWORK");
+        assert!(reason.contains("another"), "{reason}");
+
+        // A non-bridge link that happens to have the derived name is refused
+        // before CHV stamps ownership onto it.
+        let veth = "3: br-net@if2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP\\    \
+                    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\    veth";
+        let (code, reason) = LinuxExecutor::bridge_adoption_refusal(veth, "br-net", "net").unwrap();
+        assert_eq!(code, "BRIDGE_NAME_CONFLICT");
+        assert!(reason.contains("not a Linux bridge"), "{reason}");
+    }
+
+    #[test]
+    fn existing_subinterface_is_reused_only_with_the_same_tag() {
+        let correct = "5: eno1.100@eno1: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc \
+                       noqueue state UP\\    link/ether 00:11:22:33:44:55 brd \
+                       ff:ff:ff:ff:ff:ff\\    vlan protocol 802.1Q id 100 <REORDER_HDR>";
+        assert!(LinuxExecutor::validate_existing_vlan(correct, "eno1.100", "eno1", 100).is_ok());
+
+        let wrong = "5: eno1.100@eno1: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc \
+                     noqueue state UP\\    link/ether 00:11:22:33:44:55 brd \
+                     ff:ff:ff:ff:ff:ff\\    vlan protocol 802.1Q id 200 <REORDER_HDR>";
+        let err =
+            LinuxExecutor::validate_existing_vlan(wrong, "eno1.100", "eno1", 100).unwrap_err();
+        assert!(err.to_string().contains("200"), "got {err}");
+
+        // Same name and tag, but a different parent uplink: reusing it would
+        // silently realize a different L2.
+        let wrong_parent = "5: eno1.100@eno2: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc \
+                            noqueue state UP\\    link/ether 00:11:22:33:44:55 brd \
+                            ff:ff:ff:ff:ff:ff\\    vlan protocol 802.1Q id 100 <REORDER_HDR>";
+        let err = LinuxExecutor::validate_existing_vlan(wrong_parent, "eno1.100", "eno1", 100)
+            .unwrap_err();
+        assert!(err.to_string().contains("eno2"), "got {err}");
+        assert!(
+            err.to_string().contains("wrong L2"),
+            "wrong-parent drift must be refused: {err}"
+        );
+
+        let not_vlan = physical_uplink(1500);
+        let err =
+            LinuxExecutor::validate_existing_vlan(&not_vlan, "eno1.100", "eno1", 100).unwrap_err();
+        assert!(
+            err.to_string().contains("not a VLAN subinterface"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn parse_ip_link_master_line_ignores_continuation_lines() {
+        // The header line yields the device name, dropping the peer suffix.
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_master_line(
+                "355: veth12ab@if2: <BROADCAST,MULTICAST,UP> mtu 1500 master br-x"
+            ),
+            Some("veth12ab".to_string())
+        );
+        // Continuation lines must not widen the owned-interface set.
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_master_line("    altname enp0s18"),
+            None
+        );
+        assert_eq!(
+            LinuxExecutor::parse_ip_link_master_line("    link/ether aa:bb:cc:dd:ee:ff"),
+            None
+        );
+    }
+
     /// The journal half of expose/withdraw, exercised without root/nft:
     /// recording an exposure writes the durable entry, withdrawing the last
     /// one removes it. (The nft install itself is covered by the host-gated
@@ -2521,7 +3436,7 @@ mod tests {
         assert!(store.path_for("net-delete-journal").exists());
 
         executor
-            .delete_local_topology_by_derived_names("net-delete-journal")
+            .delete_local_topology_by_derived_names("net-delete-journal", None)
             .await;
 
         assert!(
@@ -2727,6 +3642,7 @@ mod tests {
             vtep_endpoints: vec![],
             overlay_type,
             fabric: Some(FabricPlan::default()),
+            ..Default::default()
         }
     }
 
@@ -2830,6 +3746,7 @@ mod tests {
             tenant_mtu: Some(1380),
             fabric_plan_generation: Some(1),
             binding_generation: Some(1),
+            l2: crate::state::TopologyL2::default(),
         }
     }
 

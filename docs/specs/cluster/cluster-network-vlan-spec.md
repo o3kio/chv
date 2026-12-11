@@ -320,7 +320,9 @@ every refusal with its typed reason. Alerts: any cluster network with
 ## 13. Rollback
 
 `network.vlan.enabled` defaults off. Disabling stops new VLAN network creation;
-existing realizations remain until explicitly removed. `vlan_id` is immutable,
+existing realizations remain until explicitly removed. A restart while the gate
+is disabled preserves a journaled access topology (no re-apply), warns, and
+keeps nwd serving so a disabled gate cannot become a crash/respawn loop. `vlan_id` is immutable,
 so rolling back a bad tag means creating a new network, migrating eligible VMs,
 and removing the old one after taps detach. `RemoveNetwork` refuses while taps
 exist; there is no "force remove" in v1 (force would silently orphan guest
