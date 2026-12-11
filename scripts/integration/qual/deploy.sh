@@ -852,13 +852,13 @@ NODE_LIST="$(qual_chvctl node list --output json 2>/dev/null || true)"
 qual_info "node list: ${NODE_LIST}"
 assert_contains "node enrolled and visible via BFF" "$NODE_LIST" "${NODE_ID}" || true
 assert_contains "node state TenantReady" "$NODE_LIST" "TenantReady" || true
-assert_contains "node health Healthy" "$NODE_LIST" '"health": "Healthy"' || true
+assert_contains "node health healthy" "$NODE_LIST" '"health": "healthy"' || true
 
 # NOTE: `chvctl health check|cluster|report` all target /v1/health* routes
 # that the BFF-backed control-plane HTTP surface does not implement (501/
 # 404 NOT_IMPLEMENTED) — a chvctl/BFF surface gap recorded in the M4.1
 # evidence and tracked in an issue, not a deployment failure. The node-list
-# checks above (state TenantReady + health Healthy) are the readiness gate.
+# checks above (state TenantReady + health healthy) are the readiness gate.
 
 # ---------------------------------------------------------------------------
 # 5. Deployment map (for scenario scripts) + summary

@@ -673,7 +673,7 @@ assert_one_ch_process "Leg E after cold reconcile"
 assert_vm_identity "Leg E" "Running"
 NODE_JSON="$(qual_chvctl --output json node list 2>/dev/null || true)"
 assert_contains "Leg E: node visible after stack restart" "$NODE_JSON" "$QUAL_NODE_ID" || true
-assert_contains "Leg E: node health Healthy" "$NODE_JSON" '"health": "Healthy"' || true
+assert_contains "Leg E: node health healthy" "$NODE_JSON" '"health": "healthy"' || true
 OPS_E="$(ops_snapshot)"
 assert_ops_unchanged "Leg E: full stack restart" "$OPS_D" "$OPS_E"
 save_console_evidence "after-cold-reconcile"
