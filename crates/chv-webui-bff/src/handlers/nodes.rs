@@ -13,7 +13,7 @@ use chv_controlplane_types::domain::{
     ActorId, EventSeverity, EventType, NodeId, ResourceId, ResourceKind,
 };
 
-use chv_controlplane_types::cluster::{derive_node_health, node_is_schedulable};
+use chv_controlplane_types::cluster::{contract_health, derive_node_health, node_is_schedulable};
 
 pub async fn list_nodes(
     BearerToken(_claims): BearerToken,
@@ -30,13 +30,12 @@ pub async fn list_nodes(
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
         .clamp(1, 200);
-    let cache_key = format!("nodes:list:{}:{}", page, page_size);
-    if let Some(cached) = state.cache.get(&cache_key).await {
-        return Ok(Json(
-            serde_json::from_str(&cached).map_err(|e| BffError::Internal(e.to_string()))?,
-        ));
-    }
-
+    // This route renders derived facts (`operator_health`,
+    // `placement_projection`, `identity_revoked`, evidence age) from the
+    // current clock and denylist. Caching the rendered body would serve a
+    // stale `Healthy`/`schedulable: true` across a D-CL3 boundary or a
+    // revocation, so the list is always rebuilt. `get_node` is uncached for
+    // the same reason.
     let offset = (page - 1) * page_size;
     let total_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
@@ -95,7 +94,19 @@ pub async fn list_nodes(
             CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
             COALESCE(ni.storage_classes, '') AS storage_classes,
             COALESCE(ni.network_capabilities, '') AS network_capabilities,
-            COALESCE(ni.labels, '') AS labels
+            COALESCE(ni.labels, '') AS labels,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM node_certificate_revocations r
+                WHERE (
+                    n.certificate_serial IS NOT NULL
+                    AND TRIM(n.certificate_serial) <> ''
+                    AND r.certificate_serial = n.certificate_serial
+                ) OR (
+                    n.server_certificate_serial IS NOT NULL
+                    AND TRIM(n.server_certificate_serial) <> ''
+                    AND r.certificate_serial = n.server_certificate_serial
+                )
+            ) THEN 1 ELSE 0 END AS identity_revoked
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
@@ -127,7 +138,8 @@ pub async fn list_nodes(
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
-            let placement = placement_projection(&r);
+            let identity_revoked = r.identity_revoked != 0;
+            let placement = placement_projection(&r, identity_revoked);
             let schedulable = placement
                 .get("schedulable")
                 .and_then(serde_json::Value::as_bool)
@@ -137,7 +149,7 @@ pub async fn list_nodes(
                 "name": r.name,
                 "cluster": "",
                 "state": r.state,
-                "health": r.health,
+                "health": operator_health(&r),
                 "cpu": r.cpu,
                 "memory": r.memory,
                 "storage": r.storage,
@@ -148,6 +160,7 @@ pub async fn list_nodes(
                 "alerts": r.alerts,
                 "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
                 "schedulable": schedulable,
+                "identity_revoked": identity_revoked,
                 "placement": placement,
             })
         })
@@ -165,9 +178,6 @@ pub async fn list_nodes(
             "applied": {}
         },
     }));
-    if let Ok(json) = serde_json::to_string(&response.0) {
-        state.cache.set(&cache_key, json).await;
-    }
     Ok(response)
 }
 
@@ -231,7 +241,19 @@ pub async fn get_node(
             CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
             COALESCE(ni.storage_classes, '') AS storage_classes,
             COALESCE(ni.network_capabilities, '') AS network_capabilities,
-            COALESCE(ni.labels, '') AS labels
+            COALESCE(ni.labels, '') AS labels,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM node_certificate_revocations r
+                WHERE (
+                    n.certificate_serial IS NOT NULL
+                    AND TRIM(n.certificate_serial) <> ''
+                    AND r.certificate_serial = n.certificate_serial
+                ) OR (
+                    n.server_certificate_serial IS NOT NULL
+                    AND TRIM(n.server_certificate_serial) <> ''
+                    AND r.certificate_serial = n.server_certificate_serial
+                )
+            ) THEN 1 ELSE 0 END AS identity_revoked
         FROM nodes n
         LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
         LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
@@ -386,7 +408,7 @@ pub async fn get_node(
                 json!({"id": "tasks", "label": "Tasks", "count": tasks_json.len()}),
                 json!({"id": "configuration", "label": "Configuration"}),
             ];
-            let placement = placement_projection(&r);
+            let placement = placement_projection(&r, r.identity_revoked != 0);
             let schedulable = placement
                 .get("schedulable")
                 .and_then(serde_json::Value::as_bool)
@@ -399,7 +421,7 @@ pub async fn get_node(
                     "name": r.name,
                     "cluster": "",
                     "state": r.state,
-                    "health": r.health,
+                    "health": operator_health(&r),
                     "version": r.version,
                     "cpu": r.cpu,
                     "memory": r.memory,
@@ -409,6 +431,7 @@ pub async fn get_node(
                     "scheduling": !r.scheduling_paused,
                     "hypervisor_capabilities": parse_caps(&r.hypervisor_capabilities),
                     "schedulable": schedulable,
+                    "identity_revoked": r.identity_revoked != 0,
                     "placement": placement,
                 },
                 "sections": sections,
@@ -554,14 +577,18 @@ pub async fn enroll_node(
 /// {"node_id":"node-a","certificate_serial":"0a3f7b2c","reason":"host compromise"}
 /// ```
 ///
-/// `certificate_serial` is optional and defaults to the serial currently
-/// recorded for the node; operators should pass it explicitly when revoking a
-/// stale/previous certificate. `expires_at` (RFC 3339) is optional pruning
-/// metadata only — a row always denies its serial regardless of that value.
+/// `certificate_serial` is optional. When omitted, the request **contains the
+/// node**: every serial ever issued to it in the durable history — current
+/// client/server, the bounded predecessor, and superseded rotation generations
+/// still inside their validity window — is denylisted in one transaction.
+/// When supplied, only that serial is denylisted, so an operator can retire a
+/// stale/previous certificate without taking down the node's current identity.
+/// `expires_at` (RFC 3339) is optional pruning metadata only — a row always
+/// denies its serial regardless of that value.
 ///
-/// Idempotent: a repeat request for an already-revoked serial returns 200 with
+/// Idempotent: a repeat request for already-revoked serials returns 200 with
 /// `already_revoked: true`, keeps the original reason/time/actor, and does not
-/// duplicate the audit event. Revoking also burns certificate rotation for the
+/// duplicate audit events. Revoking also burns certificate rotation for the
 /// serial: the store's compare-and-swap refuses it, forcing re-enrollment.
 pub async fn revoke_node_certificate(
     BearerToken(claims): BearerToken,
@@ -608,17 +635,35 @@ pub async fn revoke_node_certificate(
         })?;
     }
 
-    // Verify the node exists and resolve the default serial. A missing node is
-    // a 404 (likely a typo); a legacy row with no serial requires an explicit
-    // serial because guessing is not safe.
-    let recorded_serial = state.node_repo.get_certificate_serial(&node_id).await?;
-    let certificate_serial = match payload
+    // Verify the node exists and read both recorded identities. A missing node
+    // is a 404 (likely a typo). The node-client serial is the compatibility
+    // `certificate_serial`/`active_serial`; the node-server serial is the
+    // second identity.
+    let recorded = state.node_repo.get_certificate_serials(&node_id).await?;
+    let recorded_client = recorded
+        .certificate_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|serial| !serial.is_empty());
+    let recorded_server = recorded
+        .server_certificate_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|serial| !serial.is_empty());
+    let legacy_client_only = recorded_server.is_none();
+
+    let repo = CertificateRevocationRepository::new(state.pool.clone());
+
+    // Explicit serial: keep the single-serial semantics. An operator may be
+    // revoking a stale/previous certificate, and must not silently take down
+    // the node's other (current) identity.
+    if let Some(raw) = payload
         .get("certificate_serial")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(raw) => normalize_chv_certificate_serial(raw).ok_or_else(|| {
+        let certificate_serial = normalize_chv_certificate_serial(raw).ok_or_else(|| {
             BffError::BadRequest(format!(
                 "certificate_serial must be the canonical CHV serial stored in \
                  nodes.certificate_serial: exactly 8 lowercase hex characters (e.g. \
@@ -627,89 +672,181 @@ pub async fn revoke_node_certificate(
                  revoking it would create a row that no certificate matches. Read \
                  nodes.certificate_serial instead."
             ))
-        })?,
-        None => recorded_serial.clone().ok_or_else(|| {
-            BffError::BadRequest(format!(
-                "node {node_id} has no recorded certificate serial (legacy enrollment); \
-                 pass certificate_serial explicitly"
-            ))
-        })?,
-    };
+        })?;
 
-    let repo = CertificateRevocationRepository::new(state.pool.clone());
-    let outcome = repo
-        .revoke(&RevokeCertificateInput {
-            certificate_serial: &certificate_serial,
-            node_id: node_id.as_str(),
-            reason,
-            revoked_by: Some(claims.username.as_str()),
-            revoked_at: None,
-            expires_at,
-        })
-        .await?;
-
-    // Audit trail: durable event plus the structured tracing target. Emit only
-    // on the first revocation so retries cannot inflate the journal. Both are
-    // best-effort because the security boundary (the denylist row) is already
-    // committed.
-    if !outcome.already_revoked {
-        tracing::warn!(
-            target: "audit",
-            user = %claims.username,
-            action = "revoke_node_certificate",
-            resource_kind = "node",
-            resource_id = %node_id,
-            certificate_serial = %certificate_serial,
-            reason = %reason,
-            "node certificate revoked"
-        );
-
-        let event = EventAppendInput {
-            occurred_unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or_default(),
-            event_type: EventType::Audit,
-            severity: EventSeverity::Warning,
-            resource_kind: Some(ResourceKind::Node),
-            resource_id: ResourceId::new(node_id.as_str().to_string()).ok(),
-            node_id: Some(node_id.clone()),
-            operation_id: None,
-            actor_id: ActorId::new(claims.username.clone()).ok(),
-            requested_by: Some(claims.username.clone()),
-            correlation_id: None,
-            message: format!(
-                "node certificate revoked for {node_id} (serial {certificate_serial}): {reason}"
-            ),
-            details: Some(
-                json!({
-                    "certificate_serial": certificate_serial,
-                    "reason": reason,
-                    "expires_at": expires_at,
-                })
-                .to_string(),
-            ),
+        let outcome = repo
+            .revoke(&RevokeCertificateInput {
+                certificate_serial: &certificate_serial,
+                node_id: node_id.as_str(),
+                reason,
+                revoked_by: Some(claims.username.as_str()),
+                revoked_at: None,
+                expires_at,
+            })
+            .await?;
+        let newly_revoked: Vec<String> = if outcome.already_revoked {
+            Vec::new()
+        } else {
+            vec![certificate_serial.clone()]
         };
-        if let Err(error) = state.event_repo.append(&event).await {
-            tracing::warn!(
-                %error,
-                node_id = %node_id,
-                "failed to append certificate-revocation audit event"
-            );
-        }
+        emit_revocation_audit(
+            &state,
+            &claims.username,
+            &node_id,
+            reason,
+            expires_at,
+            &newly_revoked,
+        )
+        .await;
+
+        let revocation = outcome.revocation;
+        // The list/detail projections are derived from the denylist. Make the
+        // next read observe the revocation immediately even though the list
+        // route itself no longer caches rendered bodies.
+        state.cache.invalidate("nodes:").await;
+        state.cache.invalidate("overview").await;
+        return Ok(Json(json!({
+            "node_id": revocation.node_id,
+            "certificate_serial": revocation.certificate_serial,
+            "revoked_serials": [certificate_serial],
+            "newly_revoked_serials": newly_revoked,
+            "legacy_client_only": legacy_client_only,
+            "reason": revocation.reason,
+            "revoked_at": revocation.revoked_at,
+            "revoked_by": revocation.revoked_by,
+            "expires_at": revocation.expires_at,
+            "already_revoked": outcome.already_revoked,
+            "active_serial": recorded.certificate_serial,
+        })));
     }
 
-    let revocation = outcome.revocation;
+    // Default: contain the node. Revoke every recorded identity and every
+    // serial in the durable issuance history in one transaction, so a
+    // compromise cannot leave a superseded-but-unexpired generation usable.
+    if recorded_client.is_none() && recorded_server.is_none() {
+        return Err(BffError::BadRequest(format!(
+            "node {node_id} has no recorded certificate serials (legacy enrollment); \
+             pass certificate_serial explicitly"
+        )));
+    }
+
+    let outcome = repo
+        .revoke_node_identities(
+            node_id.as_str(),
+            reason,
+            Some(claims.username.as_str()),
+            None,
+            expires_at,
+        )
+        .await?;
+    let already_revoked = outcome.newly_revoked.is_empty();
+
+    // One audit event per newly denied serial: the journal names every
+    // generation this containment retired, and a retry emits none.
+    for serial in &outcome.newly_revoked {
+        emit_revocation_audit(
+            &state,
+            &claims.username,
+            &node_id,
+            reason,
+            expires_at,
+            std::slice::from_ref(serial),
+        )
+        .await;
+    }
+
+    // Report every identity this request targeted, in current, predecessor,
+    // then issuance-history order, so a repeat still names the full set.
+    let revoked_serials = outcome.targeted_serials;
+    // `revoke_node_identities` committed at least one row (the check above
+    // guaranteed a serial existed) and the primary row is the compatibility
+    // shape for old clients. Read it after commit so reason/actor/timestamp
+    // reflect the first authoritative revocation, not a retry.
+    let primary_serial = revoked_serials.first().ok_or_else(|| {
+        BffError::Internal("revocation committed without a recorded serial".into())
+    })?;
+    let primary = repo
+        .get(primary_serial)
+        .await?
+        .ok_or_else(|| BffError::Internal("revocation row vanished after commit".into()))?;
+
+    state.cache.invalidate("nodes:").await;
+    state.cache.invalidate("overview").await;
     Ok(Json(json!({
-        "node_id": revocation.node_id,
-        "certificate_serial": revocation.certificate_serial,
-        "reason": revocation.reason,
-        "revoked_at": revocation.revoked_at,
-        "revoked_by": revocation.revoked_by,
-        "expires_at": revocation.expires_at,
-        "already_revoked": outcome.already_revoked,
-        "active_serial": recorded_serial,
+        "node_id": primary.node_id,
+        "certificate_serial": primary.certificate_serial,
+        "revoked_serials": revoked_serials,
+        "newly_revoked_serials": outcome.newly_revoked,
+        "legacy_client_only": legacy_client_only,
+        "reason": primary.reason,
+        "revoked_at": primary.revoked_at,
+        "revoked_by": primary.revoked_by,
+        "expires_at": primary.expires_at,
+        "already_revoked": already_revoked,
+        "active_serial": recorded.certificate_serial,
     })))
+}
+
+/// Record one audit event for a revocation request.
+///
+/// Best-effort: the security boundary (the denylist row) is already committed,
+/// so a failed audit append is logged rather than turned into a false failure.
+/// Only newly-denied serials are emitted, so a retry cannot inflate the
+/// journal, and every newly denied serial is named.
+async fn emit_revocation_audit(
+    state: &AppState,
+    actor: &str,
+    node_id: &NodeId,
+    reason: &str,
+    expires_at: Option<&str>,
+    newly_revoked: &[String],
+) {
+    if newly_revoked.is_empty() {
+        return;
+    }
+    let serials = newly_revoked.join(", ");
+    tracing::warn!(
+        target: "audit",
+        user = %actor,
+        action = "revoke_node_certificate",
+        resource_kind = "node",
+        resource_id = %node_id,
+        certificate_serials = %serials,
+        reason = %reason,
+        "node certificate(s) revoked"
+    );
+
+    let event = EventAppendInput {
+        occurred_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default(),
+        event_type: EventType::Audit,
+        severity: EventSeverity::Warning,
+        resource_kind: Some(ResourceKind::Node),
+        resource_id: ResourceId::new(node_id.as_str().to_string()).ok(),
+        node_id: Some(node_id.clone()),
+        operation_id: None,
+        actor_id: ActorId::new(actor.to_string()).ok(),
+        requested_by: Some(actor.to_string()),
+        correlation_id: None,
+        message: format!("node certificate revoked for {node_id} (serials {serials}): {reason}"),
+        details: Some(
+            json!({
+                "certificate_serials": newly_revoked,
+                "reason": reason,
+                "expires_at": expires_at,
+            })
+            .to_string(),
+        ),
+    };
+    if let Err(error) = state.event_repo.append(&event).await {
+        tracing::warn!(
+            %error,
+            node_id = %node_id,
+            "failed to append certificate-revocation audit event"
+        );
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -739,6 +876,7 @@ struct NodeRow {
     storage_classes: String,
     network_capabilities: String,
     labels: String,
+    identity_revoked: i64,
 }
 
 fn parse_caps(raw: &str) -> Vec<String> {
@@ -748,20 +886,35 @@ fn parse_caps(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_else(|_| vec![raw.to_string()])
 }
 
-/// The cluster-1.0 placement projection for the node list/detail.
-///
-/// `schedulable` is the same predicate placement uses: `TenantReady`, not
-/// paused, fresh CP-received evidence and inventory, derived health
-/// `healthy`, and advertised capacity. Capacity is committed live-VM
-/// vCPU/memory, not a second free-space counter.
-fn placement_projection(row: &NodeRow) -> Value {
-    let health = derive_node_health(
+/// One node's derived health on the CP receipt clock (D-CL3).
+fn node_derived_health(row: &NodeRow) -> &'static str {
+    derive_node_health(
         row.has_observation != 0,
         &row.state,
         Some(row.health.as_str()),
         row.evidence_age_seconds,
         row.inventory_age_seconds,
-    );
+    )
+}
+
+/// The operator-facing `health` field is the derived value, not the agent's
+/// last declared status. Projecting the declaration meant an unreachable node
+/// kept rendering `Healthy` forever after its last report; the contract
+/// vocabulary is `healthy|degraded|unreachable|unknown` and a stale projection
+/// must never be presented as healthy.
+fn operator_health(row: &NodeRow) -> &'static str {
+    contract_health(node_derived_health(row))
+}
+
+/// The cluster-1.0 placement projection for the node list/detail.
+///
+/// `schedulable` is the same predicate placement uses: `TenantReady`, not
+/// paused, fresh CP-received evidence and inventory, derived health
+/// `healthy`, and advertised capacity. Capacity is committed live-VM
+/// vCPU/memory, not a second free-space counter. A node whose current
+/// client or server certificate serial is denylisted is never schedulable.
+fn placement_projection(row: &NodeRow, identity_revoked: bool) -> Value {
+    let health = node_derived_health(row);
     let schedulable = node_is_schedulable(
         &row.state,
         Some(&row.desired_state),
@@ -770,12 +923,14 @@ fn placement_projection(row: &NodeRow) -> Value {
         row.inventory_age_seconds,
         row.scheduling_paused,
     ) && row.cpu_threads > 0
-        && row.memory_bytes > 0;
+        && row.memory_bytes > 0
+        && !identity_revoked;
     let labels: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&row.labels).unwrap_or_default();
 
     json!({
         "schedulable": schedulable,
+        "identity_revoked": identity_revoked,
         "derived_health": health,
         "evidence_age_seconds": row.evidence_age_seconds,
         "inventory_age_seconds": row.inventory_age_seconds,

@@ -95,6 +95,16 @@ pool evicts the old channel by generation, never by hostname.
 All are terminal for the attempt; only transport-level `UNAVAILABLE` is
 retried, with bounded backoff. Refusals are audited, never retried by a reaper.
 
+**Descoped (round-1 N1, pre-existing):** `ENROLLMENT_TOKEN_INVALID` and
+`ENROLLMENT_TOKEN_REUSED` are **not implemented**. Invalid, expired, and
+already-used bootstrap tokens currently collapse into
+`Unauthorized("invalid bootstrap token")` → gRPC `UNAUTHENTICATED`, and the store
+records no consuming identity, so the "consumed token presented by a different
+identity" distinction cannot be made. This predates the E01 transport PR and is
+a follow-up; it stays listed here so E01 is not reported as fully complete on
+this row. See the descope note in
+[`E01-transport.md`](../../../evidence/cluster-1.0/E01-transport.md).
+
 ## 9. Tests and evidence
 
 - Unit: token single-use, CN/SAN validation, generation-keyed pool eviction,

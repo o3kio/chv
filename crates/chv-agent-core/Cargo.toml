@@ -10,6 +10,7 @@ chv-common = { path = "../chv-common" }
 chv-errors = { path = "../chv-errors" }
 chv-observability = { path = "../chv-observability" }
 chv-config = { path = "../chv-config" }
+x509-parser = "0.18"
 chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 chv-monitoring-core = { path = "../chv-monitoring-core" }
 cellhv-core-types = { path = "../cellhv-core-types" }
@@ -49,6 +50,11 @@ chv-agent-runtime-ch = { path = "../chv-agent-runtime-ch" }
 cellhv-core-api = { path = "../cellhv-core-api" }
 http-body-util = "0.1"
 tempfile = { workspace = true }
+rcgen = { version = "0.14", features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Reload test only: completes a real client handshake so the test can read
+# the serial of the leaf certificate the live listener presents.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 # Test-only hyper-util features for driving the console router over an
 # in-memory duplex pair (WS upgrade path); the workspace line already
 # provides client/server/tokio, so this adds no new crate to the graph.

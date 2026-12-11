@@ -22,7 +22,7 @@
 //!   Cargo feature (see [`crate::validate_security_mode`]) and is never valid
 //!   in a production build.
 //!
-//! Rotation is separately guarded in SQL (`rotate_certificate_serial`), so a
+//! Rotation is separately guarded in SQL (`rotate_certificate_serials`), so a
 //! revoked serial cannot be exchanged for a fresh certificate even during the
 //! snapshot refresh window.
 

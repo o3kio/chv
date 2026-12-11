@@ -546,6 +546,14 @@ async fn load_candidates(conn: &mut SqliteConnection) -> Result<Vec<CandidateRow
         LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id
         LEFT JOIN node_inventory ni ON ni.node_id = n.node_id
         WHERE n.removed_at IS NULL
+          -- A contained node whose current client or server identity is
+          -- denylisted must never be a placement candidate (ADR-029 §3).
+          AND NOT EXISTS (
+              SELECT 1
+              FROM node_certificate_revocations r
+              WHERE r.certificate_serial = n.certificate_serial
+                 OR r.certificate_serial = n.server_certificate_serial
+          )
         ORDER BY n.node_id
         "#,
     )
@@ -1008,6 +1016,79 @@ mod tests {
                 .iter()
                 .all(|candidate| candidate.node_id != "n-removed"),
             "a removed node must not even appear as a candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_identity_is_not_a_placement_target() {
+        let pool = test_pool().await;
+        seed_node(&pool, "n-live", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        seed_node(
+            &pool,
+            "n-client-revoked",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            None,
+        )
+        .await;
+        seed_node(
+            &pool,
+            "n-server-revoked",
+            "TenantReady",
+            "healthy",
+            1,
+            8,
+            8192,
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE nodes SET certificate_serial = '0a3f7b2c' \
+             WHERE node_id = 'n-client-revoked'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE nodes SET server_certificate_serial = '0b4f8c3d' \
+             WHERE node_id = 'n-server-revoked'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (serial, node_id) in [
+            ("0a3f7b2c", "n-client-revoked"),
+            ("0b4f8c3d", "n-server-revoked"),
+        ] {
+            sqlx::query(
+                "INSERT INTO node_certificate_revocations \
+                 (certificate_serial, node_id, reason) VALUES (?, ?, 'test')",
+            )
+            .bind(serial)
+            .bind(node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let repo = PlacementRepository::new(pool);
+        let decision = repo
+            .decide(&request(PlacementPolicy::LeastAllocated))
+            .await
+            .unwrap();
+        assert_eq!(decision.chosen_node_id, "n-live");
+        assert_eq!(
+            decision
+                .candidates
+                .iter()
+                .map(|candidate| candidate.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n-live"],
+            "a node whose current client or server serial is revoked must not \
+             even appear as a candidate"
         );
     }
 

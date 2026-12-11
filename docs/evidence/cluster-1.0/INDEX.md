@@ -26,7 +26,7 @@ A container leg or several processes on one kernel never counts as
 | Epic | Evidence file | Required content | Lane |
 |---|---|---|---|
 | E00 | [`E00-scaffolding.md`](E00-scaffolding.md) | flag matrix (all default off), topology refusal matrix, package dependency split, contract/ADR index | unit + package build |
-| E01 | `E01-transport.md` | enroll → inventory → rotate → revoke; revoked reconnect refused; endpoint generation eviction; CP restart mid-session | 3-node and 5-node KVM |
+| E01 | [`E01-transport.md`](E01-transport.md) | enroll → inventory → rotate → revoke; revoked reconnect refused; endpoint generation eviction; CP restart mid-session; one-node partition; node reboot | 3-node and 5-node nested-KVM lane; bare metal is E13 |
 | E02 | `E02-node-lifecycle.md` | explicit placement, drain block/allow-stop, maintenance, removal tombstone, console routing | 3-node KVM |
 | E03 | `E03-vlan-networking.md` | same VLAN realized on all nodes, untagged tap, cross-host ping, MTU mismatch refusal, no wrong-bridge tap | 3-node and 5-node KVM |
 | E04 | `E04-snapshot-clone.md` | stopped/running snapshot, clone, agent restart mid-copy, no second writer | 3-node and 5-node KVM |

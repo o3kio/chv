@@ -1,0 +1,11 @@
+-- cluster-1.0 E01.3a: dual node certificate identities (ADR-029 §3).
+--
+-- A node has two certificates with the same node id:
+--   * node-client (EKU clientAuth): agent -> control plane enrollment/reports;
+--   * node-server (EKU serverAuth): control plane -> agent dispatch.
+--
+-- `certificate_serial` continues to hold the node-client serial. This additive
+-- nullable column records the node-server serial. NULL means "no node-server
+-- identity issued yet" (pre-E01.3 nodes and rows enrolled before the issuer
+-- can mint the second certificate). No existing row is rewritten.
+ALTER TABLE nodes ADD COLUMN server_certificate_serial TEXT;

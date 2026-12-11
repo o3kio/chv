@@ -252,7 +252,11 @@ CA MUST NOT be the node CA.
 
 The agent MUST additionally verify that the presented client certificate has
 `CN == "chv-controlplane-client"` (or the configured
-`allowed_client_identity`) in addition to chaining to the CP client CA.
+`allowed_client_identity`) in addition to chaining to the CP client CA. The
+subject CN is authoritative: a DNS SAN that merely carries the same name is not
+accepted. The control plane refuses such a certificate at startup, and the agent
+refuses it when it arrives, so a SAN-only dispatch identity fails closed on both
+sides rather than passing startup and failing every dispatch.
 
 ### 4. Endpoint authority
 

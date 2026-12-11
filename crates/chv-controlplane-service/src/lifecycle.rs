@@ -1,6 +1,8 @@
 use crate::audit_coupling::AdoptedAudit;
 use crate::error::ControlPlaneServiceError;
+use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
+use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
     NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
@@ -289,7 +291,8 @@ pub struct LifecycleServiceImplementation {
 #[derive(Clone)]
 struct NodeEgress {
     pool: crate::node_client_pool::NodeClientPool,
-    agent_socket_pattern: String,
+    node_repo: NodeRepository,
+    agent_transport: AgentTransportConfig,
 }
 
 impl LifecycleServiceImplementation {
@@ -325,11 +328,12 @@ impl LifecycleServiceImplementation {
     pub fn with_node_egress(
         mut self,
         pool: crate::node_client_pool::NodeClientPool,
-        agent_socket_pattern: String,
+        agent_transport: impl Into<AgentTransportConfig>,
     ) -> Self {
         self.node_egress = Some(NodeEgress {
             pool,
-            agent_socket_pattern,
+            node_repo: self.node_repo.clone(),
+            agent_transport: agent_transport.into(),
         });
         self
     }
@@ -3521,12 +3525,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )))
             }
         }
-        let socket_path =
-            crate::migration::resolve_agent_socket(&egress.agent_socket_pattern, node_id.as_str())
+        let resolved =
+            resolve_node_endpoint(&egress.node_repo, &egress.agent_transport, node_id.as_str())
+                .await
                 .map_err(|e| ControlPlaneServiceError::InvalidArgument(e.to_string()))?;
         let mut client = egress
             .pool
-            .get_or_connect(node_id.as_str(), &socket_path)
+            .get_or_connect(node_id.as_str(), &resolved)
             .await
             .map_err(|e| {
                 ControlPlaneServiceError::NodeUnavailable(format!(

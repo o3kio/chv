@@ -17,6 +17,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Node transport and identity (cluster-1.0 E01).** Nodes now hold paired
+  node-client and node-server certificate identities, minted at enrollment and
+  rotated together in process: a rotation stages a complete `current`/`previous`
+  generation, commits by pointer rename, and keeps the old identity serving
+  until the swap succeeds. Ordinary startup considers only `current`/`previous`
+  (plus the legacy cache/flat layout) and requires a recovered certificate's
+  subject CN to name the configured/cached node id; pointerless adoption is
+  limited to marker-gated enrollment finalization. The agent serves gRPC over
+  TCP mTLS with an exact control-plane client CN and refuses any CA bundle
+  whose trust set contains the enrolled node CA. The control plane dials
+  per-node TCP endpoints over a pooled, generation-evicted channel and
+  independently requires the presented node-server subject CN to equal the
+  dialled node id (a matching DNS SAN with a different CN is refused).
+  Rotation recovery from a lost response is single-use and limited to a 24 h
+  window: the predecessor proof is consumed, the displaced current credential
+  is promoted, and an expired or replayed predecessor cannot rotate. Node
+  removal revokes the whole recorded lineage (current, predecessor, and every
+  issued serial) in the tombstone transaction, already-tombstoned nodes remain
+  remediable, and volume/network reports from a removed node are refused like
+  VM/node reports. Multi-host remains **unqualified**: the evidence is
+  unit/contract tests plus a nested-KVM lab capture, not bare-metal or
+  3/5-node qualification.
 - **Node lifecycle completion (cluster-1.0 E02).** Nodes now have a durable
   removal tombstone: `RemoveNode` (admin-only gRPC/`POST /v1/nodes/mutate`/
   `chvctl node remove`) refuses unsafe removals with typed

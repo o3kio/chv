@@ -4,17 +4,18 @@
 //! Handles rollback at each phase according to spec.
 
 use crate::node_client_pool::NodeClientPool;
+use crate::node_endpoint::resolve_node_endpoint;
 use chv_common::migration_auth::{
     MigrationTokenCodec, DEFAULT_MIGRATION_TOKEN_TTL, MAX_MIGRATION_TOKEN_TTL,
 };
+use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
-    PlacementError, PlacementRefusal, PlacementRepository, StorePool,
+    NodeRepository, PlacementError, PlacementRefusal, PlacementRepository, StorePool,
 };
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -766,7 +767,7 @@ async fn build_migration_volume_authorizations(
 pub async fn execute_migration(
     pool: &StorePool,
     node_client_pool: &NodeClientPool,
-    agent_socket_pattern: &str,
+    agent_transport: &AgentTransportConfig,
     state: &mut MigrationState,
     migration_signing_secret: Option<&[u8]>,
     migration_token_ttl: Duration,
@@ -835,9 +836,11 @@ pub async fn execute_migration(
 
         let vm_generation = get_vm_generation(pool, &state.vm_id).await?;
 
-        let source_socket = resolve_agent_socket(agent_socket_pattern, &state.source_node_id)?;
+        let node_repo = NodeRepository::new(pool.clone());
+        let source_endpoint =
+            resolve_node_endpoint(&node_repo, agent_transport, &state.source_node_id).await?;
         let mut source_client = node_client_pool
-            .get_or_connect(&state.source_node_id, &source_socket)
+            .get_or_connect(&state.source_node_id, &source_endpoint)
             .await?;
 
         // Tokens ride the transient MigrateVm request only. They are never
@@ -1010,12 +1013,11 @@ pub async fn execute_migration(
             );
             let resumer = NodeClientDestinationResumer {
                 node_client_pool,
-                agent_socket_pattern,
+                agent_transport,
                 paused_timeout_secs: timeouts.paused_secs,
             };
             finalize_agent_reported_completion(pool, state, &resumer).await?;
-            notify_overlay_after_migration(pool, node_client_pool, agent_socket_pattern, state)
-                .await;
+            notify_overlay_after_migration(pool, node_client_pool, agent_transport, state).await;
             return Ok(());
         }
 
@@ -1031,7 +1033,7 @@ pub async fn execute_migration(
                 migration_id = %state.migration_id,
                 "cancel observed after memory migration; attempting best-effort rollback to source"
             );
-            rollback_paused(pool, state, node_client_pool, agent_socket_pattern).await?;
+            rollback_paused(pool, state, node_client_pool, agent_transport).await?;
             return Err(ChvError::Internal {
                 reason: format!(
                     "migration {} cancelled by operator (post-MemoryMigration, best-effort)",
@@ -1043,10 +1045,11 @@ pub async fn execute_migration(
         // Explicitly pause the source VM before final sync to ensure no writes
         // can occur during the final data transfer. Cloud Hypervisor's send-migration
         // typically pauses the VM internally, but we enforce it here for coordination.
-        let source_socket_for_pause =
-            resolve_agent_socket(agent_socket_pattern, &state.source_node_id)?;
+        let node_repo = NodeRepository::new(pool.clone());
+        let source_endpoint_for_pause =
+            resolve_node_endpoint(&node_repo, agent_transport, &state.source_node_id).await?;
         let pause_result = node_client_pool
-            .get_or_connect(&state.source_node_id, &source_socket_for_pause)
+            .get_or_connect(&state.source_node_id, &source_endpoint_for_pause)
             .await;
 
         match pause_result {
@@ -1089,9 +1092,11 @@ pub async fn execute_migration(
 
         transition_phase(pool, state, MigrationPhase::Paused).await?;
 
-        let dest_socket = resolve_agent_socket(agent_socket_pattern, &state.dest_node_id)?;
+        let node_repo = NodeRepository::new(pool.clone());
+        let dest_endpoint =
+            resolve_node_endpoint(&node_repo, agent_transport, &state.dest_node_id).await?;
         let mut dest_client = node_client_pool
-            .get_or_connect(&state.dest_node_id, &dest_socket)
+            .get_or_connect(&state.dest_node_id, &dest_endpoint)
             .await?;
 
         // Resume VM on destination
@@ -1121,7 +1126,7 @@ pub async fn execute_migration(
                     error = %e,
                     "destination resume failed, attempting rollback to source"
                 );
-                rollback_paused(pool, state, node_client_pool, agent_socket_pattern).await?;
+                rollback_paused(pool, state, node_client_pool, agent_transport).await?;
                 return Err(e);
             }
             Err(_elapsed) => {
@@ -1129,7 +1134,7 @@ pub async fn execute_migration(
                     migration_id = %state.migration_id,
                     "destination resume timed out, attempting rollback to source"
                 );
-                rollback_paused(pool, state, node_client_pool, agent_socket_pattern).await?;
+                rollback_paused(pool, state, node_client_pool, agent_transport).await?;
                 return Err(ChvError::Internal {
                     reason: format!(
                         "migration {} paused phase timed out after {}s",
@@ -1147,7 +1152,7 @@ pub async fn execute_migration(
         // peers' ARP caches and the fabric's kernel MAC learning re-point
         // to the VM's new location (ADR-021: correctness never depends on
         // control-plane-pushed FDB entries).
-        notify_overlay_after_migration(pool, node_client_pool, agent_socket_pattern, state).await;
+        notify_overlay_after_migration(pool, node_client_pool, agent_transport, state).await;
 
         Ok(())
     })
@@ -1161,16 +1166,14 @@ pub async fn execute_migration(
                 "migration completed successfully"
             );
             // Best-effort: disable dirty tracking on source volumes
-            disable_source_dirty_tracking(pool, node_client_pool, agent_socket_pattern, state)
-                .await;
+            disable_source_dirty_tracking(pool, node_client_pool, agent_transport, state).await;
             Ok(())
         }
         Ok(Err(e)) => {
             metrics::counter!("chv_migration_failed_total").increment(1);
             // Migration failed (already marked Failed or RolledBack in the inner logic)
             // Best-effort: disable dirty tracking on source volumes
-            disable_source_dirty_tracking(pool, node_client_pool, agent_socket_pattern, state)
-                .await;
+            disable_source_dirty_tracking(pool, node_client_pool, agent_transport, state).await;
             Err(e)
         }
         Err(_elapsed) => {
@@ -1182,8 +1185,7 @@ pub async fn execute_migration(
             );
             transition_phase(pool, state, MigrationPhase::Failed).await?;
             // Best-effort: disable dirty tracking on source volumes
-            disable_source_dirty_tracking(pool, node_client_pool, agent_socket_pattern, state)
-                .await;
+            disable_source_dirty_tracking(pool, node_client_pool, agent_transport, state).await;
             Err(ChvError::Internal {
                 reason: format!(
                     "migration {} exceeded total timeout of {}s",
@@ -1223,16 +1225,18 @@ async fn rollback_paused(
     pool: &StorePool,
     state: &mut MigrationState,
     node_client_pool: &NodeClientPool,
-    agent_socket_pattern: &str,
+    agent_transport: &AgentTransportConfig,
 ) -> Result<(), ChvError> {
     warn!(
         migration_id = %state.migration_id,
         "attempting rollback: resuming VM on source"
     );
 
-    let source_socket = resolve_agent_socket(agent_socket_pattern, &state.source_node_id)?;
+    let node_repo = NodeRepository::new(pool.clone());
+    let source_endpoint =
+        resolve_node_endpoint(&node_repo, agent_transport, &state.source_node_id).await?;
     let resume_source = node_client_pool
-        .get_or_connect(&state.source_node_id, &source_socket)
+        .get_or_connect(&state.source_node_id, &source_endpoint)
         .await;
 
     match resume_source {
@@ -1289,7 +1293,7 @@ async fn rollback_paused(
 async fn disable_source_dirty_tracking(
     pool: &StorePool,
     node_client_pool: &NodeClientPool,
-    agent_socket_pattern: &str,
+    agent_transport: &AgentTransportConfig,
     state: &MigrationState,
 ) {
     // Query volumes attached to the migrating VM.
@@ -1317,20 +1321,22 @@ async fn disable_source_dirty_tracking(
     }
 
     // Connect to the source agent.
-    let source_socket = match resolve_agent_socket(agent_socket_pattern, &state.source_node_id) {
-        Ok(socket) => socket,
-        Err(e) => {
-            warn!(
-                migration_id = %state.migration_id,
-                vm_id = %state.vm_id,
-                error = %e,
-                "failed to resolve source agent socket (best-effort)"
-            );
-            return;
-        }
-    };
+    let node_repo = NodeRepository::new(pool.clone());
+    let source_endpoint =
+        match resolve_node_endpoint(&node_repo, agent_transport, &state.source_node_id).await {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                warn!(
+                    migration_id = %state.migration_id,
+                    vm_id = %state.vm_id,
+                    error = %e,
+                    "failed to resolve source agent endpoint (best-effort)"
+                );
+                return;
+            }
+        };
     let mut source_client = match node_client_pool
-        .get_or_connect(&state.source_node_id, &source_socket)
+        .get_or_connect(&state.source_node_id, &source_endpoint)
         .await
     {
         Ok(client) => client,
@@ -2262,7 +2268,7 @@ trait DestinationResumer: Send + Sync {
 
 struct NodeClientDestinationResumer<'a> {
     node_client_pool: &'a NodeClientPool,
-    agent_socket_pattern: &'a str,
+    agent_transport: &'a AgentTransportConfig,
     paused_timeout_secs: u64,
 }
 
@@ -2273,7 +2279,7 @@ impl DestinationResumer for NodeClientDestinationResumer<'_> {
             pool,
             state,
             self.node_client_pool,
-            self.agent_socket_pattern,
+            self.agent_transport,
             self.paused_timeout_secs,
         )
         .await
@@ -2332,17 +2338,19 @@ async fn resume_destination_after_migration(
     pool: &StorePool,
     state: &MigrationState,
     node_client_pool: &NodeClientPool,
-    agent_socket_pattern: &str,
+    agent_transport: &AgentTransportConfig,
     paused_timeout_secs: u64,
 ) -> Option<String> {
     const ATTEMPTS: u64 = 3;
 
-    let socket = match resolve_agent_socket(agent_socket_pattern, &state.dest_node_id) {
-        Ok(socket) => socket,
-        Err(e) => return Some(format!("cannot resolve destination agent socket: {e}")),
-    };
+    let node_repo = NodeRepository::new(pool.clone());
+    let resolved =
+        match resolve_node_endpoint(&node_repo, agent_transport, &state.dest_node_id).await {
+            Ok(resolved) => resolved,
+            Err(e) => return Some(format!("cannot resolve destination agent endpoint: {e}")),
+        };
     let mut client = match node_client_pool
-        .get_or_connect(&state.dest_node_id, &socket)
+        .get_or_connect(&state.dest_node_id, &resolved)
         .await
     {
         Ok(client) => client,
@@ -2475,27 +2483,6 @@ async fn complete_migration_atomically(
     Ok(())
 }
 
-/// Resolve agent socket path for a node.
-///
-/// When the pattern substitutes `{node_id}`, the id must be a single safe
-/// path component: node ids reach this join from request parsing, the
-/// nodes table, and migration state, and a traversal-shaped id
-/// (`../../x`) would steer the control plane at an arbitrary local
-/// socket. Patterns without `{node_id}` never substitute and are
-/// unaffected.
-pub(crate) fn resolve_agent_socket(pattern: &str, node_id: &str) -> Result<PathBuf, ChvError> {
-    if !pattern.contains("{node_id}") {
-        return Ok(PathBuf::from(pattern));
-    }
-    if !chv_common::is_safe_path_component(node_id) {
-        return Err(ChvError::InvalidArgument {
-            field: "node_id".to_string(),
-            reason: format!("node id {node_id:?} is not a safe path component"),
-        });
-    }
-    Ok(PathBuf::from(pattern.replace("{node_id}", node_id)))
-}
-
 /// Convert proto MigrationPhase enum int to string.
 fn proto_phase_to_str(phase: i32) -> &'static str {
     match phase {
@@ -2554,7 +2541,7 @@ async fn get_vm_overlay_nics(pool: &StorePool, vm_id: &str) -> Result<Vec<VmNicI
 async fn notify_overlay_after_migration(
     pool: &StorePool,
     node_client_pool: &NodeClientPool,
-    agent_socket_pattern: &str,
+    agent_transport: &AgentTransportConfig,
     state: &MigrationState,
 ) {
     let nics = match get_vm_overlay_nics(pool, &state.vm_id).await {
@@ -2574,6 +2561,24 @@ async fn notify_overlay_after_migration(
         return;
     }
 
+    // Resolve the destination endpoint once for this migration; a missing
+    // node or advertisement is not per-NIC, so there is no point retrying the
+    // lookup for every NIC.
+    let node_repo = NodeRepository::new(pool.clone());
+    let dest_endpoint =
+        match resolve_node_endpoint(&node_repo, agent_transport, &state.dest_node_id).await {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                warn!(
+                    migration_id = %state.migration_id,
+                    vm_id = %state.vm_id,
+                    error = %e,
+                    "failed to resolve destination agent endpoint (best-effort)"
+                );
+                return;
+            }
+        };
+
     // Bridge name follows chv_common::bridge_name_for_network: "chvbr0" for
     // the default network, "br-<id>" while it fits IFNAMSIZ, otherwise
     // "br-<first 8><fnv16>". The agent resolves the actual interface; we
@@ -2584,20 +2589,8 @@ async fn notify_overlay_after_migration(
         // Send gratuitous ARP from the destination node: the GARP is
         // flooded across the fabric, and every peer's kernel MAC learning
         // re-points the VM's MAC to its new VTEP.
-        let dest_socket = match resolve_agent_socket(agent_socket_pattern, &state.dest_node_id) {
-            Ok(socket) => socket,
-            Err(e) => {
-                warn!(
-                    migration_id = %state.migration_id,
-                    vm_id = %state.vm_id,
-                    error = %e,
-                    "failed to resolve destination agent socket (best-effort)"
-                );
-                continue;
-            }
-        };
         match node_client_pool
-            .get_or_connect(&state.dest_node_id, &dest_socket)
+            .get_or_connect(&state.dest_node_id, &dest_endpoint)
             .await
         {
             Ok(mut client) => {
@@ -2645,26 +2638,6 @@ async fn notify_overlay_after_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolve_agent_socket_rejects_traversal_shaped_node_ids() {
-        // A substituting pattern must never produce a path outside the
-        // intended socket directory: traversal-shaped node ids are
-        // rejected at the substitution boundary. (The request boundary and
-        // the enrollment gate keep such ids out of the system; this is the
-        // last line for ids that predate those gates.)
-        assert!(resolve_agent_socket("/run/chv/agent-{node_id}.sock", "../../etc/passwd").is_err());
-        assert!(resolve_agent_socket("/run/chv/agent-{node_id}.sock", "a/b").is_err());
-        assert!(resolve_agent_socket("/run/chv/agent-{node_id}.sock", "..").is_err());
-        assert!(resolve_agent_socket("/run/chv/agent-{node_id}.sock", "node-a").is_ok());
-        // Printable ids (e.g. colons) are legal filename components.
-        assert!(resolve_agent_socket("/run/chv/agent-{node_id}.sock", "node:1").is_ok());
-        // Patterns without substitution are unaffected regardless of the id.
-        assert_eq!(
-            resolve_agent_socket("/run/chv/agent.sock", "../../x").unwrap(),
-            std::path::PathBuf::from("/run/chv/agent.sock")
-        );
-    }
 
     #[test]
     fn test_migration_phase_roundtrip() {

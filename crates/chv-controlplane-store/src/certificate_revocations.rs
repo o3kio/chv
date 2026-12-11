@@ -1,4 +1,5 @@
 use crate::{StoreError, StorePool};
+use std::collections::HashSet;
 
 /// Canonical CHV node-certificate serial length: eight lowercase hex
 /// characters, as produced by `chv_common::gen_short_id`.
@@ -59,6 +60,20 @@ pub struct RevokeCertificateOutcome {
     pub already_revoked: bool,
 }
 
+/// Result of revoking both node identities in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedNodeIdentities {
+    pub node_id: String,
+    /// Every serial this request targeted, deduplicated, in current then
+    /// predecessor then issuance-history order. This includes serials already
+    /// denied, so a retry still reports the full containment set.
+    pub targeted_serials: Vec<String>,
+    /// Serials inserted by this call, in the same order as `targeted_serials`.
+    pub newly_revoked: Vec<String>,
+    /// Serials already present in the denylist before this call.
+    pub already_revoked: Vec<String>,
+}
+
 const INSERT_REVOCATION_SQL: &str = r#"
 INSERT INTO node_certificate_revocations (
     certificate_serial,
@@ -88,6 +103,31 @@ SELECT
     revoked_by,
     expires_at
 FROM node_certificate_revocations
+"#;
+
+/// Both current identities plus the bounded previous-serial fallback, in
+/// node-client/node-server order. A previous serial is accepted as rotation
+/// proof, so containment must denylist it too; otherwise a stolen predecessor
+/// could still rotate to a fresh, unrevoked identity.
+///
+/// Tombstoned rows are included on purpose: remediation for a node removed
+/// before every serial was revoked must still be able to deny the whole
+/// lineage. An unknown node id still yields no row and maps to `NotFound`.
+const SELECT_NODE_CERTIFICATE_SERIALS_SQL: &str = r#"
+SELECT certificate_serial, server_certificate_serial,
+       previous_certificate_serial, previous_server_certificate_serial
+FROM nodes
+WHERE node_id = ?
+"#;
+
+/// Every serial ever issued to the node, oldest first. The issuance history is
+/// the authoritative containment set: a repeatedly rotated node holds older,
+/// unexpired certificates whose serials are no longer current or predecessor.
+const SELECT_ISSUED_CERTIFICATE_SERIALS_SQL: &str = r#"
+SELECT serial
+FROM node_certificate_issued_serials
+WHERE node_id = ?
+ORDER BY issued_at, rowid
 "#;
 
 #[derive(Clone)]
@@ -165,6 +205,122 @@ impl CertificateRevocationRepository {
 
         Ok(RevokeCertificateOutcome {
             revocation,
+            already_revoked,
+        })
+    }
+
+    /// Revoke every certificate identity the node has ever been issued.
+    ///
+    /// Reads both current serials, both bounded predecessor serials, and the
+    /// complete issuance history inside one transaction, deduplicates them, and
+    /// inserts each into `node_certificate_revocations` with
+    /// `ON CONFLICT DO NOTHING`. This is the default compromise containment: a
+    /// node that rotated repeatedly has older, unexpired leaves that are
+    /// neither current nor predecessor, and those must stop authenticating too.
+    /// A NULL node-server serial (pre-E01.3a-2 row) is skipped, not an error.
+    ///
+    /// Tombstoned nodes are accepted so an operator can remediate a removal
+    /// that predates whole-lineage revocation; the tombstone does not delete
+    /// the recorded serials or issuance history. An unknown node id is
+    /// [`StoreError::NotFound`] and commits nothing. Explicit-serial
+    /// revocation uses [`Self::revoke`] and keeps single-serial semantics.
+    ///
+    /// `expires_at` is optional pruning metadata copied onto each inserted row;
+    /// it never weakens the denial.
+    ///
+    /// Idempotent: a second call inserts nothing and reports every serial as
+    /// already revoked.
+    pub async fn revoke_node_identities(
+        &self,
+        node_id: &str,
+        reason: &str,
+        revoked_by: Option<&str>,
+        revoked_at: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> Result<RevokedNodeIdentities, StoreError> {
+        if node_id.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "node_id must not be empty".into(),
+            });
+        }
+        if reason.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "revocation reason must not be empty".into(),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let serials = sqlx::query_as::<
+            _,
+            (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(SELECT_NODE_CERTIFICATE_SERIALS_SQL)
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((client_serial, server_serial, previous_client, previous_server)) = serials else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        };
+
+        let history: Vec<String> = sqlx::query_scalar(SELECT_ISSUED_CERTIFICATE_SERIALS_SQL)
+            .bind(node_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+        // Current and predecessor serials first (operator-facing order), then
+        // the issuance history. `seen` also deduplicates a serial that is both
+        // current and historical, or appears in both identity kinds.
+        let mut seen = HashSet::new();
+        let mut targeted_serials = Vec::new();
+        for serial in [
+            client_serial,
+            server_serial,
+            previous_client,
+            previous_server,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(history)
+        {
+            let serial = serial.trim();
+            if serial.is_empty() || !seen.insert(serial.to_string()) {
+                continue;
+            }
+            targeted_serials.push(serial.to_string());
+        }
+
+        let mut newly_revoked = Vec::new();
+        let mut already_revoked = Vec::new();
+        for serial in &targeted_serials {
+            let result = sqlx::query(INSERT_REVOCATION_SQL)
+                .bind(serial)
+                .bind(node_id)
+                .bind(reason)
+                .bind(revoked_at)
+                .bind(revoked_by)
+                .bind(expires_at)
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() == 1 {
+                newly_revoked.push(serial.clone());
+            } else {
+                already_revoked.push(serial.clone());
+            }
+        }
+        tx.commit().await?;
+
+        Ok(RevokedNodeIdentities {
+            node_id: node_id.to_string(),
+            targeted_serials,
+            newly_revoked,
             already_revoked,
         })
     }

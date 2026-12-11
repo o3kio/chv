@@ -6,6 +6,7 @@ use crate::audit_coupling::AdoptedAudit;
 use crate::audit_outbox_dispatcher::AuditOutboxDispatcher;
 use crate::enrollment::{
     CertificateIssuer, EnrollmentService, EnrollmentServiceImplementation, IssuedCertificate,
+    IssuedNodeIdentities,
 };
 use crate::error::ControlPlaneServiceError;
 use crate::lifecycle::LifecycleService;
@@ -533,9 +534,9 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
     let server = EnrollmentServer::new(Arc::new(MockEnrollment::default()))
         .with_audit(AuditLogRepository::new(db.pool.clone()));
 
-    // Bootstrap enrollment is token-authenticated: even if a peer
-    // extension is present, the actor must be the explicit anonymous
-    // marker, never the wire-asserted inventory id.
+    // Bootstrap enrollment is token-authenticated: even with a matching
+    // peer extension, the actor must be the explicit anonymous marker,
+    // never the peer/inventory node id.
     let request = peer_request(
         proto::EnrollmentRequest {
             bootstrap_token: "bootstrap-secret-token".into(),
@@ -545,7 +546,7 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
             }),
             ..Default::default()
         },
-        "node-untrusted-claim",
+        "node-enrolled",
     );
     server
         .enroll_node(request)
@@ -738,7 +739,7 @@ async fn server_audit_failed_enroll_is_anonymous_with_inventory_fallback() {
             }),
             ..Default::default()
         },
-        "node-untrusted-claim",
+        "node-claimed",
     );
     let status = server
         .enroll_node(request)
@@ -890,15 +891,24 @@ struct FixedSerialIssuer;
 
 #[async_trait::async_trait]
 impl CertificateIssuer for FixedSerialIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         _node_id: &NodeId,
-    ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
-        Ok(IssuedCertificate {
-            certificate_pem: vec![],
-            private_key_pem: vec![],
-            ca_pem: vec![],
-            serial: "serial-adopted".into(),
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "serial-adopted".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "serial-adopted-server".into(),
+            },
         })
     }
 }
@@ -932,8 +942,13 @@ async fn seed_node(db: &TestDb, node_id: &str, serial: Option<&str>) {
             hostname: node_id.into(),
             display_name: node_id.into(),
             certificate_serial: serial.map(str::to_string),
+            server_certificate_serial: None,
             agent_version: Some("0.1.0".into()),
             control_plane_version: Some("0.1.0".into()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })
@@ -1003,7 +1018,7 @@ async fn server_audit_enroll_node_adopts_outbox_and_dispatches_exactly_once() {
 
     let request = peer_request(
         enrollment_request("node-enrolled", "cHViLWVucm9sbGVk"),
-        "node-untrusted-claim",
+        "node-enrolled",
     );
     server
         .enroll_node(request)
@@ -1061,10 +1076,7 @@ async fn server_audit_enroll_node_without_fabric_identity_couples_version_append
 
     // No fabric identity: the version-history append is the final
     // fail-closed write of the sequence, so the ticket rides that tx.
-    let request = peer_request(
-        enrollment_request("node-no-fabric", ""),
-        "node-untrusted-claim",
-    );
+    let request = peer_request(enrollment_request("node-no-fabric", ""), "node-no-fabric");
     server
         .enroll_node(request)
         .await

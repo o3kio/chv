@@ -55,8 +55,13 @@ impl TestCluster {
                 hostname: "host-a".to_string(),
                 display_name: "Node A".to_string(),
                 certificate_serial: None,
+                server_certificate_serial: None,
                 agent_version: Some("0.1.0".to_string()),
                 control_plane_version: Some("0.1.0".to_string()),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1000,
                 last_seen_unix_ms: 1000,
             })
@@ -70,8 +75,13 @@ impl TestCluster {
                 hostname: "host-b".to_string(),
                 display_name: "Node B".to_string(),
                 certificate_serial: None,
+                server_certificate_serial: None,
                 agent_version: Some("0.1.0".to_string()),
                 control_plane_version: Some("0.1.0".to_string()),
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1000,
                 last_seen_unix_ms: 1000,
             })
@@ -878,8 +888,13 @@ async fn test_enrollment_vtep_registration() {
             hostname: "host-new".to_string(),
             display_name: "New Node".to_string(),
             certificate_serial: None,
+            server_certificate_serial: None,
             agent_version: Some("0.1.0".to_string()),
             control_plane_version: Some("0.1.0".to_string()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 2000,
             last_seen_unix_ms: 2000,
         })
@@ -1279,8 +1294,11 @@ async fn test_overlay_manager_construction() {
     cluster.setup_two_nodes().await;
 
     let node_pool = NodeClientPool::new();
-    let overlay_manager =
-        OverlayManager::new(node_pool, "/tmp/chv/agent/{node_id}/agent.sock".to_string());
+    let overlay_manager = OverlayManager::new(
+        node_pool,
+        cluster.node_repo.clone(),
+        "/tmp/chv/agent/{node_id}/agent.sock".to_string(),
+    );
 
     // Verify overlay manager can be cloned (required for concurrent usage)
     let _cloned = overlay_manager.clone();
@@ -2008,7 +2026,11 @@ mod fabric_dispatch {
 
         // Dispatch through the orchestrator (claim → compile → fan-out).
         let node_pool = NodeClientPool::new();
-        let overlay_manager = OverlayManager::new(node_pool.clone(), pattern.clone());
+        let overlay_manager = OverlayManager::new(
+            node_pool.clone(),
+            cluster.node_repo.clone(),
+            pattern.clone(),
+        );
         let orchestrator = crate::orchestrator::Orchestrator::new(
             cluster.pool.clone(),
             cluster.operation_repo.clone(),

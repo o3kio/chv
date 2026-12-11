@@ -482,6 +482,10 @@ bootstrap_token_path = "/etc/chv/bootstrap.token"
 tls_cert_path = "/run/chv/agent/agent.crt"
 tls_key_path = "/run/chv/agent/agent.key"
 ca_cert_path = "/etc/chv/certs/ca.crt"
+# Control-plane TLS server trust anchor (ADR-029 §3): the control-plane
+# server CA, never the node CA. Required for multi-host; optional for
+# single-host where it falls back to the enrolled/bootstrap CA.
+# control_plane_ca_cert_path = "/etc/chv/tls/control-plane-server-ca.crt"
 
 # Per-purpose secrets (#662). These MUST match the control plane's values.
 # On a single-host upgrade you may omit [secrets] entirely: both sides
@@ -538,6 +542,26 @@ stall_secs = 120                # no console bytes for this long = stalled
 max_reboots = 2                 # per unhealthy episode, then stand down
 healthy_reset_secs = 900        # sustained health resets the budget
 ```
+
+`[agent.grpc]` (the multi-host TCP listener) is not part of a single-host
+install; see [`runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md) §4. The
+listener always serves the managed node-server identity issued at enrollment.
+`cert_path` and `key_path` are deprecated: the agent refuses to start when
+either is set, because an operator-supplied pair cannot be rotated or revoked by
+the control plane. Enrollment publishes the issued client/server/CA set as a
+complete validated generation under `{runtime_dir}/identity/` and commits it by
+atomically replacing `identity/current`; a fresh enrollment therefore supersedes
+any older generation (which is retained only as `identity/previous`). An older
+pre-generation flat layout is read only as a last-resort fallback and is never
+written. A failed rotation before the commit leaves the previous generation
+live; a committed rotation is authoritative even if the cache save fails (the
+next startup repairs the cache from the pointer), and startup falls back from
+`current` to `previous`/the newest valid generation. A durable
+`identity/.enrollment-in-progress` marker plus a self-describing
+`enrollment.json` inside the generation let startup finish an interrupted
+enrollment without consuming a second bootstrap token; a reset for re-enrollment
+must remove the whole identity directory, not just the cache, so a leftover
+markerless generation is never adopted.
 
 The control-plane → agent hop is a local Unix-domain socket (`0600`), not
 mTLS. Every RPC carries the `x-chv-agent-token` metadata credential; the

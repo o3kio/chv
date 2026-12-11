@@ -18,8 +18,8 @@
 
 use chv_controlplane_service::{
     parse_node_id_from_der, EnrollmentServer, EnrollmentServiceImplementation, InsecurePeer,
-    IssuedCertificate, PeerCertificateSerial, PeerIdentityInterceptor, PeerNodeId,
-    RevocationSnapshot,
+    IssuedCertificate, IssuedNodeIdentities, PeerCertificateSerial, PeerIdentityInterceptor,
+    PeerNodeId, RevocationSnapshot,
 };
 use chv_controlplane_store::{
     test_util::create_test_pool, BootstrapTokenRepository, NodeRepository, NodeUpsertInput,
@@ -54,15 +54,24 @@ struct StubIssuer;
 
 #[async_trait::async_trait]
 impl chv_controlplane_service::CertificateIssuer for StubIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         _node_id: &NodeId,
-    ) -> Result<IssuedCertificate, chv_controlplane_service::ControlPlaneServiceError> {
-        Ok(IssuedCertificate {
-            certificate_pem: b"cert".to_vec(),
-            private_key_pem: b"key".to_vec(),
-            ca_pem: b"ca".to_vec(),
-            serial: "stub-serial".into(),
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, chv_controlplane_service::ControlPlaneServiceError> {
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: b"cert".to_vec(),
+                private_key_pem: b"key".to_vec(),
+                ca_pem: b"ca".to_vec(),
+                serial: "stub-serial".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: b"server-cert".to_vec(),
+                private_key_pem: b"server-key".to_vec(),
+                ca_pem: b"ca".to_vec(),
+                serial: "stub-server-serial".into(),
+            },
         })
     }
 }
@@ -87,8 +96,13 @@ async fn build_enrollment_server_with_revocation(
             hostname: "host-a".into(),
             display_name: "node-a".into(),
             certificate_serial: Some("old-serial".into()),
+            server_certificate_serial: None,
             agent_version: Some("0.1.0".into()),
             control_plane_version: Some("0.1.0".into()),
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
             enrolled_unix_ms: 1_000,
             last_seen_unix_ms: 1_000,
         })
@@ -331,6 +345,9 @@ fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
             wireguard_public_key: String::new(),
             underlay_mtu: 0,
             authority_mode: Default::default(),
+            agent_transport: Default::default(),
+            agent_advertise_addr: String::new(),
+            agent_grpc_port: 0,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: node_id.into(),

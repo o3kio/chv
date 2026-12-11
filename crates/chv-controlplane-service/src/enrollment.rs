@@ -1,12 +1,16 @@
 use crate::error::ControlPlaneServiceError;
+use crate::inventory::{reported_endpoint, ReportedEndpoint};
 use async_trait::async_trait;
+use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
     BootstrapTokenRepository, BootstrapTokenValidation, NodeBootstrapResultInput,
-    NodeInventoryInput, NodeRepository, NodeUpsertInput, NodeVersionInput, VtepRepository,
+    NodeInventoryInput, NodeRepository, NodeTransportRecord, NodeUpsertInput, NodeVersionInput,
+    VtepRepository,
 };
 use chv_controlplane_types::domain::NodeId;
+use chv_controlplane_types::transport::NodeTransport;
 use control_plane_node_api::control_plane_node_api as proto;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,12 +35,95 @@ pub(crate) fn derive_underlay_endpoint(addr: SocketAddr) -> String {
     }
 }
 
+/// The IP SAN the node-server identity must carry for an enrollment.
+///
+/// `reported_endpoint` has already parsed and validated the TCP advertisement;
+/// Unix/unspecified enrollments carry no IP SAN. A TCP advertisement that
+/// somehow lacks a parseable address fails closed rather than minting a
+/// server certificate that cannot be dialled.
+fn enrollment_advertise_addr(
+    endpoint: &ReportedEndpoint,
+) -> Result<Option<IpAddr>, ControlPlaneServiceError> {
+    if endpoint.transport != Some(NodeTransport::Tcp) {
+        return Ok(None);
+    }
+    let raw = endpoint.advertise_addr.as_deref().ok_or_else(|| {
+        ControlPlaneServiceError::Internal(
+            "validated tcp advertisement is missing its advertise address".into(),
+        )
+    })?;
+    raw.parse::<IpAddr>().map(Some).map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "validated tcp advertisement {raw:?} is not an IP literal: {e}"
+        ))
+    })
+}
+
+/// The IP SAN the node-server identity must carry for a rotation.
+///
+/// Rotation must use the **persisted** advertisement (the request has no
+/// inventory). A TCP node whose advertise address is missing, unparseable or
+/// non-unicast fails closed with `Internal`: minting a server certificate
+/// without the IP SAN the dialer will verify would hand out an unusable cert.
+fn rotation_advertise_addr(
+    node_id: &NodeId,
+    record: &NodeTransportRecord,
+    topology: DeploymentTopology,
+) -> Result<Option<IpAddr>, ControlPlaneServiceError> {
+    let transport = record.resolved_transport().map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "node {node_id} has an unreadable persisted agent transport: {e}"
+        ))
+    })?;
+    if topology == DeploymentTopology::MultiHost && transport != NodeTransport::Tcp {
+        // A multi-host control plane can only dial TCP. A persisted `unix`
+        // row is either a pre-upgrade single-host node or a node relabelled
+        // as remote without an advertisement; rotating either would hand out
+        // credentials for an endpoint the CP can never reach (ADR-029 §5).
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "NODE_ENDPOINT_INVALID: node {node_id} has persisted agent_transport = {transport}, \
+             which a multi-host control plane cannot dial; it must be re-enrolled with a \
+             unicast TCP endpoint (agent_grpc_address/agent_grpc_port/agent_advertise_addr in \
+             [agent.grpc]). A pre-upgrade single-host row must not be relabelled as a remote \
+             node (ADR-029 §5). No certificate was issued."
+        )));
+    }
+    if transport != NodeTransport::Tcp {
+        return Ok(None);
+    }
+    let raw = record.agent_advertise_addr.as_deref().ok_or_else(|| {
+        ControlPlaneServiceError::Internal(format!(
+            "node {node_id} advertises tcp but has no persisted agent_advertise_addr; \
+             refusing to mint a node-server certificate without its IP SAN"
+        ))
+    })?;
+    let addr = raw.parse::<IpAddr>().map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "node {node_id} has an unparseable persisted agent_advertise_addr {raw:?}: {e}"
+        ))
+    })?;
+    validate_unicast_advertise_addr(addr).map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "node {node_id} has a non-unicast persisted agent_advertise_addr: {e}"
+        ))
+    })?;
+    Ok(Some(addr))
+}
+
 #[async_trait]
 pub trait CertificateIssuer: Send + Sync {
-    async fn issue_node_certificate(
+    /// Issue the two certificates a node owns (ADR-029 §3):
+    ///
+    /// * `client` — EKU `clientAuth`, presented by the agent to the control
+    ///   plane;
+    /// * `server` — EKU `serverAuth`, presented by the agent's listener to the
+    ///   control plane dialer. An IP SAN is added when `advertise_addr` is
+    ///   `Some` (the node's validated unicast advertisement).
+    async fn issue_node_identities(
         &self,
         node_id: &NodeId,
-    ) -> Result<IssuedCertificate, ControlPlaneServiceError>;
+        advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError>;
 }
 
 pub struct IssuedCertificate {
@@ -44,6 +131,30 @@ pub struct IssuedCertificate {
     pub private_key_pem: Vec<u8>,
     pub ca_pem: Vec<u8>,
     pub serial: String,
+}
+
+/// The node's two certificate identities, minted in one issuance call.
+pub struct IssuedNodeIdentities {
+    pub client: IssuedCertificate,
+    pub server: IssuedCertificate,
+}
+
+/// Reject addresses a node must never advertise as its dial target.
+///
+/// `reported_endpoint` already validates TCP advertisements, but issuance is
+/// the last point before an address becomes a certificate SAN, so this repeats
+/// the check defensively (never trust an upstream invariant across a public
+/// constructor boundary). The rule itself is shared with `NodeEndpoint::tcp`
+/// via [`chv_controlplane_types::transport::is_unicast_endpoint_host`].
+pub(crate) fn validate_unicast_advertise_addr(
+    addr: IpAddr,
+) -> Result<(), ControlPlaneServiceError> {
+    if !chv_controlplane_types::transport::is_unicast_endpoint_host(addr) {
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "agent_advertise_addr: {addr} must be a unicast address"
+        )));
+    }
+    Ok(())
 }
 
 /// Bounded attempts to mint a serial that is not already denied.
@@ -54,34 +165,58 @@ pub struct IssuedCertificate {
 /// (and, worse, indistinguishable from the revoked one in audit logs).
 pub(crate) const MAX_CERTIFICATE_ISSUE_ATTEMPTS: usize = 8;
 
-/// Issue a node certificate, regenerating on a denylist collision.
+/// Issue both node identities, regenerating when either serial is denied or
+/// when the issuer returns the same serial twice.
 ///
-/// The revocation table is authoritative for rotation; this closes the residual
-/// case where a freshly minted 32-bit serial happens to equal a previously
-/// revoked serial. Bounded by [`MAX_CERTIFICATE_ISSUE_ATTEMPTS`] so a broken
-/// random source fails instead of spinning.
-pub(crate) async fn issue_unrevoked_node_certificate(
+/// The revocation table is authoritative for rotation; this closes the
+/// residual case where a freshly minted 32-bit serial happens to equal a
+/// previously revoked serial. Bounded by [`MAX_CERTIFICATE_ISSUE_ATTEMPTS`] so
+/// a broken random source fails instead of spinning.
+pub(crate) async fn issue_unrevoked_node_identities(
     issuer: &dyn CertificateIssuer,
     node_id: &NodeId,
+    advertise_addr: Option<std::net::IpAddr>,
     revocation_repo: Option<&chv_controlplane_store::CertificateRevocationRepository>,
-) -> Result<IssuedCertificate, ControlPlaneServiceError> {
+) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
     for attempt in 0..MAX_CERTIFICATE_ISSUE_ATTEMPTS {
-        let cert = issuer.issue_node_certificate(node_id).await?;
-        match revocation_repo {
-            Some(repo) if repo.is_revoked(&cert.serial).await? => {
-                tracing::warn!(
-                    node_id = %node_id,
-                    certificate_serial = %cert.serial,
-                    attempt,
-                    "freshly minted certificate serial is revoked; regenerating"
-                );
-            }
-            _ => return Ok(cert),
+        let identities = issuer
+            .issue_node_identities(node_id, advertise_addr)
+            .await?;
+
+        if identities.client.serial == identities.server.serial {
+            tracing::warn!(
+                node_id = %node_id,
+                certificate_serial = %identities.client.serial,
+                attempt,
+                "issuer returned the same serial for both node identities; regenerating"
+            );
+            continue;
         }
+
+        let client_revoked = match revocation_repo {
+            Some(repo) => repo.is_revoked(&identities.client.serial).await?,
+            None => false,
+        };
+        let server_revoked = match revocation_repo {
+            Some(repo) => repo.is_revoked(&identities.server.serial).await?,
+            None => false,
+        };
+        if client_revoked || server_revoked {
+            tracing::warn!(
+                node_id = %node_id,
+                client_serial = %identities.client.serial,
+                server_serial = %identities.server.serial,
+                attempt,
+                "freshly minted node identity serial is revoked; regenerating"
+            );
+            continue;
+        }
+
+        return Ok(identities);
     }
 
     Err(ControlPlaneServiceError::Internal(format!(
-        "failed to mint a certificate with an unrevoked serial for node {node_id} \
+        "failed to mint node identities with unrevoked, distinct serials for node {node_id} \
          after {MAX_CERTIFICATE_ISSUE_ATTEMPTS} attempts"
     )))
 }
@@ -151,6 +286,11 @@ pub struct EnrollmentServiceImplementation {
     /// always rejects revoked serials; wiring this in adds a pre-mint check
     /// with an operator-actionable error instead of a "lost race" conflict.
     revocation_repo: Option<chv_controlplane_store::CertificateRevocationRepository>,
+    /// Declared deployment shape. Defaults to single-host so existing
+    /// constructions keep their behaviour; a multi-host control plane refuses
+    /// to enroll or rotate a node whose persisted/advertised transport is not
+    /// TCP (ADR-029 §1, §5).
+    deployment_topology: DeploymentTopology,
 }
 
 impl EnrollmentServiceImplementation {
@@ -166,7 +306,16 @@ impl EnrollmentServiceImplementation {
             cert_issuer,
             vtep_repo,
             revocation_repo: None,
+            deployment_topology: DeploymentTopology::SingleHost,
         }
+    }
+
+    /// Declare the fleet shape this control plane runs. A multi-host service
+    /// fails enrollment and rotation closed unless the node's transport is
+    /// TCP; single-host keeps the Unix behaviour unchanged.
+    pub fn with_deployment_topology(mut self, topology: DeploymentTopology) -> Self {
+        self.deployment_topology = topology;
+        self
     }
 
     /// Attach the certificate denylist so rotation fails fast (with the
@@ -185,6 +334,32 @@ impl EnrollmentServiceImplementation {
             .unwrap_or_default()
             .as_millis() as i64
     }
+
+    /// A multi-host control plane can only reach a node over TCP. Refuse an
+    /// advertisement that is Unix or absent before anything is minted,
+    /// consumed, or written (ADR-029 §1).
+    fn ensure_multi_host_tcp_advertisement(
+        &self,
+        node_id: &NodeId,
+        endpoint: &ReportedEndpoint,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if self.deployment_topology != DeploymentTopology::MultiHost {
+            return Ok(());
+        }
+        if endpoint.transport == Some(NodeTransport::Tcp) {
+            return Ok(());
+        }
+        let advertised = endpoint
+            .transport
+            .map(NodeTransport::as_str)
+            .unwrap_or("nothing");
+        Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "NODE_ENDPOINT_INVALID: node {node_id} advertised {advertised}; a multi-host control \
+             plane requires a unicast TCP agent endpoint (agent_grpc_address/agent_grpc_port/\
+             agent_advertise_addr in [agent.grpc], ADR-029 §1). Nothing was enrolled and no \
+             certificate was issued."
+        )))
+    }
 }
 
 use chv_controlplane_types::constants::{
@@ -200,19 +375,6 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         peer_addr: Option<SocketAddr>,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::EnrollmentResponse, ControlPlaneServiceError> {
-        match self
-            .token_repo
-            .validate_and_consume(&request.bootstrap_token)
-            .await?
-        {
-            BootstrapTokenValidation::Valid => {}
-            _ => {
-                return Err(ControlPlaneServiceError::Unauthorized(
-                    "invalid bootstrap token".into(),
-                ))
-            }
-        }
-
         let inventory = request
             .inventory
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing inventory".into()))?;
@@ -237,14 +399,37 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             )));
         }
 
+        // Validate the endpoint advertisement and the multi-host posture
+        // before consuming the bootstrap token or issuing a certificate: a
+        // refused advertisement must leave the token usable and write
+        // nothing (ADR-029 §1, §4).
+        let endpoint = reported_endpoint(&inventory, &node_id)?;
+        self.ensure_multi_host_tcp_advertisement(&node_id, &endpoint)?;
+
+        match self
+            .token_repo
+            .validate_and_consume(&request.bootstrap_token)
+            .await?
+        {
+            BootstrapTokenValidation::Valid => {}
+            _ => {
+                return Err(ControlPlaneServiceError::Unauthorized(
+                    "invalid bootstrap token".into(),
+                ))
+            }
+        }
+
+        let advertise_addr = enrollment_advertise_addr(&endpoint)?;
+
         // Issue certificates
         let cert_issuer = self
             .cert_issuer
             .as_ref()
             .ok_or_else(|| ControlPlaneServiceError::Internal("CA not configured".into()))?;
-        let cert = issue_unrevoked_node_certificate(
+        let identities = issue_unrevoked_node_identities(
             cert_issuer.as_ref(),
             &node_id,
+            advertise_addr,
             self.revocation_repo.as_ref(),
         )
         .await?;
@@ -257,9 +442,14 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 node_id: node_id.clone(),
                 hostname: inventory.hostname.clone(),
                 display_name: inventory.hostname.clone(),
-                certificate_serial: Some(cert.serial.clone()),
+                certificate_serial: Some(identities.client.serial.clone()),
+                server_certificate_serial: Some(identities.server.serial.clone()),
                 agent_version: Some(versions.chv_agent_version.clone()),
                 control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                agent_transport: endpoint.transport,
+                agent_grpc_address: endpoint.address.clone(),
+                agent_grpc_port: endpoint.port,
+                agent_advertise_addr: endpoint.advertise_addr.clone(),
                 enrolled_unix_ms: now,
                 last_seen_unix_ms: now,
             })
@@ -331,6 +521,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 // (first contact) and is re-reported on every periodic
                 // inventory cycle.
                 authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
+                agent_transport: endpoint.transport,
+                agent_grpc_address: endpoint.address,
+                agent_grpc_port: endpoint.port,
+                agent_advertise_addr: endpoint.advertise_addr,
                 reported_unix_ms: now,
             })
             .await?;
@@ -430,9 +624,11 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 human_summary: SUMMARY_NODE_ENROLLED.into(),
             }),
             issued_node_id: node_id.to_string(),
-            certificate_pem: cert.certificate_pem,
-            private_key_pem: cert.private_key_pem,
-            ca_pem: cert.ca_pem,
+            certificate_pem: identities.client.certificate_pem,
+            private_key_pem: identities.client.private_key_pem,
+            ca_pem: identities.client.ca_pem,
+            server_certificate_pem: identities.server.certificate_pem,
+            server_private_key_pem: identities.server.private_key_pem,
         })
     }
 
@@ -451,10 +647,16 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             .meta
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing meta".into()))?;
 
-        // Load the currently trusted serial before minting anything. A missing
-        // node is NotFound (not a proof-of-possession failure); an existing
-        // node with a NULL serial is a legacy row we cannot safely rotate.
-        let stored_serial = self.node_repo.get_certificate_serial(&node_id).await?;
+        // Load the currently trusted serials before minting anything. A
+        // missing node is NotFound (not a proof-of-possession failure); an
+        // existing node with a NULL serial is a legacy row we cannot safely
+        // rotate. The previous serial is the single-use, time-bounded recovery
+        // proof for a rotation whose response was lost after the control plane
+        // committed.
+        let stored = self.node_repo.get_certificate_serials(&node_id).await?;
+        let stored_serial = stored.certificate_serial.clone();
+        let previous_serial = stored.previous_certificate_serial.clone();
+        let mut proof_serial: Option<String> = None;
 
         if !allow_insecure {
             let expected = stored_serial.as_deref().ok_or_else(|| {
@@ -465,34 +667,68 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             })?;
             let presented = presented_serial.as_deref().ok_or_else(|| {
                 ControlPlaneServiceError::PermissionDenied(
-                    "certificate rotation requires proof of possession of the current node \
-                     certificate serial"
+                    "certificate rotation requires proof of possession of the current or \
+                     immediately previous node certificate serial"
                         .into(),
                 )
             })?;
-            if presented != expected {
+            let uses_previous = presented != expected;
+            if uses_previous && previous_serial.as_deref() != Some(presented) {
                 tracing::warn!(
                     node_id = %node_id,
                     presented_serial = %presented,
-                    "rejecting certificate rotation: presented serial does not match active serial"
+                    "rejecting certificate rotation: presented serial is neither the active nor \
+                     the immediately previous serial"
                 );
                 return Err(ControlPlaneServiceError::PermissionDenied(
-                    "presented certificate serial does not match the node's active certificate; \
-                     re-enroll if the current certificate was lost"
+                    "presented certificate serial does not match the node's active or \
+                     immediately previous certificate; re-enroll if the current certificate \
+                     was lost"
                         .into(),
                 ));
+            }
+            if uses_previous {
+                // A predecessor is recovery proof for a rotation whose
+                // response was lost, not standing authority. It is single-use
+                // (the successful rotation consumes it and promotes the
+                // displaced current credential) and only accepted while the
+                // window recorded at the displacing rotation is open.
+                let within_window = stored
+                    .previous_certificate_proof_expires_at
+                    .is_some_and(|expires| expires >= time::OffsetDateTime::now_utc());
+                if !within_window {
+                    tracing::warn!(
+                        node_id = %node_id,
+                        presented_serial = %presented,
+                        "rejecting certificate rotation: the predecessor recovery window has \
+                         closed"
+                    );
+                    return Err(ControlPlaneServiceError::PermissionDenied(
+                        "the presented certificate is a superseded predecessor whose recovery \
+                         window has closed; the current certificate must prove possession or \
+                         the node must re-enroll"
+                            .into(),
+                    ));
+                }
+                tracing::info!(
+                    node_id = %node_id,
+                    presented_serial = %presented,
+                    active_serial = %expected,
+                    "accepting one recovery rotation from the immediately previous serial"
+                );
             }
 
             // A revoked serial must never be exchangeable for a fresh
             // certificate: otherwise a thief holding the stolen certificate
-            // could rotate to a new, unrevoked one. This pre-check gives a
-            // clear error; the store's compare-and-swap independently refuses
-            // the same serial, closing the check-to-commit race.
+            // could rotate to a new, unrevoked one. Check the serial actually
+            // presented (which may be the previous one). The store's
+            // compare-and-swap also refuses a revoked presented or active
+            // serial, closing the check-to-commit race.
             if let Some(repo) = &self.revocation_repo {
-                if repo.is_revoked(expected).await? {
+                if repo.is_revoked(presented).await? {
                     tracing::warn!(
                         node_id = %node_id,
-                        certificate_serial = %expected,
+                        certificate_serial = %presented,
                         "rejecting certificate rotation: presented certificate is revoked"
                     );
                     return Err(ControlPlaneServiceError::PermissionDenied(
@@ -502,16 +738,21 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                     ));
                 }
             }
+            proof_serial = Some(presented.to_string());
         }
 
-        // Only now, after the proof-of-possession check, mint the new cert.
+        // Only now, after the proof-of-possession check, mint the new certs.
         let cert_issuer = self
             .cert_issuer
             .as_ref()
             .ok_or_else(|| ControlPlaneServiceError::Internal("CA not configured".into()))?;
-        let cert = issue_unrevoked_node_certificate(
+        let transport_record = self.node_repo.get_node_transport(&node_id).await?;
+        let advertise_addr =
+            rotation_advertise_addr(&node_id, &transport_record, self.deployment_topology)?;
+        let identities = issue_unrevoked_node_identities(
             cert_issuer.as_ref(),
             &node_id,
+            advertise_addr,
             self.revocation_repo.as_ref(),
         )
         .await?;
@@ -520,12 +761,15 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         // concurrent rotation won the race, do not hand out this key material.
         match stored_serial.as_deref() {
             Some(expected) => {
+                let proof = proof_serial.as_deref().unwrap_or(expected);
                 let rotated = self
                     .node_repo
-                    .rotate_certificate_serial(
+                    .rotate_certificate_serials_with_proof(
                         &node_id,
                         expected,
-                        &cert.serial,
+                        proof,
+                        &identities.client.serial,
+                        Some(&identities.server.serial),
                         audit.map(AdoptedAudit::insert),
                     )
                     .await?;
@@ -537,13 +781,18 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 }
             }
             // Insecure/dev mode only: no stored serial to compare against
-            // (legacy row). Preserve the existing unconditional update so
-            // local development/tests keep working.
+            // (legacy row). Preserve the existing unconditional client-serial
+            // update so local development/tests keep working. New enrollments
+            // always carry a client serial, so the production path above is
+            // the one that records both identities atomically. The returned
+            // server identity is deliberately left unrecorded on this branch
+            // and is therefore outside revocation; production paths always
+            // record both through `rotate_certificate_serials`.
             None => {
                 self.node_repo
                     .update_certificate_serial(
                         &node_id,
-                        &cert.serial,
+                        &identities.client.serial,
                         audit.map(AdoptedAudit::insert),
                     )
                     .await?;
@@ -561,9 +810,11 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 error_code: "".into(),
                 human_summary: SUMMARY_CERT_ROTATED.into(),
             }),
-            certificate_pem: cert.certificate_pem,
-            private_key_pem: cert.private_key_pem,
-            ca_pem: cert.ca_pem,
+            certificate_pem: identities.client.certificate_pem,
+            private_key_pem: identities.client.private_key_pem,
+            ca_pem: identities.client.ca_pem,
+            server_certificate_pem: identities.server.certificate_pem,
+            server_private_key_pem: identities.server.private_key_pem,
         })
     }
 
@@ -642,18 +893,20 @@ impl CaBackedCertificateIssuer {
 
 #[async_trait]
 impl CertificateIssuer for CaBackedCertificateIssuer {
-    async fn issue_node_certificate(
+    async fn issue_node_identities(
         &self,
         node_id: &NodeId,
-    ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
+        advertise_addr: Option<IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
         use rcgen::string::Ia5String;
-        use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, SanType};
+        use rcgen::{
+            CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
 
-        let mut params = CertificateParams::default();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, node_id.as_str());
+        if let Some(addr) = advertise_addr {
+            validate_unicast_advertise_addr(addr)?;
+        }
 
         // `CertificateParams::default()` leaves the validity unbounded in
         // practice (1975→4096), which makes the "short-lived certificate plus
@@ -661,32 +914,77 @@ impl CertificateIssuer for CaBackedCertificateIssuer {
         // certs are intentionally bounded: five minutes of clock skew on the
         // not-before side, 90 days of life. Agents rotate every 12 hours, so
         // this is a safety bound, not the normal renewal mechanism. Existing
-        // certificates are unaffected.
+        // certificates are unaffected. Both identities share one window.
         let now = time::OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::minutes(5);
-        params.not_after = now + time::Duration::days(90);
+        let not_before = now - time::Duration::minutes(5);
+        let not_after = now + time::Duration::days(90);
 
         let dns_name = Ia5String::try_from(node_id.as_str()).map_err(|e| {
             ControlPlaneServiceError::Internal(format!("invalid node_id for DNS: {}", e))
         })?;
-        params.subject_alt_names.push(SanType::DnsName(dns_name));
-        params.is_ca = IsCa::NoCa;
-        let serial = chv_common::gen_short_id();
-        params.serial_number = Some(rcgen::SerialNumber::from(serial.as_bytes().to_vec()));
 
-        let key_pair =
-            KeyPair::generate().map_err(|e| ControlPlaneServiceError::Internal(e.to_string()))?;
+        let client_serial = chv_common::gen_short_id();
+        let mut server_serial = chv_common::gen_short_id();
+        // The two identities are distinct credentials; reusing a serial would
+        // make audit and revocation unable to tell them apart. Retry the
+        // server serial a bounded number of times.
+        for _ in 0..MAX_CERTIFICATE_ISSUE_ATTEMPTS {
+            if server_serial != client_serial {
+                break;
+            }
+            server_serial = chv_common::gen_short_id();
+        }
+        if server_serial == client_serial {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "failed to mint distinct node identity serials for node {node_id} \
+                 after {MAX_CERTIFICATE_ISSUE_ATTEMPTS} attempts"
+            )));
+        }
 
-        let cert = params
-            .signed_by(&key_pair, &self.ca_issuer)
-            .map_err(|e| ControlPlaneServiceError::Internal(format!("signing failed: {}", e)))?;
+        let mint = |serial: &str,
+                    extended_key_usage: ExtendedKeyUsagePurpose,
+                    ip_san: Option<IpAddr>|
+         -> Result<IssuedCertificate, ControlPlaneServiceError> {
+            let mut params = CertificateParams::default();
+            params.distinguished_name = DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, node_id.as_str());
+            params.not_before = not_before;
+            params.not_after = not_after;
+            // The node id is always the first DNS SAN: peer identity
+            // derivation prefers it over the CN.
+            params
+                .subject_alt_names
+                .push(SanType::DnsName(dns_name.clone()));
+            if let Some(addr) = ip_san {
+                params.subject_alt_names.push(SanType::IpAddress(addr));
+            }
+            params.is_ca = IsCa::NoCa;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![extended_key_usage];
+            params.serial_number = Some(rcgen::SerialNumber::from(serial.as_bytes().to_vec()));
 
-        Ok(IssuedCertificate {
-            certificate_pem: cert.pem().into_bytes(),
-            private_key_pem: key_pair.serialize_pem().into_bytes(),
-            ca_pem: self.ca_pem.as_bytes().to_vec(),
-            serial,
-        })
+            let key_pair = KeyPair::generate()
+                .map_err(|e| ControlPlaneServiceError::Internal(e.to_string()))?;
+            let cert = params.signed_by(&key_pair, &self.ca_issuer).map_err(|e| {
+                ControlPlaneServiceError::Internal(format!("signing failed: {}", e))
+            })?;
+            Ok(IssuedCertificate {
+                certificate_pem: cert.pem().into_bytes(),
+                private_key_pem: key_pair.serialize_pem().into_bytes(),
+                ca_pem: self.ca_pem.as_bytes().to_vec(),
+                serial: serial.to_string(),
+            })
+        };
+
+        let client = mint(&client_serial, ExtendedKeyUsagePurpose::ClientAuth, None)?;
+        let server = mint(
+            &server_serial,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            advertise_addr,
+        )?;
+        Ok(IssuedNodeIdentities { client, server })
     }
 }
 
@@ -699,39 +997,65 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    /// Issuer stub that returns a scripted sequence of serials.
+    /// Issuer stub that returns a scripted sequence of serial pairs.
     struct SequenceIssuer {
-        serials: Mutex<VecDeque<String>>,
+        pairs: Mutex<VecDeque<(String, String)>>,
         calls: std::sync::atomic::AtomicUsize,
     }
 
     impl SequenceIssuer {
+        /// Each single serial is paired with a derived server serial; useful
+        /// for the client-only helper tests.
         fn new(serials: &[&str]) -> Self {
+            let pairs: Vec<(String, String)> = serials
+                .iter()
+                .map(|s| ((*s).to_string(), format!("{s}-server")))
+                .collect();
             Self {
-                serials: Mutex::new(serials.iter().map(|s| (*s).to_string()).collect()),
+                pairs: Mutex::new(pairs.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn with_pairs(pairs: &[(&str, &str)]) -> Self {
+            Self {
+                pairs: Mutex::new(
+                    pairs
+                        .iter()
+                        .map(|(client, server)| ((*client).to_string(), (*server).to_string()))
+                        .collect(),
+                ),
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
 
+    fn issued_identity(serial: String) -> IssuedCertificate {
+        IssuedCertificate {
+            certificate_pem: vec![],
+            private_key_pem: vec![],
+            ca_pem: vec![],
+            serial,
+        }
+    }
+
     #[async_trait]
     impl CertificateIssuer for SequenceIssuer {
-        async fn issue_node_certificate(
+        async fn issue_node_identities(
             &self,
             _node_id: &NodeId,
-        ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
+            _advertise_addr: Option<IpAddr>,
+        ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let serial = self
-                .serials
+            let (client, server) = self
+                .pairs
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| "00000000".into());
-            Ok(IssuedCertificate {
-                certificate_pem: vec![],
-                private_key_pem: vec![],
-                ca_pem: vec![],
-                serial,
+                .unwrap_or_else(|| ("00000000".into(), "00000001".into()));
+            Ok(IssuedNodeIdentities {
+                client: issued_identity(client),
+                server: issued_identity(server),
             })
         }
     }
@@ -760,9 +1084,10 @@ mod tests {
         let issuer = SequenceIssuer::new(&["aaaaaaaa", "bbbbbbbb"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_certificate(&issuer, &node_id, Some(&repo))
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo))
             .await
-            .expect("second serial is not revoked");
+            .expect("second serial is not revoked")
+            .client;
 
         assert_eq!(issued.serial, "bbbbbbbb");
         assert_eq!(
@@ -780,10 +1105,11 @@ mod tests {
         let issuer = SequenceIssuer::new(&serials);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let error = match issue_unrevoked_node_certificate(&issuer, &node_id, Some(&repo)).await {
-            Ok(_) => panic!("must fail instead of issuing a revoked serial"),
-            Err(error) => error,
-        };
+        let error =
+            match issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo)).await {
+                Ok(_) => panic!("must fail instead of issuing a revoked serial"),
+                Err(error) => error,
+            };
 
         assert!(matches!(error, ControlPlaneServiceError::Internal(_)));
         assert_eq!(
@@ -797,12 +1123,52 @@ mod tests {
         let issuer = SequenceIssuer::new(&["cccccccc"]);
         let node_id = NodeId::new("node-m4").unwrap();
 
-        let issued = issue_unrevoked_node_certificate(&issuer, &node_id, None)
+        let issued = issue_unrevoked_node_identities(&issuer, &node_id, None, None)
             .await
-            .expect("no denylist means no collision check");
+            .expect("no denylist means no collision check")
+            .client;
 
         assert_eq!(issued.serial, "cccccccc");
         assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_server_serial_is_regenerated_even_when_client_is_clean() {
+        let (_db, repo) = revoked_repo(&["server-blocked"]).await;
+        let issuer = SequenceIssuer::with_pairs(&[
+            ("client-first", "server-blocked"),
+            ("client-second", "server-clean"),
+        ]);
+        let node_id = NodeId::new("node-m4").unwrap();
+
+        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, Some(&repo))
+            .await
+            .expect("second pair has an unrevoked server serial");
+
+        assert_eq!(identities.client.serial, "client-second");
+        assert_eq!(identities.server.serial, "server-clean");
+        assert_eq!(
+            issuer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a revoked server serial must discard the whole pair and re-mint"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_client_and_server_serials_are_never_returned() {
+        let issuer = SequenceIssuer::with_pairs(&[
+            ("same-serial", "same-serial"),
+            ("client-two", "server-two"),
+        ]);
+        let node_id = NodeId::new("node-m4").unwrap();
+
+        let identities = issue_unrevoked_node_identities(&issuer, &node_id, None, None)
+            .await
+            .expect("second pair is distinct");
+
+        assert_eq!(identities.client.serial, "client-two");
+        assert_eq!(identities.server.serial, "server-two");
+        assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
 
@@ -841,15 +1207,24 @@ mod audit_coupling_tests {
 
     #[async_trait]
     impl CertificateIssuer for StaticSerialIssuer {
-        async fn issue_node_certificate(
+        async fn issue_node_identities(
             &self,
             _node_id: &NodeId,
-        ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
-            Ok(IssuedCertificate {
-                certificate_pem: vec![],
-                private_key_pem: vec![],
-                ca_pem: vec![],
-                serial: "serial-new".into(),
+            _advertise_addr: Option<IpAddr>,
+        ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+            Ok(IssuedNodeIdentities {
+                client: IssuedCertificate {
+                    certificate_pem: vec![],
+                    private_key_pem: vec![],
+                    ca_pem: vec![],
+                    serial: "serial-new".into(),
+                },
+                server: IssuedCertificate {
+                    certificate_pem: vec![],
+                    private_key_pem: vec![],
+                    ca_pem: vec![],
+                    serial: "serial-new-server".into(),
+                },
             })
         }
     }
@@ -867,8 +1242,13 @@ mod audit_coupling_tests {
                 hostname: "node-a".into(),
                 display_name: "node-a".into(),
                 certificate_serial: Some("old-serial".into()),
+                server_certificate_serial: None,
                 agent_version: None,
                 control_plane_version: None,
+                agent_transport: None,
+                agent_grpc_address: None,
+                agent_grpc_port: None,
+                agent_advertise_addr: None,
                 enrolled_unix_ms: 1_000,
                 last_seen_unix_ms: 1_000,
             })
@@ -917,5 +1297,16 @@ mod audit_coupling_tests {
             .await
             .expect("count outbox");
         assert_eq!(outbox_rows, 0, "no outbox row survives the rollback");
+        let history_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM node_certificate_issued_serials \
+             WHERE node_id = 'node-a' AND serial IN ('serial-new', 'serial-new-server')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("count issued history");
+        assert_eq!(
+            history_rows, 0,
+            "issued-serial history commits (or rolls back) with the rotation"
+        );
     }
 }
