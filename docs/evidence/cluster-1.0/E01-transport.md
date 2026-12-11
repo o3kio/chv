@@ -364,6 +364,13 @@ Contract tests for the code in this branch (not lab re-runs):
   — a revoked current client or server serial removes the node from candidates.
 - `cargo test -p chv-controlplane-service revoked_current_identity_is_refused_before_dialling`
   covers the `NODE_IDENTITY_REVOKED` dispatch refusal for either current serial.
+- `cargo test -p chv-controlplane-service node_client::tests::tcp_dispatch_refuses_a_server_san_match_with_the_wrong_cn`
+  is qualification gate 3: a node-CA-signed `serverAuth` leaf with the dialled
+  node's DNS SAN and a different subject CN is refused as
+  `NODE_IDENTITY_MISMATCH` (not SAN and not the denylist);
+  `tcp_dispatch_refuses_a_server_certificate_without_a_cn` covers the absent-CN
+  fail-closed case and `tcp_dispatch_pins_the_node_identity_and_presents_the_client_cert`
+  is the accepted path.
 - `cargo test -p chv-controlplane-service node_client_pool::tests::a_denylisted_node_server_leaf_is_refused_at_connect`
   and `a_pooled_channel_is_evicted_and_refused_after_its_serial_is_denylisted`
   — the presented leaf is checked at connect and the pooled channel is evicted
@@ -730,6 +737,8 @@ Multi-host deployment remains unqualified: nothing here is a
 
 | Fix | Behaviour | Tests |
 |---|---|---|
+| **B1** — CP node-server CN | After the mTLS handshake the control plane parses the presented node-server leaf with the canonical peer-identity helpers and requires its subject `CN` to equal the expected node id byte-exactly (ADR-029 I3). A correct DNS SAN with a wrong or absent CN is refused as `NODE_IDENTITY_MISMATCH`, distinct from the `NODE_IDENTITY_REVOKED` denylist refusal | `tcp_dispatch_refuses_a_server_san_match_with_the_wrong_cn` (gate 3), `tcp_dispatch_refuses_a_server_certificate_without_a_cn`, plus the accepted dial |
+| **B3** — predecessor rotation authority | A predecessor proof is single-use and accepted only inside a 24 h window recorded when the displacing rotation committed. Using it consumes the predecessor and promotes the displaced current credential, so it cannot be replayed and cannot lock the live credential out; after the window only the current serial rotates. Migration `0079` adds the expiry column; existing predecessors fail closed | store consume/promote, replay, expired/missing window and re-enrollment tests; service lost-response, full B3 scenario and closed-window tests |
 | Identity recovery scope | Ordinary startup considers only `current`/`previous` (plus the legacy cache/flat layout); pointerless adoption stays exclusive to marker-gated enrollment finalization | `chv-agent` identity tests, including the refused-generation startup sequence |
 | Recovered-certificate binding | A recovered client (and, for mTLS, server) certificate must name the configured/cached node id via subject `CN`; a certificate for another node is refused | `recovery_refuses_a_current_generation_for_a_different_node_id` |
 | Removal revocation | `RemoveNode`/`tombstone_node` revokes current and predecessor client/server serials plus every serial in `node_certificate_issued_serials` in the tombstone transaction | `tombstone_node_revokes_current_previous_and_issued_history_serials` |
@@ -741,6 +750,18 @@ Multi-host deployment remains unqualified: nothing here is a
 The removal regression enrolls, rotates once, removes the node, then proves the
 predecessor client/server serials and the live snapshot deny the old client
 certificate and that volume/network reports return the typed `NotFound`.
+
+### Descoped in this PR
+
+- **Round-1 N1 (pre-existing, non-blocking):** the epic's distinct
+  `ENROLLMENT_TOKEN_INVALID` / `ENROLLMENT_TOKEN_REUSED` outcomes are not
+  implemented. The service collapses invalid, expired, and already-used tokens
+  into a single `Unauthorized("invalid bootstrap token")`, which maps to gRPC
+  `UNAUTHENTICATED`; the store records no consuming identity, so the "consumed
+  token presented by a different identity" distinction is not available. This
+  predates the E01 transport diff and is explicitly descoped there rather than
+  implemented here. It remains an unmet row in the epic's completeness picture,
+  not a transport claim.
 
 ## Not run
 

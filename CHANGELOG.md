@@ -27,7 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limited to marker-gated enrollment finalization. The agent serves gRPC over
   TCP mTLS with an exact control-plane client CN and refuses any CA bundle
   whose trust set contains the enrolled node CA. The control plane dials
-  per-node TCP endpoints over a pooled, generation-evicted channel. Node
+  per-node TCP endpoints over a pooled, generation-evicted channel and
+  independently requires the presented node-server subject CN to equal the
+  dialled node id (a matching DNS SAN with a different CN is refused).
+  Rotation recovery from a lost response is single-use and limited to a 24 h
+  window: the predecessor proof is consumed, the displaced current credential
+  is promoted, and an expired or replayed predecessor cannot rotate. Node
   removal revokes the whole recorded lineage (current, predecessor, and every
   issued serial) in the tombstone transaction, already-tombstoned nodes remain
   remediable, and volume/network reports from a removed node are refused like
