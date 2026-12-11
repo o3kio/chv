@@ -27,9 +27,10 @@
 //!   unreported/legacy nodes;
 //! - **ownership** — `require_volume_owner` inside the transaction
 //!   (non-owner → 403, ownerless → admin-only);
-//! - **#406 idempotent retry** — a retried delete replays the recorded
-//!   outcome without re-bumping the generation or journaling a second
-//!   operation;
+//! - **#406 idempotent retry** — a direct API request repeating the same
+//!   payload (including the original expected_generation) replays the
+//!   recorded outcome without re-bumping the generation or journaling a
+//!   second operation;
 //! - **task watch** — the DeleteVolume operation surfaces through
 //!   `POST /v1/tasks/get`;
 //! - **DP8 sibling verbs** — mutate/snapshot/restore-snapshot/
@@ -716,8 +717,10 @@ async fn succeeded_delete_disappears_from_volume_list_and_get() {
     .await
     .expect("complete the DeleteVolume operation");
     // The completion is written by the control-plane orchestrator, not a BFF
-    // mutation, so it does not invalidate the BFF list cache. Model the next
-    // read after the short cache TTL (or an explicit refresh).
+    // mutation, so in production it does not invalidate the BFF list cache:
+    // a list read may keep serving the stale `Deleting` row for up to the
+    // 5-second TTL. This test explicitly invalidates to model the read after
+    // that window (get/detail routes are not cached).
     state.cache.invalidate("volumes:").await;
 
     let list = list_volumes_as(&state, "u-operator").await;
@@ -740,7 +743,8 @@ async fn succeeded_delete_disappears_from_volume_list_and_get() {
     );
 
     // The physical row and its recorded operation are retained (DP1): a
-    // retried delete still replays the recorded outcome rather than 404ing.
+    // direct API request repeating the original expected_generation still
+    // replays the recorded outcome rather than 404ing.
     let (status, replay) = post(
         &state,
         &token_for(&state, "u-operator", "operator"),
@@ -770,7 +774,10 @@ async fn succeeded_delete_disappears_from_volume_list_and_get() {
 
 /// #887: the filter is keyed on a *succeeded* DeleteVolume, not on the
 /// 'Deleting' desired state itself. A terminally failed delete must remain
-/// visible so the operator can inspect it and retry.
+/// visible for inspection/remediation. Only a direct API request repeating
+/// the original expected_generation replays the recorded terminal failure; a
+/// CLI rerun re-reads the bumped generation and gets 409 (or 404 after
+/// success), so neither dispatches again (explicit retry is #522).
 #[tokio::test]
 async fn failed_delete_stays_visible_in_list_and_get() {
     let state = build_state().await;
@@ -791,7 +798,7 @@ async fn failed_delete_stays_visible_in_list_and_get() {
     assert_eq!(
         listed_volume_ids(&list),
         vec!["vol-failed-delete".to_string()],
-        "a failed delete must remain visible for inspection/retry: {list}"
+        "a failed delete must remain visible for inspection/remediation: {list}"
     );
     let (status, body) = get_volume_as(&state, "u-operator", "vol-failed-delete").await;
     assert_eq!(
@@ -799,13 +806,106 @@ async fn failed_delete_stays_visible_in_list_and_get() {
         StatusCode::OK,
         "a failed delete must remain get-able: {body}"
     );
+
+    // A direct API request repeating the original expected_generation is a
+    // replay, not an explicit retry: it returns the recorded terminal
+    // `Failed` outcome and never dispatches again.
+    let (status, replay) =
+        delete_with_generation(&state, "u-operator", "vol-failed-delete", 1).await;
+    assert_eq!(status, StatusCode::OK, "replay body: {replay}");
+    assert_eq!(
+        replay["task_id"].as_str(),
+        Some(task_id.as_str()),
+        "the replay must return the recorded operation: {replay}"
+    );
+    assert_eq!(
+        replay["recorded_status"].as_str(),
+        Some("Failed"),
+        "the replay must return the recorded terminal failure: {replay}"
+    );
+    let delete_ops: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'DeleteVolume' AND resource_id = 'vol-failed-delete'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        delete_ops, 1,
+        "a repeated terminal delete must not journal a second operation"
+    );
 }
 
-/// #887 cross-tenant isolation: a succeeded tombstone is hidden from every
-/// operator projection (not just its owner's), and it never hides or alters
-/// another tenant's live volume.
+/// #887: the VM surface's volume projections use `live_volumes`. DP5 permits
+/// deleting a volume attached to a VM that is marked for deletion once that VM
+/// is observed non-executing, and the VM delete never clears the volume's
+/// `attached_vm_id` until its own completion. Until then the still-visible VM
+/// must not keep reporting the succeeded-delete tombstone as attached.
 #[tokio::test]
-async fn succeeded_tombstone_is_hidden_across_tenants_without_hiding_live_volumes() {
+async fn succeeded_volume_tombstone_is_not_reported_as_attached_to_a_visible_vm() {
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_vm(&state, "vm-dying", "u-operator", "Deleting").await;
+    seed_vm_observed(&state, "vm-dying", "Failed").await;
+    seed_data_volume(&state, "vol-attached", Some("u-operator"), Some("vm-dying")).await;
+
+    let (status, body) = delete_as(&state, "u-operator", "vol-attached").await;
+    assert_eq!(status, StatusCode::OK, "volume delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&task_id)
+        .execute(&state.pool)
+        .await
+        .expect("complete the DeleteVolume operation");
+
+    let token = token_for(&state, "u-operator", "operator");
+    let (status, detail) = post(&state, &token, "/v1/vms/get", r#"{"vm_id":"vm-dying"}"#).await;
+    assert_eq!(status, StatusCode::OK, "vm detail body: {detail}");
+    let attached = detail
+        .pointer("/summary/attached_volumes")
+        .and_then(Value::as_array)
+        .expect("summary.attached_volumes");
+    assert!(
+        attached.iter().all(|volume| {
+            volume.get("volume_id").and_then(Value::as_str) != Some("vol-attached")
+        }),
+        "a succeeded-delete tombstone must not remain attached in VM detail: {detail}"
+    );
+
+    let (status, list) = post(&state, &token, "/v1/vms", r#"{"page":1,"page_size":50}"#).await;
+    assert_eq!(status, StatusCode::OK, "vm list body: {list}");
+    let vm = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item.get("vm_id").and_then(Value::as_str) == Some("vm-dying"))
+        .expect("the not-yet-completed VM delete stays visible");
+    assert_eq!(
+        vm.get("volume_count").and_then(Value::as_u64),
+        Some(0),
+        "the VM list must not count a succeeded-delete tombstone: {list}"
+    );
+
+    // The physical attachment row is retained until the VM delete completes
+    // (the tombstone only hides it from operator projections).
+    let attached_vm_id: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-attached'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached_vm_id.as_deref(),
+        Some("vm-dying"),
+        "the physical attachment must remain for the VM-delete completion"
+    );
+}
+
+/// #887 cross-tenant tombstone visibility: the tombstone predicate is global,
+/// not owner-scoped, and it must not hide another tenant's live volume. This
+/// is deliberately NOT a read-isolation test: the existing BFF volume
+/// list/get policy does not filter by owner, as the final assertions show.
+#[tokio::test]
+async fn cross_tenant_tombstone_visibility_is_global_and_leaves_live_volumes_readable() {
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-alice", Some("u-alice"), None).await;
@@ -835,8 +935,9 @@ async fn succeeded_tombstone_is_hidden_across_tenants_without_hiding_live_volume
         "another tenant must not read the tombstone: {body}"
     );
 
-    // Alice's projection loses only her deleted volume; Bob's live volume is
-    // untouched by the tombstone predicate.
+    // Alice's projection loses only her deleted volume. The existing
+    // non-owner-filtered policy still shows Bob's live volume, and the
+    // tombstone predicate must not hide it.
     let list = list_volumes_as(&state, "u-alice").await;
     assert_eq!(
         listed_volume_ids(&list),

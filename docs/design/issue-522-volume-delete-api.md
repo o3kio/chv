@@ -310,8 +310,12 @@ destroy locator to the CARRIER's (§8, residual 4).
   `require_volume_owner`; core-managed → 400 at accept and
   `unimplemented` at dispatch; quota releases on tombstone.
 - The destroy is idempotent (absent artifact = success) and
-  session-checked (an open stord session refuses), so crash-redrive and
-  operator retry are both safe.
+  session-checked (an open stord session refuses), so crash-redrive is
+  safe. Only a direct API request repeating the original
+  `expected_generation` replays the recorded outcome; a CLI rerun
+  re-reads the bumped generation and conflicts after failure (409) or
+  cannot read the volume after success (404). An explicit operator
+  retry is tracked in #522.
 - The #513 cadence is mirrored: carrier (dead-but-live) → route →
   chvctl + harness + cli-spec → UI, with the harness staying at zero
   pinned-broken.
@@ -476,7 +480,8 @@ desired_generation = desired_generation + 1, updated_by = ?` (the
 (`'DeleteVolume'`, `'Accepted'`, resource_kind `'volume'`,
 idempotency key `delete-volume-{volume_id}`), with the #406 replay
 pre-check (`find_recorded_operation`) returning the recorded outcome
-on retry. Response `{accepted, task_id, volume_id, summary,
+when the same payload — including the original `expected_generation` —
+is repeated. Response `{accepted, task_id, volume_id, summary,
 next_refresh_path}` mirroring `vms.rs:1030-1037`. The `volumes` row is
 NOT deleted — three tree facts force it: (i) the orchestrator's claim
 query resolves the dispatch class from the `volumes` row
@@ -730,8 +735,9 @@ New per PR:
   `operations` (the `contract.rs:946-991` table-loop assertion);
   attached-to-deleting-VM → allowed (the DP5 refinement, pinned);
   boot-disk/NULL-kind → 400; in-flight op → 409; enabled backup
-  schedule → 400; core-managed → 400; idempotent retry → 200 replaying
-  the recorded outcome; not-found → 404; viewer → 403; quota: a
+  schedule → 400; core-managed → 400; same-payload idempotent retry →
+  200 replaying the recorded outcome; not-found → 404; viewer → 403;
+  quota: a
   `'Deleting'` volume stops accruing in `storage_usage_bytes` (extend
   `volume_quota_standalone.rs`, owner AND attacher sides); sibling
   verbs reject a `'Deleting'` volume (DP8's one-predicate guard).

@@ -112,10 +112,13 @@ pub async fn list_vms(
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
         LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
         LEFT JOIN (
-            SELECT attached_vm_id, COUNT(*) AS volume_count
-            FROM volume_desired_state
-            WHERE attached_vm_id IS NOT NULL
-            GROUP BY attached_vm_id
+            -- #887: count only live attached volumes; a succeeded-delete
+            -- tombstone must not inflate the VM's volume count.
+            SELECT vds.attached_vm_id, COUNT(*) AS volume_count
+            FROM volume_desired_state vds
+            JOIN live_volumes lv ON lv.volume_id = vds.volume_id
+            WHERE vds.attached_vm_id IS NOT NULL
+            GROUP BY vds.attached_vm_id
         ) volume_counts ON v.vm_id = volume_counts.attached_vm_id
         LEFT JOIN (
             SELECT vm_id, COUNT(*) AS nic_count
@@ -290,8 +293,11 @@ pub async fn get_vm(
                     COALESCE(vds.device_name, '') AS device_name,
                     COALESCE(vds.read_only, false) AS read_only,
                     COALESCE(vos.health_status, 'unknown') AS health
+                -- #887: a succeeded-delete tombstone must not remain displayed
+                -- as attached, even when a not-yet-completed VM delete still
+                -- leaves its volume_desired_state.attached_vm_id pointing here.
                 FROM volume_desired_state vds
-                JOIN volumes v ON vds.volume_id = v.volume_id
+                JOIN live_volumes v ON vds.volume_id = v.volume_id
                 LEFT JOIN volume_observed_state vos ON v.volume_id = vos.volume_id
                 WHERE vds.attached_vm_id = $1
                 "#,
