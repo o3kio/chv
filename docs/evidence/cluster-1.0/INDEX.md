@@ -50,7 +50,7 @@ qualification lane.
 
 | File | Content | Lane |
 |---|---|---|
-| [`E12-nested-lab.md`](E12-nested-lab.md) | three nested L2 nodes on dedicated management/storage/migration networks, host SSH, nested `svm` + `KVM_CREATE_VM`, an L3 CHV guest boot proof, and `0.4.0` package install / single-host enrollment status | lab-only |
+| [`E12-nested-lab.md`](E12-nested-lab.md) | three nested L2 nodes on dedicated management/storage/migration networks, host SSH, nested `svm` + `KVM_CREATE_VM`, an L3 CHV guest boot proof, a managed tenant VM booting through the lifecycle path to a login prompt (tenant data plane still policy-gated), and `0.4.0` package install / single-host enrollment status | lab-only |
 
 ## Cross-references
 
