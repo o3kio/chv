@@ -1,7 +1,8 @@
 # E12 nested lab — three L2 nodes and an L3 boot proof
 
-**Status:** lab infrastructure stood up; initial L3 proof and a managed tenant
-VM boot captured. **Lab-only.**
+**Status:** lab infrastructure stood up; initial L3 proof, a managed tenant
+VM boot, and the agent-restart/power/volume-boundary observations captured.
+**Lab-only.**
 This is **not** production qualification, not KVM qualification, and not the
 E12 HA-lite lane. There is no NFS, shared-storage, live-migration, HA, quorum,
 fencing, 3-node cluster, or 5-node cluster claim in this file. E12 HA-lite still
@@ -201,6 +202,64 @@ login prompt appears. This is the expected default-drop/exposure policy, not a
 network-qualified path: no tenant reachability, DHCP lease, DNS, or exposure
 claim is made here.
 
+### 4.2 Agent restart recovery and power lifecycle
+
+The agent process was stopped manually during the earlier lab shutdown step
+(21:06–22:30 UTC) while the tenant VM kept running. On restart it recovered the
+adopted runtime record and reconnected without operator action:
+
+```text
+recovered adopted vm runtime record vm_id=81722f22… state=Running runtime_status=Running
+external chv-stord daemon is already listening … skipping sub-process spawn
+connected to control plane
+```
+
+`chvctl vm list` reported the VM `Running`; `chvctl node list` reported node1
+`TenantReady` / health `degraded` / `schedulable false`, matching the
+disabled-nwd-fabric warning in the journal.
+
+A graceful `StopVm` at 22:32:23 powered the guest off in ~3 s (journal:
+`truncated console.log on graceful stop`) and finished `Succeeded`. `StartVm`
+at 22:32:38 returned `Running` on the first poll and the serial log resumed at
+cloud-init. Both operations dispatched with no retry after the agent restart.
+
+### 4.3 Volume verbs remain unsupported on core-managed nodes
+
+`POST /v1/volumes/mutate` accepted `attach` and `detach` for a spare 4 GiB
+volume and journaled tasks, but dispatch failed terminally at the agent:
+
+```text
+AttachVolume-816c7df677488c2cfab7e1f966b10d47  Failed  UNSUPPORTED_BY_AGENT
+  attach_volume is unsupported in core-managed mode
+DetachVolume-a31b8bd6bc974187d7d96bb406ecb66a  Failed  (same class)
+```
+
+No hotplug occurred: the running VM's `vm.info` disk list contained only the
+boot disk and the seed ISO. The failed attach had still set `attached_vm_id`
+in `volume_desired_state`; a subsequent detach cleared it. This matches the
+documented core-managed boundary — the
+[#378 §7](../../design/issue-378-accept-time-volume-op-rejection.md#7-the-second-independent-piece-stop-retrying-unimplemented)
+`Unimplemented` terminal fast-fail for the attach/detach surfaces and the
+[M2.2b core-managed execution gate](../../specs/cellhv-core-journal-executor.md)
+— not a lab regression. No volume attach, detach, resize, or hotplug
+qualification is claimed.
+
+### 4.4 Transient control-plane DB I/O error
+
+At 21:20:37, while the agent was down, the control plane logged three
+`sqlite (code 522) disk I/O error` tick failures (migration reaper, alert
+evaluator, orchestrator). The error did not recur after the agent recovered,
+and a copy of `controlplane.db` taken afterwards passed `pragma quick_check`
+(`ok`). Recorded as a lab I/O stall during the forced VMM teardown, not a
+storage-integrity finding and not a production conclusion.
+
+### 4.5 Tooling defect found and fixed
+
+`chvctl task list | head` panicked after the first rows with
+`failed printing to stdout: Broken pipe (os error 32)`. It is tracked as #909
+and fixed in #910 (restore the OS-default `SIGPIPE` disposition); the fixed
+binary exits 141 with no panic output.
+
 ## 5. CHV install status
 
 Built from this worktree:
@@ -281,6 +340,8 @@ agents are not enrolled and no cluster state is claimed.
 | `install.sh --role node/control-plane` | Refused by design until E01/E02; single-host all-in-one install path only |
 | `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
 | Tenant VM boot delayed by `systemd-networkd-wait-online` | nwd `chv-policy-out` drops non-DHCP egress for a statically addressed seed; the guest still reaches multi-user/login after the ~120 s timeout. No data-plane claim. |
+| Volume attach/detach on a core-managed node | BFF accepts and journals the mutation; agent dispatch fails terminally with `UNSUPPORTED_BY_AGENT` (“unsupported in core-managed mode”). Matches the #378 §7 terminal fast-fail and the M2.2b core-managed execution gate; no hotplug or resize claim. |
+| `chvctl … \| head` panics on a closed stdout | #909 fixed in #910: restore the default `SIGPIPE` disposition; exits 141 with no panic text. |
 
 ## 7. Not run / explicit non-claims
 
@@ -294,6 +355,8 @@ agents are not enrolled and no cluster state is claimed.
   its data plane is dropped by nwd's default policy. No tenant connectivity,
   DHCP/DNS lease, or exposure exercise is claimed.
 - Node2/node3 agents were not enrolled; multi-host enrollment is E01/E02.
+- Volume attach/detach/resize are refused by the core-managed agent
+  (`UNSUPPORTED_BY_AGENT`); no hotplug was performed.
 - The node VMs are left running for follow-on lab work; they are lab state,
   not managed product state.
 
