@@ -1204,9 +1204,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // E07.3: supervise renewal (TTL/3 = 10 s for the 30 s TTL) for every
     // cached class-`nfs` lease. The worker self-pauses attached VMs after
-    // `t_self_pause` of failed renewal or on definitive authority loss; it
-    // never releases authority and never stops/deletes a VM. A renewal panic
-    // or hang is logged by the supervisor and cannot take the agent down.
+    // `t_self_pause` of failed renewal or on definitive authority loss and
+    // hard-stops a VM whose pause is unconfirmed; it never releases authority
+    // and never deletes a VM. Each action records a durable per-VM lease fence
+    // that legacy reconcile refuses to start or re-create, until an explicit,
+    // successful StartVm/RebootVm or a delete lifts it. A renewal panic or hang
+    // is logged by the supervisor and cannot take the agent down.
     // Core-managed starts the worker only after `start_core_managed` below has
     // rebuilt the attachment projection; core-native does the same in its own
     // composition. Legacy keeps the reconcile re-attach path.

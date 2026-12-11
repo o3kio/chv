@@ -352,6 +352,50 @@ pub struct LeaseRecordHint {
     pub locator: String,
 }
 
+/// What lease-loss enforcement left a VM in (E07 D-CL1 rule 3).
+///
+/// Recorded on the durable [`LeaseFence`] so a later reconcile pass can tell
+/// why the VM must not be started again. `paused` and `stopped` mean the local
+/// VMM was observed non-executing; `unfenced` means neither pause nor stop was
+/// confirmed (the write_unfenced report path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseFenceAction {
+    Paused,
+    Stopped,
+    Unfenced,
+}
+
+impl LeaseFenceAction {
+    /// Stable lowercase spelling, used in logs and the persisted cache.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Unfenced => "unfenced",
+        }
+    }
+}
+
+/// A durable per-VM "lease-fenced, do not start" record.
+///
+/// The enforcement ladder (`volume_lease_renewal`) writes one after it
+/// confirms a VM is no longer executing, and legacy `reconcile_vms` refuses to
+/// start or re-create a VM that has one. Only an explicit, successful operator
+/// `StartVm`/`RebootVm` (or a delete) clears it: no automatic path — renewal,
+/// recovery, attach, or reconcile — may resume a lease-fenced VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseFence {
+    /// Volume whose lost authority fenced this VM.
+    pub volume_id: String,
+    /// Committed epoch the enforcement ladder acted under.
+    pub epoch: u64,
+    /// What enforcement left the VM in.
+    pub action: LeaseFenceAction,
+    /// Wall-clock instant the fence was recorded.
+    pub at_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeCache {
     pub cache_version: u32,
@@ -382,6 +426,13 @@ pub struct NodeCache {
     /// in an old `cache.json`; `serde(default)` keeps that file loadable.
     #[serde(default)]
     pub volume_leases: BTreeMap<String, LeaseRecordHint>,
+    /// E07 D-CL1: VMs fenced by lease-loss enforcement, keyed by VM id.
+    /// `serde(default)` keeps an old `cache.json` (which has no such key)
+    /// loadable. Durable on purpose: a restart must not resurrect a VM that
+    /// enforcement paused or stopped. Removed only by an explicit successful
+    /// operator `StartVm`/`RebootVm` or a VM delete.
+    #[serde(default)]
+    pub lease_fenced_vms: BTreeMap<String, LeaseFence>,
     #[serde(default)]
     pub pending_control_plane: Vec<PendingControlPlaneMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -411,6 +462,7 @@ impl NodeCache {
             vm_attachments: HashMap::new(),
             volume_handles: HashMap::new(),
             volume_leases: BTreeMap::new(),
+            lease_fenced_vms: BTreeMap::new(),
             pending_control_plane: Vec::new(),
             last_error: None,
             connectivity_state: ConnectivityState::Disconnected,
@@ -652,6 +704,24 @@ impl NodeCache {
             .collect();
         vms.sort();
         vms
+    }
+
+    /// The durable lease fence for `vm_id`, if enforcement fenced it.
+    pub fn lease_fence(&self, vm_id: &str) -> Option<&LeaseFence> {
+        self.lease_fenced_vms.get(vm_id)
+    }
+
+    /// Insert/replace the lease fence for `vm_id`. Returns the previous entry.
+    pub fn record_lease_fence(&mut self, vm_id: &str, fence: LeaseFence) -> Option<LeaseFence> {
+        self.lease_fenced_vms.insert(vm_id.to_string(), fence)
+    }
+
+    /// Clear the lease fence for `vm_id`. Returns whether an entry existed.
+    ///
+    /// Only an explicit, successful operator start/reboot (or a delete) calls
+    /// this; no automatic reconcile/renewal/recovery path may.
+    pub fn clear_lease_fence(&mut self, vm_id: &str) -> bool {
+        self.lease_fenced_vms.remove(vm_id).is_some()
     }
 
     pub fn enqueue_pending_message(&mut self, message: PendingControlPlaneMessage) {
@@ -978,11 +1048,13 @@ mod tests {
         let old = serde_json::to_value(NodeCache::new("node-1")).unwrap();
         let mut old = old.as_object().unwrap().clone();
         assert!(old.remove("volume_leases").is_some());
+        assert!(old.remove("lease_fenced_vms").is_some());
         std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(CACHE_FILE_MODE)).unwrap();
 
         let loaded = NodeCache::load(&path).await.expect("old cache loads");
         assert!(loaded.volume_leases.is_empty());
+        assert!(loaded.lease_fenced_vms.is_empty());
 
         let mut cache = NodeCache::new("node-1");
         cache.volume_leases.insert(
@@ -999,6 +1071,65 @@ mod tests {
         cache.save(&path).await.unwrap();
         let reloaded = NodeCache::load(&path).await.unwrap();
         assert_eq!(reloaded.volume_leases.get("vol-1").unwrap().epoch, 9);
+    }
+
+    /// E07 D-CL1: the per-VM lease fence must survive a save/load cycle so a
+    /// restart cannot resurrect a VM that enforcement paused or stopped, and
+    /// the fence action must round-trip as the documented lowercase spelling.
+    #[tokio::test]
+    async fn lease_fences_survive_a_cache_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.record_lease_fence(
+            "vm-paused",
+            LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 7,
+                action: LeaseFenceAction::Paused,
+                at_unix_ms: 1_700_000_000_000,
+            },
+        );
+        cache.record_lease_fence(
+            "vm-stopped",
+            LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 7,
+                action: LeaseFenceAction::Stopped,
+                at_unix_ms: 1_700_000_000_001,
+            },
+        );
+        cache.record_lease_fence(
+            "vm-unfenced",
+            LeaseFence {
+                volume_id: "vol-2".to_string(),
+                epoch: 3,
+                action: LeaseFenceAction::Unfenced,
+                at_unix_ms: 1_700_000_000_002,
+            },
+        );
+        cache.save(&path).await.unwrap();
+
+        let reloaded = NodeCache::load(&path).await.expect("reload cache");
+        assert_eq!(reloaded.lease_fenced_vms.len(), 3);
+        let paused = reloaded.lease_fence("vm-paused").expect("vm-paused fence");
+        assert_eq!(paused.volume_id, "vol-1");
+        assert_eq!(paused.epoch, 7);
+        assert_eq!(paused.action, LeaseFenceAction::Paused);
+        assert_eq!(paused.action.as_str(), "paused");
+        assert_eq!(
+            reloaded.lease_fence("vm-stopped").map(|f| f.action),
+            Some(LeaseFenceAction::Stopped)
+        );
+        assert_eq!(
+            reloaded.lease_fence("vm-unfenced").map(|f| f.action),
+            Some(LeaseFenceAction::Unfenced)
+        );
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains("\"unfenced\""),
+            "the fence action is persisted in its documented spelling"
+        );
     }
 
     fn projected_definition(vm_id: &str) -> cellhv_core_types::VmDefinition {

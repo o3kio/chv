@@ -455,6 +455,9 @@ impl AgentServer {
                 e
             )));
         }
+        if let Some(manager) = self.volume_leases.as_ref() {
+            manager.mark_attached(volume_id, vm_id);
+        }
         Ok(handle)
     }
 
@@ -1699,6 +1702,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     )));
                 }
                 prepared.record_attached(&disk.volume_id);
+                if let Some(manager) = self.volume_leases.as_ref() {
+                    manager.mark_attached(&disk.volume_id, &vm.vm_id);
+                }
                 disks.push(chv_hypervisor_api::VmDiskConfig {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
@@ -2667,6 +2673,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        // An explicit, successful operator start is one of the only two ways
+        // to lift a lease fence (the other is a successful reboot). A failed
+        // start returns above and keeps the fence, and no automatic path
+        // (reconcile, renewal, recovery, attach) may clear it.
+        {
+            let mut cache = self.cache.lock().await;
+            if cache.clear_lease_fence(&inner.vm_id) {
+                self.persist_cache(&cache).await;
+            }
+        }
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -2801,13 +2817,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
-        let cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         self.vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+        // As with `StartVm`: only a successful explicit reboot lifts the
+        // lease fence; a failure keeps it.
+        if cache.clear_lease_fence(&inner.vm_id) {
+            self.persist_cache(&cache).await;
+        }
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
@@ -2892,6 +2913,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             let mut cache = self.cache.lock().await;
             cache.remove_vm_state(&inner.vm_id);
+            // A delete ends the VM, so its lease fence has nothing left to
+            // protect. Cleared explicitly here (not inside
+            // `remove_vm_state`) so no automatic reconcile path can clear it.
+            cache.clear_lease_fence(&inner.vm_id);
             self.persist_cache(&cache).await;
         }
         Ok(Response::new(proto::AckResponse {
@@ -3038,6 +3063,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
             .await
             .map_err(|e| Status::internal(format!("detach_volume_from_vm failed: {}", e)))?;
+        // The detach is confirmed: this process no longer holds an attachment
+        // proof for the pair, even if the close below fails.
+        if let Some(manager) = self.volume_leases.as_ref() {
+            manager.mark_detached(&inner.volume_id, &inner.vm_id);
+        }
 
         let mut closed = true;
         if let Some(handle) = volume_handle {
@@ -8832,6 +8862,175 @@ mod tests {
                 ),
             ],
             "A10 must thread the disk spec's backend_class, defaulting to local when absent"
+        );
+    }
+
+    fn test_fence() -> crate::cache::LeaseFence {
+        crate::cache::LeaseFence {
+            volume_id: "vol-1".to_string(),
+            epoch: 7,
+            action: crate::cache::LeaseFenceAction::Paused,
+            at_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// A `VmRuntime` that actually owns `vm-1` (so the lifecycle handlers can
+    /// find it) in the `Stopped` state.
+    async fn seeded_runtime(
+        dir: &std::path::Path,
+        adapter: Arc<MockCloudHypervisorAdapter>,
+    ) -> VmRuntime {
+        let runtime = VmRuntime::new(adapter);
+        let config = VmConfig {
+            vm_id: "vm-1".to_string(),
+            cpus: 1,
+            memory_bytes: 1024,
+            kernel_path: std::path::PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: dir.join("vms/vm-1/vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+        runtime.stop_vm("vm-1", false, None).await.unwrap();
+        runtime
+    }
+
+    /// A durable lease fence blocks automatic reconcile runs, so the only way
+    /// out is an explicit, successful operator lifecycle action. A successful
+    /// `StartVm` must clear it **and persist the clear**, otherwise a restart
+    /// would re-fence a VM the operator already resumed.
+    #[tokio::test]
+    async fn successful_start_vm_clears_and_persists_the_lease_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir.path(), adapter).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.record_lease_fence("vm-1", test_fence());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            Some(cache_path.clone()),
+            dir.path().to_path_buf(),
+        );
+
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+            .await
+            .expect("explicit operator start succeeds");
+
+        assert!(
+            cache.lock().await.lease_fence("vm-1").is_none(),
+            "a successful StartVm lifts the fence in memory"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_none(),
+            "the cleared fence must be persisted before the handler returns"
+        );
+    }
+
+    /// A *failed* explicit start must not lift the fence: the VM may still be
+    /// executing on a volume whose authority is gone.
+    #[tokio::test]
+    async fn failed_start_vm_keeps_the_lease_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir.path(), adapter.clone()).await;
+        *adapter.fail_start.lock().unwrap() = true;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.record_lease_fence("vm-1", test_fence());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            Some(cache_path.clone()),
+            dir.path().to_path_buf(),
+        );
+
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let result =
+            proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+                .await;
+        assert!(result.is_err(), "the injected start failure propagates");
+
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .lease_fence("vm-1")
+                .map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused),
+            "a failed start keeps the fence in memory"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "a failed start must not persist a fence clear either"
+        );
+    }
+
+    /// A delete ends the VM, so its fence is removed with the VM state.
+    #[tokio::test]
+    async fn delete_vm_removes_the_lease_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir.path(), adapter).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.record_lease_fence("vm-1", test_fence());
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        proto::lifecycle_service_server::LifecycleService::delete_vm(&server, Request::new(req))
+            .await
+            .expect("delete succeeds");
+
+        assert!(
+            cache.lock().await.lease_fence("vm-1").is_none(),
+            "a deleted VM has nothing left for its fence to protect"
         );
     }
 

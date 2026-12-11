@@ -37,13 +37,20 @@
 //!   at a phantom reference. A re-entry whose hint cannot be persisted restores
 //!   the previous hint and fails only that open; it never releases the live CP
 //!   row or clears `release_pending`.
+//! * **Attachment confirmation is per `(volume, vm)`.** A live open proves a
+//!   stord session exists, not that it is attached to a particular VM. Every
+//!   successful `attach_volume_to_vm` records the VM in
+//!   [`VolumeLeaseManager::mark_attached`]; a confirmed detach/close clears it
+//!   through [`VolumeLeaseManager::mark_detached`]. Legacy reconcile uses the
+//!   pair to repair an attachment whose failed attach could not be unwound,
+//!   instead of skipping the volume forever because `live_opens > 0`.
 //!
 //! Renewal is served here as the CP-facing [`VolumeLeaseAuthority::renew`]
 //! call plus [`VolumeLeaseManager::renew`]; the supervised cadence and the
 //! local self-pause enforcement live in
 //! [`crate::volume_lease_renewal`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +72,9 @@ pub const REASON_VM_DELETE: &str = "vm_delete";
 pub const REASON_VOLUME_DELETE: &str = "volume_delete";
 /// Retry of a confirmed close whose earlier CP release failed.
 pub const REASON_PENDING_RELEASE_RETRY: &str = "pending_release_retry";
+/// Reconcile repaired an attachment by closing a cached stord session that
+/// answered `NOT_FOUND`, then released the authority it no longer held.
+pub const REASON_RECONCILE_REPAIR: &str = "reconcile_repair";
 /// A strictly newer CP grant superseded an unresolved pending release.
 pub const REASON_PENDING_RELEASE_SUPERSEDED: &str = "pending_release_superseded";
 
@@ -505,6 +515,12 @@ struct OpenGrant {
     release_pending: bool,
     /// Last release failure, kept only so retry logs carry the reason.
     last_release_error: Option<String>,
+    /// VMs this process confirmed `attach_volume_to_vm` for on this epoch
+    /// (E07 reconcile repair). A live open proves the stord session exists;
+    /// it does not prove the session is attached to a VM. Kept separate so a
+    /// failed attach whose unwind could not close the session is repaired
+    /// in place instead of being skipped forever.
+    attached_vms: HashSet<String>,
 }
 
 fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -847,6 +863,7 @@ impl VolumeLeaseManager {
                             live_opens: 0,
                             release_pending: true,
                             last_release_error: Some(rollback_error.to_string()),
+                            attached_vms: HashSet::new(),
                         },
                     );
                 }
@@ -865,6 +882,7 @@ impl VolumeLeaseManager {
                 live_opens: 1,
                 release_pending: false,
                 last_release_error: None,
+                attached_vms: HashSet::new(),
             },
         );
         tracing::info!(
@@ -1041,7 +1059,9 @@ impl VolumeLeaseManager {
                         return Ok(());
                     }
                     // Last live close (or a retry of a pending release):
-                    // attempt the release below.
+                    // attempt the release below. No live session remains at
+                    // this epoch, so no attachment proof survives it.
+                    open.attached_vms.clear();
                 }
                 Some(open) => {
                     if open.live_opens > 0 {
@@ -1106,6 +1126,11 @@ impl VolumeLeaseManager {
                             open.live_opens = 0;
                             open.release_pending = true;
                             open.last_release_error = Some(error.to_string());
+                            // No live session remains, so nothing is attached
+                            // to a VM under this epoch: a later reconcile
+                            // repair must not treat this accounting as a
+                            // confirmed attachment.
+                            open.attached_vms.clear();
                         }
                         Some(open) if open.live_opens > 0 => {
                             // Defensive: never overwrite a different epoch's
@@ -1126,6 +1151,7 @@ impl VolumeLeaseManager {
                                     live_opens: 0,
                                     release_pending: true,
                                     last_release_error: Some(error.to_string()),
+                                    attached_vms: HashSet::new(),
                                 },
                             );
                         }
@@ -1473,6 +1499,12 @@ impl VolumeLeaseManager {
                     live_opens: attached.len(),
                     release_pending: false,
                     last_release_error: None,
+                    // Deliberately empty: `attached_vms` is a per-process
+                    // proof that a real `attach_volume_to_vm` returned OK.
+                    // After a restart no such proof exists, so legacy
+                    // reconcile re-confirms the attachment (exactly once)
+                    // instead of trusting a rebuilt projection for it.
+                    attached_vms: HashSet::new(),
                 },
             );
             restored += 1;
@@ -1494,6 +1526,94 @@ impl VolumeLeaseManager {
         lock_unpoisoned(&self.open_epochs)
             .get(volume_id)
             .is_some_and(|open| open.live_opens > 0)
+    }
+
+    /// Record that `attach_volume_to_vm` confirmed `vm_id` is attached to
+    /// `volume_id` in this process (E07 reconcile repair).
+    ///
+    /// A no-op when there is no in-process open accounting for the volume: a
+    /// non-`nfs` class never has one, and a hint restored from disk has not
+    /// been re-attached yet.
+    pub fn mark_attached(&self, volume_id: &str, vm_id: &str) {
+        let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+        if let Some(open) = open_epochs.get_mut(volume_id) {
+            open.attached_vms.insert(vm_id.to_string());
+        }
+    }
+
+    /// Whether this process confirmed `vm_id` is attached to `volume_id` at
+    /// the current live epoch. Only `attach_volume_to_vm` success sets this;
+    /// a confirmed detach or close clears it.
+    pub fn is_attached(&self, volume_id: &str, vm_id: &str) -> bool {
+        lock_unpoisoned(&self.open_epochs)
+            .get(volume_id)
+            .is_some_and(|open| open.attached_vms.contains(vm_id))
+    }
+
+    /// Clear the attachment confirmation for `(volume_id, vm_id)`.
+    ///
+    /// Called on a confirmed detach or close: the session no longer serves
+    /// that VM, so a later reconcile pass must repair the attachment instead
+    /// of skipping it. Only this per-VM marker changes; `live_opens` and the
+    /// lease are never touched here (a close's `release` owns that).
+    pub fn mark_detached(&self, volume_id: &str, vm_id: &str) {
+        let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+        if let Some(open) = open_epochs.get_mut(volume_id) {
+            open.attached_vms.remove(vm_id);
+        }
+    }
+
+    /// Durably record the lease fence for every VM one enforcement batch
+    /// confirmed (or found unfenceable), then persist the cache **once**.
+    ///
+    /// The fence is what stops legacy `reconcile_vms` from starting a VM that
+    /// enforcement paused or stopped (D-CL1 rule 3, "no auto-resume"). It is
+    /// written after the ladder, never inside it, and only an explicit
+    /// successful operator `StartVm`/`RebootVm` or a delete clears it. A
+    /// persistence failure leaves the in-memory fence (which still blocks
+    /// this process's reconcile) and is logged; it never fails enforcement.
+    pub async fn record_lease_fences(
+        &self,
+        volume_id: &str,
+        epoch: u64,
+        vms: &[(String, crate::cache::LeaseFenceAction)],
+    ) {
+        if vms.is_empty() {
+            return;
+        }
+        let at_unix_ms = chv_common::now_unix_ms();
+        let mut cache = self.cache.lock().await;
+        for (vm_id, action) in vms {
+            cache.record_lease_fence(
+                vm_id,
+                crate::cache::LeaseFence {
+                    volume_id: volume_id.to_string(),
+                    epoch,
+                    action: *action,
+                    at_unix_ms,
+                },
+            );
+        }
+        let mut persisted = true;
+        if let Some(path) = &self.cache_path {
+            if let Err(error) = cache.save(path).await {
+                persisted = false;
+                tracing::warn!(
+                    volume_id,
+                    epoch,
+                    vms = vms.len(),
+                    error = %error,
+                    "failed to persist the lease-fence entries; the in-memory fence still blocks reconcile in this process"
+                );
+            }
+        }
+        tracing::warn!(
+            volume_id,
+            epoch,
+            vms = vms.len(),
+            persisted,
+            "recorded durable lease fences for enforced vms"
+        );
     }
 
     /// Epoch of this process's confirmed live open for `volume_id`, if any.

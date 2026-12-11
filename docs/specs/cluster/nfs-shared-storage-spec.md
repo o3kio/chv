@@ -181,10 +181,18 @@ whose open close was confirmed decrements it. A same-epoch re-entry (reconcile
 re-attach/recovery onto stord's one session per volume+path) adds a live open
 without creating new authority, so an older same-epoch close can never release
 a grant a newer local open still uses. Because the agent's reconcile loop runs
-on every `TenantReady` pass, it skips a `(vm, volume)` re-attach while the
-process already holds a confirmed live open for that volume; after a restart
-the accounting is empty, so the first pass re-attaches exactly once instead of
-adding a phantom open (and an unreleasable grant) per pass. When the last live
+on every `TenantReady` pass, it skips a `(vm, volume)` re-attach only while the
+process holds a confirmed live open for that volume **and** that `(vm, volume)`
+pair has a confirmed attachment; after a restart the accounting is empty, so
+the first pass re-attaches exactly once instead of adding a phantom open (and
+an unreleasable grant) per pass. A live open alone is not proof of attachment:
+an open that succeeded, followed by an attach that failed and a close that
+could not be confirmed, is repaired on the next pass through the cached handle
+with no second open and no second grant. If the cached session is stale
+(`NOT_FOUND`), the agent closes it and releases the authority through the
+normal confirmed-close path, then falls through to a full open and attach on
+the same pass. A confirmed detach clears the pair's attachment proof so the
+next pass re-attaches. When the last live
 open closes, the agent drops `live_opens` to zero and releases the CP row, then
 the witness, then removes the hint epoch-conditionally; records are kept for
 audit. A release the
@@ -256,8 +264,16 @@ on a running guest's writes. The enforceable runtime fence is the agent: after
 volume, stop it if pause is not confirmed within 10 s, and report
 `write_unfenced` if neither succeeds (D-CL1). The pause and stop use the local
 Cloud Hypervisor API, not the user stop/delete path, and the enforcement path
-never releases or transfers the lease. `O_DIRECT` is cache coherence, not write
-authority.
+never releases or transfers the lease. Each enforcement batch also writes a
+durable per-VM fence into the agent cache: the volume, the epoch acted under,
+and the action (`paused`, `stopped`, or `unfenced`). Legacy reconcile consults
+that fence on both its desired-Running start branch and its Failed-state
+re-create branch, so a restart, a cache reload, or a desired-state replay
+cannot start a fenced VM; the refusal logs the stable `NFS_LEASE_FENCED_VM:`
+marker. The fence is lifted only by an explicit, successful operator
+`StartVm`/`RebootVm` or by a delete. Reconcile, renewal, recovery, and attach
+never clear it, and a failed explicit start keeps it. `O_DIRECT` is cache
+coherence, not write authority.
 
 **Fail-closed `write_unfenced` report (CP half):** the holder calls
 `ReportVolumeLeaseViolation` with its node, volume, committed epoch, kind

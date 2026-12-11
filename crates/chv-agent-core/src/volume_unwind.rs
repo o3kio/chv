@@ -402,7 +402,7 @@ async fn run_cleanup(
         Some(stord) => {
             for volume in volumes.iter().rev() {
                 if volume.attached {
-                    if let Err(error) = stord
+                    match stord
                         .detach_volume_from_vm(
                             &volume.volume_id,
                             &vm_id,
@@ -411,12 +411,21 @@ async fn run_cleanup(
                         )
                         .await
                     {
-                        tracing::warn!(
-                            vm_id = %vm_id,
-                            volume_id = %volume.volume_id,
-                            error = %error,
-                            "failed to detach volume while unwinding a prepared VM"
-                        );
+                        Ok(()) => {
+                            // Confirmed detach: this process may no longer
+                            // claim the pair is attached.
+                            if let Some(manager) = &leases {
+                                manager.mark_detached(&volume.volume_id, &vm_id);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                vm_id = %vm_id,
+                                volume_id = %volume.volume_id,
+                                error = %error,
+                                "failed to detach volume while unwinding a prepared VM"
+                            );
+                        }
                     }
                 }
                 let closed = match &volume.handle {
@@ -447,6 +456,10 @@ async fn run_cleanup(
                 };
                 if !closed {
                     continue;
+                }
+                // A confirmed close ends any attachment this process proved.
+                if let Some(manager) = &leases {
+                    manager.mark_detached(&volume.volume_id, &vm_id);
                 }
                 if volume.cache_handle_recorded {
                     let mut cache = cache.lock().await;

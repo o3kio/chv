@@ -328,6 +328,11 @@ pub struct MockCloudHypervisorAdapter {
     /// state; never a shared static. (`NotFound` is reserved for the real
     /// adapter's no-runtime-entry semantics — see `delete_vm`.)
     pub fail_delete: Arc<Mutex<bool>>,
+    /// When true, `start_vm`/`reboot_vm` fail deterministically (a generic
+    /// `Internal` effect failure) without changing the recorded state. Lets a
+    /// test pin that a failed explicit operator start does not clear a durable
+    /// lease fence. Per-instance state; never a shared static.
+    pub fail_start: Arc<Mutex<bool>>,
     /// When true, the next `create_vm` parks forever WITHOUT creating the
     /// VM: a deterministic mid-effect crash window for the create lifecycle
     /// (the controller has already opened+attached volumes; the
@@ -426,6 +431,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if *self.fail_start.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced start failure (fail_start knob)".to_string(),
+            });
+        }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -471,6 +481,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn reboot_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        if *self.fail_start.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced reboot failure (fail_start knob)".to_string(),
+            });
+        }
         Ok(())
     }
 

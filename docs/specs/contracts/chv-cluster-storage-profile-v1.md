@@ -202,7 +202,11 @@ degrades to `unknown`.
    operator reconciles it (`NFS_LEASE_SUSPECT`). Expiry does not clear a
    `suspect` row and does not transfer authority. The agent MUST NOT permit a
    guest boot without the current epoch; a standby create is the only
-   pre-cutover access and is not a lease.
+   pre-cutover access and is not a lease. The pause/stop MUST leave a durable
+   per-VM fence (volume, epoch, action `paused`/`stopped`/`unfenced`) that
+   survives an agent restart and is consulted before any automatic start or
+   re-create; automatic reconcile MUST NOT start a fenced VM. Only a
+   successful explicit `StartVm`/`RebootVm` or a delete lifts the fence.
 9. Releasing a lease is idempotent. A missing record on release is success.
 10. Destroying a volume requires: no live session, a released or expired
     lease, and a matching `expected_generation`. This is enforced at three

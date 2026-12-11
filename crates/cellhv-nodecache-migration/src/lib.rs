@@ -484,6 +484,14 @@ struct NodeCacheV1 {
     /// expiry and is re-established on the next open.
     #[serde(default)]
     volume_leases: BTreeMap<String, serde_json::Value>,
+    /// E07 round-2: durable per-VM lease fences written by lease-loss
+    /// enforcement (`{ volume_id, epoch, action, at_unix_ms }`). The Core
+    /// store has no equivalent per-agent fence and the imported VM starts from
+    /// the operator's requested power state, so the field is accepted and
+    /// ignored instead of rejected by `deny_unknown_fields`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    lease_fenced_vms: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pending_control_plane: Vec<serde_json::Value>,
     #[serde(default)]
@@ -664,6 +672,23 @@ mod tests {
         let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(plan.definitions()[0].resource_version.get(), 3);
+    }
+
+    #[test]
+    fn e07_lease_fences_are_accepted_and_ignored_by_the_migration() {
+        // E07 round-2: a fenced agent cache carries `lease_fenced_vms`. The
+        // migration target has no per-agent fence, so the field must not trip
+        // `deny_unknown_fields`; the definitions still migrate unchanged.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("4")).unwrap();
+        value["lease_fenced_vms"] = json!({
+            "vm-a": {
+                "volume_id":"vol-a","epoch":4,
+                "action":"paused","at_unix_ms":1700000000000_i64
+            }
+        });
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
+        assert_eq!(plan.definitions()[0].resource_version.get(), 4);
     }
 
     #[test]

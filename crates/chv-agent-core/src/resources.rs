@@ -169,9 +169,13 @@ impl HostResourceController for AgentResourceController {
         operation_id: Option<&str>,
     ) -> Result<(String, String), ChvError> {
         let mut client = StordClient::connect(&self.stord_socket).await?;
-        client
+        let attached = client
             .attach_volume_to_vm(volume_id, vm_id, attachment_handle, operation_id)
-            .await
+            .await?;
+        if let Some(manager) = &self.volume_leases {
+            manager.mark_attached(volume_id, vm_id);
+        }
+        Ok(attached)
     }
 
     async fn detach_volume_from_vm(
@@ -184,7 +188,11 @@ impl HostResourceController for AgentResourceController {
         let mut client = StordClient::connect(&self.stord_socket).await?;
         client
             .detach_volume_from_vm(volume_id, vm_id, force, operation_id)
-            .await
+            .await?;
+        if let Some(manager) = &self.volume_leases {
+            manager.mark_detached(volume_id, vm_id);
+        }
+        Ok(())
     }
 
     async fn close_volume(

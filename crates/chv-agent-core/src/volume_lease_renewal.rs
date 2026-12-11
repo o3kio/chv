@@ -31,6 +31,16 @@
 //! * **Expiry alone never transfers authority.** The worker only pauses/stops
 //!   local writers; it never grants, steals, or releases on another holder's
 //!   behalf.
+//! * **The fence is durable and stops the legacy reconcile from restarting the
+//!   VM.** After the ladder, one batch of [`crate::cache::LeaseFence`] entries
+//!   is written to [`NodeCache::lease_fenced_vms`](crate::cache::NodeCache)
+//!   (and persisted once): `paused`/`stopped` for a confirmed action (or an
+//!   already-paused/stopped VM), `unfenced` when neither was confirmed. Legacy
+//!   `reconcile_vms` refuses to start or re-create a fenced VM on **both** its
+//!   normal start branch and its Failed-state recovery branch, logging the
+//!   stable [`NFS_LEASE_FENCED_VM_MARKER`]. Only an explicit, successful
+//!   operator `StartVm`/`RebootVm` (or a delete) clears the entry: renewal,
+//!   recovery, attach, and reconcile never resume a lease-fenced VM.
 //!
 //! Enforcement is per VM and per episode. A VM confirmed paused/stopped in the
 //! current episode is not touched again; a VM attached after the episode began
@@ -81,6 +91,10 @@ pub const NFS_LEASE_SELF_PAUSED_MARKER: &str = "NFS_LEASE_SELF_PAUSED:";
 /// Stable marker for the final "neither pause nor stop was confirmed" report.
 pub const NFS_WRITE_UNFENCED_MARKER: &str = "NFS_WRITE_UNFENCED:";
 
+/// Stable marker logged by legacy `reconcile_vms` when it refuses to start or
+/// re-create a VM that lease-loss enforcement fenced.
+pub const NFS_LEASE_FENCED_VM_MARKER: &str = "NFS_LEASE_FENCED_VM:";
+
 /// A single renewal tick must finish well inside the cadence; a hung CP RPC is
 /// abandoned so the supervisor can keep ticking. Enforcement does **not** run
 /// under this budget.
@@ -91,8 +105,10 @@ const LEASE_TICK_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LeasePauseOutcome {
     /// The VM was running and is now paused.
     Paused,
-    /// The VM was already paused/stopped/absent; no action was needed.
-    AlreadyNotRunning,
+    /// The VM was already paused; nothing was executing and nothing changed.
+    AlreadyPaused,
+    /// The VM was already stopped/created or absent.
+    AlreadyStopped,
 }
 
 /// Local VM pause/stop surface used by the renewal worker.
@@ -119,9 +135,11 @@ impl LeaseVmPauser for VmRuntime {
                 Ok(LeasePauseOutcome::Paused)
             }
             // Paused/Stopped/Created/absent: nothing is executing. Pausing is
-            // idempotent here rather than an error.
-            Ok(_) => Ok(LeasePauseOutcome::AlreadyNotRunning),
-            Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyNotRunning),
+            // idempotent here rather than an error; the observed state is kept
+            // so the durable fence records how the VM was left.
+            Ok(info) if info.state == "Paused" => Ok(LeasePauseOutcome::AlreadyPaused),
+            Ok(_) => Ok(LeasePauseOutcome::AlreadyStopped),
+            Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyStopped),
             Err(error) => Err(error),
         }
     }
@@ -163,8 +181,9 @@ impl LeaseVmPauser for AdapterLeasePauser {
                 self.adapter.pause_vm(vm_id, None).await?;
                 Ok(LeasePauseOutcome::Paused)
             }
-            Ok(_) => Ok(LeasePauseOutcome::AlreadyNotRunning),
-            Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyNotRunning),
+            Ok(info) if info.state == "Paused" => Ok(LeasePauseOutcome::AlreadyPaused),
+            Ok(_) => Ok(LeasePauseOutcome::AlreadyStopped),
+            Err(ChvError::NotFound { .. }) => Ok(LeasePauseOutcome::AlreadyStopped),
             Err(error) => Err(error),
         }
     }
@@ -517,6 +536,9 @@ async fn run_enforcement_job(
         return;
     }
     let vms = manager.attached_vms(&job.volume_id).await;
+    // Collect every fence this batch produced and persist them in one cache
+    // save after the loop, never per VM.
+    let mut fences: Vec<(String, crate::cache::LeaseFenceAction)> = Vec::new();
     for vm_id in vms {
         if lock_book(&book).confirmed(&job.volume_id, job.epoch, &vm_id) {
             continue;
@@ -530,19 +552,26 @@ async fn run_enforcement_job(
                 vm = %vm_id,
                 "discarding enforcement action: the volume epoch changed while the job was running"
             );
-            return;
+            break;
         }
-        enforce_one_vm(&manager, &pauser, &book, &job, &vm_id).await;
+        if let Some(action) = enforce_one_vm(&manager, &pauser, &book, &job, &vm_id).await {
+            fences.push((vm_id, action));
+        }
     }
+    manager
+        .record_lease_fences(&job.volume_id, job.epoch, &fences)
+        .await;
 }
 
+/// Enforce one VM and report what the durable fence must record, or `None`
+/// when the epoch changed and the action must not be recorded.
 async fn enforce_one_vm(
     manager: &VolumeLeaseManager,
     pauser: &Arc<dyn LeaseVmPauser>,
     book: &Arc<StdMutex<EnforcementBook>>,
     job: &EnforcementJob,
     vm_id: &str,
-) {
+) -> Option<crate::cache::LeaseFenceAction> {
     let pause = tokio::time::timeout(
         LEASE_PAUSE_CONFIRM_TIMEOUT,
         pauser.pause_for_lease_loss(vm_id),
@@ -562,20 +591,37 @@ async fn enforce_one_vm(
                 job.epoch,
                 job.reason
             );
+            Some(crate::cache::LeaseFenceAction::Paused)
         }
-        Ok(Ok(LeasePauseOutcome::AlreadyNotRunning)) => {
+        Ok(Ok(LeasePauseOutcome::AlreadyPaused)) => {
             lock_book(book).mark_confirmed(&job.volume_id, job.epoch, vm_id);
             tracing::warn!(
                 volume_id = %job.volume_id,
                 epoch = job.epoch,
                 vm = %vm_id,
                 reason = job.reason,
-                "{} vm {vm_id} on volume {} at epoch {} was already paused/stopped ({}); no action",
+                "{} vm {vm_id} on volume {} at epoch {} was already paused ({}); no action",
                 NFS_LEASE_SELF_PAUSED_MARKER,
                 job.volume_id,
                 job.epoch,
                 job.reason
             );
+            Some(crate::cache::LeaseFenceAction::Paused)
+        }
+        Ok(Ok(LeasePauseOutcome::AlreadyStopped)) => {
+            lock_book(book).mark_confirmed(&job.volume_id, job.epoch, vm_id);
+            tracing::warn!(
+                volume_id = %job.volume_id,
+                epoch = job.epoch,
+                vm = %vm_id,
+                reason = job.reason,
+                "{} vm {vm_id} on volume {} at epoch {} was already stopped/absent ({}); no action",
+                NFS_LEASE_SELF_PAUSED_MARKER,
+                job.volume_id,
+                job.epoch,
+                job.reason
+            );
+            Some(crate::cache::LeaseFenceAction::Stopped)
         }
         Ok(Err(error)) => {
             tracing::warn!(
@@ -596,7 +642,7 @@ async fn enforce_one_vm(
                 vm_id,
                 &format!("pause failed: {error}"),
             )
-            .await;
+            .await
         }
         Err(_) => {
             tracing::warn!(
@@ -617,7 +663,7 @@ async fn enforce_one_vm(
                 vm_id,
                 "pause was not confirmed within 10 s",
             )
-            .await;
+            .await
         }
     }
 }
@@ -629,9 +675,9 @@ async fn stop_after_unconfirmed_pause(
     job: &EnforcementJob,
     vm_id: &str,
     pause_detail: &str,
-) {
+) -> Option<crate::cache::LeaseFenceAction> {
     if !enforcement_epoch_is_current(manager, job).await {
-        return;
+        return None;
     }
     let stop = tokio::time::timeout(
         LEASE_STOP_CONFIRM_TIMEOUT,
@@ -652,6 +698,7 @@ async fn stop_after_unconfirmed_pause(
                 job.volume_id,
                 job.epoch
             );
+            Some(crate::cache::LeaseFenceAction::Stopped)
         }
         Ok(Err(error)) => {
             report_unfenced(
@@ -661,7 +708,7 @@ async fn stop_after_unconfirmed_pause(
                 vm_id,
                 &format!("{pause_detail}; stop failed: {error}"),
             )
-            .await;
+            .await
         }
         Err(_) => {
             report_unfenced(
@@ -674,7 +721,7 @@ async fn stop_after_unconfirmed_pause(
                     LEASE_STOP_CONFIRM_TIMEOUT.as_secs()
                 ),
             )
-            .await;
+            .await
         }
     }
 }
@@ -685,11 +732,11 @@ async fn report_unfenced(
     job: &EnforcementJob,
     vm_id: &str,
     detail: &str,
-) {
+) -> Option<crate::cache::LeaseFenceAction> {
     // The epoch may have changed while the stop was awaited. The new epoch
     // owns its own state; reporting the old one would be stale.
     if !enforcement_epoch_is_current(manager, job).await {
-        return;
+        return None;
     }
     lock_book(book).mark_unfenced(&job.volume_id, job.epoch, vm_id);
     tracing::warn!(
@@ -719,6 +766,7 @@ async fn report_unfenced(
             NFS_WRITE_UNFENCED_MARKER
         );
     }
+    Some(crate::cache::LeaseFenceAction::Unfenced)
 }
 
 /// The renewal worker's state: the lease manager plus a local pause surface.
@@ -974,7 +1022,7 @@ mod tests {
 
     use control_plane_node_api::control_plane_node_api as proto;
 
-    use crate::cache::{LeaseRecordHint, NodeCache};
+    use crate::cache::{LeaseFenceAction, LeaseRecordHint, NodeCache};
     use crate::volume_lease_client::{LeaseWitnessReleaser, VolumeLeaseAuthority};
 
     #[derive(Clone, Debug)]
@@ -1675,7 +1723,7 @@ mod tests {
         put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
         attach(&cache, "vm-1", "vol-1").await;
         grant_live(&renewer, "vol-1").await;
-        pauser.set("vm-1", LeasePauseOutcome::AlreadyNotRunning);
+        pauser.set("vm-1", LeasePauseOutcome::AlreadyPaused);
         authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_SUSPECT"));
 
         let first = renewer.tick(2).await;
@@ -1747,10 +1795,14 @@ mod tests {
         adapter.seed_vm("vm-stopped", "Stopped");
         let pauser = AdapterLeasePauser::new(adapter.clone());
 
-        for vm_id in ["vm-paused", "vm-stopped", "vm-absent"] {
+        for (vm_id, expected) in [
+            ("vm-paused", LeasePauseOutcome::AlreadyPaused),
+            ("vm-stopped", LeasePauseOutcome::AlreadyStopped),
+            ("vm-absent", LeasePauseOutcome::AlreadyStopped),
+        ] {
             assert_eq!(
                 pauser.pause_for_lease_loss(vm_id).await.unwrap(),
-                LeasePauseOutcome::AlreadyNotRunning,
+                expected,
                 "{vm_id}"
             );
         }
@@ -2338,5 +2390,128 @@ mod tests {
             "the unfenced VM is retried on the next tick"
         );
         assert_eq!(authority.reports().len(), 2);
+    }
+
+    /// E07 D-CL1 rule 3: a confirmed pause must leave a **durable** fence so
+    /// legacy reconcile cannot start the VM again. The fence names the volume,
+    /// the epoch the ladder acted under, and the action; it is written once
+    /// after the batch and survives a cache reload.
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_pause_records_and_persists_a_paused_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let (authority, pauser, cache, mut renewer) = fixture(Some(cache_path.clone())).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(10_000).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        let fence = cache
+            .lock()
+            .await
+            .lease_fence("vm-1")
+            .cloned()
+            .expect("a confirmed pause records a fence");
+        assert_eq!(fence.volume_id, "vol-1");
+        assert_eq!(fence.epoch, 7);
+        assert_eq!(fence.action, LeaseFenceAction::Paused);
+        assert_eq!(fence.action.as_str(), "paused");
+        assert!(
+            fence.at_unix_ms > 0,
+            "the fence records when enforcement ran"
+        );
+
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert_eq!(
+            reloaded.lease_fence("vm-1").map(|f| f.action),
+            Some(LeaseFenceAction::Paused),
+            "the fence must survive a restart, not just this process"
+        );
+    }
+
+    /// Same contract for the D-CL1 hard-stop fallback: an unconfirmed pause
+    /// followed by a confirmed stop records a `stopped` fence (not `paused`).
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_stop_after_unconfirmed_pause_records_a_stopped_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let (authority, pauser, cache, mut renewer) = fixture(Some(cache_path.clone())).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        pauser.set_hang(true);
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(1).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        let fence = cache
+            .lock()
+            .await
+            .lease_fence("vm-1")
+            .cloned()
+            .expect("a confirmed stop records a fence");
+        assert_eq!(fence.action, LeaseFenceAction::Stopped);
+        assert!(
+            authority.reports().is_empty(),
+            "a confirmed stop is a fence, not a write_unfenced report"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert_eq!(
+            reloaded.lease_fence("vm-1").map(|f| f.action),
+            Some(LeaseFenceAction::Stopped)
+        );
+    }
+
+    /// When neither pause nor stop is confirmed the fence must still be
+    /// durable and must say `unfenced`, so reconcile refuses to start the VM
+    /// even though enforcement could not make it stop executing.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_pause_and_stop_records_an_unfenced_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let (authority, pauser, cache, mut renewer) = fixture(Some(cache_path.clone())).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        pauser.set_hang(true);
+        pauser.set_stop_fail(ChvError::Internal {
+            reason: "vmm gone".to_string(),
+        });
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(1).await;
+        assert_eq!(report.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        let fence = cache
+            .lock()
+            .await
+            .lease_fence("vm-1")
+            .cloned()
+            .expect("an unfenced VM still records a fence");
+        assert_eq!(fence.action, LeaseFenceAction::Unfenced);
+        assert_eq!(
+            authority.reports().len(),
+            1,
+            "the write_unfenced report still runs alongside the fence"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert_eq!(
+            reloaded.lease_fence("vm-1").map(|f| f.action),
+            Some(LeaseFenceAction::Unfenced)
+        );
     }
 }

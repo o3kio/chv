@@ -525,7 +525,8 @@ the best-effort close succeeds) is released on the same terms; if the close
 itself fails the lease is kept, because the session may still hold the export.
 Reasons in this slice: `vm_stop` (standalone detach), `vm_delete` (VM
 delete/cleanup and Core `close_volume`/detached-session close), `volume_delete`
-(standalone destroy), plus `pending_release_retry` and
+(standalone destroy), `reconcile_repair` (a stale cached session that reconcile
+closed before re-opening), plus `pending_release_retry` and
 `pending_release_superseded` for unresolved authority.
 
 **Prepared-create unwind (legacy and reconcile).** The legacy
@@ -774,7 +775,7 @@ local Cloud Hypervisor API when either:
    since the first failed attempt.
 
 For each VM the ladder is: pause; if the pause is confirmed
-(`Paused`/`AlreadyNotRunning`) the VM is fenced. A pause error, or no
+(`Paused`/`AlreadyPaused`) the VM is fenced. A pause error, or no
 confirmation within `LEASE_PAUSE_CONFIRM_TIMEOUT` (10 s), falls back to the
 D-CL1 hard stop through the local Cloud Hypervisor API under the distinct
 `lease-unfenced` operation id. This is **not** the user stop/delete path and
@@ -789,11 +790,30 @@ a later failure can enforce again. A volume with no attached VM enforces
 nothing. Non-`nfs` volumes are never renewed. The path never deletes a VM,
 never resumes one, and never transfers authority.
 
+**Durable per-VM fence (round-2 review).** A confirmed pause, a confirmed stop,
+or an unconfirmed pause+stop must survive the process and stop the automatic
+lifecycle from undoing it. After each enforcement batch the worker records one
+`NodeCache.lease_fenced_vms` entry per VM — `{ volume_id, epoch, action }` where
+`action` is `paused`, `stopped`, or `unfenced` — and saves the cache once for
+the batch. The entry is serde-defaulted, so an older cache loads with no
+fences, and it survives an agent restart. Legacy `reconcile_vms` reads it on
+**both** start paths: the normal desired-Running start and the Failed-state
+re-create (which would otherwise delete, re-create, and start the VM). A fenced
+VM is skipped with the stable `NFS_LEASE_FENCED_VM:` marker naming `vm`,
+`volume_id`, `epoch`, and `action`. Clearing rules: only a successful explicit
+`StartVm` or `RebootVm` clears the entry (and persists the clear), and
+`DeleteVm` removes it with the VM. A failed explicit start keeps it; reconcile,
+renewal, recovery, and attach never clear it. The Core-managed observe-only
+reconciler and executor do not consult the map because they do not start VMs
+from this cache state.
+
 **Markers.** Every pause/stop enforcement action logs at `warn` with the stable
 `NFS_LEASE_SELF_PAUSED:` marker plus `volume_id`, `epoch`, `vm`, `reason`, and
 the failure detail. The final "neither pause nor stop confirmed" path logs the
 stable literal `NFS_WRITE_UNFENCED:` marker (also carried in the `marker`
-field). `reason` is `authority_lost` or `renewal_failed`.
+field). A reconcile skip caused by a durable fence logs the stable
+`NFS_LEASE_FENCED_VM:` marker with the fence's volume, epoch, and action.
+`reason` is `authority_lost` or `renewal_failed`.
 
 **What is deliberately not done.**
 
@@ -810,7 +830,9 @@ field). `reason` is `authority_lost` or `renewal_failed`.
 - **Expiry never transfers authority.** Renewal failure only pauses/stops this
   node's local writers; it never grants, steals, or transfers an epoch.
 - **No auto-resume.** A VM paused or stopped by enforcement is not resumed when
-  renewal later succeeds; recovery is an operator/E09 decision.
+  renewal later succeeds, and the durable per-VM fence makes that hold across a
+  restart and across legacy reconcile passes. Recovery is an explicit operator
+  `StartVm`/`RebootVm` (which clears the fence) or an E09 decision.
 
 **Wiring and supervision.** `cmd/chv-agent` starts the worker from the same
 place it constructs the shared `VolumeLeaseManager` (Core-managed and legacy
@@ -847,7 +869,7 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::one_volumes_failure_does_not_stop_the_others` | a lost volume does not prevent the next volume renewing |
 | `chv-agent-core::volume_lease_renewal::tests::renewal_releases_an_orphaned_pending_release_instead_of_renewing` | a hint with `live_opens == 0` and a pending release is released (not renewed), the hint is cleared and the witness released |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_pauses_a_running_vm_once` | the adapter-backed pauser pauses an observed `Running` VM exactly once |
-| `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyNotRunning` and never paused |
+| `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_treats_paused_stopped_and_absent_vms_as_no_ops` | paused/stopped/absent VMs are `AlreadyPaused`/`AlreadyStopped` and never paused |
 | `chv-agent-core::volume_lease_renewal::tests::adapter_pauser_stops_a_vm_for_lease_loss` | the hard-stop fallback stops the local VMM and treats an absent VM as already stopped |
 | `chv-agent-core::volume_lease_renewal::tests::aborted_renewal_tick_keeps_the_first_failure_episode` | aborting a hung tick preserves `first_failure_unix_ms` instead of resetting the episode |
 | `chv-agent-core::volume_lease_renewal::tests::in_flight_enforcement_is_not_clobbered_by_a_successful_renewal` | a success does not clear per-VM enforcement state under a running ladder; the deferred clear runs when the job finishes |
@@ -859,7 +881,18 @@ Proved by:
 | `chv-agent-core::volume_lease_renewal::tests::aborting_the_supervisor_aborts_the_enforcement_worker_mid_job` | aborting the renewal supervisor stops the enforcement worker even while a hanging tick still holds the renewer, so the dropped job cannot later run its stop fallback |
 | `chv-agent-core::volume_lease_client::tests::lease_rpc_timeout_returns_control_plane_unavailable_with_operation_and_volume` | a never-completing lease call times out as `ControlPlaneUnavailable` naming the operation and volume |
 | `chv-agent-core::volume_lease_client::tests::timed_out_lease_rpc_releases_its_client_lock_and_is_retryable` | cancelling a timed-out lease call releases the client mutex for the next tick |
-| `chv-agent-core::reconcile::tests::reconcile_reattach_skips_a_volume_with_a_live_open` | a second reconcile pass over a live `nfs` open does not re-enter the grant or inflate `live_opens` |
+| `chv-agent-core::reconcile::tests::reconcile_reattach_skips_a_volume_with_a_live_open` | a second reconcile pass over a confirmed live open **and attachment** does not re-enter the grant or inflate `live_opens` |
+| `chv-agent-core::reconcile::tests::reconcile_repairs_a_failed_attach_that_could_not_close` | an open whose attach failed and whose close failed is repaired through the cached handle: no second open and no second grant, then a steady-state skip |
+| `chv-agent-core::reconcile::tests::reconcile_closes_a_stale_session_and_falls_through_to_a_full_open` | a cached session that answers `NOT_FOUND` is closed and released through the confirmed path, then the same pass opens and attaches afresh |
+| `chv-agent-core::reconcile::tests::confirmed_detach_lets_the_next_pass_reattach` | a confirmed detach clears the attachment proof, so the next pass re-attaches on the still-live session |
+| `chv-agent-core::reconcile::tests::lease_fenced_vm_is_neither_started_nor_recreated` | `paused`, `stopped`, and `unfenced` fences each block both the desired-Running start and the Failed-state re-create |
+| `chv-agent-core::cache::tests::lease_fences_survive_a_cache_round_trip` | the per-VM fence map serializes and reloads with volume/epoch/action preserved |
+| `chv-agent-core::agent_server::tests::successful_start_vm_clears_and_persists_the_lease_fence` | an explicit successful `StartVm` lifts the fence in memory and on disk |
+| `chv-agent-core::agent_server::tests::failed_start_vm_keeps_the_lease_fence` | a failed explicit `StartVm` keeps the fence (memory and disk) |
+| `chv-agent-core::agent_server::tests::delete_vm_removes_the_lease_fence` | `DeleteVm` removes the fence with the VM |
+| `chv-agent-core::volume_lease_renewal::tests::confirmed_pause_records_and_persists_a_paused_fence` | a confirmed pause records a `paused` fence that survives a cache reload |
+| `chv-agent-core::volume_lease_renewal::tests::confirmed_stop_after_unconfirmed_pause_records_a_stopped_fence` | a confirmed hard stop records a `stopped` fence that survives a cache reload |
+| `chv-agent-core::volume_lease_renewal::tests::unconfirmed_pause_and_stop_records_an_unfenced_fence` | an unconfirmed pause+stop records an `unfenced` fence alongside the `write_unfenced` report |
 | `chv-agent-core::volume_lease_renewal::tests::restored_hint_with_attachment_enforces_without_a_local_grant` | a restored hint plus a rebuilt attachment, with no `grant_live`, still runs pause → stop → `write_unfenced` |
 | `chv-agent-core::volume_lease_renewal::tests::restore_open_authority_skips_foreign_or_unattached_hints` | startup restore only records local class-`nfs` hints that have attachments |
 
@@ -1016,6 +1049,7 @@ cargo test -p chv-agent-core volume_lease
 cargo test -p chv-agent-core volume_lease_renewal
 cargo test -p chv-agent-core
 cargo test -p chv-agent
+cargo test -p cellhv-nodecache-migration
 cargo clippy -p chv-agent-core -p chv-agent --all-targets -- -D warnings
 cargo check --workspace --all-targets
 ./scripts/check-no-println.sh
@@ -1036,11 +1070,12 @@ python3 -B scripts/check-docs-links.py
 | `chv-controlplane-service volume_lease` | 9 passed, 0 failed |
 | `cargo build -p control-plane-node-api` | clean |
 | `chv-stord-backends` | 126 passed, 0 failed, 3 ignored (unit); `lvm_real` 11 ignored (root-gated) |
-| `chv-agent-core nfs` | 67 passed, 0 failed, 1 skipped (real NFS probe) |
-| `chv-agent-core volume_lease` | 28 passed, 0 failed (17 client + 11 renewal/self-pause) |
-| `chv-agent-core volume_lease_renewal` | 10 passed, 0 failed |
-| `chv-agent-core` (full) | 482 passed, 0 failed, 1 skipped (481 lib + 1 integration) |
-| `chv-agent` | 27 lib + 1 integration passed, 0 failed |
+| `chv-agent-core nfs` | 68 passed, 0 failed (the root-gated real-NFS probe stays ignored) |
+| `chv-agent-core volume_lease` | 55 passed, 0 failed (29 client + 25 renewal/self-pause + 1 cache round-trip) |
+| `chv-agent-core volume_lease_renewal` | 25 passed, 0 failed |
+| `chv-agent-core` (full) | 528 passed, 0 failed, 1 skipped (527 lib + 1 integration; the skipped test is the root-gated real-NFS probe) |
+| `chv-agent` | 28 passed, 0 failed (27 lib + 1 integration) |
+| `cellhv-nodecache-migration` | 15 passed, 0 failed (accepts and ignores both `volume_leases` and `lease_fenced_vms`) |
 | clippy (`chv-agent-core` + `chv-agent`, all targets, `-D warnings`) | clean |
 | `cargo check --workspace --all-targets` | clean |
 | `check-no-println.sh` | passed |
@@ -1069,7 +1104,9 @@ plus the reconcile re-attach confirmed-close gate):
 | `python3 -B scripts/check-docs-links.py` | OK |
 
 No multi-host NFS lane was run in this wave; the “Not run” table above still
-applies unchanged.
+applies unchanged. The counts in this table are historical for that wave; the
+current observed `chv-agent-core` count is 528 passed + 1 ignored (see the
+“Commands and results” table above), which includes the round-1/round-2 tests.
 
 ## Round-1 review fixes (2026-12-11)
 
@@ -1125,6 +1162,40 @@ them.
 | `cargo test -p chv-agent` | 28 passed |
 | `cargo test -p chvctl volume_delete_row` | 1 passed |
 | UI `npm run build` and `vitest run src/lib/webui/volume-delete.test.ts` | build clean; 7 passed |
+
+## Round-2 agent fixes: durable fence and attachment repair (2026-12-11)
+
+These two fixes are unit/integration-tested only; **no multi-host lab run was
+made for them**, and no KVM/NFS lane was run.
+
+- **Durable per-VM lease fence.** A confirmed pause/stop used to exist only in
+  the in-process enforcement book, so legacy reconcile could start or re-create
+  the VM on its next `TenantReady` pass (or after an agent restart). Enforcement
+  now writes `NodeCache.lease_fenced_vms` for every VM in the batch —
+  `{ volume_id, epoch, action }` with action `paused`, `stopped`, or `unfenced`
+  — and persists the cache once per batch. Both legacy reconcile start paths
+  (desired-Running start and Failed-state re-create) skip a fenced VM with the
+  stable `NFS_LEASE_FENCED_VM:` marker. Only a successful explicit
+  `StartVm`/`RebootVm` clears and persists the clear; `DeleteVm` removes it; a
+  failed explicit start keeps it; reconcile, renewal, recovery, and attach never
+  clear it. `LeasePauseOutcome::AlreadyNotRunning` was split into
+  `AlreadyPaused`/`AlreadyStopped` so the recorded action is accurate.
+- **Attachment repair instead of permanent suppression.** Reconcile's duplicate
+  guard used `has_live_open(volume)` alone. An open that succeeded followed by
+  an attach failure and a failed close left a live open with no attachment, so
+  every later pass skipped the disk forever. The guard is now
+  `has_live_open(volume) && is_attached(volume, vm)`, with the attachment proof
+  cleared on every confirmed detach/close. When live but unattached, reconcile
+  repairs the attachment through the cached handle (no second open, no second
+  grant). A `NOT_FOUND` stale session is closed and released through the normal
+  confirmed-close path, then the same pass falls through to a full open and
+  attach. Other repair failures log at `warn` and retry on the next pass. The
+  per-process attachment proof is deliberately **not** rebuilt by startup's
+  `restore_open_authority`; the first post-restart pass re-attaches once.
+- **Changed expectation.** The pause-outcome enum split changed one existing
+  adapter test's expected variant (now `AlreadyPaused`/`AlreadyStopped`); the
+  test still asserts that no pause is issued. No TTL, renewal cadence, ladder
+  timeout, worker-supervision, or epoch-discard semantics changed.
 
 ## Not run
 
