@@ -358,6 +358,17 @@ if run_verify 2 --tag v0.4.0 --channel stable --delay 999999999999999999999; the
 fi
 
 reset_stub
+if run_verify 2 --tag v0.4.0 --channel stable --delay 08; then
+    if [[ -s "${FAKE_CURL_LOG}" ]]; then
+        FAIL "leading-zero delay still invoked the API"
+    else
+        pass "leading-zero delay is rejected before any request"
+    fi
+    expect_output "between 0 and 3600" "leading-zero delay is a usage error"
+    reject_output "value too great for base" "leading-zero delay is rejected before arithmetic"
+fi
+
+reset_stub
 if run_verify 2 --tag v0.4.0-rc.16 --channel rc --attempts 1000 --settle 1001; then
     expect_output "between 1 and 1000" "settle above the cap is rejected"
 fi
@@ -420,6 +431,18 @@ if run_verify 1 --tag v0.4.0-rc.16 --channel rc --attempts 3 --settle 3; then
     expect_output "latest-channel violation was observed" "an earlier latest-channel violation is reported"
     expect_output "RC v0.4.0-rc.16 is served as latest" "violation detail is preserved"
     reject_output "settle window not reached" "a violation is not misreported as an incomplete settle window"
+fi
+
+reset_stub; scenario \
+    'tag|200|v0.4.0-rc.16|true' \
+    'tag|500|' \
+    'latest|200|v0.4.0-rc.16'
+if run_verify 1 --tag v0.4.0-rc.16 --channel rc --attempts 2 --settle 2; then
+    assert_count tag 2
+    assert_count latest 1
+    expect_output "latest-channel violation was observed" "violation takes precedence over a later tag poll failure"
+    expect_output "no release candidate may be served by releases/latest" "violation failure uses the channel expectation"
+    reject_output "must be readable from releases/tags" "stale tag expectation is not mixed into the violation message"
 fi
 
 # --- token handling -----------------------------------------------------

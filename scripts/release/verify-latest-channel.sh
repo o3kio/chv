@@ -148,7 +148,7 @@ if ! [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
     echo "Error: --attempts must be an integer between 1 and ${MAX_ATTEMPTS}, got '${ATTEMPTS}'" >&2
     exit 2
 fi
-if ! [[ "$DELAY" =~ ^[0-9]+$ ]] \
+if ! [[ "$DELAY" =~ ^(0|[1-9][0-9]*)$ ]] \
     || (( ${#DELAY} > 4 )) \
     || (( DELAY > MAX_DELAY )); then
     echo "Error: --delay must be an integer between 0 and ${MAX_DELAY}, got '${DELAY}'" >&2
@@ -364,7 +364,7 @@ for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
 done
 
 if [[ "$CHANNEL" == "rc" && "$RC_VIOLATION" -eq 1 ]]; then
-    echo "Error: ${EXPECTATION}. A latest-channel violation was observed: ${VIOLATION_REASON}." >&2
+    echo "Error: no release candidate may be served by releases/latest (verifying ${TAG}, which must have prerelease=true). A latest-channel violation was observed: ${VIOLATION_REASON}." >&2
 elif [[ "$CHANNEL" == "rc" && "$GOOD_STREAK" -gt 0 ]]; then
     echo "Error: settle window not reached: observed only ${GOOD_STREAK}/${SETTLE} consecutive non-latest polls within ${ATTEMPTS} attempts; last observation: ${REASON}." >&2
 else
