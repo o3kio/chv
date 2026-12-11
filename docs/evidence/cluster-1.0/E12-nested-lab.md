@@ -204,8 +204,8 @@ claim is made here.
 
 ### 4.2 Agent restart recovery and power lifecycle
 
-The agent process was stopped during the earlier shutdown experiment
-(21:07 UTC) while the tenant VM kept running. On restart it recovered the
+The agent process was stopped manually during the earlier lab shutdown step
+(21:06–22:30 UTC) while the tenant VM kept running. On restart it recovered the
 adopted runtime record and reconnected without operator action:
 
 ```text
@@ -236,10 +236,13 @@ DetachVolume-a31b8bd6bc974187d7d96bb406ecb66a  Failed  (same class)
 
 No hotplug occurred: the running VM's `vm.info` disk list contained only the
 boot disk and the seed ISO. The failed attach had still set `attached_vm_id`
-in `volume_desired_state`; a subsequent detach cleared it. This confirms the
-documented core-managed boundary (the #378 accept-time rejection design and
-E04's execution gate), not a lab regression. No volume attach, detach, resize,
-or hotplug qualification is claimed.
+in `volume_desired_state`; a subsequent detach cleared it. This matches the
+documented core-managed boundary — the
+[#378 §7](../../design/issue-378-accept-time-volume-op-rejection.md#7-the-second-independent-piece-stop-retrying-unimplemented)
+`Unimplemented` terminal fast-fail for the attach/detach surfaces and the
+[M2.2b core-managed execution gate](../../specs/cellhv-core-journal-executor.md)
+— not a lab regression. No volume attach, detach, resize, or hotplug
+qualification is claimed.
 
 ### 4.4 Transient control-plane DB I/O error
 
@@ -337,7 +340,7 @@ agents are not enrolled and no cluster state is claimed.
 | `install.sh --role node/control-plane` | Refused by design until E01/E02; single-host all-in-one install path only |
 | `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
 | Tenant VM boot delayed by `systemd-networkd-wait-online` | nwd `chv-policy-out` drops non-DHCP egress for a statically addressed seed; the guest still reaches multi-user/login after the ~120 s timeout. No data-plane claim. |
-| Volume attach/detach on a core-managed node | BFF accepts and journals the mutation; agent dispatch fails terminally with `UNSUPPORTED_BY_AGENT` (“unsupported in core-managed mode”). Documented #378/E04 boundary; no hotplug or resize claim. |
+| Volume attach/detach on a core-managed node | BFF accepts and journals the mutation; agent dispatch fails terminally with `UNSUPPORTED_BY_AGENT` (“unsupported in core-managed mode”). Matches the #378 §7 terminal fast-fail and the M2.2b core-managed execution gate; no hotplug or resize claim. |
 | `chvctl … \| head` panics on a closed stdout | #909 fixed in #910: restore the default `SIGPIPE` disposition; exits 141 with no panic text. |
 
 ## 7. Not run / explicit non-claims
