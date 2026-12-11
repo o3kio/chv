@@ -996,6 +996,46 @@ pub async fn delete_volume(
     if let Some(recorded) =
         crate::handlers::operations::find_recorded_operation(&mut tx, &idempotency_key).await?
     {
+        // Contract §6.1: a replay is only a replay for the SAME request.
+        // The delete payload carries the caller's observed
+        // `expected_generation` (journaled by migration 0083), so a retry
+        // that presents a different precondition is a conflicting request,
+        // not a replay: 409 without re-running the tombstone or bumping
+        // the generation again. A NULL journal value means the row predates
+        // 0083, where the delete request had no generation at all; replay
+        // it rather than block a pre-upgrade retry, and say so in the log.
+        match recorded.expected_generation {
+            Some(recorded_generation) => {
+                if u64::try_from(recorded_generation).ok() != Some(expected_generation) {
+                    tracing::warn!(
+                        %volume_id,
+                        operation_id = %recorded.operation_id,
+                        recorded_generation,
+                        expected_generation,
+                        "delete_volume: refusing an idempotent retry whose expected_generation \
+                         differs from the recorded request"
+                    );
+                    return Err(BffError::Conflict(format!(
+                        "idempotency key {} is recorded for expected_generation {} but this \
+                         request sends {}; a replay must repeat the original payload — refresh \
+                         the volume and inspect the recorded task {}",
+                        idempotency_key,
+                        recorded_generation,
+                        expected_generation,
+                        recorded.operation_id
+                    )));
+                }
+            }
+            None => {
+                tracing::warn!(
+                    %volume_id,
+                    operation_id = %recorded.operation_id,
+                    expected_generation,
+                    "delete_volume: replaying a delete recorded before expected_generation was \
+                     journaled; the recorded payload cannot be compared"
+                );
+            }
+        }
         tracing::info!(
             %volume_id,
             operation_id = %recorded.operation_id,

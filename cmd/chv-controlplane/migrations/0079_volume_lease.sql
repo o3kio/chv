@@ -30,9 +30,12 @@
 --     authority history must never lose the node that held it. A future
 --     hard-delete tool must reconcile lease history first.
 --
--- No transition API can produce `fenced` or `suspect` yet; the columns exist
--- so the store can refuse every grant/renew/release and a later operator
--- reconciliation slice can set them without another migration.
+-- `fenced` has no transition producer yet; the columns exist so the store
+-- can refuse every grant/renew/release and a later operator reconciliation
+-- slice can set them without another migration. `suspect` is produced by the
+-- violation-report path (`ReportVolumeLeaseViolation`, migration 0080): a live
+-- row moves to `suspect` and records `violation_reason` when a holder reports
+-- that it could not fence its writers.
 
 CREATE TABLE IF NOT EXISTS volume_lease (
     lease_id INTEGER PRIMARY KEY AUTOINCREMENT,

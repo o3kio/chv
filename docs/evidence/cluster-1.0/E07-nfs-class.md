@@ -39,7 +39,10 @@ the agent recorded volume generations, dispatch first backfills that
 observation over the authenticated, side-effect-free
 `ObserveVolumeGeneration` RPC with the operation's journaled caller value; the
 BFF's accept-time comparison remains the authoritative guard and the agent
-check stays defense in depth. The Core-managed open path now carries the
+check stays defense in depth. A same-key retry replays only the identical
+payload: a delete retry that presents a different `expected_generation` is a
+typed 409 `CONFLICT`, never a replay of the original outcome. The Core-managed
+open path now carries the
 validated `nfs` export identity and the O_DIRECT intent through the Core
 definition and shapes the same absolute locator/option map as the legacy
 sites; a read-only `nfs` disk is refused at the Core resource seam before any
@@ -1242,6 +1245,7 @@ made for them**, and no KVM/NFS lane was run.
   failed explicit start keeps it; reconcile, renewal, recovery, and attach never
   clear it. `LeasePauseOutcome::AlreadyNotRunning` was split into
   `AlreadyPaused`/`AlreadyStopped` so the recorded action is accurate.
+
 - **Attachment repair instead of permanent suppression.** Reconcile's duplicate
   guard used `has_live_open(volume)` alone. An open that succeeded followed by
   an attach failure and a failed close left a live open with no attachment, so
@@ -1258,6 +1262,45 @@ made for them**, and no KVM/NFS lane was run.
   adapter test's expected variant (now `AlreadyPaused`/`AlreadyStopped`); the
   test still asserts that no pause is issued. No TTL, renewal cadence, ladder
   timeout, worker-supervision, or epoch-discard semantics changed.
+
+## Round-3 review fixes (2026-12-11)
+
+Unit/integration fix for the round-3 authority review; no multi-host lane was
+run for it.
+
+- **R3-1 — an idempotency replay is scoped to the same payload.** The
+  `delete-volume-{id}` replay returned the recorded outcome before the
+  generation guard, and the recorded-operation lookup selected only
+  `operation_id`/`status`. A retry that presented a *different*
+  `expected_generation` therefore received an unqualified 200 for the original
+  request, which contract §6.1 (changed payload under one idempotency key is
+  `CONFLICT`) forbids. `find_recorded_operation` now also reads the journaled
+  `operations.expected_generation` (migration `0083`), and a delete retry
+  compares it with the request inside the same `BEGIN IMMEDIATE` transaction:
+  an identical payload replays the recorded task, a different one is a typed
+  409 `CONFLICT` with no second tombstone, operation, or generation bump. A
+  `NULL` journal value (a row written before `0083`, when the delete request
+  had no generation) still replays and logs the unverifiable precondition. The
+  other replay call sites (delete/resize VM) have no precondition in their
+  payload and are unchanged.
+- **R3-2 — migration comment corrected.** `0079_volume_lease.sql` claimed no
+  transition API can produce `fenced` or `suspect`; `suspect` is produced by
+  the violation-report path (`0080`, `ReportVolumeLeaseViolation`). `fenced`
+  still has no producer.
+
+The retry test now pins the generation explicitly instead of re-reading it
+between calls, so it exercises the same-payload replay; a second test covers
+the changed-payload conflict.
+
+| Test | Proves |
+|---|---|
+| `chv-webui-bff::volume_delete_route::idempotent_retry_replays_the_recorded_outcome` | an identical generation replays the recorded task with no second operation or bump |
+| `chv-webui-bff::volume_delete_route::idempotent_retry_with_a_changed_generation_conflicts` | a changed generation is 409 `CONFLICT`, journaling nothing and keeping the original precondition |
+
+| Command | Result |
+|---|---|
+| `cargo nextest run -p chv-webui-bff --test volume_delete_route` | 24 passed |
+| `cargo clippy -p chv-webui-bff --all-targets -- -D warnings` | clean |
 
 ## Not run
 

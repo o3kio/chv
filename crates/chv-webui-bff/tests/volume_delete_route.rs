@@ -1142,27 +1142,47 @@ async fn core_managed_check_fails_open_on_unreported_and_legacy_modes() {
 // #406 — idempotent retry
 // ─────────────────────────────────────────────────────────────────────
 
+async fn delete_with_generation(
+    state: &AppState,
+    sub: &str,
+    volume_id: &str,
+    expected_generation: u64,
+) -> (StatusCode, Value) {
+    let token = token_for(state, sub, "operator");
+    post(
+        state,
+        &token,
+        "/v1/volumes/delete",
+        &format!(r#"{{"volume_id":"{volume_id}","expected_generation":{expected_generation}}}"#),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn idempotent_retry_replays_the_recorded_outcome() {
     // The tombstone keeps the rows, so a retried delete re-enters the
     // handler with the same `delete-volume-{volume_id}` key. The #406
-    // contract: replay the recorded outcome — the original task_id —
-    // without re-bumping the generation or journaling a second
-    // operation. The replay check runs BEFORE the guards, so the
-    // delete's own now-in-flight operation cannot 409 the retry.
+    // contract: a retry that repeats the SAME payload replays the
+    // recorded outcome — the original task_id — without re-bumping the
+    // generation or journaling a second operation. The replay check runs
+    // BEFORE the guards, so the delete's own now-in-flight operation
+    // cannot 409 the retry. Both calls pin generation 1 explicitly: the
+    // tombstone advances the stored generation to 2, so re-reading it (as
+    // `delete_as` does) would send a DIFFERENT payload and must conflict
+    // (see `idempotent_retry_with_a_changed_generation_conflicts`).
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-retry", Some("u-operator"), None).await;
 
-    let (status, first) = delete_as(&state, "u-operator", "vol-retry").await;
+    let (status, first) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(status, StatusCode::OK, "body: {first}");
     let first_task = first["task_id"].as_str().unwrap().to_string();
 
-    let (status, second) = delete_as(&state, "u-operator", "vol-retry").await;
+    let (status, second) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "a retried delete must replay, not 409/500: {second}"
+        "a same-payload retried delete must replay, not 409/500: {second}"
     );
     assert_eq!(
         second["task_id"].as_str(),
@@ -1191,6 +1211,64 @@ async fn idempotent_retry_replays_the_recorded_outcome() {
     .await
     .unwrap();
     assert_eq!(generation, 2, "the retry must not re-bump the generation");
+}
+
+#[tokio::test]
+async fn idempotent_retry_with_a_changed_generation_conflicts() {
+    // Contract §6.1: a replay is only valid for the recorded payload. The
+    // generation is part of the delete payload, so a retry that presents a
+    // different precondition (here: the post-tombstone generation 2) is a
+    // conflicting request, not a replay. It must 409 without a second
+    // operation, a second tombstone, or another generation bump.
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-changed", Some("u-operator"), None).await;
+
+    let (status, first) = delete_with_generation(&state, "u-operator", "vol-changed", 1).await;
+    assert_eq!(status, StatusCode::OK, "body: {first}");
+
+    let (status, second) = delete_with_generation(&state, "u-operator", "vol-changed", 2).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a changed payload under the same key is CONFLICT: {second}"
+    );
+    assert_eq!(
+        second["code"].as_str(),
+        Some("CONFLICT"),
+        "the refusal surfaces the typed code: {second}"
+    );
+
+    let ops: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'DeleteVolume' AND resource_id = 'vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ops, 1,
+        "the conflicting retry must not journal an operation"
+    );
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        generation, 2,
+        "the conflicting retry must not re-bump the generation"
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT expected_generation FROM operations WHERE idempotency_key = 'delete-volume-vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded, 1,
+        "the journal keeps the original request's precondition"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────

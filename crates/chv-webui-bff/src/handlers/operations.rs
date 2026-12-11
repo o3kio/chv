@@ -21,6 +21,12 @@
 //!
 //! Nothing in this module changes first-operation semantics, key
 //! derivation, or retention behavior.
+//!
+//! Not every key collision is a replay: contract §6.1 scopes a replay to
+//! the *same payload*. Callers whose request carries a precondition (the
+//! volume delete's `expected_generation`) must compare it with the
+//! journaled `operations.expected_generation` and refuse a changed payload
+//! as `CONFLICT` instead of replaying.
 
 use crate::BffError;
 
@@ -29,6 +35,12 @@ use crate::BffError;
 pub struct RecordedOperation {
     pub operation_id: String,
     pub status: String,
+    /// The caller-supplied precondition journaled with the operation
+    /// (`operations.expected_generation`, migration `0083`). A retry is
+    /// only a replay when it repeats the same precondition; callers that
+    /// gate on one must compare this value. `None` means the row was
+    /// recorded before the column existed.
+    pub expected_generation: Option<i64>,
 }
 
 /// Look up the operation recorded under `idempotency_key`, if any.
@@ -44,21 +56,25 @@ pub async fn find_recorded_operation(
     conn: &mut sqlx::SqliteConnection,
     idempotency_key: &str,
 ) -> Result<Option<RecordedOperation>, BffError> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT operation_id, status FROM operations WHERE idempotency_key = ?")
-            .bind(idempotency_key)
-            .fetch_optional(conn)
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!(
-                    "failed to look up idempotency key {}: {}",
-                    idempotency_key, e
-                ))
-            })?;
-    Ok(row.map(|(operation_id, status)| RecordedOperation {
-        operation_id,
-        status,
-    }))
+    let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT operation_id, status, expected_generation FROM operations WHERE idempotency_key = ?",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| {
+        BffError::Internal(format!(
+            "failed to look up idempotency key {}: {}",
+            idempotency_key, e
+        ))
+    })?;
+    Ok(row.map(
+        |(operation_id, status, expected_generation)| RecordedOperation {
+            operation_id,
+            status,
+            expected_generation,
+        },
+    ))
 }
 
 /// Fail-closed mapping for a failed operation INSERT (#406).

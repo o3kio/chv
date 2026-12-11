@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0083_operations_expected_generation.sql`), and the agent requires equality
   with its last observation; dispatch backfills that observation over the
   side-effect-free `ObserveVolumeGeneration` RPC for volumes created or
-  attached before the agent recorded generations. A tombstoned (`Deleting`)
+  attached before the agent recorded generations. A same-key delete retry
+  replays only the identical payload; a retry that presents a different
+  `expected_generation` is a typed 409 `CONFLICT`. A tombstoned (`Deleting`)
   volume refuses new lease acquisition **and renewal** in the grant/extension
   transaction (`NFS_VOLUME_DELETING`), closing the acquire- and
   renew-after-dispatch races. A standalone create closes its provisioning
