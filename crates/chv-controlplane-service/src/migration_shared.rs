@@ -86,6 +86,65 @@ struct SharedPlan {
     generation: String,
 }
 
+/// Ports the destination agent may bind for the shared-storage receiver
+/// (contract §5.6 / E09 §5.7). The CP validates the destination's ack
+/// against this range so a bad or compromised agent cannot redirect the
+/// source's memory stream to an arbitrary service port.
+const MIGRATION_RECEIVER_PORTS: std::ops::RangeInclusive<u16> = 49152..=49200;
+
+/// The destination's `receiver_url` is attacker-controlled input from the
+/// agent hop (review H2). Accept only the exact, preflight-validated
+/// migration address and a receiver port, never a host name, userinfo,
+/// path, query, fragment, or `0.0.0.0`.
+fn validate_receiver_url(plan: &SharedPlan, receiver_url: &str) -> Result<(), ChvError> {
+    let address = receiver_url.strip_prefix("tcp://").ok_or_else(|| {
+        refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            "receiver_url must use tcp://<ip>:<port>",
+        )
+    })?;
+    // `rsplit_once` also rejects an empty host or port.
+    let (host, port) = address.rsplit_once(':').ok_or_else(|| {
+        refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("receiver_url {receiver_url:?} has no <ip>:<port> endpoint"),
+        )
+    })?;
+    let host: Ipv4Addr = host.parse().map_err(|_| {
+        refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("receiver_url {receiver_url:?} must name an IPv4 address"),
+        )
+    })?;
+    let port: u16 = port.parse().map_err(|_| {
+        refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("receiver_url {receiver_url:?} has an invalid port"),
+        )
+    })?;
+    if host != plan.dest_address {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "destination ack named {host}, but the preflight-approved migration address is {}",
+                plan.dest_address
+            ),
+        ));
+    }
+    if !MIGRATION_RECEIVER_PORTS.contains(&port) {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "receiver_url {receiver_url:?} uses port {port}, outside the approved migration \
+                 receiver range {}..={}",
+                MIGRATION_RECEIVER_PORTS.start(),
+                MIGRATION_RECEIVER_PORTS.end()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -395,6 +454,19 @@ async fn run_shared_state_machine(
             reason: "MIGRATION_DEST_UNREACHABLE: destination receiver ack carried no receiver_url"
                 .to_string(),
         });
+    }
+    // Review H2: the ack is agent-controlled. Only the preflight-validated
+    // migration address and a permitted receiver port may reach the source.
+    if let Err(e) = validate_receiver_url(plan, &receiver_url) {
+        rollback_before_send(
+            orchestrator,
+            state,
+            &prepared,
+            Some(&mut dest_client),
+            &format!("destination ack failed receiver validation: {e}"),
+        )
+        .await;
+        return Err(e);
     }
     info!(
         migration_id = %state.migration_id,
@@ -731,25 +803,27 @@ async fn release_partial_tickets(
     }
 }
 
+/// `(vms.node_id, hv_memory_shared, hv_memory_hugepages, desired_power_state)`.
+type VmMigrationSettings = (Option<String>, Option<bool>, Option<bool>, Option<String>);
+
 async fn shared_preflight(
     orchestrator: &Orchestrator,
     state: &MigrationState,
 ) -> Result<SharedPlan, ChvError> {
     let pool = orchestrator.store_pool();
 
-    let vm_row: Option<(Option<String>, Option<bool>, Option<bool>, Option<String>)> =
-        sqlx::query_as(
-            r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
+    let vm_row: Option<VmMigrationSettings> = sqlx::query_as(
+        r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
            FROM vms v
            JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
            WHERE v.vm_id = ?"#,
-        )
-        .bind(&state.vm_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!("failed to read VM hypervisor settings: {e}"),
-        })?;
+    )
+    .bind(&state.vm_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read VM hypervisor settings: {e}"),
+    })?;
     let (vm_node_id, vm_memory_shared, vm_memory_hugepages, desired_power_state) = vm_row
         .ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
@@ -2047,5 +2121,166 @@ mod tests {
         );
         assert_eq!(live.owner_node_id, source);
         assert_eq!(live.epoch, source_lease.epoch);
+    }
+
+    /// E09-lab regression: enrollment does not write `node_desired_state`,
+    /// and every read path renders the missing row as the implicit
+    /// `TenantReady` default. Treating it as a refusal made a freshly
+    /// enrolled destination permanently ineligible for migration while the
+    /// UI said it was schedulable.
+    /// Review H2: the destination's ack is agent-controlled input. It may
+    /// name only the preflight-approved migration address and a receiver
+    /// port from the contract range.
+    #[test]
+    fn receiver_url_must_match_the_approved_migration_endpoint() {
+        let plan = SharedPlan {
+            volumes: Vec::new(),
+            dest_address: "10.44.0.12".parse().unwrap(),
+            generation: "7".to_string(),
+        };
+        validate_receiver_url(&plan, "tcp://10.44.0.12:49152")
+            .expect("the approved endpoint must be accepted");
+        validate_receiver_url(&plan, "tcp://10.44.0.12:49200")
+            .expect("the range end must be accepted");
+
+        for bad in [
+            "tcp://10.44.0.99:49152",      // different host
+            "tcp://0.0.0.0:49152",         // wildcard
+            "tcp://10.44.0.12:22",         // outside the receiver range
+            "tcp://10.44.0.12",            // no port
+            "tcp://10.44.0.12:49152/x",    // path
+            "tcp://user@10.44.0.12:49152", // userinfo
+            "tcp:10.44.0.12:49152",        // not the canonical scheme
+            "http://10.44.0.12:49152",     // wrong scheme
+            "tcp://localhost:49152",       // host name
+        ] {
+            let err =
+                validate_receiver_url(&plan, bad).expect_err(&format!("{bad} must be refused"));
+            assert!(
+                matches!(err, ChvError::InvalidArgument { .. }),
+                "{bad}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn destination_without_desired_state_is_implicitly_tenant_ready() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+
+        let has_desired_state: Option<(String,)> =
+            sqlx::query_as("SELECT node_id FROM node_desired_state WHERE node_id = 'node-b'")
+                .fetch_optional(&pool)
+                .await
+                .expect("query node desired state");
+        assert!(
+            has_desired_state.is_none(),
+            "the fixture must exercise the missing-row path"
+        );
+
+        crate::migration::validate_preconditions(&pool, &state)
+            .await
+            .expect("a missing desired-state row must default to TenantReady");
+    }
+
+    /// A re-dispatched `MigrateVm` must never restart a migration that may
+    /// already have invoked the source send. Only a rollback-terminalised
+    /// pre-send row may be replaced by the retry.
+    #[tokio::test]
+    async fn migration_retry_disposition_separates_pre_send_from_post_send() {
+        use crate::migration::{migration_retry_disposition, MigrationRetryDisposition};
+
+        let pool = create_test_pool().await;
+        let _ = seed_valid_migration(&pool).await;
+        // `migrations.operation_id` is a foreign key; every seeded row shares
+        // the fixture operation from `migration_state`.
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-shared-test', 'idem-op-shared-test', 'vm', 'vm-a',
+                       'MigrateVm', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .execute(&pool)
+        .await
+        .expect("insert parent operation");
+
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-absent")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::RestartPreSend,
+            "no row yet: a fresh attempt is safe"
+        );
+
+        async fn seed_row(
+            pool: &chv_controlplane_store::StorePool,
+            migration_id: &str,
+            phase: &str,
+            send_invoked_at: Option<&str>,
+        ) {
+            let mut state = migration_state("vm-a");
+            state.migration_id = migration_id.to_string();
+            crate::migration::create_migration_record(pool, &state)
+                .await
+                .expect("journal migration row");
+            sqlx::query(
+                "UPDATE migrations SET phase = ?, send_invoked_at = ? WHERE migration_id = ?",
+            )
+            .bind(phase)
+            .bind(send_invoked_at)
+            .bind(migration_id)
+            .execute(pool)
+            .await
+            .expect("set migration row state");
+        }
+
+        seed_row(&pool, "mig-rolled-back", "RolledBack", None).await;
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-rolled-back")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::RestartPreSend
+        );
+
+        seed_row(&pool, "mig-failed-pre-send", "Failed", None).await;
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-failed-pre-send")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::RestartPreSend
+        );
+
+        seed_row(&pool, "mig-needs-attention", "NeedsAttention", None).await;
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-needs-attention")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::Terminal
+        );
+
+        seed_row(
+            &pool,
+            "mig-sent",
+            "Transferring",
+            Some("2026-01-01T00:00:00Z"),
+        )
+        .await;
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-sent")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::Terminal,
+            "the send marker alone makes the row terminal"
+        );
+
+        seed_row(&pool, "mig-in-flight", "Prepared", None).await;
+        assert_eq!(
+            migration_retry_disposition(&pool, "mig-in-flight")
+                .await
+                .unwrap(),
+            MigrationRetryDisposition::InFlight,
+            "recovery or the reaper owns a non-terminal pre-send row"
+        );
     }
 }

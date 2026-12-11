@@ -1,4 +1,5 @@
 use crate::cache::{NodeCache, VmNicAttachment};
+
 use crate::control_plane::ControlPlaneClient;
 use crate::migration_registry::{MigrationTaskRegistry, TransferWindow};
 use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime_dir};
@@ -27,6 +28,42 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::controlplane_identity::ControlPlaneIdentity;
+
+/// Report a terminal source/destination migration failure to the control
+/// plane. Without this the CP only learned about a failed transfer when its
+/// cutover wait timed out; the E09-lab run showed how that delay lets a
+/// failed receive look like a successful send. Best-effort: the CP's
+/// post-send timeout path remains the backstop if the queue cannot be
+/// touched here.
+fn enqueue_migration_failure(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    let progress = crate::migration::build_progress(
+        node_id,
+        vm_id,
+        operation_id,
+        proto::MigrationPhase::Failed,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    if let Ok(mut cache) = cache.try_lock() {
+        cache.enqueue_pending_message(
+            crate::cache::PendingControlPlaneMessage::migration_progress(progress),
+        );
+    } else {
+        tracing::warn!(
+            vm_id = %vm_id,
+            operation_id = %operation_id,
+            "cache locked, dropping the migration failure report"
+        );
+    }
+}
 
 /// Interval between agent-auth rejection warnings. Prevents a broken or
 /// hostile local client from flooding the log while still surfacing the
@@ -5240,6 +5277,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let cancel_for_task = cancel_token.clone();
                 let vm_id_for_reaper = vm_id.clone();
                 let leases_for_reaper = self.volume_leases.clone();
+                let cache_for_failure = self.cache.clone();
+                let node_id_for_failure = my_node_id.clone();
+                let vm_id_for_failure = vm_id.clone();
+                let op_id_for_failure = operation_id.clone();
                 let handle = tokio::spawn(async move {
                     crate::migration::source_migration_with_disk_precopy(
                         vm_runtime,
@@ -5281,20 +5322,36 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                                 "source migration task completed"
                             );
                         }
-                        Ok(Err(e)) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %e,
-                            "source migration task failed"
-                        ),
+                        Ok(Err(e)) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %e,
+                                "source migration task failed"
+                            );
+                        }
                         Err(join_err) if join_err.is_cancelled() => tracing::warn!(
                             operation_id = %op_id_for_log,
                             "source migration task aborted"
                         ),
-                        Err(join_err) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %join_err,
-                            "source migration task panicked"
-                        ),
+                        Err(join_err) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %join_err,
+                                "source migration task panicked"
+                            );
+                        }
                     }
                     registry.remove(&reap_op);
                 });
@@ -5324,13 +5381,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     );
                     return Err(Status::failed_precondition(error.to_string()));
                 };
-                let (port, _listener) = crate::migration::allocate_migration_port(bind_addr)
+                let (port, probe_listener) = crate::migration::allocate_migration_port(bind_addr)
                     .map_err(|e| {
-                        Status::resource_exhausted(format!(
-                            "failed to allocate migration port: {}",
-                            e
-                        ))
-                    })?;
+                    Status::resource_exhausted(format!("failed to allocate migration port: {}", e))
+                })?;
+                // The probe only proves the port is free. Cloud Hypervisor
+                // binds it in the spawned task, so release it here or the
+                // receiver races the probe and fails with EADDRINUSE.
+                drop(probe_listener);
                 let receiver_url = crate::migration::build_receiver_url(bind_addr, port);
                 receiver_url_for_ack = receiver_url.clone();
 
@@ -5350,6 +5408,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let transfer_for_task = transfer.clone();
                 let registry = self.migration_tasks.clone();
                 let op_id_for_log = operation_id.clone();
+                let cache_for_failure = self.cache.clone();
+                let node_id_for_failure = my_node_id.clone();
+                let vm_id_for_failure = vm_id.clone();
+                let op_id_for_failure = operation_id.clone();
+                let readiness_runtime = vm_runtime.clone();
                 let handle = crate::migration::spawn_destination_migration(
                     vm_runtime,
                     vm_id,
@@ -5365,6 +5428,32 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     transfer,
                 );
 
+                // H1: do not ACK the control plane until Cloud Hypervisor
+                // actually owns the receiver socket. The pre-ACK reservation
+                // only proves the port was free; the source would otherwise
+                // be allowed to dial a not-yet-listening endpoint.
+                if let Err(e) = readiness_runtime
+                    .receive_migration_ready(&receiver_url_for_ack, Duration::from_secs(5))
+                    .await
+                {
+                    tracing::error!(
+                        vm_id = %vm_id_for_failure,
+                        operation_id = %operation_id,
+                        receiver_url = %receiver_url_for_ack,
+                        error = %e,
+                        "destination agent: receiver never became ready"
+                    );
+                    return Err(Status::unavailable(format!(
+                        "destination migration receiver did not bind: {e}"
+                    )));
+                }
+                tracing::info!(
+                    vm_id = %vm_id_for_failure,
+                    operation_id = %operation_id,
+                    receiver_url = %receiver_url_for_ack,
+                    "destination agent: receiver is listening"
+                );
+
                 let reap_op = operation_id.clone();
                 tokio::spawn(async move {
                     match handle.await {
@@ -5372,20 +5461,36 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             operation_id = %op_id_for_log,
                             "destination migration task completed"
                         ),
-                        Ok(Err(e)) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %e,
-                            "destination migration task failed"
-                        ),
+                        Ok(Err(e)) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %e,
+                                "destination migration task failed"
+                            );
+                        }
                         Err(join_err) if join_err.is_cancelled() => tracing::warn!(
                             operation_id = %op_id_for_log,
                             "destination migration task aborted"
                         ),
-                        Err(join_err) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %join_err,
-                            "destination migration task panicked"
-                        ),
+                        Err(join_err) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %join_err,
+                                "destination migration task panicked"
+                            );
+                        }
                     }
                     registry.remove(&reap_op);
                 });

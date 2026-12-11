@@ -295,6 +295,18 @@ impl VmRuntime {
             .await
     }
 
+    /// Wait until the adapter's migration receiver is listening on
+    /// `receiver_url` (E09 H1: the destination ACKs only after this).
+    pub async fn receive_migration_ready(
+        &self,
+        receiver_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), ChvError> {
+        self.adapter
+            .receive_migration_ready(receiver_url, timeout)
+            .await
+    }
+
     pub async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
         self.adapter.get_vm_state(vm_id).await
     }

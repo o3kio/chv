@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use chv_errors::ChvError;
 use std::collections::HashMap;
 use std::io::{Read as _, Seek, SeekFrom};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -154,6 +155,40 @@ async fn read_migration_http_response(
         .map(|idx| raw[idx + 4..].to_string())
         .unwrap_or_default();
     Ok((status_code, resp_body))
+}
+
+/// Whether `/proc/net/tcp` contains a LISTEN socket on exactly `addr`.
+///
+/// Columns are `sl local_address rem_address st ...`; the address column is
+/// `<ip-as-little-endian-u32>:<port>` in uppercase hex and `st == 0A` is
+/// `TCP_LISTEN`.
+fn tcp_listener_present(table: &str, addr: SocketAddr) -> bool {
+    let SocketAddr::V4(v4) = addr else {
+        return false;
+    };
+    let expected_ip = u32::from_le_bytes(v4.ip().octets());
+    let expected_port = v4.port();
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(_slot), Some(local), Some(_remote), Some(state)) =
+            (fields.first(), fields.get(1), fields.get(2), fields.get(3))
+        else {
+            return false;
+        };
+        if *state != "0A" {
+            return false;
+        }
+        let Some((ip, port)) = local.rsplit_once(':') else {
+            return false;
+        };
+        let Ok(ip) = u32::from_str_radix(ip, 16) else {
+            return false;
+        };
+        let Ok(port) = u16::from_str_radix(port, 16) else {
+            return false;
+        };
+        ip == expected_ip && port == expected_port
+    })
 }
 
 struct AliveGuard(Arc<AtomicBool>);
@@ -312,6 +347,15 @@ enum Liveness {
     Alive,
     Exited,
     Unknown(String),
+}
+
+/// Observed lifecycle of a VMM process after `vm.send-migration` returned.
+/// `ExitedUnknown` is a process the agent adopted (no `Child` handle), so
+/// its exit code — and therefore a successful transfer — cannot be proven.
+enum VmmExit {
+    Running,
+    Exited(std::process::ExitStatus),
+    ExitedUnknown,
 }
 
 impl VmmChild {
@@ -1625,6 +1669,153 @@ impl ProcessCloudHypervisorAdapter {
             });
         }
         Ok(())
+    }
+
+    /// Translate the canonical migration URL (`tcp://<ip>:<port>`) into the
+    /// form Cloud Hypervisor's API accepts (`tcp:<ip>:<port>`).
+    ///
+    /// CH strips the `tcp:` prefix and hands the remainder to
+    /// `TcpStream::connect`/`TcpListener::bind`. A `tcp://` URL therefore
+    /// leaves `//<ip>:<port>`, which CH treats as a *host name*: the bind
+    /// fails ("failed to lookup address information: Name does not
+    /// resolve"), and on the sender the lookup enters the migration
+    /// worker's seccomp sandbox, which kills the VMM on the first
+    /// disallowed resolver syscall. Requiring a numeric socket address
+    /// keeps the migration path off the resolver entirely.
+    fn ch_migration_endpoint(url: &str) -> Result<String, ChvError> {
+        // UNIX-socket migrations are same-node only and never use the
+        // shared-storage lane; pass them through for CH to validate.
+        if url.starts_with("unix:") {
+            return Ok(url.to_string());
+        }
+        let address = url
+            .strip_prefix("tcp://")
+            .or_else(|| url.strip_prefix("tcp:"))
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "migration url".to_string(),
+                reason: format!("expected tcp://<ip>:<port> (or unix:<path>), got {url:?}"),
+            })?;
+        let socket: SocketAddr = address.parse().map_err(|e| ChvError::InvalidArgument {
+            field: "migration url".to_string(),
+            reason: format!(
+                "{url:?} is not a numeric <ip>:<port> endpoint ({e}); \
+                         host names are refused because Cloud Hypervisor's migration \
+                         worker cannot resolve them under its seccomp policy"
+            ),
+        })?;
+        Ok(format!("tcp:{socket}"))
+    }
+
+    /// How a source VMM's send-migration ended, read from the process the
+    /// agent itself spawned.
+    ///
+    /// Cloud Hypervisor's `vm.send-migration` only *spawns* the migration
+    /// worker and returns 200; the transfer's outcome is observable only
+    /// through the VMM lifecycle. On success CH shuts the VM down and exits
+    /// 0; on failure it resumes the VM and keeps serving.
+    async fn vmm_exit(&self, vm_id: &str) -> VmmExit {
+        let mut vms = self.vms.write().await;
+        let Some(proc) = vms.get_mut(vm_id) else {
+            return VmmExit::ExitedUnknown;
+        };
+        match &mut proc.child {
+            VmmChild::Owned(child) => match child.try_wait() {
+                Ok(Some(status)) => VmmExit::Exited(status),
+                Ok(None) => VmmExit::Running,
+                // A probe error is not proof of exit; keep waiting.
+                Err(_) => VmmExit::Running,
+            },
+            VmmChild::Adopted(pid) => {
+                if pid_exists(*pid) {
+                    VmmExit::Running
+                } else {
+                    VmmExit::ExitedUnknown
+                }
+            }
+            VmmChild::Dead => VmmExit::ExitedUnknown,
+        }
+    }
+
+    /// Wait for the asynchronous `vm.send-migration` worker to reach a
+    /// terminal state.
+    ///
+    /// A definitive failure is detected through `vm.counters`: while the
+    /// worker owns the VM the endpoint returns the `VmMigrating` error;
+    /// once a failed worker resumes the VM the same read-only endpoint
+    /// succeeds. Success is the VMM exiting 0 (CH's post-migration path).
+    async fn wait_for_send_completion(
+        &self,
+        vm_id: &str,
+        api_socket: &Path,
+    ) -> Result<(), ChvError> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(MIGRATION_VMM_TIMEOUT_SECS);
+        loop {
+            match self.vmm_exit(vm_id).await {
+                VmmExit::Exited(status) if status.success() => return Ok(()),
+                VmmExit::Exited(status) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "send-migration VMM for vm {vm_id} exited with {status}; \
+                             the transfer did not complete"
+                        ),
+                    });
+                }
+                VmmExit::ExitedUnknown => {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation: format!("send-migration for vm {vm_id}"),
+                        reason: "the VMM exited but its status could not be observed, \
+                                 so a successful transfer cannot be proven"
+                            .to_string(),
+                    });
+                }
+                VmmExit::Running => {}
+            }
+
+            match Self::ch_api_request_with_body(api_socket, "GET", "/api/v1/vm.counters", None)
+                .await
+            {
+                Ok((200, _)) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "send-migration for vm {vm_id} failed: Cloud Hypervisor \
+                             resumed the source VM (the receiver aborted or the \
+                             transfer errored)"
+                        ),
+                    });
+                }
+                Ok((500, body))
+                    if body.contains("VmMigrating") || body.contains("currently migrating") =>
+                {
+                    // The worker still owns the VM; keep polling.
+                }
+                Ok((status, body)) => {
+                    warn!(
+                        vm_id = %vm_id,
+                        status,
+                        body = %body,
+                        "send-migration completion probe returned an unexpected response"
+                    );
+                }
+                Err(e) => {
+                    // The socket can disappear between the exit check and
+                    // this probe; the next loop iteration reaps the child.
+                    debug!(
+                        vm_id = %vm_id,
+                        error = %e,
+                        "send-migration completion probe could not reach the VMM"
+                    );
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ChvError::Timeout {
+                    operation: format!("send-migration completion for vm {vm_id}"),
+                    secs: MIGRATION_VMM_TIMEOUT_SECS,
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 
     async fn ch_api_request(
@@ -5323,6 +5514,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let destination_url = Self::ch_migration_endpoint(destination_url)?;
 
         info!(
             vm_id = %vm_id,
@@ -5380,7 +5572,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ),
             });
         }
-        Ok(())
+
+        // CH accepted the worker spawn; the transfer itself is asynchronous.
+        // Never report a successful send (and therefore a cutover) until the
+        // VMM proves the worker completed.
+        self.wait_for_send_completion(vm_id, &api_socket).await
     }
 
     async fn receive_migration(
@@ -5390,6 +5586,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let receiver_url = Self::ch_migration_endpoint(receiver_url)?;
 
         info!(
             vm_id = %vm_id,
@@ -5447,6 +5644,51 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             });
         }
         Ok(())
+    }
+
+    /// See [`HypervisorAdapter::receive_migration_ready`].
+    ///
+    /// `vm.receive-migration` binds the listener synchronously in the VMM
+    /// thread but only replies once the whole transfer is over, so the
+    /// kernel table is the only early proof that the receiver exists. The
+    /// destination agent must not ACK (and the source must not dial) until
+    /// this returns.
+    async fn receive_migration_ready(
+        &self,
+        receiver_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), ChvError> {
+        let endpoint = Self::ch_migration_endpoint(receiver_url)?;
+        let address = endpoint
+            .strip_prefix("tcp:")
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "migration url".to_string(),
+                reason: format!("receive readiness needs a TCP endpoint, got {receiver_url:?}"),
+            })?;
+        let addr: SocketAddr = address.parse().map_err(|e| ChvError::InvalidArgument {
+            field: "migration url".to_string(),
+            reason: format!("{receiver_url:?} is not a numeric <ip>:<port> endpoint ({e})"),
+        })?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::fs::read_to_string("/proc/net/tcp").await {
+                Ok(table) if tcp_listener_present(&table, addr) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(ChvError::Io {
+                        path: "/proc/net/tcp".to_string(),
+                        source: e,
+                    });
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ChvError::Timeout {
+                    operation: format!("waiting for the migration receiver on {addr}"),
+                    secs: timeout.as_secs(),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
@@ -6144,6 +6386,7 @@ mod tests {
     use super::parse_http_status;
     use super::persisted_serial_transport;
     use super::read_migration_http_response;
+    use super::tcp_listener_present;
     use super::ConsoleFanout;
     use super::ConsoleLogMode;
     use super::ProcessCloudHypervisorAdapter;
@@ -6154,6 +6397,7 @@ mod tests {
     use chv_common::hypervisor::HypervisorOverrides;
     use chv_errors::ChvError;
     use chv_hypervisor_api::resources::{vm_config_file, vm_pid_file};
+    use std::net::SocketAddr;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9212,6 +9456,205 @@ mod tests {
             matches!(err, ChvError::OutcomeUnknown { .. }),
             "unparseable status must be outcome-unknown, got {err:?}"
         );
+    }
+
+    /// The control plane and the prototype contract spell migration
+    /// endpoints `tcp://<ip>:<port>`; Cloud Hypervisor only accepts
+    /// `tcp:<ip>:<port>`. Passing the canonical spelling straight through
+    /// made the receiver try to resolve `//<ip>` and killed the sender's
+    /// migration worker in its seccomp sandbox (E09-lab regression).
+    #[test]
+    fn ch_migration_endpoint_rewrites_the_canonical_scheme() {
+        assert_eq!(
+            ProcessCloudHypervisorAdapter::ch_migration_endpoint("tcp://10.77.0.2:49152")
+                .expect("canonical URL must be accepted"),
+            "tcp:10.77.0.2:49152"
+        );
+        assert_eq!(
+            ProcessCloudHypervisorAdapter::ch_migration_endpoint("tcp:10.77.0.2:49152")
+                .expect("already-normalized URL must be idempotent"),
+            "tcp:10.77.0.2:49152"
+        );
+        assert_eq!(
+            ProcessCloudHypervisorAdapter::ch_migration_endpoint("unix:/run/chv/mig.sock")
+                .expect("unix endpoints are passed through"),
+            "unix:/run/chv/mig.sock"
+        );
+    }
+
+    /// `/proc/net/tcp` is the destination's readiness proof: the ACK must
+    /// not be sent until the CH receiver is really listening on the
+    /// advertised address (E09 H1).
+    #[test]
+    fn tcp_listener_present_matches_only_the_exact_listening_endpoint() {
+        let addr: SocketAddr = "10.77.0.2:49152".parse().unwrap();
+        let listening = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 02004D0A:C000 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1
+";
+        assert!(tcp_listener_present(listening, addr));
+
+        let established = listening.replace(" 0A ", " 01 ");
+        assert!(
+            !tcp_listener_present(&established, addr),
+            "only LISTEN counts"
+        );
+        assert!(
+            !tcp_listener_present(listening, "10.77.0.3:49152".parse().unwrap()),
+            "a different address is not ready"
+        );
+        assert!(
+            !tcp_listener_present(listening, "10.77.0.2:49153".parse().unwrap()),
+            "a different port is not ready"
+        );
+    }
+
+    /// A host name must fail closed in the agent: Cloud Hypervisor's
+    /// migration worker resolves it under a seccomp policy that kills the
+    /// VMM on the first resolver syscall.
+    #[test]
+    fn ch_migration_endpoint_refuses_a_host_name() {
+        let err = ProcessCloudHypervisorAdapter::ch_migration_endpoint("tcp://chv-b:49152")
+            .expect_err("host names must be refused before reaching CH");
+        assert!(
+            matches!(err, ChvError::InvalidArgument { .. }),
+            "expected InvalidArgument, got {err:?}"
+        );
+    }
+
+    /// Serve a mock CH API on `path` for one send-migration request followed
+    /// by a scripted sequence of `vm.counters` responses. Returns the request
+    /// lines the adapter issued.
+    fn serve_send_migration(
+        path: &std::path::Path,
+        counters: Vec<(u16, String)>,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            let mut counters = counters.into_iter();
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut buf = [0u8; 2048];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let line = request.lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push(line.clone());
+                let (status, body) = if line.contains("vm.send-migration") {
+                    (200u16, String::new())
+                } else if line.contains("vm.counters") {
+                    counters.next().unwrap_or_else(|| {
+                        (
+                            500,
+                            r#"["Error from API","VM is currently migrating and can't be modified"]"#
+                                .to_string(),
+                        )
+                    })
+                } else {
+                    (404, String::new())
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        requests
+    }
+
+    /// Register a VM whose VMM is a stand-in child process. `command` decides
+    /// whether the child exits (successful send) or keeps running (failed
+    /// send).
+    async fn insert_migration_vm(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_id: &str,
+        api_socket: &std::path::Path,
+        child: tokio::process::Child,
+    ) {
+        let (console_peer, console_agent_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dir = api_socket.parent().unwrap();
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let proc = VmProcess {
+            api_socket: api_socket.to_path_buf(),
+            child: VmmChild::Owned(child),
+            console_io: OwnedFd::from(console_agent_end),
+            serial_transport: SerialTransport::Socket(dir.join("serial.sock")),
+            console_fanout: fanout,
+            broadcaster_alive: Arc::new(AtomicBool::new(true)),
+            boot_watermark: AtomicU64::new(0),
+            cpu_ticks: chv_monitoring_core::CounterState::new(),
+            last_cpu_at: None,
+        };
+        adapter.vms.write().await.insert(vm_id.to_string(), proc);
+        drop(console_peer);
+    }
+
+    /// CH's `vm.send-migration` returns 200 as soon as the worker is
+    /// spawned; the agent must wait for the VMM's terminal state. A VMM that
+    /// exits 0 is the only proof of a completed transfer.
+    #[tokio::test]
+    async fn send_migration_waits_for_a_successful_vmm_exit() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+        let _requests = serve_send_migration(&sock, vec![migrating.clone(), migrating.clone()]);
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 0.35; exit 0"])
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        adapter
+            .send_migration("vm-1", "tcp://127.0.0.1:49152", Some("op-1"))
+            .await
+            .expect("an exited-0 VMM proves the transfer completed");
+        let removed = adapter.vms.write().await.remove("vm-1");
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
+    }
+
+    /// A failed worker resumes the source VM and keeps the VMM alive; the
+    /// read-only `vm.counters` probe then succeeds and the send must fail
+    /// instead of reporting a cutover.
+    #[tokio::test]
+    async fn send_migration_fails_when_the_vmm_resumes_the_source() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+        let resumed = (200u16, "{}".to_string());
+        let _requests = serve_send_migration(&sock, vec![migrating, resumed]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let err = adapter
+            .send_migration("vm-1", "tcp://127.0.0.1:49152", Some("op-1"))
+            .await
+            .expect_err("a resumed source must never be reported as a successful send");
+        assert!(
+            format!("{err}").contains("resumed the source VM"),
+            "expected the resumed-source diagnosis, got {err:?}"
+        );
+        let removed = adapter.vms.write().await.remove("vm-1");
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
     }
 
     /// Resuming a VM that is already running is a no-op. This is what lets the

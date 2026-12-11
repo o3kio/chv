@@ -670,7 +670,9 @@ pub(crate) const STALE_ROW_SECS: i64 = 90;
 ///
 /// Checks:
 /// 1. Source node heartbeat is within 30 seconds (node is healthy and reachable).
-/// 2. Destination node is in a schedulable state (not Maintenance, Draining, Failed, etc.).
+/// 2. Destination node is in a schedulable state (not Maintenance, Draining,
+///    Failed, etc.); a missing desired-state row is the implicit
+///    `TenantReady` default.
 /// 3. No other migration is currently in progress for the same VM.
 ///
 /// These checks prevent wasted multi-hour migrations that would inevitably fail.
@@ -731,8 +733,18 @@ pub(crate) async fn validate_preconditions(
     // Check 2: Destination node is in a schedulable state.
     // We check node_desired_state.desired_state — nodes in Maintenance, Draining, or Failed
     // states should not receive new workloads.
+    //
+    // A node with no `node_desired_state` row has never had an operator
+    // intent recorded. Every read path renders that as the implicit
+    // `TenantReady` default (`COALESCE(NULLIF(nds.desired_state, ''),
+    // 'TenantReady')`, see the BFF node list and cluster metrics), so a
+    // migration must not disagree with what the operator was shown: absence
+    // is eligible and unpaused. Treating absence as refusal stranded every
+    // freshly enrolled node until someone wrote an unrelated desired state.
     let dest_state: Option<(String, bool)> = sqlx::query_as(
-        "SELECT desired_state, scheduling_paused FROM node_desired_state WHERE node_id = ?",
+        r#"SELECT COALESCE(NULLIF(desired_state, ''), 'TenantReady'),
+                  COALESCE(scheduling_paused, 0)
+           FROM node_desired_state WHERE node_id = ?"#,
     )
     .bind(&state.dest_node_id)
     .fetch_optional(pool)
@@ -742,14 +754,7 @@ pub(crate) async fn validate_preconditions(
     })?;
 
     match dest_state {
-        None => {
-            return Err(ChvError::BadRequest {
-                reason: format!(
-                    "destination node '{}' has no desired state record",
-                    state.dest_node_id
-                ),
-            });
-        }
+        None => {}
         Some((state_str, scheduling_paused)) => {
             match state_str.as_str() {
                 "Maintenance" | "Draining" | "Failed" | "Unreachable" => {
@@ -2111,6 +2116,63 @@ pub async fn create_migration_record(
         reason: format!("failed to create migration record: {e}"),
     })?;
     Ok(())
+}
+
+/// What a re-dispatched `MigrateVm` operation must do with the migration row
+/// an earlier attempt may have left behind.
+///
+/// The migration state machine is not resumable. Re-running it from
+/// `Pending` would re-commit handoff tickets and — worst case — re-invoke
+/// the source send after the first attempt already moved the guest. The
+/// orchestrator retries every failed dispatch, so the distinction has to be
+/// durable, not a local flag:
+///
+/// * [`RestartPreSend`](Self::RestartPreSend): no row, or a row a
+///   rollback terminalised **before** the source send. Discarding it and
+///   journaling a fresh attempt is safe and is how a transient preflight
+///   failure (destination unreachable, node briefly unschedulable) recovers
+///   on the operation's own retry.
+/// * [`Terminal`](Self::Terminal): the source send was invoked, or the row
+///   is `NeedsAttention`/`Completed`. The control plane no longer owns the
+///   guest; a retry must never restart the machine.
+/// * [`InFlight`](Self::InFlight): a non-terminal pre-send row with no send
+///   marker (for example a control-plane restart between journal and
+///   prepare). Recovery or the reaper owns it; a second state machine for
+///   the same operation is forbidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MigrationRetryDisposition {
+    RestartPreSend,
+    Terminal,
+    InFlight,
+}
+
+/// Read the durable row for a `MigrateVm` retry and classify it.
+pub(crate) async fn migration_retry_disposition(
+    pool: &StorePool,
+    migration_id: &str,
+) -> Result<MigrationRetryDisposition, ChvError> {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT phase, send_invoked_at FROM migrations WHERE migration_id = ?")
+            .bind(migration_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to read migration row for retry: {e}"),
+            })?;
+
+    let Some((phase, send_invoked_at)) = row else {
+        return Ok(MigrationRetryDisposition::RestartPreSend);
+    };
+
+    if send_invoked_at.is_some() || matches!(phase.as_str(), "NeedsAttention" | "Completed") {
+        return Ok(MigrationRetryDisposition::Terminal);
+    }
+
+    if matches!(phase.as_str(), "Failed" | "RolledBack") {
+        return Ok(MigrationRetryDisposition::RestartPreSend);
+    }
+
+    Ok(MigrationRetryDisposition::InFlight)
 }
 
 /// How often a dropped terminal progress report is logged for the same

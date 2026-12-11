@@ -757,6 +757,35 @@ impl Orchestrator {
                     continue;
                 }
 
+                // MigrateVm has its own durable retry classification. A
+                // post-send row must not re-enter the retry arm (the generic
+                // arm has no status guard and would resurrect the Failed
+                // operation), and an in-flight row belongs to recovery or
+                // the reaper, not to a second state machine.
+                if row.operation_type == "MigrateVm" {
+                    let migration_id = format!("mig-{}", row.operation_id);
+                    match crate::migration::migration_retry_disposition(&self.pool, &migration_id)
+                        .await
+                    {
+                        Ok(crate::migration::MigrationRetryDisposition::RestartPreSend) => {}
+                        Ok(disposition) => {
+                            info!(
+                                operation_id = %row.operation_id,
+                                ?disposition,
+                                "migration dispatch is not retryable; leaving the terminal operation"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                operation_id = %row.operation_id,
+                                error = %err,
+                                "failed to classify migration retry; falling back to the generic arm"
+                            );
+                        }
+                    }
+                }
+
                 // Check current retry count
                 let retry_count: i32 =
                     sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
@@ -2001,6 +2030,83 @@ impl Orchestrator {
                 }
 
                 let migration_id = format!("mig-{}", row.operation_id);
+
+                // MigrateVm is retried by the generic dispatch arm below, but
+                // the migration state machine is not resumable. Classify the
+                // row a previous attempt left behind before journaling a new
+                // one:
+                //   * pre-send failure  -> discard it and retry the attempt;
+                //   * send invoked / NeedsAttention / Completed -> terminal,
+                //     never re-run (the guest may already be on the
+                //     destination);
+                //   * non-terminal pre-send -> recovery/reaper owns it, never
+                //     start a second machine.
+                let retry_disposition =
+                    crate::migration::migration_retry_disposition(&self.pool, &migration_id)
+                        .await?;
+                match retry_disposition {
+                    crate::migration::MigrationRetryDisposition::RestartPreSend => {
+                        // Only a terminal pre-send row is safe to replace. A
+                        // no-op delete leaves a fresh operation untouched.
+                        sqlx::query(
+                            "DELETE FROM migrations WHERE migration_id = ? \
+                             AND send_invoked_at IS NULL \
+                             AND phase IN ('Failed', 'RolledBack')",
+                        )
+                        .bind(&migration_id)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to replace a pre-send migration row on retry: {e}"
+                            ),
+                        })?;
+                    }
+                    crate::migration::MigrationRetryDisposition::Terminal
+                    | crate::migration::MigrationRetryDisposition::InFlight => {
+                        let (code, summary) = match retry_disposition {
+                            crate::migration::MigrationRetryDisposition::Terminal => (
+                                "MIGRATION_NEEDS_ATTENTION",
+                                "the previous attempt invoked the source send or is terminal; \
+                                 a new migration must not be started automatically",
+                            ),
+                            _ => (
+                                "MIGRATION_IN_PROGRESS",
+                                "a non-terminal migration row already exists; recovery or the \
+                                 reaper owns it",
+                            ),
+                        };
+                        self.operation_repo
+                            .update_status(&OperationStatusUpdateInput {
+                                operation_id: OperationId::new(row.operation_id.clone()).map_err(
+                                    |e| ChvError::Internal {
+                                        reason: format!("invalid operation_id: {e}"),
+                                    },
+                                )?,
+                                status: OperationStatus::Failed,
+                                error_code: Some(code.into()),
+                                error_message: Some(format!(
+                                    "{code}: migration {} cannot be retried: {summary}",
+                                    migration_id
+                                )),
+                                observed_generation: None,
+                                updated_by: Some("orchestrator".into()),
+                                updated_unix_ms: now_unix_ms(),
+                            })
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                    "failed to terminalise non-retryable migration: {e}"
+                                ),
+                            })?;
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "{code}: migration {migration_id} cannot be retried: {summary}"
+                            ),
+                        });
+                    }
+                }
+
                 // Capture the generation before the migration starts; the
                 // completion CAS refuses if a concurrent placement moved the
                 // VM in the meantime.

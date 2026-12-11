@@ -2536,6 +2536,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         prev_connectivity = current_connectivity;
 
+        // Publish the outbound tracker state on the cache the inbound RPC
+        // server reads. The split-brain guards in `create_vm`/`migrate_vm`
+        // consult `cache.connectivity_state`; it starts `Disconnected` and
+        // was only ever written by test helpers, so every direct gRPC create
+        // or migrate saw a permanently "unreachable" control plane even
+        // while heartbeats succeeded. That refused real live migrations at
+        // the destination with a misleading split-brain error.
+        {
+            let mut cache = cache.lock().await;
+            cache.connectivity_state = current_connectivity;
+        }
+
         // #582: drain the pending control-plane queue on every tick
         // while connected — migration progress reports (and other
         // unconditional enqueues) would otherwise sit queued until the

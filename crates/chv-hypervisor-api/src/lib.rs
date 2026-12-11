@@ -404,6 +404,22 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
+    /// Wait until the hypervisor's migration receiver is actually listening
+    /// on `receiver_url`.
+    ///
+    /// `receive_migration` blocks until the transfer finishes, so callers
+    /// that must not let a peer dial a not-yet-bound endpoint (the E09
+    /// destination must ACK only once the receiver is ready) need an early
+    /// readiness signal. Adapters that cannot observe the hypervisor's
+    /// socket — test doubles — use the default, which reports ready.
+    async fn receive_migration_ready(
+        &self,
+        _receiver_url: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<(), ChvError> {
+        Ok(())
+    }
+
     /// Check VM state (useful for monitoring migration progress).
     /// Returns the current VM state string from GET /api/v1/vm.info.
     async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError>;
