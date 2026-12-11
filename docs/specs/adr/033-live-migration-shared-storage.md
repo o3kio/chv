@@ -161,6 +161,23 @@ The #656 gate exists because `pause_first=false` means a concurrent-write
 A VM is eligible for `shared` only if **all** of the following hold. Each
 failure is a typed error naming the check; none is a warning.
 
+Checks run in two tiers, and both precede every side effect (disk open,
+standby create, `receive_migration`, pause):
+
+- **Request-time** (`migrate_vm`, before the operation is journaled): every
+  check answerable from committed control-plane state without the new
+  migration row — health, placement, inventory freshness and attribution,
+  export identity, disks, NICs, migration network. A refusal is
+  `FAILED_PRECONDITION` (HTTP 409) on the request and journals nothing.
+- **Dispatch-time** (`validate_preconditions`, after the row exists and before
+  any side effect): the checks whose answer depends on that row — one active
+  migration per VM and hard anti-affinity membership. The in-flight
+  reservation for a same-group member *is* its journal row, so evaluating it
+  earlier cannot close the race.
+
+The dispatch tier repeats the request-tier checks as the fenced TOCTOU
+recheck: state may have changed between admission and dispatch.
+
 **Volumes**
 
 1. Every attached volume exists, is healthy, and has `storage_class = nfs`
@@ -225,7 +242,11 @@ records the mechanism. The ordering MUST be:
    source agent durably records `migration_intent(vm_id, operation_id,
    destination)`. Reconciliation and the reaper MUST NEVER resume or restart a
    VM with an unresolved intent. This is what prevents a lost CP from
-   resurrecting the source after cutover.
+   resurrecting the source after cutover. The intent is cleared only when the
+   VMM answers definitively that the send failed and the source is confirmed
+   `Running` again (the node is the writer, nothing was handed off), when this
+   node is explicitly chosen as the destination for the VM, or when the VM is
+   deleted. It is never cleared after a successful send or an unknown outcome.
 4. **Start `send_migration` on the source while the VM is still running.**
    Cloud Hypervisor performs the iterative memory pre-copy and pauses the VM
    itself for the final stop-and-copy round
@@ -258,6 +279,17 @@ the CP dies, the destination fails to activate, or placement is not persisted.
 The only outcomes are forward completion or `NeedsAttention`. This is the
 guarantee that replaces a lease-before-resume hook that the current wrappers do
 not provide.
+
+Forward completion is executed by startup reconciliation for a shared row left
+in `Cutover`/`Activating`: it re-runs the idempotent `E+1` activation, tolerates
+a ticket the destination already promoted, waits for `held`, and commits
+placement atomically (marking the operation `Succeeded`). Any refusal — a
+missing ticket, a fenced/suspect lease, a promotion timeout — records
+`NeedsAttention` with the refusal on the row; it never rolls back. A ticket
+release that failed during an earlier rollback is reclaimed by an idempotent
+orphan sweep (startup and every reaper tick) that only touches tickets whose
+owning migration is terminal or gone, so a live attempt's ticket is never
+released.
 
 ### 6. Failure model
 

@@ -281,6 +281,30 @@ impl MutationService for RecordingMutations {
         ));
         Ok(vm_response(&vm_id))
     }
+    async fn migrate_vm_with_mode(
+        &self,
+        vm_id: String,
+        target_node_id: String,
+        pause_first: bool,
+        mode: Option<String>,
+        requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        match mode.as_deref().map(str::trim) {
+            None | Some("") | Some("local_precopy") => {
+                self.migrate_vm(vm_id, target_node_id, pause_first, requested_by)
+                    .await
+            }
+            Some("shared_storage_memory") => {
+                self.record(format!(
+                    "migrate_vm:{vm_id}:{target_node_id}:shared_storage_memory"
+                ));
+                Ok(vm_response(&vm_id))
+            }
+            Some(other) => Err(BffError::BadRequest(format!(
+                "unknown migration mode '{other}'"
+            ))),
+        }
+    }
     async fn snapshot_vm(
         &self,
         vm_id: String,
@@ -856,27 +880,43 @@ impl Harness {
     }
 
     /// A migration row for the migrate status/cancel/list rows (the
-    /// `0038_migration_operations.sql` shape): VM `vm-1` moving `n-1`
-    /// → `n-2`, referencing its own operation row. `phase` must be
+    /// `0038_migration_operations.sql` shape): VM `vm-{migration_id}` moving
+    /// `n-1` → `n-2`, referencing its own operation row. `phase` must be
     /// NON-terminal for the cancel row (`request_migration_cancel`
     /// answers `AlreadyTerminal` — still a 2xx, but the row asserts
     /// the flag actually landed).
+    ///
+    /// Each seeded row gets its own VM because `0087` enforces one
+    /// non-terminal migration per VM in the store; seeding two live rows for
+    /// one VM is exactly the state the contract forbids.
     async fn seed_migration(&self, migration_id: &str, phase: &str) {
+        let vm_id = format!("vm-{migration_id}");
+        sqlx::query(
+            "INSERT OR IGNORE INTO vms (vm_id, node_id, display_name, owner_id) \
+             VALUES (?, 'n-1', ?, 'u-operator')",
+        )
+        .bind(&vm_id)
+        .bind(format!("VM {vm_id}"))
+        .execute(&self.pool)
+        .await
+        .expect("seed migration vm");
         sqlx::query(
             "INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, requested_at, created_at, updated_at) \
-             VALUES (?, ?, 'vm', 'vm-1', 'MigrateVm', 'Running', 'u-operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+             VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 'u-operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .bind(format!("op-{migration_id}"))
         .bind(format!("contract-{migration_id}"))
+        .bind(&vm_id)
         .execute(&self.pool)
         .await
         .expect("seed migration operation");
         sqlx::query(
             "INSERT INTO migrations (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase, bytes_transferred, total_bytes, convergence_round, dirty_blocks_remaining) \
-             VALUES (?, ?, 'vm-1', 'n-1', 'n-2', ?, 500, 1000, 2, 7)",
+             VALUES (?, ?, ?, 'n-1', 'n-2', ?, 500, 1000, 2, 7)",
         )
         .bind(migration_id)
         .bind(format!("op-{migration_id}"))
+        .bind(&vm_id)
         .bind(phase)
         .execute(&self.pool)
         .await
@@ -3250,6 +3290,7 @@ async fn migrate_start_row() {
         migrate::MigrateCommands::Start {
             vm_id: "vm-1".to_string(),
             target_node: "n-2".to_string(),
+            mode: None,
             pause_first: true,
         },
         &OutputFormat::Json,
@@ -3258,6 +3299,66 @@ async fn migrate_start_row() {
     .expect("chvctl migrate start --pause-first against POST /v1/vms/mutate");
     h.mutations
         .assert_recorded("migrate_vm:vm-1:n-2:pause_first");
+}
+
+/// E09: shared-storage mode is carried on the same vm-mutate action, does
+/// not require `--pause-first`, and is forwarded with its wire spelling.
+#[tokio::test]
+async fn migrate_start_shared_storage_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    migrate::execute(
+        &h.client(Some(token)),
+        migrate::MigrateCommands::Start {
+            vm_id: "vm-1".to_string(),
+            target_node: "n-2".to_string(),
+            mode: Some("shared_storage_memory".to_string()),
+            pause_first: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl migrate start --mode shared_storage_memory");
+    h.mutations
+        .assert_recorded("migrate_vm:vm-1:n-2:shared_storage_memory");
+}
+
+/// E09: `--pause-first` with shared-storage mode is refused client-side —
+/// the mode transfers memory only, so there is no disk copy to pause for.
+#[tokio::test]
+async fn migrate_start_shared_storage_with_pause_first_is_rejected_locally() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let err = migrate::execute(
+        &h.client(Some(token)),
+        migrate::MigrateCommands::Start {
+            vm_id: "vm-1".to_string(),
+            target_node: "n-2".to_string(),
+            mode: Some("shared_storage_memory".to_string()),
+            pause_first: true,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("pause-first must be refused with shared-storage mode");
+    match err {
+        CliError::Usage(msg) => {
+            assert!(msg.contains("shared_storage_memory"), "{msg}");
+            assert!(msg.contains("--pause-first"), "{msg}");
+        }
+        other => panic!("expected a usage error, got {other:?}"),
+    }
+    assert!(
+        h.mutations.calls().is_empty(),
+        "no HTTP mutation may be recorded: {:?}",
+        h.mutations.calls()
+    );
 }
 
 /// Issue #656: `chvctl migrate start` without `--pause-first` fails
@@ -3274,6 +3375,7 @@ async fn migrate_start_without_pause_first_is_rejected_locally() {
         migrate::MigrateCommands::Start {
             vm_id: "vm-1".to_string(),
             target_node: "n-2".to_string(),
+            mode: None,
             pause_first: false,
         },
         &OutputFormat::Json,

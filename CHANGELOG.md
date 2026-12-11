@@ -17,6 +17,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPCs.
 
 ### Added
+- **Shared-storage live migration, lab lane (cluster-1.0 E09).** A
+  memory-only migration mode for `nfs` volumes an operator has marked
+  migratable: `POST /v1/vms/mutate` `action: migrate` with
+  `mode: shared_storage_memory` (and `chvctl migrate start --mode`). The
+  control plane commits a `handoff_prepared(E+1)` ticket per volume in one
+  transaction, creates a grant-less destination standby, has the receiver bind
+  exactly its `[migration] advertise_address` inside the configured
+  `network_cidr`, and only then invokes `send_migration`; the destination's
+  first write promotes the ticket and the CP commits placement atomically with
+  `Completed`. Nothing is rolled back after the send: the outcomes are forward
+  completion or the terminal `NeedsAttention`. The source agent persists a
+  durable `migration_intent` immediately before `send_migration`, and
+  reconciliation never auto-starts or restarts a VM whose intent is
+  unresolved. Preflight refusals answer 409 with a stable `MIGRATION_*` code,
+  and `0087_migration_ticket_owner.sql` adds per-operation ticket ownership
+  and one non-terminal migration per VM.
+  Two-node nested-KVM proof is recorded in
+  `docs/evidence/cluster-1.0/E09-live-migration.md`; 3-/5-node qualification,
+  blackout SLO, and runtime capability negotiation are `E09-qual`.
 - **Interim `nfs` storage class (cluster-1.0 E07).** The `nfs` class now
   carries a validated export identity through create, open, and destroy;
   a control-plane lease grants a single write epoch; a stord export witness

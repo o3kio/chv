@@ -80,6 +80,7 @@ async fn open_close_health_list_smoke() {
         }),
         policy: None,
         lease: None,
+        standby: false,
     };
 
     let open_resp = client
@@ -169,6 +170,7 @@ async fn attach_and_detach_volume_smoke() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -263,6 +265,7 @@ async fn close_refuses_a_session_that_is_still_attached() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -367,6 +370,7 @@ async fn allowlist_rejects_unknown_backend() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -399,6 +403,7 @@ async fn resize_volume_smoke() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -445,6 +450,7 @@ async fn set_device_policy_smoke() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -549,6 +555,7 @@ async fn prepare_snapshot_smoke() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -602,6 +609,7 @@ async fn prepare_clone_smoke() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -719,6 +727,7 @@ async fn sqlite_persistence_roundtrip() {
             }),
             policy: None,
             lease: None,
+            standby: false,
         })
         .await
         .unwrap()
@@ -789,6 +798,7 @@ async fn create_redrive_residue_is_idempotent_against_the_local_backend() {
         }),
         policy: None,
         lease: None,
+        standby: false,
     };
     let open_resp = client
         .open_volume(open_req.clone())

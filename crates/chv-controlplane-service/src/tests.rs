@@ -1934,6 +1934,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -2117,6 +2118,7 @@ async fn test_enrollment_registers_fabric_identity() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -2186,6 +2188,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
                 nfs_mount: None,
+                migration_advertise_addr: String::new(),
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -2257,6 +2260,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -2356,6 +2360,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -2427,6 +2432,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -2481,6 +2487,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 agent_advertise_addr: String::new(),
                 agent_grpc_port: 0,
                 nfs_mount: None,
+                migration_advertise_addr: String::new(),
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -4185,6 +4192,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -4622,6 +4630,95 @@ async fn seed_migration_fixture(pool: &StorePool, vm_node_id: &str) {
         .unwrap();
 }
 
+/// E09: the extra durable state the synchronous shared-storage admission
+/// preflight needs on top of `seed_migration_fixture` — fresh node heartbeat
+/// and inventory, matching NFS export facts, a migration endpoint inside the
+/// declared segment, and a running VM with one migratable raw `nfs` disk.
+async fn seed_e09_shared_admission_fixture(pool: &StorePool) {
+    for (node_id, migration_address, management_address) in [
+        ("node-656-a", "10.44.0.11", "192.0.2.11"),
+        ("node-656-b", "10.44.0.12", "192.0.2.12"),
+    ] {
+        sqlx::query(
+            "UPDATE nodes SET agent_advertise_addr = ?, agent_grpc_address = ? \
+             WHERE node_id = ?",
+        )
+        .bind(management_address)
+        .bind(management_address)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes, \
+              last_reported_at) \
+             VALUES (?, 'x86_64', 8, 8589934592, '[\"nfs\"]', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        seed_fresh_nfs_facts(pool, node_id).await;
+        chv_controlplane_store::MigrationEndpointRepository::new(pool.clone())
+            .upsert(&chv_controlplane_store::MigrationEndpointInput {
+                node_id: NodeId::new(node_id).unwrap(),
+                advertise_address: migration_address.parse().unwrap(),
+                validated_unix_ms: chv_common::now_unix_ms(),
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE vms SET hv_memory_shared = 1, placement_generation = 1 \
+         WHERE vm_id = 'vm-656'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, target_node_id, cpu_count, memory_bytes, \
+          desired_power_state) VALUES ('vm-656', 1, 'node-656-a', 1, 1073741824, 'Running')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id) \
+         VALUES ('vm-656', 1, 'Running', 'node-656-a')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+         VALUES ('vol-656', 'vol-656', 1073741824, 'nfs', 'raw', 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, attached_vm_id) VALUES ('vol-656', 1, 'vm-656')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 fn migrate_vm_request(
     node_id: &str,
     config: Option<proto::MigrationConfig>,
@@ -4733,6 +4830,189 @@ async fn test_lifecycle_migrate_vm_accepts_pause_first() {
         config.pause_first,
         "the persisted correlation id must round-trip pause_first=true"
     );
+}
+
+/// E09 (ADR-033 §3): `shared_storage_memory` is admitted without
+/// pause-first and the mode rides the correlation_id into the state machine.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_accepts_shared_storage_mode() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+
+    service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect("shared-storage mode without pause-first must be accepted");
+
+    let correlation_id: String = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'MigrateVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation_id,
+        "source=node-656-a:dest=node-656-b:mode=shared_storage_memory"
+    );
+    let (_, _, config) = crate::migration::MigrationConfig::from_correlation_id(&correlation_id);
+    assert_eq!(
+        config.mode,
+        crate::migration::MigrationMode::SharedStorageMemory
+    );
+    assert!(!config.pause_first);
+}
+
+/// E09 (contract §3.3/§5.2): a deterministic shared-storage admission refusal
+/// is a typed 409 on the request, not a journaled operation the caller must
+/// poll. The dispatch-time preflight stays as the fenced TOCTOU recheck.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_refuses_shared_preflight_synchronously() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    // No `[migration] network_cidr`: every shared migration is refused.
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    let err = service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect_err("an unisolated shared migration must be refused");
+    match err {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(
+                status, 409,
+                "preflight refusals are FAILED_PRECONDITION/409"
+            );
+            assert_eq!(code, "MIGRATION_NETWORK_UNISOLATED");
+            assert!(message.contains("network_cidr"), "{message}");
+        }
+        other => panic!("expected the typed contract refusal, got {other:?}"),
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a refused shared-storage request must not journal an operation"
+    );
+}
+
+/// E09 (ADR-033 §3): `pause_first=true` + shared mode is refused with
+/// `MIGRATION_PAUSE_FIRST_UNSUPPORTED` before journaling.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_rejects_shared_mode_with_pause_first() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = lifecycle_service_for_migration_test(&pool);
+
+    let err = service
+        .migrate_vm(migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                pause_first: true,
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .expect_err("pause-first plus shared mode must fail closed");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(
+                status, 409,
+                "chv-live-migration-v1 5.1 maps this code to FAILED_PRECONDITION/409"
+            );
+            assert_eq!(
+                code,
+                chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED
+            );
+        }
+        other => panic!("expected the typed contract refusal, got {other:?}"),
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a refused shared-mode request must not journal an operation"
+    );
+}
+
+/// `chv-live-migration-v1` §6.1: a replay of an accepted shared request must
+/// return that operation even when the environment is no longer admissible.
+/// Freshness (heartbeat, inventory, observed state) can expire while a caller
+/// retries a lost response; running the preflight first turned a successful
+/// accept into an unreplayable 409.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_replays_an_accepted_shared_request() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_fixture(&pool, "node-656-a").await;
+    seed_e09_shared_admission_fixture(&pool).await;
+    sqlx::query(
+        r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, correlation_id, requested_at)
+           VALUES ('MigrateVm-accepted', 'request:replay-token', 'vm', 'vm-656',
+                   'MigrateVm', 'Accepted',
+                   'source=node-656-a:dest=node-656-b:mode=shared_storage_memory',
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the accepted operation");
+
+    // No `[migration] network_cidr`: a *new* shared request would be refused
+    // synchronously (previous test). The replay must not run that gate.
+    let service = lifecycle_service_for_migration_test(&pool);
+    let mut request = migrate_vm_request(
+        "node-656-a",
+        Some(proto::MigrationConfig {
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            ..Default::default()
+        }),
+    );
+    request.meta.as_mut().unwrap().operation_id = "replay-token".into();
+
+    let ack = service
+        .migrate_vm(request)
+        .await
+        .expect("an accepted operation must be replayable");
+    assert_eq!(
+        ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some("MigrateVm-accepted"),
+        "the replay returns the operation it already accepted"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "a replay must not journal a second operation");
 }
 
 /// A self-migration is rejected before journaling. The BFF enforces this,
@@ -9029,6 +9309,7 @@ async fn report_node_inventory_persists_authority_mode() {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
     };
 
@@ -9182,6 +9463,7 @@ fn nfs_inventory_report(
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount,
+            migration_advertise_addr: String::new(),
         }),
     }
 }
@@ -11480,6 +11762,7 @@ fn endpoint_inventory_report(
             agent_advertise_addr: advertise_addr.into(),
             agent_grpc_port: port,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
     }
 }
@@ -11659,6 +11942,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             agent_advertise_addr: "192.168.10.20".into(),
             agent_grpc_port: 9443,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),

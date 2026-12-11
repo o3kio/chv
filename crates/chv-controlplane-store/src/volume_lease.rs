@@ -254,6 +254,11 @@ pub struct Lease {
     pub expires_unix_ms: i64,
     pub handoff_destination_node_id: Option<NodeId>,
     pub handoff_epoch: Option<u64>,
+    /// E09 review H4: the migration operation that prepared this ticket.
+    /// `NULL` for a pre-0087 ticket and for a live write grant. Cleanup and
+    /// admission use it to release exactly one migration's ticket instead of
+    /// any ticket aimed at the same destination.
+    pub handoff_operation_id: Option<String>,
     /// Set when a destination released (aborted) its ticket. Internal: the
     /// service does not expose it.
     pub handoff_released_unix_ms: Option<i64>,
@@ -272,6 +277,7 @@ impl Lease {
         if self.handoff_released_unix_ms.is_some() {
             self.handoff_destination_node_id = None;
             self.handoff_epoch = None;
+            self.handoff_operation_id = None;
         }
         self
     }
@@ -430,6 +436,7 @@ struct LeaseRow {
     expires_unix_ms: i64,
     handoff_destination_node_id: Option<String>,
     handoff_epoch: Option<i64>,
+    handoff_operation_id: Option<String>,
     handoff_released_unix_ms: Option<i64>,
     violation_reason: Option<String>,
 }
@@ -483,6 +490,7 @@ impl LeaseRow {
             expires_unix_ms: self.expires_unix_ms,
             handoff_destination_node_id,
             handoff_epoch,
+            handoff_operation_id: self.handoff_operation_id,
             handoff_released_unix_ms: self.handoff_released_unix_ms,
             violation_reason: self.violation_reason,
         })
@@ -502,6 +510,7 @@ SELECT
     expires_unix_ms,
     handoff_destination_node_id,
     handoff_epoch,
+    handoff_operation_id,
     handoff_released_unix_ms,
     violation_reason
 FROM volume_lease
@@ -537,12 +546,27 @@ SET renewed_unix_ms = ?, expires_unix_ms = ?
 WHERE volume_id = ? AND released_unix_ms IS NULL AND epoch = ?
 "#;
 
+/// E09: the destination's first `write` acquire after a CP-internal handoff
+/// activation promotes the completed handoff to the ordinary `held` state.
+/// The contract's `handoff_active` row is a completed handoff owned by the
+/// destination; leaving it in that state would make `verify_start_authority`
+/// (which requires `held`) refuse every explicit restart of the migrated VM
+/// forever. Promotion is guarded in the same `BEGIN IMMEDIATE` transaction as
+/// the ownership check, so a third node can never promote.
+const PROMOTE_HANDOFF_SQL: &str = r#"
+UPDATE volume_lease
+SET state = 'held', renewed_unix_ms = ?, expires_unix_ms = ?
+WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_active'
+    AND epoch = ? AND owner_node_id = ?
+"#;
+
 const PREPARE_HANDOFF_SQL: &str = r#"
 UPDATE volume_lease
 SET
     state = 'handoff_prepared',
     handoff_destination_node_id = ?,
     handoff_epoch = ?,
+    handoff_operation_id = ?,
     handoff_prepared_unix_ms = ?,
     handoff_released_unix_ms = NULL,
     handoff_release_reason = NULL
@@ -589,6 +613,14 @@ SET
     expires_unix_ms = ?,
     handoff_destination_node_id = NULL,
     handoff_epoch = NULL,
+    -- Review finding: `handoff_operation_id` is deliberately retained. It is
+    -- not authority (state/owner/epoch govern), but it is the only durable
+    -- provenance that this row was activated by that migration. Startup
+    -- forward recovery must recognise an activation that committed before the
+    -- crash; without it the ticket is unlinkable and D-CL2 rule 7 would
+    -- terminalise a completed cutover. Inert everywhere else: prepare keys on
+    -- `handoff_destination_node_id`, ticket release keys on
+    -- destination+epoch, and the orphan sweep filters `handoff_prepared`.
     handoff_prepared_unix_ms = NULL,
     handoff_released_unix_ms = NULL,
     handoff_release_reason = NULL
@@ -603,6 +635,138 @@ fn ensure_operation_id(operation_id: &str) -> Result<(), VolumeLeaseError> {
         });
     }
     Ok(())
+}
+
+/// E09 review H4: adopt an existing same-destination ticket that predates
+/// ticket ownership. A retry of the same handoff may claim the ticket it is
+/// about to use, but only while the ticket is still live and aimed at this
+/// destination.
+const CLAIM_HANDOFF_OWNER_SQL: &str = r#"
+UPDATE volume_lease
+SET handoff_operation_id = ?
+WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_prepared'
+    AND handoff_destination_node_id = ? AND handoff_epoch = ?
+    AND handoff_released_unix_ms IS NULL AND handoff_operation_id IS NULL
+"#;
+
+/// Prepare (or idempotently replay) one destination `E+1` ticket inside an
+/// already-open `BEGIN IMMEDIATE` transaction.
+///
+/// Shared by the single-volume [`VolumeLeaseRepository::acquire`] path and
+/// the atomic [`VolumeLeaseRepository::prepare_handoff_batch`] path so the
+/// two can never drift: the batch is exactly N of these in one transaction.
+async fn prepare_handoff_ticket_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    volume_id: &ResourceId,
+    node_id: &NodeId,
+    operation_id: &str,
+    now_unix_ms: i64,
+    mut lease: Lease,
+) -> Result<Lease, VolumeLeaseError> {
+    match lease.state {
+        LeaseState::Fenced => {
+            return Err(VolumeLeaseError::Fenced {
+                volume_id: volume_id.to_string(),
+                holder: lease.owner_node_id.to_string(),
+                epoch: lease.epoch,
+            });
+        }
+        LeaseState::Suspect => {
+            return Err(VolumeLeaseError::Suspect {
+                volume_id: volume_id.to_string(),
+                holder: lease.owner_node_id.to_string(),
+                epoch: lease.epoch,
+            });
+        }
+        LeaseState::Held | LeaseState::HandoffPrepared => {}
+        LeaseState::HandoffActive => {
+            return Err(VolumeLeaseError::Held {
+                volume_id: volume_id.to_string(),
+                holder: lease.owner_node_id.to_string(),
+                epoch: lease.epoch,
+            });
+        }
+    }
+
+    if lease.handoff_destination_node_id.as_ref() == Some(node_id)
+        && lease.handoff_released_unix_ms.is_none()
+    {
+        // Same destination replay: keep the source's expiry untouched (the
+        // source renews it).
+        match lease.handoff_operation_id.clone() {
+            // A different migration already owns this destination's ticket.
+            // Never adopt it: two attempts sharing one ticket cannot release it
+            // safely, and the losing attempt would keep a live claim it does
+            // not own. Fail closed; owner-scoped cleanup has to run first.
+            Some(owner) if owner != operation_id => {
+                return Err(VolumeLeaseError::Held {
+                    volume_id: volume_id.to_string(),
+                    holder: lease.owner_node_id.to_string(),
+                    epoch: lease.epoch,
+                });
+            }
+            Some(_) => {}
+            // Ticket predates 0087: claim ownership while it is still live.
+            None => {
+                if let Some(epoch) = lease.handoff_epoch {
+                    sqlx::query(CLAIM_HANDOFF_OWNER_SQL)
+                        .bind(operation_id)
+                        .bind(volume_id.as_str())
+                        .bind(node_id.as_str())
+                        .bind(i64::try_from(epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                            reason: "epoch does not fit the store".into(),
+                        })?)
+                        .execute(&mut **tx)
+                        .await?;
+                    lease.handoff_operation_id = Some(operation_id.to_string());
+                }
+            }
+        }
+        return Ok(lease);
+    }
+    if lease.state == LeaseState::HandoffPrepared {
+        // A different destination already holds the one allowed ticket.
+        return Err(VolumeLeaseError::Held {
+            volume_id: volume_id.to_string(),
+            holder: lease.owner_node_id.to_string(),
+            epoch: lease.epoch,
+        });
+    }
+    if lease.owner_node_id == *node_id {
+        return Err(VolumeLeaseError::Invalid {
+            reason: format!(
+                "handoff destination must differ from the current holder of volume {volume_id}"
+            ),
+        });
+    }
+    let next_epoch = epoch_ceiling(tx, volume_id.as_str())
+        .await?
+        .saturating_add(1);
+    let next_epoch = u64::try_from(next_epoch).map_err(|_| VolumeLeaseError::Corrupt {
+        reason: "epoch counter overflowed".into(),
+    })?;
+    sqlx::query(PREPARE_HANDOFF_SQL)
+        .bind(node_id.as_str())
+        .bind(
+            i64::try_from(next_epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                reason: "epoch does not fit the store".into(),
+            })?,
+        )
+        .bind(operation_id)
+        .bind(now_unix_ms)
+        .bind(volume_id.as_str())
+        .bind(
+            i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                reason: "epoch does not fit the store".into(),
+            })?,
+        )
+        .execute(&mut **tx)
+        .await?;
+    load_live(tx, volume_id.as_str())
+        .await?
+        .ok_or_else(|| VolumeLeaseError::Corrupt {
+            reason: "prepared handoff was not readable in the same transaction".into(),
+        })
 }
 
 async fn load_live(
@@ -785,74 +949,28 @@ impl VolumeLeaseRepository {
                                 epoch: lease.epoch,
                             });
                         }
-                        // Idempotent renewal: same epoch, never a new grant.
-                        // Expiry alone does not lose authority to this owner.
-                        let updated = sqlx::query(RENEW_LEASE_SQL)
-                            .bind(now_unix_ms)
-                            .bind(expires_at(now_unix_ms))
-                            .bind(volume_id.as_str())
-                            .bind(i64::try_from(lease.epoch).map_err(|_| {
-                                VolumeLeaseError::Corrupt {
-                                    reason: "epoch does not fit the store".into(),
-                                }
-                            })?)
-                            .execute(&mut *tx)
-                            .await?;
-                        if updated.rows_affected() != 1 {
-                            return Err(VolumeLeaseError::Corrupt {
-                                reason: "live lease disappeared inside its own transaction".into(),
-                            });
-                        }
-                        lease.renewed_unix_ms = now_unix_ms;
-                        lease.expires_unix_ms = expires_at(now_unix_ms);
-                        lease
-                    }
-                    LeasePurpose::HandoffPrepare => {
-                        if lease.state == LeaseState::HandoffActive {
-                            return Err(VolumeLeaseError::Held {
-                                volume_id: volume_id.to_string(),
-                                holder: lease.owner_node_id.to_string(),
-                                epoch: lease.epoch,
-                            });
-                        }
-                        if lease.handoff_destination_node_id.as_ref() == Some(node_id)
-                            && lease.handoff_released_unix_ms.is_none()
-                        {
-                            // Same destination replay: keep the source's
-                            // expiry untouched (the source renews it).
-                            lease
-                        } else if lease.state == LeaseState::HandoffPrepared {
-                            // A different destination already holds the one
-                            // allowed ticket.
-                            return Err(VolumeLeaseError::Held {
-                                volume_id: volume_id.to_string(),
-                                holder: lease.owner_node_id.to_string(),
-                                epoch: lease.epoch,
-                            });
-                        } else {
-                            if lease.owner_node_id == *node_id {
-                                return Err(VolumeLeaseError::Invalid {
-                                    reason: format!(
-                                        "handoff destination must differ from the current holder of volume {volume_id}"
-                                    ),
-                                });
-                            }
-                            let next_epoch = epoch_ceiling(&mut tx, volume_id.as_str())
-                                .await?
-                                .saturating_add(1);
-                            let next_epoch = u64::try_from(next_epoch).map_err(|_| {
-                                VolumeLeaseError::Corrupt {
-                                    reason: "epoch counter overflowed".into(),
-                                }
-                            })?;
-                            sqlx::query(PREPARE_HANDOFF_SQL)
-                                .bind(node_id.as_str())
-                                .bind(i64::try_from(next_epoch).map_err(|_| {
+                        // E09: a completed CP-internal handoff is promoted to
+                        // the ordinary `held` state by the destination's first
+                        // write acquire. Everything else is the idempotent
+                        // same-epoch renewal (expiry alone never loses
+                        // authority to the owner).
+                        let updated = if lease.state == LeaseState::HandoffActive {
+                            sqlx::query(PROMOTE_HANDOFF_SQL)
+                                .bind(now_unix_ms)
+                                .bind(expires_at(now_unix_ms))
+                                .bind(volume_id.as_str())
+                                .bind(i64::try_from(lease.epoch).map_err(|_| {
                                     VolumeLeaseError::Corrupt {
                                         reason: "epoch does not fit the store".into(),
                                     }
                                 })?)
+                                .bind(node_id.as_str())
+                                .execute(&mut *tx)
+                                .await?
+                        } else {
+                            sqlx::query(RENEW_LEASE_SQL)
                                 .bind(now_unix_ms)
+                                .bind(expires_at(now_unix_ms))
                                 .bind(volume_id.as_str())
                                 .bind(i64::try_from(lease.epoch).map_err(|_| {
                                     VolumeLeaseError::Corrupt {
@@ -860,15 +978,30 @@ impl VolumeLeaseRepository {
                                     }
                                 })?)
                                 .execute(&mut *tx)
-                                .await?;
-                            load_live(&mut tx, volume_id.as_str())
                                 .await?
-                                .ok_or_else(|| VolumeLeaseError::Corrupt {
-                                    reason:
-                                        "prepared handoff was not readable in the same transaction"
-                                            .into(),
-                                })?
+                        };
+                        if updated.rows_affected() != 1 {
+                            return Err(VolumeLeaseError::Corrupt {
+                                reason: "live lease disappeared inside its own transaction".into(),
+                            });
                         }
+                        if lease.state == LeaseState::HandoffActive {
+                            lease.state = LeaseState::Held;
+                        }
+                        lease.renewed_unix_ms = now_unix_ms;
+                        lease.expires_unix_ms = expires_at(now_unix_ms);
+                        lease
+                    }
+                    LeasePurpose::HandoffPrepare => {
+                        prepare_handoff_ticket_tx(
+                            &mut tx,
+                            volume_id,
+                            node_id,
+                            operation_id,
+                            now_unix_ms,
+                            lease,
+                        )
+                        .await?
                     }
                 }
             }
@@ -876,6 +1009,154 @@ impl VolumeLeaseRepository {
 
         tx.commit().await?;
         Ok(lease.reported())
+    }
+
+    /// Commit a destination `E+1` ticket for every volume in one
+    /// `BEGIN IMMEDIATE` transaction (ADR-033 §5 step 2).
+    ///
+    /// All-or-nothing is the point: a partial commit leaves live
+    /// `handoff_prepared` rows behind that block the retry and, before this
+    /// method existed, could only be cleaned up by guessing at the
+    /// destination node. Every committed ticket names `operation_id`, so an
+    /// abandoned migration's cleanup can target exactly its own rows.
+    pub async fn prepare_handoff_batch(
+        &self,
+        volume_ids: &[ResourceId],
+        node_id: &NodeId,
+        operation_id: &str,
+        now_unix_ms: i64,
+    ) -> Result<Vec<Lease>, VolumeLeaseError> {
+        ensure_operation_id(operation_id)?;
+        if volume_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let mut prepared = Vec::with_capacity(volume_ids.len());
+        for volume_id in volume_ids {
+            ensure_parents(&mut tx, volume_id, node_id).await?;
+            ensure_not_deleting(&mut tx, volume_id).await?;
+            let live = load_live(&mut tx, volume_id.as_str()).await?;
+            let lease = match live {
+                None => {
+                    return Err(VolumeLeaseError::Invalid {
+                        reason: format!(
+                            "handoff_prepare requires a live source claim on volume {volume_id}"
+                        ),
+                    });
+                }
+                Some(lease) => {
+                    prepare_handoff_ticket_tx(
+                        &mut tx,
+                        volume_id,
+                        node_id,
+                        operation_id,
+                        now_unix_ms,
+                        lease,
+                    )
+                    .await?
+                }
+            };
+            prepared.push(lease.reported());
+        }
+        tx.commit().await?;
+        Ok(prepared)
+    }
+
+    /// Release every live `handoff_prepared` ticket owned by
+    /// `operation_id`. Used by pre-send rollback and by the timeout/reaper
+    /// cleanup that has no live task left.
+    pub async fn release_prepared_handoffs(
+        &self,
+        operation_id: &str,
+        now_unix_ms: i64,
+        reason: &str,
+    ) -> Result<usize, VolumeLeaseError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            r#"SELECT volume_id, handoff_destination_node_id, handoff_epoch
+               FROM volume_lease
+               WHERE released_unix_ms IS NULL AND state = 'handoff_prepared'
+                 AND handoff_released_unix_ms IS NULL
+                 AND handoff_operation_id = ?"#,
+        )
+        .bind(operation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut released = 0;
+        for (volume_id, destination, epoch) in rows {
+            let result = sqlx::query(RELEASE_HANDOFF_TICKET_SQL)
+                .bind(now_unix_ms)
+                .bind(reason)
+                .bind(&volume_id)
+                .bind(&destination)
+                .bind(epoch)
+                .execute(&self.pool)
+                .await?;
+            released += usize::try_from(result.rows_affected()).unwrap_or(0);
+        }
+        Ok(released)
+    }
+
+    /// Review finding: release the prepared handoffs of `operation_id` **only
+    /// while no row of `migrations` for that operation is non-terminal**.
+    ///
+    /// The orphan sweep must not decide in one statement and release in
+    /// another: a retry can reuse the operation id and prepare its ticket in
+    /// between, and the release below is scoped only by operation id + state.
+    /// The `NOT EXISTS` guard is part of the same `BEGIN IMMEDIATE`
+    /// transaction, so the decision and the write cannot interleave.
+    ///
+    /// `terminal_phases` is the caller's terminality policy (`MigrationPhase`
+    /// lives in the service crate); the placeholder list is generated, never
+    /// interpolated from data.
+    pub async fn release_prepared_handoffs_if_orphaned(
+        &self,
+        operation_id: &str,
+        terminal_phases: &[&str],
+        now_unix_ms: i64,
+        reason: &str,
+    ) -> Result<usize, VolumeLeaseError> {
+        if terminal_phases.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = terminal_phases
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let orphan_sql = format!(
+            r#"SELECT volume_id, handoff_destination_node_id, handoff_epoch
+               FROM volume_lease
+               WHERE released_unix_ms IS NULL AND state = 'handoff_prepared'
+                 AND handoff_released_unix_ms IS NULL
+                 AND handoff_operation_id = ?
+                 AND NOT EXISTS (
+                       SELECT 1 FROM migrations m
+                        WHERE m.operation_id = ?
+                          AND m.phase NOT IN ({placeholders})
+                 )"#
+        );
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(orphan_sql))
+            .bind(operation_id)
+            .bind(operation_id);
+        for phase in terminal_phases {
+            query = query.bind(*phase);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        let mut released = 0;
+        for (volume_id, destination, epoch) in rows {
+            let result = sqlx::query(RELEASE_HANDOFF_TICKET_SQL)
+                .bind(now_unix_ms)
+                .bind(reason)
+                .bind(&volume_id)
+                .bind(&destination)
+                .bind(epoch)
+                .execute(&mut *tx)
+                .await?;
+            released += usize::try_from(result.rows_affected()).unwrap_or(0);
+        }
+        tx.commit().await?;
+        Ok(released)
     }
 
     /// Extend the TTL for the current authority at `epoch`. A different
@@ -927,21 +1208,43 @@ impl VolumeLeaseRepository {
                 current: lease.epoch,
             });
         }
-        let updated = sqlx::query(RENEW_LEASE_SQL)
-            .bind(now_unix_ms)
-            .bind(expires_at(now_unix_ms))
-            .bind(volume_id.as_str())
-            .bind(
-                i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
-                    reason: "epoch does not fit the store".into(),
-                })?,
-            )
-            .execute(&mut *tx)
-            .await?;
+        // E09: a completed handoff converges to `held` on the destination's
+        // first renewal as well (an agent may promote through either the
+        // write acquire or the explicit renew path). Guarded on state, owner,
+        // and epoch inside this transaction.
+        let updated = if lease.state == LeaseState::HandoffActive {
+            sqlx::query(PROMOTE_HANDOFF_SQL)
+                .bind(now_unix_ms)
+                .bind(expires_at(now_unix_ms))
+                .bind(volume_id.as_str())
+                .bind(
+                    i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                        reason: "epoch does not fit the store".into(),
+                    })?,
+                )
+                .bind(node_id.as_str())
+                .execute(&mut *tx)
+                .await?
+        } else {
+            sqlx::query(RENEW_LEASE_SQL)
+                .bind(now_unix_ms)
+                .bind(expires_at(now_unix_ms))
+                .bind(volume_id.as_str())
+                .bind(
+                    i64::try_from(lease.epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                        reason: "epoch does not fit the store".into(),
+                    })?,
+                )
+                .execute(&mut *tx)
+                .await?
+        };
         if updated.rows_affected() != 1 {
             return Err(VolumeLeaseError::Corrupt {
                 reason: "live lease disappeared inside its own transaction".into(),
             });
+        }
+        if lease.state == LeaseState::HandoffActive {
+            lease.state = LeaseState::Held;
         }
         lease.renewed_unix_ms = now_unix_ms;
         lease.expires_unix_ms = expires_at(now_unix_ms);
@@ -1828,9 +2131,26 @@ mod tests {
         assert_eq!(active.expires_unix_ms, 1_500 + VOLUME_LEASE_TTL_MS);
 
         // The destination now renews as the writer; the source is refused.
-        repo.renew(&volume("vol-1"), &node("node-dst"), 2, 1_600)
+        // E09: that first renewal promotes the completed handoff to the
+        // ordinary `held` state, which is what explicit start/reboot
+        // authority requires; it never becomes a grant for another node.
+        let renewed = repo
+            .renew(&volume("vol-1"), &node("node-dst"), 2, 1_600)
             .await
             .expect("destination renewal");
+        assert_eq!(
+            renewed.state,
+            LeaseState::Held,
+            "a completed handoff must converge to held on the destination's renewal"
+        );
+        let reloaded = repo
+            .get(&volume("vol-1"))
+            .await
+            .expect("get")
+            .expect("live lease");
+        assert_eq!(reloaded.state, LeaseState::Held);
+        assert_eq!(reloaded.owner_node_id, node("node-dst"));
+        assert_eq!(reloaded.epoch, 2);
         let source_after = repo
             .acquire(
                 &volume("vol-1"),
@@ -2467,5 +2787,227 @@ mod tests {
             next.epoch, 3,
             "the aborted ticket epoch 2 is never reissued"
         );
+    }
+
+    /// Review H4: a batch prepare is all-or-nothing. A later volume's refusal
+    /// must not leave an earlier volume's ticket live, which would block the
+    /// retry and be indistinguishable from another attempt's ticket.
+    #[tokio::test]
+    async fn prepare_handoff_batch_commits_every_ticket_or_none() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-src").await;
+        seed_node(&db.pool, "node-dst").await;
+        seed_volume(&db.pool, "vol-1").await;
+        seed_volume(&db.pool, "vol-2").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+
+        let first = repo
+            .acquire(
+                &volume("vol-1"),
+                &node("node-src"),
+                "op-src",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("first source claim");
+        let second = repo
+            .acquire(
+                &volume("vol-2"),
+                &node("node-src"),
+                "op-src",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("second source claim");
+        // Drop the second source claim so the batch fails on that volume.
+        repo.release(
+            &volume("vol-2"),
+            &node("node-src"),
+            second.epoch,
+            1_050,
+            "detached",
+        )
+        .await
+        .expect("release second claim");
+
+        let refused = repo
+            .prepare_handoff_batch(
+                &[volume("vol-1"), volume("vol-2")],
+                &node("node-dst"),
+                "op-mig",
+                1_100,
+            )
+            .await
+            .expect_err("a batch with a claimless volume must be refused");
+        assert!(
+            matches!(refused, VolumeLeaseError::Invalid { .. }),
+            "{refused:?}"
+        );
+
+        let live = repo
+            .get(&volume("vol-1"))
+            .await
+            .expect("get")
+            .expect("source still holds");
+        assert_eq!(
+            live.state,
+            LeaseState::Held,
+            "the first volume must not stay handoff_prepared after a failed batch"
+        );
+        assert_eq!(live.handoff_destination_node_id, None);
+        assert_eq!(live.handoff_operation_id, None);
+        assert_eq!(live.epoch, first.epoch);
+    }
+
+    /// Review H4: a ticket records its owning operation, and cleanup releases
+    /// only that operation's tickets.
+    #[tokio::test]
+    async fn prepared_tickets_name_their_operation_and_only_that_operation_releases_them() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-src").await;
+        seed_node(&db.pool, "node-dst").await;
+        seed_volume(&db.pool, "vol-1").await;
+        seed_volume(&db.pool, "vol-2").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        for id in ["vol-1", "vol-2"] {
+            repo.acquire(
+                &volume(id),
+                &node("node-src"),
+                "op-src",
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("source claim");
+        }
+
+        let tickets = repo
+            .prepare_handoff_batch(
+                &[volume("vol-1"), volume("vol-2")],
+                &node("node-dst"),
+                "op-mig",
+                1_100,
+            )
+            .await
+            .expect("batch commit");
+        assert_eq!(tickets.len(), 2);
+        for ticket in &tickets {
+            assert_eq!(ticket.state, LeaseState::HandoffPrepared);
+            assert_eq!(ticket.handoff_operation_id.as_deref(), Some("op-mig"));
+        }
+
+        assert_eq!(
+            repo.release_prepared_handoffs("op-other", 1_200, "wrong owner")
+                .await
+                .expect("scoped release"),
+            0,
+            "another operation's cleanup must not release these tickets"
+        );
+        let live = repo.get(&volume("vol-1")).await.unwrap().unwrap();
+        assert_eq!(live.state, LeaseState::HandoffPrepared);
+
+        assert_eq!(
+            repo.release_prepared_handoffs("op-mig", 1_300, "migration rollback")
+                .await
+                .expect("owner release"),
+            2
+        );
+        for id in ["vol-1", "vol-2"] {
+            let live = repo.get(&volume(id)).await.unwrap().unwrap();
+            assert_eq!(live.state, LeaseState::Held);
+            assert_eq!(live.owner_node_id, node("node-src"));
+            assert_eq!(live.handoff_destination_node_id, None);
+            assert_eq!(live.handoff_operation_id, None);
+            assert_eq!(live.handoff_released_unix_ms, Some(1_300));
+        }
+    }
+
+    /// Review finding: the orphan sweep's decision and its release must not
+    /// interleave with a retry that reuses the operation id. The guarded
+    /// release repeats the "no non-terminal row for this operation" predicate
+    /// inside the same transaction as the UPDATE.
+    #[tokio::test]
+    async fn orphan_guarded_release_refuses_while_any_row_for_the_operation_is_active() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-src").await;
+        seed_node(&db.pool, "node-dst").await;
+        seed_volume(&db.pool, "vol-1").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        repo.acquire(
+            &volume("vol-1"),
+            &node("node-src"),
+            "op-reap",
+            LeasePurpose::Write,
+            1_000,
+        )
+        .await
+        .expect("source claim");
+        repo.prepare_handoff_batch(&[volume("vol-1")], &node("node-dst"), "op-reap", 1_100)
+            .await
+            .expect("ticket");
+
+        sqlx::query(r#"INSERT INTO vms (vm_id, display_name) VALUES ('vm-reap', 'vm-reap')"#)
+            .execute(&db.pool)
+            .await
+            .expect("insert vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-reap', 'idem-reap', 'vm', 'vm-reap', 'MigrateVm', 'Running',
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert operation");
+        for (migration_id, phase) in [
+            ("mig-reap-old", "RolledBack"),
+            ("mig-reap-live", "Prepared"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO migrations
+                       (migration_id, operation_id, vm_id, source_node_id,
+                        destination_node_id, phase, mode)
+                   VALUES (?, 'op-reap', 'vm-reap', 'node-src', 'node-dst', ?,
+                           'shared_storage_memory')"#,
+            )
+            .bind(migration_id)
+            .bind(phase)
+            .execute(&db.pool)
+            .await
+            .expect("insert migration row");
+        }
+
+        const TERMINAL: [&str; 4] = ["Completed", "Failed", "RolledBack", "NeedsAttention"];
+        assert_eq!(
+            repo.release_prepared_handoffs_if_orphaned("op-reap", &TERMINAL, 1_200, "sweep")
+                .await
+                .expect("guarded release"),
+            0,
+            "a live row for the operation protects the ticket"
+        );
+        assert_eq!(
+            repo.get(&volume("vol-1")).await.unwrap().unwrap().state,
+            LeaseState::HandoffPrepared
+        );
+
+        sqlx::query(
+            "UPDATE migrations SET phase = 'RolledBack' WHERE migration_id = 'mig-reap-live'",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("terminalise the second row");
+        assert_eq!(
+            repo.release_prepared_handoffs_if_orphaned("op-reap", &TERMINAL, 1_300, "sweep")
+                .await
+                .expect("guarded release"),
+            1,
+            "with every row terminal the ticket is reclaimed"
+        );
+        let live = repo.get(&volume("vol-1")).await.unwrap().unwrap();
+        assert_eq!(live.state, LeaseState::Held);
+        assert_eq!(live.handoff_released_unix_ms, Some(1_300));
     }
 }

@@ -17,6 +17,7 @@ mod inventory;
 mod lifecycle;
 pub mod migration;
 mod migration_reaper;
+mod migration_shared;
 mod netbox_projection_worker;
 // Entirely behind the feature: default-feature builds never see the
 // module (ADR-024's compile-time half of the plain-HTTP double gate).

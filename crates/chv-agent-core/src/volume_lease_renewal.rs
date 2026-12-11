@@ -254,6 +254,11 @@ pub struct RenewalTickReport {
     /// Renewal results discarded because the cached epoch changed while the
     /// RPC was in flight (a release + new grant superseded this result).
     pub stale_discarded: usize,
+    /// E09: prepared handoff tickets promoted to write grants this tick.
+    pub promoted: usize,
+    /// E09: prepared handoff tickets that stayed prepared (not activated yet,
+    /// or a retryable transport error). Never an enforcement episode.
+    pub promotion_deferred: usize,
 }
 
 impl RenewalTickReport {
@@ -268,6 +273,8 @@ impl RenewalTickReport {
         self.enforcement_dispatched
             .extend(other.enforcement_dispatched);
         self.stale_discarded += other.stale_discarded;
+        self.promoted += other.promoted;
+        self.promotion_deferred += other.promotion_deferred;
     }
 }
 
@@ -824,11 +831,34 @@ impl VolumeLeaseRenewer {
     /// never awaited here.
     pub async fn tick(&mut self, now_unix_ms: i64) -> RenewalTickReport {
         let mut prepared = Vec::new();
+        let mut prepared_tickets = Vec::new();
         for (volume_id, hint) in self.manager.cached_leases().await {
             // Only class `nfs` opens ever acquire a hint. Guard anyway so a
             // corrupted/hand-written cache can never make this loop touch a
             // local/lvm/ceph/iscsi volume.
             if hint.backend_class != "nfs" {
+                continue;
+            }
+            // E09 (spec §5.6 item 4): a prepared handoff ticket is inert. It
+            // never renews and never counts as a failure episode, so it can
+            // never reach the pause → stop → write_unfenced ladder. It is
+            // promoted instead, and only while a local standby open exists.
+            if hint.is_prepared() {
+                if self.manager.has_prepared_open(&volume_id) {
+                    prepared_tickets.push((volume_id, hint.epoch));
+                }
+                continue;
+            }
+            // E09: the source has successfully handed the volume off. Its
+            // cached row at E is expected to be stale now; renewing it would
+            // fail and enforcement must not act on a transfer that is
+            // proceeding correctly. The hint is removed by the cleanup path.
+            if hint.handed_off {
+                tracing::debug!(
+                    volume_id,
+                    epoch = hint.epoch,
+                    "skipping renewal and enforcement for a handed-off volume lease hint"
+                );
                 continue;
             }
             // Snapshot the state. A different grant (release then re-acquire)
@@ -845,6 +875,61 @@ impl VolumeLeaseRenewer {
 
         let manager = &self.manager;
         let enforcer = &self.enforcer;
+        let mut report = RenewalTickReport::default();
+
+        // E09 promotion pass: retry `AcquireVolumeLease(write)` for every
+        // prepared ticket with a local standby open. The CP answers
+        // `NFS_LEASE_HELD` until it activates the destination, so this is
+        // expected and never an enforcement input. It runs with the same
+        // per-volume deadline as renewal and never blocks the other volumes.
+        let promotions = futures_util::future::join_all(prepared_tickets.into_iter().map(
+            |(volume_id, epoch)| async move {
+                let mut delta = RenewalTickReport::default();
+                let attempt = manager.promote_prepared(&volume_id);
+                match tokio::time::timeout(LEASE_VOLUME_STEP_TIMEOUT, attempt).await {
+                    Ok(Ok(crate::volume_lease_client::Promotion::Promoted)) => {
+                        delta.promoted += 1;
+                        tracing::info!(
+                            volume_id,
+                            epoch,
+                            "prepared handoff ticket promoted to a write grant"
+                        );
+                    }
+                    Ok(Ok(crate::volume_lease_client::Promotion::StillPrepared)) => {
+                        delta.promotion_deferred += 1;
+                        tracing::debug!(
+                            volume_id,
+                            epoch,
+                            "prepared handoff ticket not activated yet; deferring promotion"
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        delta.promotion_deferred += 1;
+                        tracing::warn!(
+                            volume_id,
+                            epoch,
+                            error = %error,
+                            "prepared handoff promotion attempt failed; retrying next tick (never enforcing)"
+                        );
+                    }
+                    Err(_) => {
+                        delta.promotion_deferred += 1;
+                        tracing::warn!(
+                            volume_id,
+                            epoch,
+                            timeout_ms = LEASE_VOLUME_STEP_TIMEOUT.as_millis() as u64,
+                            "prepared handoff promotion exceeded its deadline; retrying next tick (never enforcing)"
+                        );
+                    }
+                }
+                delta
+            },
+        ))
+        .await;
+        for delta in promotions {
+            report.merge(delta);
+        }
+
         let results = futures_util::future::join_all(prepared.into_iter().map(
             |(volume_id, hint, state)| async move {
                 // Cloned so the timeout arm still owns the episode snapshot.
@@ -891,7 +976,6 @@ impl VolumeLeaseRenewer {
         ))
         .await;
 
-        let mut report = RenewalTickReport::default();
         for (volume_id, state, delta) in results {
             report.merge(delta);
             match state {
@@ -1545,6 +1629,8 @@ mod tests {
             backend_class: backend_class.to_string(),
             locator: format!("/mnt/chv-shared/{volume_id}.img"),
             options: Default::default(),
+            purpose: String::new(),
+            handed_off: false,
         }
     }
 
@@ -2786,6 +2872,100 @@ mod tests {
         assert_eq!(
             reloaded.lease_fence("vm-1").map(|f| f.action),
             Some(LeaseFenceAction::Unfenced)
+        );
+    }
+
+    /// E09 (spec §5.6 item 4): a destination's prepared ticket grants no
+    /// write authority, so the tick must not renew it, count a failure for
+    /// it, or hand it to the pause → stop → write_unfenced ladder. Without a
+    /// local standby open it is not even a promotion candidate. A definitive
+    /// loss outcome queued for it must never be consumed.
+    #[tokio::test]
+    async fn prepared_hint_is_never_renewed_or_enforced() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        attach(&cache, "vm-1", "vol-prepared").await;
+        let mut prepared = hint("vol-prepared", 8, "nfs");
+        prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        put_hint(&cache, "vol-prepared", prepared.clone()).await;
+        // If the tick ever renewed this hint it would see a definitive loss
+        // and dispatch enforcement.
+        authority.push("vol-prepared", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        let report = renewer.tick(200_000).await;
+
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.lost, Vec::<String>::new());
+        assert_eq!(report.promoted, 0);
+        assert_eq!(report.promotion_deferred, 0);
+        assert_eq!(
+            report.enforcement_dispatched,
+            Vec::<String>::new(),
+            "a prepared ticket is never an enforcement input"
+        );
+        assert!(
+            authority.calls.lock().unwrap().is_empty(),
+            "a prepared ticket is never renewed"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "the tick has no reason to release a prepared ticket"
+        );
+        assert!(pauser.calls().is_empty());
+        assert!(authority.reports().is_empty());
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-prepared")
+                .cloned(),
+            Some(prepared),
+            "the hint is left exactly as it was"
+        );
+    }
+
+    /// E09: once the source has handed the volume off its cached E row is
+    /// stale by design. The marker stops renewal and the enforcement ladder
+    /// immediately, without releasing the CP row or the witness (both now
+    /// belong to the destination).
+    #[tokio::test]
+    async fn mark_handed_off_stops_renewal_and_enforcement_without_releasing_authority() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        // If renewal still ran, this refusal would dispatch the ladder.
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        assert_eq!(renewer.manager.mark_handed_off("vm-1").await, 1);
+        assert!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .unwrap()
+                .handed_off
+        );
+
+        let report = renewer.tick(200_000).await;
+
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.enforcement_dispatched, Vec::<String>::new());
+        assert!(
+            authority.calls.lock().unwrap().is_empty(),
+            "a handed-off hint is never renewed"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "the renewal tick must not send a stale E release"
+        );
+        assert!(pauser.calls().is_empty());
+        assert!(authority.reports().is_empty());
+        assert!(
+            cache.lock().await.volume_leases.contains_key("vol-1"),
+            "the marker only suppresses the tick; cleanup removes the hint"
         );
     }
 }

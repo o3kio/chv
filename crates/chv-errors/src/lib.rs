@@ -59,6 +59,16 @@ pub enum ChvError {
     #[error("conflict: {resource} {id}")]
     Conflict { resource: String, id: String },
 
+    /// A read-only admission check refused the request (E09 preflight
+    /// refusals). Carries the contract's machine-readable `code` so the
+    /// operation row, the HTTP/gRPC surface, and alerting all key on the
+    /// same token. Maps to `FAILED_PRECONDITION` (HTTP 409), which is
+    /// deliberately distinct from `Conflict`/`ALREADY_EXISTS`: a
+    /// precondition refusal is about the request's current state, not
+    /// about an object id colliding.
+    #[error("{code}: {reason}")]
+    Precondition { code: String, reason: String },
+
     #[error("stale generation: {resource} {id} — expected >= {expected}, got {got}")]
     StaleGeneration {
         resource: String,
@@ -156,8 +166,13 @@ impl ErrorCode {
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
     pub const TOPOLOGY_MISMATCH: &str = "TOPOLOGY_MISMATCH";
     pub const CONFLICT: &str = "CONFLICT";
+    pub const FAILED_PRECONDITION: &str = "FAILED_PRECONDITION";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const NFS_LEASE: &str = "NFS_LEASE";
+    /// E09 (ADR-033 §3 / `chv-live-migration-v1` §5.1): `pause_first=true`
+    /// was sent with `mode=shared_storage_memory`. Request-validation
+    /// refusal; the legacy `local_precopy` gate keeps its existing 400.
+    pub const MIGRATION_PAUSE_FIRST_UNSUPPORTED: &str = "MIGRATION_PAUSE_FIRST_UNSUPPORTED";
     pub const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
     pub const IO: &str = "IO_ERROR";
     pub const TIMEOUT: &str = "TIMEOUT";
@@ -182,6 +197,7 @@ impl ChvError {
             ChvError::FeatureDisabled { .. } => ErrorCode::FEATURE_DISABLED,
             ChvError::TopologyMismatch { .. } => ErrorCode::TOPOLOGY_MISMATCH,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
+            ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
@@ -228,6 +244,9 @@ impl From<ChvError> for tonic::Status {
             }
             ChvError::Conflict { resource, id } => {
                 tonic::Status::already_exists(format!("{resource} {id}"))
+            }
+            ChvError::Precondition { code, reason } => {
+                tonic::Status::failed_precondition(format!("{code}: {reason}"))
             }
             ChvError::StaleGeneration {
                 resource,
@@ -393,6 +412,36 @@ mod tests {
         assert_eq!(
             tonic::Status::from(err).code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    /// E09 (`chv-live-migration-v1` §5.2): a preflight refusal is
+    /// `FAILED_PRECONDITION` on both surfaces, and the contract code survives
+    /// as the structured error code so the operation row and alerting can key
+    /// on it.
+    #[test]
+    fn precondition_preserves_the_contract_code_and_maps_to_failed_precondition() {
+        let err = ChvError::Precondition {
+            code: "MIGRATION_DEST_PATH_MISMATCH".to_string(),
+            reason: "volume vol-1 exports differ".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::FAILED_PRECONDITION);
+        assert_eq!(err.error_code(), "FAILED_PRECONDITION");
+        let (status, code, message) = err.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::FAILED_PRECONDITION);
+        assert!(
+            message.starts_with("MIGRATION_DEST_PATH_MISMATCH: "),
+            "the contract code leads the Display rendering: {message}"
+        );
+        let tonic_status = tonic::Status::from(err);
+        assert_eq!(tonic_status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            tonic_status
+                .message()
+                .contains("MIGRATION_DEST_PATH_MISMATCH"),
+            "{}",
+            tonic_status.message()
         );
     }
 }

@@ -141,6 +141,7 @@ impl HostResourceController for AgentResourceController {
                 locator,
                 options,
                 lease,
+                false,
                 operation_id,
             )
             .await

@@ -36,6 +36,27 @@ pub struct MigrationRecord {
     pub agent_cancel_attempts: i64,
     /// Why a permanently refused cancel was parked (operator-visible).
     pub agent_cancel_last_error: Option<String>,
+    /// E09 (ADR-033): `local_precopy` (legacy default) or
+    /// `shared_storage_memory`. Every pre-E09 row reads `local_precopy`.
+    pub mode: String,
+    /// Successful cutover (`send_migration`) instant, when observed.
+    pub cutover_at: Option<String>,
+    /// Guest-probe blackout, NULL until measured.
+    pub blackout_guest_ms: Option<i64>,
+    /// 1 only when the host clocks were verified before trusting the
+    /// blackout interval.
+    pub blackout_clock_verified: i64,
+    /// Snapshot of the side-effect-free preflight evidence.
+    pub preflight_report_json: Option<String>,
+    /// When the durable migration intent was recorded, before cutover.
+    pub intent_recorded_at: Option<String>,
+    /// E09 §9.1/§9.2: when the source `MigrateVm` dispatch was released and
+    /// the agent may have invoked Cloud Hypervisor `send_migration`. Set
+    /// immediately before that dispatch; `NULL` means the control plane could
+    /// still prove the send path was never entered. Every automatic rollback
+    /// and source resume must refuse a non-NULL value (the source may own no
+    /// VM state any more).
+    pub send_invoked_at: Option<String>,
 }
 
 /// A terminal migration row whose detached agent task may still be alive.
@@ -47,6 +68,19 @@ pub struct PendingAgentCancel {
     pub destination_node_id: String,
     /// Failed drain attempts so far (reset when a cleared row is re-marked).
     pub agent_cancel_attempts: i64,
+}
+
+/// Result of writing the durable "source send may have been invoked" marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendInvocation {
+    /// This caller wrote the marker; it may dispatch the source send.
+    Marked,
+    /// The marker already existed on a non-terminal row. Another writer (or
+    /// an earlier incarnation of this task) may have entered the send path;
+    /// a second dispatch is forbidden.
+    AlreadyMarked,
+    /// The row is terminal or missing; nothing may be dispatched.
+    TerminalOrMissing,
 }
 
 /// Outcome of one guarded interrupt transition.
@@ -103,9 +137,12 @@ impl MigrationRepository {
                    completed_at, error_message, cancel_requested_at,
                    reaper_resume_state, interrupted_from_phase, interrupted_at,
                    agent_cancel_pending, agent_cancel_confirmed_at,
-                   agent_cancel_attempts, agent_cancel_last_error
+                   agent_cancel_attempts, agent_cancel_last_error,
+                   mode, cutover_at, blackout_guest_ms,
+                   blackout_clock_verified, preflight_report_json,
+                   intent_recorded_at, send_invoked_at
             FROM migrations
-            WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack')
+            WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             ORDER BY started_at ASC, migration_id ASC
             "#,
         )
@@ -122,7 +159,10 @@ impl MigrationRepository {
                    completed_at, error_message, cancel_requested_at,
                    reaper_resume_state, interrupted_from_phase, interrupted_at,
                    agent_cancel_pending, agent_cancel_confirmed_at,
-                   agent_cancel_attempts, agent_cancel_last_error
+                   agent_cancel_attempts, agent_cancel_last_error,
+                   mode, cutover_at, blackout_guest_ms,
+                   blackout_clock_verified, preflight_report_json,
+                   intent_recorded_at, send_invoked_at
             FROM migrations
             WHERE migration_id = ?
             "#,
@@ -163,10 +203,13 @@ impl MigrationRepository {
         &self,
         update: &InterruptedMigrationUpdate,
     ) -> Result<InterruptedMigrationOutcome, StoreError> {
-        if !matches!(update.terminal_phase.as_str(), "Failed" | "RolledBack") {
+        if !matches!(
+            update.terminal_phase.as_str(),
+            "Failed" | "RolledBack" | "NeedsAttention"
+        ) {
             return Err(StoreError::InvalidConfiguration {
                 reason: format!(
-                    "migration interrupt terminal phase must be Failed or RolledBack, got {:?}",
+                    "migration interrupt terminal phase must be Failed, RolledBack or NeedsAttention, got {:?}",
                     update.terminal_phase
                 ),
             });
@@ -191,16 +234,24 @@ impl MigrationRepository {
                    reaper_resume_state = NULL,
                    reaper_resume_attempts = 0,
                    reaper_stalled_secs = NULL,
-                   agent_cancel_pending = 1
+                   -- E09 §9.2: `NeedsAttention` is post-send ambiguity; the
+                   -- runbook forbids aborting a possibly-live receiver, so it
+                   -- never queues an agent cancel. Only the rollback-safe
+                   -- terminals do.
+                   agent_cancel_pending = CASE
+                       WHEN ? IN ('Failed', 'RolledBack') THEN 1
+                       ELSE 0
+                   END
              WHERE migration_id = ?
                AND phase = ?
                AND updated_at = ?
-               AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             "#,
         )
         .bind(&update.terminal_phase)
         .bind(&update.error_message)
         .bind(&update.observed_phase)
+        .bind(&update.terminal_phase)
         .bind(&update.migration_id)
         .bind(&update.observed_phase)
         .bind(&update.observed_updated_at)
@@ -269,13 +320,89 @@ impl MigrationRepository {
              WHERE migration_id = ?
                AND phase = ?
                AND updated_at = ?
-               AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
             "#,
         )
         .bind(observed_phase)
         .bind(migration_id)
         .bind(observed_phase)
         .bind(observed_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// E09 §9.1/§9.2: durably record that the source `MigrateVm` dispatch is
+    /// about to be released. Written immediately before the RPC, so recovery
+    /// and the reaper can prove that "the send path was never entered" only
+    /// while this never returned [`SendInvocation::Marked`].
+    ///
+    /// The first writer wins and a replay leaves the original instant intact
+    /// (the marker's meaning is "at or before this moment"). A replay is
+    /// **not** permission to dispatch again: it means another writer, or an
+    /// earlier incarnation of this task, may already have entered the send
+    /// path. The caller must fail closed to `NeedsAttention` instead of
+    /// sending a second memory stream.
+    pub async fn mark_send_invoked(
+        &self,
+        migration_id: &str,
+    ) -> Result<SendInvocation, StoreError> {
+        // This transition also refreshes `updated_at`. The reaper re-checks
+        // staleness in its guarded UPDATE, so a marker written after the
+        // candidate scan must make the row look fresh; the marker predicate in
+        // the reaper (`send_invoked_at IS NULL`) is the second half of the
+        // guard that keeps a pre-send classification from racing the send.
+        let result = sqlx::query(
+            r#"
+            UPDATE migrations
+               SET send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE migration_id = ?
+               AND send_invoked_at IS NULL
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+            "#,
+        )
+        .bind(migration_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 1 {
+            return Ok(SendInvocation::Marked);
+        }
+        let present: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT send_invoked_at, phase FROM migrations WHERE migration_id = ?")
+                .bind(migration_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(match present {
+            Some((Some(_), phase))
+                if !matches!(
+                    phase.as_str(),
+                    "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+                ) =>
+            {
+                SendInvocation::AlreadyMarked
+            }
+            _ => SendInvocation::TerminalOrMissing,
+        })
+    }
+
+    /// E09: record the control-plane-observed cutover instant (the source
+    /// agent's successful `send_migration` report). Kept separate from the
+    /// terminal transition so the activation window is measurable. A terminal
+    /// row is left untouched.
+    pub async fn record_cutover(&self, migration_id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE migrations
+               SET cutover_at = COALESCE(
+                       cutover_at,
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                   )
+             WHERE migration_id = ?
+               AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+            "#,
+        )
+        .bind(migration_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -434,7 +561,10 @@ impl MigrationRepository {
 }
 
 pub fn is_terminal_phase(phase: &str) -> bool {
-    matches!(phase, "Completed" | "Failed" | "RolledBack")
+    matches!(
+        phase,
+        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+    )
 }
 
 #[cfg(test)]
@@ -493,6 +623,49 @@ mod tests {
             terminal_phase: "RolledBack".to_string(),
             error_message: "control-plane restarted".to_string(),
         }
+    }
+
+    /// Review L1: the send marker is first-writer-wins, and a replay must be
+    /// distinguishable from the fresh write so a duplicate dispatch fails
+    /// closed instead of sending a second memory stream.
+    #[tokio::test]
+    async fn mark_send_invoked_separates_fresh_from_replay_and_terminal() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+        seed_migration(
+            &test_db.pool,
+            "send",
+            "Transferring",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        assert_eq!(
+            repo.mark_send_invoked("send").await.unwrap(),
+            SendInvocation::Marked
+        );
+        assert_eq!(
+            repo.mark_send_invoked("send").await.unwrap(),
+            SendInvocation::AlreadyMarked,
+            "a replay must not be treated as permission to dispatch"
+        );
+        let marked_at: Option<String> = sqlx::query_scalar(
+            "SELECT send_invoked_at FROM migrations WHERE migration_id = 'send'",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert!(marked_at.is_some(), "the first write is durable");
+
+        seed_migration(&test_db.pool, "done", "Completed", "2026-01-01T00:00:00Z").await;
+        assert_eq!(
+            repo.mark_send_invoked("done").await.unwrap(),
+            SendInvocation::TerminalOrMissing,
+            "a terminal row is never marked"
+        );
+        assert_eq!(
+            repo.mark_send_invoked("absent").await.unwrap(),
+            SendInvocation::TerminalOrMissing
+        );
     }
 
     /// The guarded transition must never rewrite a terminal row, and must not
@@ -832,5 +1005,38 @@ mod tests {
         let row = repo.get("row-00").await.unwrap().unwrap();
         assert_eq!(row.agent_cancel_pending, 1);
         assert!(row.agent_cancel_last_error.is_none());
+    }
+
+    /// E09 migration `0085` applies to a fresh database (every `TestDb`
+    /// runs the full migrator) and a row inserted without the new columns
+    /// reads the legacy shape: `mode='local_precopy'`, all shared-only
+    /// columns NULL, and the clock-verification flag 0.
+    #[tokio::test]
+    async fn migration_0085_defaults_legacy_rows_to_local_precopy() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+
+        seed_migration(
+            &test_db.pool,
+            "legacy-e09",
+            "Pending",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let row = repo.get("legacy-e09").await.unwrap().unwrap();
+        assert_eq!(row.mode, "local_precopy");
+        assert!(row.cutover_at.is_none());
+        assert!(row.blackout_guest_ms.is_none());
+        assert_eq!(row.blackout_clock_verified, 0);
+        assert!(row.preflight_report_json.is_none());
+        assert!(row.intent_recorded_at.is_none());
+
+        let listed = repo.list_non_terminal().await.unwrap();
+        let listed = listed
+            .iter()
+            .find(|row| row.migration_id == "legacy-e09")
+            .expect("legacy row must be listed");
+        assert_eq!(listed.mode, "local_precopy");
     }
 }

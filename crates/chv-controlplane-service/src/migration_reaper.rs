@@ -141,6 +141,14 @@ impl MigrationReaper {
             if let Err(e) = self.reap_stuck_migrations().await {
                 warn!(error = %e, "migration reaper tick failed");
             }
+            let released =
+                crate::migration_shared::release_orphaned_handoff_tickets(&self.pool).await;
+            if released > 0 {
+                info!(
+                    released,
+                    "migration reaper: released orphaned handoff tickets"
+                );
+            }
         }
     }
 
@@ -157,6 +165,8 @@ impl MigrationReaper {
                 m.operation_id,
                 m.vm_id,
                 m.source_node_id,
+                m.destination_node_id,
+                m.mode,
                 m.phase,
                 m.started_at,
                 m.updated_at AS last_progress_at,
@@ -164,6 +174,7 @@ impl MigrationReaper {
                 m.interrupted_at,
                 m.reaper_resume_state,
                 m.reaper_resume_attempts,
+                m.send_invoked_at,
                 CAST(
                     (julianday('now') - julianday(m.started_at)) * 86400
                     AS INTEGER
@@ -173,7 +184,7 @@ impl MigrationReaper {
                     AS INTEGER
                 ) AS stalled_secs
             FROM migrations m
-            WHERE m.phase NOT IN ('Completed', 'Failed', 'RolledBack')
+            WHERE m.phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
               AND m.updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')
             "#,
         )
@@ -226,8 +237,38 @@ impl MigrationReaper {
             }
             reaped += 1;
 
+            // E09 §9.1: a shared migration reaped before the send marker
+            // leaves the destination's non-writable tickets behind. Release
+            // them now — the source keeps renewing its own row, so an
+            // abandoned ticket would never expire and would wedge every
+            // later migration of the same volumes.
+            if row.mode == "shared_storage_memory" && row.send_invoked_at.is_none() {
+                crate::migration_shared::release_stale_handoff_tickets(
+                    &self.pool,
+                    &row.vm_id,
+                    &row.destination_node_id,
+                    &row.operation_id,
+                )
+                .await;
+                // The destination standby was created before the transfer
+                // started and was never booted. Leaving it would own the VM id
+                // on the destination and collide with the next attempt.
+                crate::migration_shared::delete_pre_send_standby(
+                    &self.pool,
+                    &self.node_client_pool,
+                    &self.agent_transport,
+                    &row.vm_id,
+                    &row.destination_node_id,
+                    &row.operation_id,
+                )
+                .await;
+            }
+
             // Also fail the parent operation so it doesn't stay in Running forever
-            if let Err(e) = self.fail_operation(&row.operation_id).await {
+            if let Err(e) = self
+                .fail_operation(&row.operation_id, row.send_invoked_at.is_some())
+                .await
+            {
                 warn!(
                     operation_id = %row.operation_id,
                     error = %e,
@@ -553,6 +594,8 @@ impl MigrationReaper {
                 m.operation_id,
                 m.vm_id,
                 m.source_node_id,
+                m.destination_node_id,
+                m.mode,
                 m.phase,
                 m.started_at,
                 m.updated_at AS last_progress_at,
@@ -560,6 +603,7 @@ impl MigrationReaper {
                 m.interrupted_at,
                 m.reaper_resume_state,
                 m.reaper_resume_attempts,
+                m.send_invoked_at,
                 CAST(
                     (julianday('now') - julianday(m.started_at)) * 86400
                     AS INTEGER
@@ -571,6 +615,10 @@ impl MigrationReaper {
                     ) AS stalled_secs
             FROM migrations m
             WHERE m.reaper_resume_state IN ('pending', 'resuming')
+              -- E09 §9.2: after the source `send_migration` dispatch was
+              -- released the source may own no VM state. Never auto-resume,
+              -- even if a row was queued before the marker was written.
+              AND m.send_invoked_at IS NULL
             -- Rotate fairly through the backlog: a deferred row's
             -- `updated_at` is frozen at its reap time, so ordering only by
             -- age would starve every newly reaped migration behind the 64
@@ -718,6 +766,20 @@ impl MigrationReaper {
                     );
                     None
                 }
+                Ok(outcome @ ResumeOutcome::SkippedPostSend) => {
+                    metrics::counter!(
+                        "migration_reaper_resume_skipped_total",
+                        "reason" => outcome.reason()
+                    )
+                    .increment(1);
+                    warn!(
+                        migration_id = %row.migration_id,
+                        vm_id = %row.vm_id,
+                        source_node_id = %row.source_node_id,
+                        "migration reaper: refusing to auto-resume source VM because the source send dispatch was already released (post-cutover ambiguity); operator review required"
+                    );
+                    Some("blocked")
+                }
                 Ok(outcome @ ResumeOutcome::SkippedInterruptedAmbiguous { .. }) => {
                     metrics::counter!(
                         "migration_reaper_resume_skipped_total",
@@ -828,13 +890,45 @@ impl MigrationReaper {
             row.stalled_secs, row.started_age_secs, self.stall_timeout_secs, row.phase
         );
 
+        // E09 §6/§9.2: once the source `send_migration` dispatch was released
+        // the source may own no VM state, so the reaper resolves the ambiguity
+        // to `NeedsAttention` instead of `Failed`. `NeedsAttention` is
+        // terminal, never auto-resumed and never rolled back; the operator
+        // follows the runbook. It is also never auto-cancelled at the agents:
+        // aborting a live receiver is exactly the destructive action §9.2
+        // forbids.
+        let post_send = row.send_invoked_at.is_some();
+        // E09 §9.1: a shared row reaped before the send marker is a pre-send
+        // failure — the failure table's outcome is `RolledBack` (the source
+        // still owns the guest), not the legacy `Failed`. The legacy
+        // pause-first lane keeps `Failed` so its resume path is unchanged.
+        let shared_pre_send = !post_send && row.mode == "shared_storage_memory";
+        let terminal_phase = if post_send {
+            "NeedsAttention"
+        } else if shared_pre_send {
+            "RolledBack"
+        } else {
+            "Failed"
+        };
+
         // A row that restart recovery observed in `MemoryMigration` or
         // `Paused` must not enter the automatic resume queue, even if it moved
         // to one of those phases after the restart marker was written. Fail
-        // closed and let an operator decide.
-        let resume_state = if row.interrupted_at.is_some()
-            && matches!(row.phase.as_str(), "MemoryMigration" | "Paused")
+        // closed and let an operator decide. The same applies to every shared
+        // mode phase and to anything past the send dispatch: those rows cannot
+        // prove the source still owns VM state.
+        let resume_state = if post_send
+            || row.mode == "shared_storage_memory"
+            || matches!(
+                row.phase.as_str(),
+                "Prepared" | "Transferring" | "Cutover" | "Activating"
+            )
+            || (row.interrupted_at.is_some()
+                && matches!(row.phase.as_str(), "MemoryMigration" | "Paused"))
         {
+            // Shared-storage mode never pauses the source before the send, so
+            // there is nothing for the reaper to resume; a resume could only
+            // race a handoff ticket on another node.
             "blocked"
         } else {
             "pending"
@@ -842,22 +936,35 @@ impl MigrationReaper {
 
         let result = sqlx::query(
             r#"UPDATE migrations
-               SET phase = 'Failed',
+               SET phase = ?,
                    error_message = ?,
                    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    reaper_resume_state = ?,
                    reaper_stalled_secs = ?,
-                   agent_cancel_pending = 1
+                   agent_cancel_pending = CASE WHEN ? = 'NeedsAttention' THEN 0 ELSE 1 END
                WHERE migration_id = ?
-                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack')
-                 AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')"#,
+                 AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                 AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' seconds')
+                 -- The classification above came from the scan snapshot. A
+                 -- source send released after that snapshot must not be
+                 -- terminalised as `RolledBack`/`Failed`: re-check the marker
+                 -- the classification depended on, in the same statement that
+                 -- writes the terminal phase.
+                 AND (
+                       (? = 1 AND send_invoked_at IS NOT NULL)
+                    OR (? = 0 AND send_invoked_at IS NULL)
+                 )"#,
         )
+        .bind(terminal_phase)
         .bind(&error_msg)
         .bind(resume_state)
         .bind(row.stalled_secs)
+        .bind(terminal_phase)
         .bind(&row.migration_id)
         .bind(format!("-{}", self.stall_timeout_secs))
+        .bind(i64::from(post_send))
+        .bind(i64::from(post_send))
         .execute(&self.pool)
         .await
         .map_err(|e| ChvError::Internal {
@@ -871,18 +978,36 @@ impl MigrationReaper {
     }
 
     /// Mark the parent operation as Failed so it is no longer considered in-progress.
-    async fn fail_operation(&self, operation_id: &str) -> Result<(), ChvError> {
+    async fn fail_operation(
+        &self,
+        operation_id: &str,
+        needs_attention: bool,
+    ) -> Result<(), ChvError> {
+        let (error_code, error_message) = if needs_attention {
+            (
+                "MIGRATION_NEEDS_ATTENTION",
+                "operation reaper: migration stalled after the source send dispatch was released; \
+                 the source must not be resumed (operator review required)",
+            )
+        } else {
+            (
+                "MIGRATION_STALLED",
+                "operation reaper: migration stalled (no progress within timeout)",
+            )
+        };
         sqlx::query(
             r#"UPDATE operations
                SET status = 'Failed',
-                   error_code = 'MIGRATION_STALLED',
-                   error_message = 'operation reaper: migration stalled (no progress within timeout)',
+                   error_code = ?,
+                   error_message = ?,
                    updated_by = 'migration_reaper',
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                WHERE operation_id = ?
                  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')"#,
         )
+        .bind(error_code)
+        .bind(error_message)
         .bind(operation_id)
         .execute(&self.pool)
         .await
@@ -923,7 +1048,7 @@ impl MigrationReaper {
         // lives on the destination in that case.
         let state: Option<ResumeGateRow> = sqlx::query_as(
             "SELECT phase, agent_cancel_pending, agent_cancel_last_error, \
-                        reaper_resume_state, \
+                        reaper_resume_state, send_invoked_at, \
                         CAST((julianday('now') - julianday(agent_cancel_confirmed_at)) * 86400 \
                              AS INTEGER) \
                  FROM migrations WHERE migration_id = ?",
@@ -942,11 +1067,18 @@ impl MigrationReaper {
             agent_cancel_pending,
             agent_cancel_last_error,
             resume_state,
+            send_invoked_at,
             cancel_settle_secs,
         ) = match state {
             Some(state) => state,
             None => return Ok(ResumeOutcome::SkippedMissing),
         };
+        // E09 §9.2: the durable pre-dispatch marker may have landed after this
+        // row was selected. Once the source send dispatch was released, the
+        // source may own no VM state: never resume, never roll back.
+        if send_invoked_at.is_some() {
+            return Ok(ResumeOutcome::SkippedPostSend);
+        }
         // A late agent-reported `Completed` (or another safety rule) may have
         // blocked this row after the resume snapshot was taken. Never resume
         // underneath that decision. `pending` and `resuming` are the states
@@ -1181,6 +1313,9 @@ enum ResumeOutcome {
     SkippedSourceNodeNotReporting {
         heartbeat_age_secs: Option<i64>,
     },
+    /// E09 §9.2: the source `send_migration` dispatch was released, so the
+    /// source may own no VM state. Never auto-resume.
+    SkippedPostSend,
     /// A restart observed this migration in `MemoryMigration` or `Paused`.
     /// Recovery cannot prove the agent-side task stopped, so automatic resume
     /// is blocked permanently for operator review.
@@ -1195,9 +1330,16 @@ enum ResumeOutcome {
 }
 
 /// Gate inputs re-read at resume time: `(phase, agent_cancel_pending,
-/// agent_cancel_last_error, reaper_resume_state, seconds since the cancel was
-/// confirmed)`.
-type ResumeGateRow = (String, i64, Option<String>, Option<String>, Option<i64>);
+/// agent_cancel_last_error, reaper_resume_state, send_invoked_at, seconds since
+/// the cancel was confirmed)`.
+type ResumeGateRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 impl ResumeOutcome {
     fn reason(&self) -> &'static str {
@@ -1209,6 +1351,7 @@ impl ResumeOutcome {
             Self::SkippedAgentCancelRefused { .. } => "agent_cancel_refused",
             Self::SkippedSenderActive { .. } => "sender_active",
             Self::SkippedSourceNodeNotReporting { .. } => "source_node_not_reporting",
+            Self::SkippedPostSend => "post_send",
             Self::SkippedInterruptedAmbiguous { .. } => "interrupted_ambiguous",
             Self::SkippedResumeBlocked => "resume_blocked",
             Self::SkippedMissing => "missing",
@@ -1222,6 +1365,10 @@ struct StuckMigrationRow {
     operation_id: String,
     vm_id: String,
     source_node_id: String,
+    destination_node_id: String,
+    /// E09: the durable data path. Only shared rows own prepared handoff
+    /// tickets that a pre-send reap must release.
+    mode: String,
     phase: String,
     started_at: String,
     last_progress_at: String,
@@ -1233,6 +1380,9 @@ struct StuckMigrationRow {
     reaper_resume_attempts: i64,
     started_age_secs: i64,
     stalled_secs: i64,
+    /// E09 §9.1/§9.2: non-NULL once the source `MigrateVm` dispatch was
+    /// released. Such a row can never be auto-resumed or rolled back.
+    send_invoked_at: Option<String>,
 }
 
 #[cfg(test)]
@@ -1329,6 +1479,8 @@ mod tests {
             operation_id: format!("op-{id}"),
             vm_id: format!("vm-{id}"),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -1336,6 +1488,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         }
@@ -1434,7 +1587,13 @@ mod tests {
         .await
         .expect("read resume bookkeeping");
         assert_eq!(state.as_deref(), Some("pending"));
-        assert_eq!(stalled_secs, Some(3_600));
+        // The stall is computed from whole-second timestamps, so the elapsed
+        // value may cross the next second boundary between seeding and the
+        // reap tick.
+        assert!(
+            matches!(stalled_secs, Some(s) if (3_600..3_602).contains(&s)),
+            "unexpected stalled_secs: {stalled_secs:?}"
+        );
         assert!(attempts >= 1, "the reap tick must attempt the resume");
 
         // The reap ends control-plane ownership, so both detached agent tasks
@@ -1463,6 +1622,163 @@ mod tests {
         assert!(
             attempts_after > attempts,
             "an unresolved resume must be retried on the next tick ({attempts} -> {attempts_after}, state={state_after:?})"
+        );
+    }
+
+    /// E09 §9.1: a shared migration reaped before the send marker is a
+    /// pre-send failure. The reaper must resolve it as `RolledBack` (the
+    /// source still owns the guest), release the destination's prepared
+    /// tickets, and never queue an automatic source resume.
+    #[tokio::test]
+    async fn shared_pre_send_reap_rolls_back_and_releases_the_ticket() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_migration(&pool, "shared-stalled", "Transferring", -10_800, -3_600).await;
+        sqlx::query(
+            "UPDATE migrations SET mode = 'shared_storage_memory' \
+             WHERE migration_id = 'shared-stalled'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark the row as shared storage");
+        for node in ["source-node", "dest-node"] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("insert node");
+        }
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-shared', 'vol-shared', 4096, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) \
+             VALUES ('vol-shared', 1, 'vm-shared-stalled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach volume");
+
+        let repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        let source = chv_controlplane_types::domain::NodeId::new("source-node").unwrap();
+        let dest = chv_controlplane_types::domain::NodeId::new("dest-node").unwrap();
+        let volume = chv_controlplane_types::domain::ResourceId::new("vol-shared").unwrap();
+        repo.acquire(
+            &volume,
+            &source,
+            "op-shared-stalled",
+            chv_controlplane_store::LeasePurpose::Write,
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("source lease");
+        repo.prepare_handoff_batch(
+            std::slice::from_ref(&volume),
+            &dest,
+            "op-shared-stalled",
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("prepare destination ticket");
+
+        let reaper = test_reaper(pool.clone(), 60);
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("reaper tick should succeed");
+
+        assert_eq!(
+            migration_phase(&pool, "shared-stalled").await,
+            "RolledBack",
+            "a pre-send shared failure must not be recorded as Failed"
+        );
+        let lease = repo.get(&volume).await.unwrap().unwrap();
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::Held,
+            "the source keeps write authority"
+        );
+        assert!(
+            lease.handoff_destination_node_id.is_none(),
+            "the abandoned destination ticket must be released"
+        );
+        assert_eq!(lease.owner_node_id, source);
+
+        let resume: Option<String> = sqlx::query_scalar(
+            "SELECT reaper_resume_state FROM migrations WHERE migration_id = 'shared-stalled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read resume state");
+        assert_eq!(
+            resume.as_deref(),
+            Some("blocked"),
+            "shared storage must never be auto-resumed"
+        );
+    }
+
+    /// Review finding: the reaper classifies from a scan snapshot. If the
+    /// source send marker is written between that scan and the guarded UPDATE,
+    /// a pre-send classification must not roll the migration back — the source
+    /// is already in the send path and the only legal outcome is
+    /// `NeedsAttention` (or forward completion by the state machine).
+    #[tokio::test]
+    async fn pre_send_reap_loses_to_a_send_marker_written_after_the_scan() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_migration(&pool, "marker-race", "Transferring", -10_800, -3_600).await;
+        sqlx::query(
+            "UPDATE migrations SET mode = 'shared_storage_memory', \
+             send_invoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE migration_id = 'marker-race'",
+        )
+        .execute(&pool)
+        .await
+        .expect("simulate a marker written after the scan");
+
+        // Snapshot shape the scan produced *before* the marker landed.
+        let snapshot = StuckMigrationRow {
+            migration_id: "marker-race".into(),
+            operation_id: "op-marker-race".into(),
+            vm_id: "vm-marker-race".into(),
+            source_node_id: "source-node".into(),
+            destination_node_id: "dest-node".into(),
+            mode: "shared_storage_memory".into(),
+            phase: "Transferring".into(),
+            started_at: String::new(),
+            last_progress_at: String::new(),
+            interrupted_from_phase: None,
+            interrupted_at: None,
+            reaper_resume_state: None,
+            reaper_resume_attempts: 0,
+            started_age_secs: 10_800,
+            stalled_secs: 3_600,
+            send_invoked_at: None,
+        };
+
+        let reaper = test_reaper(pool.clone(), 60);
+        let reaped = reaper
+            .fail_migration(&snapshot)
+            .await
+            .expect("the guarded update should run");
+        assert!(
+            !reaped,
+            "a pre-send classification must not land after the send marker"
+        );
+        assert_eq!(
+            migration_phase(&pool, "marker-race").await,
+            "Transferring",
+            "the state machine still owns the row"
         );
     }
 
@@ -2006,6 +2322,8 @@ mod tests {
             operation_id: "op-sender-active".to_string(),
             vm_id: "vm-sender-active".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2013,6 +2331,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 5,
         };
@@ -2217,6 +2536,8 @@ mod tests {
             operation_id: "op-cancel-pending".to_string(),
             vm_id: "vm-cancel-pending".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2224,6 +2545,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };
@@ -2260,6 +2582,8 @@ mod tests {
             operation_id: "op-cancel-refused".to_string(),
             vm_id: "vm-cancel-refused".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2267,6 +2591,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };
@@ -2306,6 +2631,8 @@ mod tests {
             operation_id: "op-late-complete".to_string(),
             vm_id: "vm-late-complete".to_string(),
             source_node_id: "source-node".to_string(),
+            destination_node_id: "dest-node".to_string(),
+            mode: "local_precopy".to_string(),
             phase: "Failed".to_string(),
             started_at: "ignored".to_string(),
             last_progress_at: "ignored".to_string(),
@@ -2313,6 +2640,7 @@ mod tests {
             interrupted_at: None,
             reaper_resume_state: Some("pending".to_string()),
             reaper_resume_attempts: 0,
+            send_invoked_at: None,
             started_age_secs: 10_800,
             stalled_secs: 10_800,
         };

@@ -1,4 +1,5 @@
 use crate::cache::{NodeCache, VmNicAttachment};
+
 use crate::control_plane::ControlPlaneClient;
 use crate::migration_registry::{MigrationTaskRegistry, TransferWindow};
 use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime_dir};
@@ -13,7 +14,7 @@ use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL
 use chv_hypervisor_api::VmConfig;
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,69 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::controlplane_identity::ControlPlaneIdentity;
+
+/// Report a terminal source/destination migration outcome to the control
+/// plane.
+///
+/// The destination's `Completed` report is the only authoritative evidence
+/// that the handoff finished: Cloud Hypervisor exits the source VMM after a
+/// successful send, so the source's own probe can lose the API channel and
+/// report an unknown outcome for a transfer that actually completed. The CP
+/// holds an unverified source failure and waits for this report (bounded by
+/// its cutover deadline). Best-effort: if the queue cannot be touched here
+/// the CP's post-send timeout path remains the backstop.
+fn enqueue_migration_phase(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    phase: proto::MigrationPhase,
+) {
+    let progress =
+        crate::migration::build_progress(node_id, vm_id, operation_id, phase, 0, 0, 0, 0, 0.0);
+    if let Ok(mut cache) = cache.try_lock() {
+        cache.enqueue_pending_message(
+            crate::cache::PendingControlPlaneMessage::migration_progress(progress),
+        );
+    } else {
+        tracing::warn!(
+            vm_id = %vm_id,
+            operation_id = %operation_id,
+            phase = ?phase,
+            "cache locked, dropping the migration outcome report"
+        );
+    }
+}
+
+fn enqueue_migration_failure(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    enqueue_migration_phase(
+        cache,
+        node_id,
+        vm_id,
+        operation_id,
+        proto::MigrationPhase::Failed,
+    );
+}
+
+fn enqueue_migration_completed(
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    enqueue_migration_phase(
+        cache,
+        node_id,
+        vm_id,
+        operation_id,
+        proto::MigrationPhase::Completed,
+    );
+}
 
 /// Interval between agent-auth rejection warnings. Prevents a broken or
 /// hostile local client from flooding the log while still surfacing the
@@ -203,6 +267,11 @@ pub struct AgentServer {
     /// E07.3: class-`nfs` lease coordinator. `None` fails closed for `nfs`
     /// opens (no grant can be obtained); non-`nfs` paths are byte-identical.
     pub volume_leases: Option<VolumeLeaseManager>,
+    /// E09 §5.7: the parsed `[migration] advertise_address`. The destination
+    /// role binds exactly this address; `None` refuses every shared-storage
+    /// migration destination on this node. Never defaulted to a management
+    /// address or `0.0.0.0`.
+    pub migration_advertise_addr: Option<Ipv4Addr>,
     /// Defence in depth for ADR-029: when the deployment is `multi-host`, the
     /// Unix-only `serve` entry point refuses to start if no TCP listener was
     /// configured. Config validation already enforces this; the flag makes a
@@ -357,6 +426,7 @@ impl AgentServer {
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
             volume_leases: None,
+            migration_advertise_addr: None,
             require_tcp: false,
         }
     }
@@ -364,6 +434,14 @@ impl AgentServer {
     /// Install the agent's class-`nfs` lease coordinator (E07.3).
     pub fn with_volume_leases(mut self, volume_leases: VolumeLeaseManager) -> Self {
         self.volume_leases = Some(volume_leases);
+        self
+    }
+
+    /// Install the parsed `[migration] advertise_address` (E09 §5.7). The
+    /// destination role binds exactly this address; leaving it unset refuses
+    /// every shared-storage migration destination on this node.
+    pub fn with_migration_advertise_addr(mut self, advertise_addr: Option<Ipv4Addr>) -> Self {
+        self.migration_advertise_addr = advertise_addr;
         self
     }
 
@@ -446,6 +524,41 @@ impl AgentServer {
         vm_id: &str,
         fence_action: &str,
     ) -> Result<(), Status> {
+        // E09 (contract §4 rule 8): a VM whose attached `nfs` volume still
+        // has a prepared handoff ticket is a standby destination. A prepared
+        // hint grants no write authority, so an explicit boot must be refused
+        // exactly like a fenced one — the migration activates at E+1 before
+        // any guest vCPU may run. VMs with only write hints (or no nfs hints)
+        // are unchanged.
+        let prepared_volume = {
+            let cache = self.cache.lock().await;
+            cache.vm_attachment_state(vm_id).and_then(|state| {
+                state
+                    .volume_ids
+                    .iter()
+                    .find(|volume_id| {
+                        cache
+                            .volume_leases
+                            .get(*volume_id)
+                            .is_some_and(|hint| hint.is_prepared() && hint.backend_class == "nfs")
+                    })
+                    .cloned()
+            })
+        };
+        if let Some(volume_id) = prepared_volume {
+            tracing::warn!(
+                marker = "NFS_LEASE_FENCED",
+                vm_id,
+                volume_id = %volume_id,
+                fence_action,
+                "refusing an explicit start/reboot: the VM only has a prepared standby ticket"
+            );
+            return Err(Status::failed_precondition(format!(
+                "NFS_LEASE_FENCED: vm {vm_id} is a standby destination holding only a prepared \
+                 handoff ticket on volume {volume_id}; it must not be booted before the control \
+                 plane promotes the destination at the next epoch"
+            )));
+        }
         let fence = {
             let cache = self.cache.lock().await;
             cache.lease_fence(vm_id).cloned()
@@ -601,6 +714,22 @@ impl AgentServer {
             .get("read_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // E09 (contract §4 rule 3): a migration destination attaches its
+        // standby disks under a prepared handoff ticket. Absent/null/"write"
+        // is the historical write lease; anything else is refused by the one
+        // spec validation seam. The top-level carrier is a string, so a
+        // non-string value is refused here rather than silently ignored.
+        let lease_purpose = match spec.get("lease_purpose") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(purpose)) => Some(purpose.as_str()),
+            Some(other) => {
+                return Err(Status::invalid_argument(format!(
+                    "NFS_LEASE_INVALID: lease_purpose must be a string, got {other}"
+                )))
+            }
+        };
+        let handoff_prepare = crate::spec::lease_purpose_is_handoff_prepare(lease_purpose)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // #379 DP5: an LVM-class open carries a /dev/mapper/{vg}-{vid}
         // dm-path locator (VG from the same stord-config source as DP4)
         // so the standard device_allowlist admits it — the backend itself
@@ -625,8 +754,29 @@ impl AgentServer {
             .and_then(|nfs| nfs.locator_options().ok())
             .unwrap_or_default();
 
-        let lease = self
-            .lease_for_open(
+        let lease = if handoff_prepare {
+            // E09: acquire the destination ticket first. It grants nothing;
+            // the standby open carries no lease at all, so stord never sees
+            // (and never fences on) E+1.
+            let manager = self.volume_leases.as_ref().ok_or_else(|| {
+                Status::unavailable(
+                    "class nfs standby open requires a volume lease authority, and none is \
+                     configured",
+                )
+            })?;
+            manager
+                .acquire_handoff_prepare_with_options(
+                    volume_id,
+                    backend_class,
+                    &locator,
+                    &nfs_options,
+                    operation_id,
+                )
+                .await
+                .map_err(Status::from)?;
+            None
+        } else {
+            self.lease_for_open(
                 volume_id,
                 backend_class,
                 &locator,
@@ -634,7 +784,8 @@ impl AgentServer {
                 operation_id,
                 read_only,
             )
-            .await?;
+            .await?
+        };
         let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
         {
             Ok(stord) => stord,
@@ -650,14 +801,23 @@ impl AgentServer {
                 backend_class,
                 &locator,
                 lease,
+                handoff_prepare,
                 Some(operation_id),
             )
             .await
         {
-            Ok(opened) => opened,
+            Ok(opened) => {
+                if handoff_prepare {
+                    if let Some(manager) = self.volume_leases.as_ref() {
+                        manager.note_prepared_open(volume_id);
+                    }
+                }
+                opened
+            }
             Err(e) => {
                 // The CP grant committed but stord did not open: the
-                // authority ends without an attachment, so release it.
+                // authority ends without an attachment, so release it. A
+                // prepared path releases only the ticket.
                 self.release_volume_lease_best_effort(volume_id, REASON_VM_DELETE)
                     .await;
                 return Err(Status::internal(format!("open_volume failed: {}", e)));
@@ -1050,6 +1210,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1231,6 +1392,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                             .clone(),
                         error_code: "".to_string(),
                         human_summary: format!("{:?}", accepted.disposition),
+                        receiver_url: String::new(),
                     }),
                 }));
             }
@@ -1275,6 +1437,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                                 .clone(),
                             error_code: "".to_string(),
                             human_summary: "create already converged".to_string(),
+                            receiver_url: String::new(),
                         }),
                     }));
                 }
@@ -1325,6 +1488,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -1363,6 +1527,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "vm desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1445,6 +1610,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1503,6 +1669,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     "volume {} generation {} observed",
                     inner.volume_id, inner.generation
                 ),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1760,6 +1927,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network desired state accepted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1796,6 +1964,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "desired state version acknowledged".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -1855,6 +2024,7 @@ async fn dispatch_create_redrive(
             node_observed_generation: server.cache.lock().await.observed_generation.clone(),
             error_code: "".to_string(),
             human_summary: format!("{:?}", accepted.disposition),
+            receiver_url: String::new(),
         }),
     })
 }
@@ -1869,6 +2039,55 @@ async fn dispatch_create_redrive(
 /// helper guarantees such validation errors are reported to legacy clients as
 /// `invalid_argument` instead of a 500 for *every* lifecycle handler — not
 /// just the ones that happen to carry the `Invalid` arm inline.
+/// Build the source-side disk pre-copy config for a `MigrateVm` dispatch.
+///
+/// E09 (live-migration spec §5.5/§5.6, ADR-033 D-CL2): shared-storage mode
+/// moves memory only. The destination already opened every volume standby
+/// under its prepared ticket, so the source must not start stord's disk
+/// migration — that would be a second transport over the same export.
+/// `source_migration_with_disk_precopy` already skips its entire disk phase
+/// for an empty volume list, so forcing `volumes`, `volume_authorizations`,
+/// `dest_stord_endpoint`, and `pause_first` empty/false here is the
+/// memory-only path. `local_precopy` (and `UNSPECIFIED`) is unchanged.
+fn build_source_disk_config(
+    config: Option<&proto::MigrationConfig>,
+    attached_volumes: Vec<crate::migration::MigrationVolume>,
+    dest_host: &str,
+    stord_socket: std::path::PathBuf,
+    allow_insecure_unauthenticated: bool,
+) -> crate::migration::DiskPrecopyConfig {
+    let shared_storage = config
+        .is_some_and(|config| config.mode == proto::MigrationMode::SharedStorageMemory as i32);
+    let (volumes, dest_stord_endpoint, volume_authorizations) = if shared_storage {
+        (Vec::new(), String::new(), std::collections::HashMap::new())
+    } else {
+        (
+            attached_volumes,
+            format!("https://{}:50052", dest_host),
+            config
+                .map(|config| {
+                    config
+                        .volume_authorizations
+                        .iter()
+                        .filter(|auth| !auth.token.is_empty())
+                        .map(|auth| (auth.volume_id.clone(), auth.token.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    };
+    crate::migration::DiskPrecopyConfig {
+        stord_socket,
+        dest_stord_endpoint,
+        volumes,
+        volume_authorizations,
+        allow_insecure_unauthenticated,
+        // Issue #394 Option C: the operator's opt-in stop-the-world mode is
+        // a local-pre-copy concept; shared mode is never pause-first.
+        pause_first: !shared_storage && config.is_some_and(|config| config.pause_first),
+    }
+}
+
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
     match e {
         cellhv_core_operations::AuthorityActorError::Service(err) => {
@@ -2018,6 +2237,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -2095,24 +2315,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let backend_class = plan.backend_class.as_str();
                 let options = plan.options;
                 let locator = plan.locator;
-                // E07.3: acquire the CP grant BEFORE stord is contacted. A
-                // refusal or an unreachable CP returns here, so no open (and
-                // no volume create) happens for a class-`nfs` disk.
-                let lease = match self
-                    .lease_for_open(
-                        &disk.volume_id,
-                        backend_class,
-                        &locator,
-                        &options,
-                        op_id,
-                        disk.read_only,
-                    )
-                    .await
-                {
-                    Ok(lease) => lease,
-                    Err(status) => {
-                        // A later disk's refusal must not strand the volumes
-                        // already opened for this VM.
+                // E09: a migration destination's prepared disk is opened
+                // standby under a non-writable ticket; every other disk keeps
+                // the E07.3 acquire-before-open write path.
+                let handoff_prepare = match disk.handoff_prepare() {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
                         prepared
                             .unwind(UnwindContext {
                                 stord: Some(&mut stord),
@@ -2125,15 +2333,104 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             })
                             .await;
                         self.persist_cache_after_unwind().await;
-                        return Err(status);
+                        return Err(Status::invalid_argument(error.to_string()));
                     }
                 };
-                prepared.record_grant(
-                    &disk.volume_id,
-                    lease.as_ref().map(|grant| grant.lease_epoch),
-                    backend_class,
-                    &locator,
-                );
+                // E07.3: acquire the CP grant BEFORE stord is contacted. A
+                // refusal or an unreachable CP returns here, so no open (and
+                // no volume create) happens for a class-`nfs` disk. E09: a
+                // prepared disk acquires only the destination ticket and
+                // opens with no lease at all.
+                let lease = if handoff_prepare {
+                    let manager = match self.volume_leases.as_ref() {
+                        Some(manager) => manager,
+                        None => {
+                            prepared
+                                .unwind(UnwindContext {
+                                    stord: Some(&mut stord),
+                                    nwd: None,
+                                    cache: &self.cache,
+                                    leases: self.volume_leases.as_ref(),
+                                    vm_id: &vm.vm_id,
+                                    operation_id: op_id,
+                                    reason: REASON_VM_DELETE,
+                                })
+                                .await;
+                            self.persist_cache_after_unwind().await;
+                            return Err(Status::unavailable(
+                                "class nfs standby open requires a volume lease authority, and \
+                                 none is configured",
+                            ));
+                        }
+                    };
+                    if let Err(error) = manager
+                        .acquire_handoff_prepare_with_options(
+                            &disk.volume_id,
+                            backend_class,
+                            &locator,
+                            &options,
+                            op_id,
+                        )
+                        .await
+                    {
+                        prepared
+                            .unwind(UnwindContext {
+                                stord: Some(&mut stord),
+                                nwd: None,
+                                cache: &self.cache,
+                                leases: self.volume_leases.as_ref(),
+                                vm_id: &vm.vm_id,
+                                operation_id: op_id,
+                                reason: REASON_VM_DELETE,
+                            })
+                            .await;
+                        self.persist_cache_after_unwind().await;
+                        return Err(Status::from(error));
+                    }
+                    // A prepared disk has no write grant: record it as such
+                    // so the unwind releases only the ticket after a
+                    // confirmed close, never pretending a write lease exists.
+                    prepared.record_prepared(&disk.volume_id, backend_class, &locator);
+                    None
+                } else {
+                    let lease = match self
+                        .lease_for_open(
+                            &disk.volume_id,
+                            backend_class,
+                            &locator,
+                            &options,
+                            op_id,
+                            disk.read_only,
+                        )
+                        .await
+                    {
+                        Ok(lease) => lease,
+                        Err(status) => {
+                            // A later disk's refusal must not strand the
+                            // volumes already opened for this VM.
+                            prepared
+                                .unwind(UnwindContext {
+                                    stord: Some(&mut stord),
+                                    nwd: None,
+                                    cache: &self.cache,
+                                    leases: self.volume_leases.as_ref(),
+                                    vm_id: &vm.vm_id,
+                                    operation_id: op_id,
+                                    reason: REASON_VM_DELETE,
+                                })
+                                .await;
+                            self.persist_cache_after_unwind().await;
+                            return Err(status);
+                        }
+                    };
+                    prepared.record_grant(
+                        &disk.volume_id,
+                        lease.as_ref().map(|grant| grant.lease_epoch),
+                        backend_class,
+                        &locator,
+                    );
+                    lease
+                };
                 let open_result = if options.is_empty() {
                     stord
                         .open_volume(
@@ -2144,6 +2441,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             backend_class,
                             &locator,
                             lease,
+                            handoff_prepare,
                             Some(op_id),
                         )
                         .await
@@ -2155,12 +2453,20 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             &locator,
                             options,
                             lease,
+                            handoff_prepare,
                             Some(op_id),
                         )
                         .await
                 };
                 let (_, handle, export_path) = match open_result {
-                    Ok(opened) => opened,
+                    Ok(opened) => {
+                        if handoff_prepare {
+                            if let Some(manager) = self.volume_leases.as_ref() {
+                                manager.note_prepared_open(&disk.volume_id);
+                            }
+                        }
+                        opened
+                    }
                     Err(e) => {
                         // The shared unwind releases the committed grant(s)
                         // and any earlier disk's session; no session exists
@@ -2430,6 +2736,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -2539,6 +2846,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             nfs,
             // E07.2d: a standalone volume attach carries no VM disk mode.
             direct: None,
+            // A standalone volume create/attach is never a handoff carrier.
+            lease_purpose: None,
         };
         let open_options_from_spec = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5: class-dependent locator shaping — an LVM-class open
@@ -2646,6 +2955,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                                 node_observed_generation: observed_generation,
                                 error_code: "".to_string(),
                                 human_summary: "volume created".to_string(),
+                                receiver_url: String::new(),
                             }),
                         }));
                     }
@@ -2684,6 +2994,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 &locator,
                 open_options,
                 lease,
+                false,
                 Some(&meta.operation_id),
             )
             .await
@@ -2744,6 +3055,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -2887,6 +3199,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             nfs,
             // E07.2d: a standalone volume attach carries no VM disk mode.
             direct: None,
+            // A destroy carrier is never a handoff carrier.
+            lease_purpose: None,
         };
         let destroy_options = disk.locator_options().map_err(Status::invalid_argument)?;
         // #379 DP5 class-dependent locator shaping, byte-identical to
@@ -3028,6 +3342,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3143,6 +3458,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         "network policy unchanged (generation {requested_generation} is stale; \
                          generation {last_applied} is already applied)"
                     ),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3200,6 +3516,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network policy applied".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3267,6 +3584,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3309,6 +3627,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm started".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3356,6 +3675,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3383,6 +3703,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm stopped".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3446,6 +3767,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3469,6 +3791,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "vm rebooted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3516,6 +3839,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                     error_code: "".to_string(),
                     human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
                 }),
             }));
         }
@@ -3561,6 +3885,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3603,6 +3928,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3658,6 +3984,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume attached".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3747,6 +4074,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume detached".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3827,6 +4155,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3877,6 +4206,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot created".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3927,6 +4257,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot restored".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -3977,6 +4308,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume snapshot deleted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4031,6 +4363,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "volume cloned".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4058,6 +4391,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node scheduling paused".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4085,6 +4419,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node scheduling resumed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4112,6 +4447,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node draining".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4139,6 +4475,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node entering maintenance".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4166,6 +4503,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: cache.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: "node exiting maintenance".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4218,6 +4556,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm paused".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4280,6 +4619,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm resumed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4319,6 +4659,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm power button pressed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4367,6 +4708,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "disk added".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4406,6 +4748,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "device removed".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4454,6 +4797,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network interface added".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4498,6 +4842,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "disk resized".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4537,6 +4882,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm snapshot taken".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4576,6 +4922,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "snapshot restored".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4615,6 +4962,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm coredump complete".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4678,6 +5026,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network started".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4721,6 +5070,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network stopped".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4787,6 +5137,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "network restarted".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -4810,6 +5161,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         &self,
         req: Request<proto::MigrateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
+        // E09: the dispatch instant scopes cancel tombstones to the attempt
+        // they can target. A `CancelMigration` left over from a failed attempt
+        // reuses the same stable operation id and must not abort a retry's
+        // freshly-registered task.
+        let dispatch_started = Instant::now();
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_vm")
             .await?;
         // M2.2b single-writer enforcement: fail closed in core-managed
@@ -4851,17 +5207,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
 
         let vm_id = inner.vm_id.clone();
         let vm_runtime = self.vm_runtime.clone();
+        // E09: only the destination arm binds a receiver socket; its bound
+        // URL rides the ack so the CP can hand it to the source. Every
+        // other ack (and the source arm) leaves it empty.
+        let mut receiver_url_for_ack = String::new();
 
         match role {
             crate::migration::MigrationRole::Source => {
                 // Source agent: initiate disk pre-copy then send-migration.
                 let dest_host = crate::migration::extract_destination_host(&inner);
-                let dest_port = crate::migration::DEFAULT_MIGRATION_PORT;
-                let destination_url =
-                    crate::migration::build_destination_url(&dest_host, dest_port);
+                // E09: prefer the destination agent's bound receiver URL
+                // carried by the CP in the config; an empty value keeps the
+                // legacy fixed-port fallback.
+                let destination_url = crate::migration::resolve_source_destination_url(
+                    &dest_host,
+                    inner.config.as_ref(),
+                );
 
-                // Build disk pre-copy config from attached volumes in cache.
-                let (volumes, dest_stord_endpoint) = {
+                // Build the cache-derived candidate volume list. Shared-
+                // storage mode ignores it (see build_source_disk_config):
+                // the destination already holds standby opens, so the source
+                // must not run a disk migration at all.
+                let attached_volumes = {
                     let cache = self.cache.lock().await;
                     let vol_ids = cache
                         .vm_attachment_state(&vm_id)
@@ -4876,24 +5243,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             });
                         }
                     }
-                    // Derive destination stord endpoint from dest host.
-                    // The destination stord migration service listens on a fixed port.
-                    let dest_stord_endpoint = format!("https://{}:50052", dest_host);
-                    (volumes, dest_stord_endpoint)
+                    volumes
                 };
-
-                let volume_authorizations = inner
-                    .config
-                    .as_ref()
-                    .map(|config| {
-                        config
-                            .volume_authorizations
-                            .iter()
-                            .filter(|auth| !auth.token.is_empty())
-                            .map(|auth| (auth.volume_id.clone(), auth.token.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
 
                 // Issue #663 MEDIUM-1: the control plane's explicit
                 // tokenless marker is honored only when this agent's own
@@ -4914,19 +5265,67 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let allow_insecure_unauthenticated =
                     cp_requested_insecure && self.allow_insecure_migration_dispatch;
 
-                let disk_config = crate::migration::DiskPrecopyConfig {
-                    stord_socket: self.stord_socket.clone(),
-                    dest_stord_endpoint,
-                    volumes,
-                    volume_authorizations,
+                let disk_config = build_source_disk_config(
+                    inner.config.as_ref(),
+                    attached_volumes,
+                    &dest_host,
+                    self.stord_socket.clone(),
                     allow_insecure_unauthenticated,
-                    // Issue #394 Option C: the operator's opt-in
-                    // stop-the-world mode. The config message's tuning
-                    // fields remain defaults-only (0 = "use stord's
-                    // defaults"); pause_first is the first field the
-                    // agent actually reads.
-                    pause_first: inner.config.as_ref().is_some_and(|c| c.pause_first),
-                };
+                );
+
+                // E09 B1/H6: source-side guards before any transfer starts.
+                //
+                // - An unresolved intent means an earlier dispatch may already
+                //   have entered `send-migration`; a second memory stream for
+                //   the same guest must never be started.
+                // - Shared-storage mode requires O_DIRECT on every migratable
+                //   disk (contract §5.1, `MIGRATION_DISK_BUFFERED_IO`). The CP
+                //   computes `direct=true` from the volume row, but the agent
+                //   refuses on what it actually applied: buffered page-cache
+                //   pages on the source would be invisible to the destination.
+                if inner
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.mode == proto::MigrationMode::SharedStorageMemory as i32)
+                {
+                    let (buffered, unresolved) = {
+                        let cache = self.cache.lock().await;
+                        (
+                            cache.buffered_nfs_volumes(&vm_id),
+                            cache
+                                .migration_intent(&vm_id)
+                                .map(|intent| intent.operation_id.clone()),
+                        )
+                    };
+                    if let Some(existing) = unresolved {
+                        tracing::warn!(
+                            marker = "MIGRATION_INTENT_UNRESOLVED",
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            existing_operation_id = %existing,
+                            "source agent: refusing a second source dispatch for a VM with an \
+                             unresolved migration intent"
+                        );
+                        return Err(Status::failed_precondition(format!(
+                            "MIGRATION_IN_PROGRESS: vm {vm_id} has an unresolved migration \
+                             intent ({existing}); refusing another source dispatch"
+                        )));
+                    }
+                    if !buffered.is_empty() {
+                        tracing::warn!(
+                            marker = "MIGRATION_DISK_BUFFERED_IO",
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            volumes = %buffered.join(","),
+                            "source agent: refusing shared-storage migration with a buffered disk"
+                        );
+                        return Err(Status::failed_precondition(format!(
+                            "MIGRATION_DISK_BUFFERED_IO: volumes {buffered:?} are not opened \
+                             with direct=true; shared-storage migration requires O_DIRECT on \
+                             every migratable disk"
+                        )));
+                    }
+                }
 
                 // Build a progress reporter that enqueues migration progress to the
                 // control plane via the cache's pending message queue.
@@ -4962,6 +5361,20 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let op_id_for_log = operation_id.clone();
                 let node_id_for_task = my_node_id.clone();
                 let cancel_for_task = cancel_token.clone();
+                let vm_id_for_reaper = vm_id.clone();
+                // B1: the sink lets the migration future persist the durable
+                // intent immediately before `send-migration`, not here: a
+                // failure during disk pre-copy is provably pre-send.
+                let intent_sink = Some(crate::migration::SourceIntentSink::new(
+                    self.cache.clone(),
+                    self.cache_path.clone(),
+                    inner.destination_node_id.clone(),
+                ));
+                let leases_for_reaper = self.volume_leases.clone();
+                let cache_for_failure = self.cache.clone();
+                let node_id_for_failure = my_node_id.clone();
+                let vm_id_for_failure = vm_id.clone();
+                let op_id_for_failure = operation_id.clone();
                 let handle = tokio::spawn(async move {
                     crate::migration::source_migration_with_disk_precopy(
                         vm_runtime,
@@ -4973,6 +5386,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         Some(progress_reporter),
                         cancel_for_task,
                         transfer_for_task,
+                        intent_sink,
                     )
                     .await
                 });
@@ -4982,44 +5396,149 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     abort_handle,
                     cancel_token,
                     transfer,
+                    dispatch_started,
                 );
 
                 // Reaper: await the task, log terminal status, remove from registry.
                 let reap_op = operation_id.clone();
                 tokio::spawn(async move {
                     match handle.await {
-                        Ok(Ok(())) => tracing::info!(
-                            operation_id = %op_id_for_log,
-                            "source migration task completed"
-                        ),
-                        Ok(Err(e)) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %e,
-                            "source migration task failed"
-                        ),
+                        Ok(Ok(())) => {
+                            // E09: `Ok(())` is only returned after
+                            // `send_migration` succeeded, so the CP is about
+                            // to activate the destination at E+1. Mark this
+                            // node's E hints as handed off exactly once so
+                            // the renewal tick does not mistake the expected
+                            // NFS_LEASE_STALE for authority loss.
+                            if let Some(manager) = leases_for_reaper {
+                                manager.mark_handed_off(&vm_id_for_reaper).await;
+                            }
+                            tracing::info!(
+                                operation_id = %op_id_for_log,
+                                "source migration task completed"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %e,
+                                "source migration task failed"
+                            );
+                        }
                         Err(join_err) if join_err.is_cancelled() => tracing::warn!(
                             operation_id = %op_id_for_log,
                             "source migration task aborted"
                         ),
-                        Err(join_err) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %join_err,
-                            "source migration task panicked"
-                        ),
+                        Err(join_err) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %join_err,
+                                "source migration task panicked"
+                            );
+                        }
                     }
                     registry.remove(&reap_op);
                 });
             }
             crate::migration::MigrationRole::Destination => {
-                // Destination agent: open receive-migration socket.
-                let (port, _listener) =
-                    crate::migration::allocate_migration_port().map_err(|e| {
-                        Status::resource_exhausted(format!(
-                            "failed to allocate migration port: {}",
-                            e
-                        ))
-                    })?;
-                let receiver_url = crate::migration::build_receiver_url(port);
+                // E09 B1: this node is now explicitly the destination for the
+                // VM, so any source intent it recorded earlier is obsolete.
+                // Keeping it would block every later automatic restart of the
+                // received guest after it migrated back here.
+                //
+                // It is only obsolete if this node is no longer the source: an
+                // intent whose migration task is still registered here means a
+                // send for the same guest may be in flight, and receiving into
+                // it would create the second writer this whole handoff exists
+                // to prevent. Refuse instead of clearing.
+                {
+                    let stale = {
+                        let cache = self.cache.lock().await;
+                        cache
+                            .migration_intent(&vm_id)
+                            .map(|intent| intent.operation_id.clone())
+                    };
+                    if let Some(stale) = stale {
+                        if self.migration_tasks.contains(&stale) {
+                            tracing::warn!(
+                                marker = "MIGRATION_IN_PROGRESS",
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                source_operation_id = %stale,
+                                "destination agent: refusing to receive a VM whose source \
+                                 migration task is still running on this node"
+                            );
+                            return Err(Status::failed_precondition(format!(
+                                "MIGRATION_IN_PROGRESS: vm {vm_id} is still the source of \
+                                 migration {stale} on this node; refusing to receive it"
+                            )));
+                        }
+                        let mut cache = self.cache.lock().await;
+                        if let Some(cleared) = cache.clear_migration_intent(&vm_id) {
+                            tracing::info!(
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                stale_operation_id = %cleared.operation_id,
+                                "destination agent: cleared a stale source migration intent"
+                            );
+                            if let Some(ref path) = self.cache_path {
+                                if let Err(e) = cache.save(path).await {
+                                    tracing::warn!(
+                                        vm_id = %vm_id,
+                                        error = %e,
+                                        "failed to persist the cleared migration intent"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                // Destination agent: open receive-migration socket bound
+                // exactly to `[migration] advertise_address` (E09 §5.7). The
+                // memory stream is plaintext TCP; a wildcard bind or a guessed
+                // management/interface address would expose it outside the
+                // exclusive migration segment, so absence fails closed.
+                let Some(bind_addr) = self.migration_advertise_addr else {
+                    let error = ChvError::InvalidArgument {
+                        field: "[migration] advertise_address".to_string(),
+                        reason: "MIGRATION_NETWORK_UNISOLATED: shared-storage migration \
+                                 requires [migration] advertise_address; this agent will not \
+                                 bind 0.0.0.0 or guess an interface address for the migration \
+                                 receiver"
+                            .to_string(),
+                    };
+                    tracing::warn!(
+                        marker = "MIGRATION_NETWORK_UNISOLATED",
+                        vm_id = %vm_id,
+                        operation_id = %operation_id,
+                        error = %error,
+                        "destination agent: refusing the migration receiver without an \
+                         advertised migration address"
+                    );
+                    return Err(Status::failed_precondition(error.to_string()));
+                };
+                let (port, probe_listener) = crate::migration::allocate_migration_port(bind_addr)
+                    .map_err(|e| {
+                    Status::resource_exhausted(format!("failed to allocate migration port: {}", e))
+                })?;
+                // The probe only proves the port is free. Cloud Hypervisor
+                // binds it in the spawned task, so release it here or the
+                // receiver races the probe and fails with EADDRINUSE.
+                drop(probe_listener);
+                let receiver_url = crate::migration::build_receiver_url(bind_addr, port);
+                receiver_url_for_ack = receiver_url.clone();
 
                 tracing::info!(
                     vm_id = %vm_id,
@@ -5037,6 +5556,11 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 let transfer_for_task = transfer.clone();
                 let registry = self.migration_tasks.clone();
                 let op_id_for_log = operation_id.clone();
+                let cache_for_failure = self.cache.clone();
+                let node_id_for_failure = my_node_id.clone();
+                let vm_id_for_failure = vm_id.clone();
+                let op_id_for_failure = operation_id.clone();
+                let readiness_runtime = vm_runtime.clone();
                 let handle = crate::migration::spawn_destination_migration(
                     vm_runtime,
                     vm_id,
@@ -5050,29 +5574,84 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     abort_handle,
                     cancel_token,
                     transfer,
+                    dispatch_started,
+                );
+
+                // H1: do not ACK the control plane until Cloud Hypervisor
+                // actually owns the receiver socket. The pre-ACK reservation
+                // only proves the port was free; the source would otherwise
+                // be allowed to dial a not-yet-listening endpoint.
+                if let Err(e) = readiness_runtime
+                    .receive_migration_ready(&receiver_url_for_ack, Duration::from_secs(5))
+                    .await
+                {
+                    tracing::error!(
+                        vm_id = %vm_id_for_failure,
+                        operation_id = %operation_id,
+                        receiver_url = %receiver_url_for_ack,
+                        error = %e,
+                        "destination agent: receiver never became ready"
+                    );
+                    return Err(Status::unavailable(format!(
+                        "destination migration receiver did not bind: {e}"
+                    )));
+                }
+                tracing::info!(
+                    vm_id = %vm_id_for_failure,
+                    operation_id = %operation_id,
+                    receiver_url = %receiver_url_for_ack,
+                    "destination agent: receiver is listening"
                 );
 
                 let reap_op = operation_id.clone();
                 tokio::spawn(async move {
                     match handle.await {
-                        Ok(Ok(())) => tracing::info!(
-                            operation_id = %op_id_for_log,
-                            "destination migration task completed"
-                        ),
-                        Ok(Err(e)) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %e,
-                            "destination migration task failed"
-                        ),
+                        // E09 §5.5: the receiver completing *is* the cutover.
+                        // Tell the control plane, or a source probe that lost
+                        // the exited VMM's API channel leaves a completed
+                        // handoff indistinguishable from a failed send.
+                        Ok(Ok(())) => {
+                            enqueue_migration_completed(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::info!(
+                                operation_id = %op_id_for_log,
+                                "destination migration task completed"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %e,
+                                "destination migration task failed"
+                            );
+                        }
                         Err(join_err) if join_err.is_cancelled() => tracing::warn!(
                             operation_id = %op_id_for_log,
                             "destination migration task aborted"
                         ),
-                        Err(join_err) => tracing::error!(
-                            operation_id = %op_id_for_log,
-                            error = %join_err,
-                            "destination migration task panicked"
-                        ),
+                        Err(join_err) => {
+                            enqueue_migration_failure(
+                                &cache_for_failure,
+                                &node_id_for_failure,
+                                &vm_id_for_failure,
+                                &op_id_for_failure,
+                            );
+                            tracing::error!(
+                                operation_id = %op_id_for_log,
+                                error = %join_err,
+                                "destination migration task panicked"
+                            );
+                        }
                     }
                     registry.remove(&reap_op);
                 });
@@ -5087,6 +5666,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: format!("migration accepted as {:?}", role),
+                receiver_url: receiver_url_for_ack,
             }),
         }))
     }
@@ -5150,6 +5730,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "overlay updated".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5258,6 +5839,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: self.cache.lock().await.observed_generation.clone(),
                 error_code: "".to_string(),
                 human_summary: format!("{:?}", resolved.disposition),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5304,6 +5886,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "gratuitous ARP sent".to_string(),
+                receiver_url: String::new(),
             }),
         }))
     }
@@ -5653,6 +6236,7 @@ mod tests {
             task.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            Instant::now(),
         );
 
         let err =
@@ -5962,7 +6546,8 @@ mod tests {
             std::path::PathBuf::from("/run/chv/nwd/api.sock"),
             None,
             std::path::PathBuf::from("/var/lib/chv/agent"),
-        );
+        )
+        .with_migration_advertise_addr(Some(std::net::Ipv4Addr::LOCALHOST));
 
         let req = proto::MigrateVmRequest {
             meta: Some(test_meta("1")),
@@ -5972,9 +6557,26 @@ mod tests {
             destination_node_id: "node-1".to_string(),
             config: None,
         };
-        proto::lifecycle_service_server::LifecycleService::migrate_vm(&server, Request::new(req))
-            .await
-            .expect("the destination must ACK the migration");
+        let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("the destination must ACK the migration");
+
+        let result = ack
+            .into_inner()
+            .result
+            .expect("the destination ack must carry result metadata");
+        assert!(
+            result.receiver_url.starts_with("tcp://127.0.0.1:"),
+            "the destination ack must carry its exact advertised bind address, got {:?}",
+            result.receiver_url
+        );
+        assert!(
+            !result.receiver_url.contains("0.0.0.0"),
+            "the receiver must never advertise a wildcard"
+        );
 
         assert!(
             server.migration_tasks.contains("op-1"),
@@ -6001,6 +6603,109 @@ mod tests {
             "a sealed destination task must stay tracked after remove"
         );
         assert!(server.migration_tasks.transfer_in_progress("op-1"));
+    }
+
+    /// E09 §5.7/§5.4 check 9: without `[migration] advertise_address` the
+    /// destination role must refuse before binding anything. Falling back to
+    /// `0.0.0.0` (or a guessed interface address) would leak the plaintext
+    /// memory stream outside the exclusive migration segment.
+    #[tokio::test]
+    async fn migrate_vm_destination_without_advertise_address_fails_closed() {
+        let mock = Arc::new(MockCloudHypervisorAdapter::default());
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(mock),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            std::path::PathBuf::from("/var/lib/chv/agent"),
+        );
+        assert!(
+            server.migration_advertise_addr.is_none(),
+            "default construction must not invent a migration address"
+        );
+
+        let req = proto::MigrateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            source_node_id: "node-2".to_string(),
+            destination_node_id: "node-1".to_string(),
+            config: None,
+        };
+        let status = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("the destination must refuse without an advertised address");
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let message = status.message();
+        assert!(
+            message.contains("MIGRATION_NETWORK_UNISOLATED"),
+            "the refusal must name the typed migration-network code: {message}"
+        );
+        assert!(
+            message.contains("[migration] advertise_address"),
+            "the refusal must name the missing key: {message}"
+        );
+        assert!(
+            !server.migration_tasks.contains("op-1"),
+            "a refused destination must not register a migration task"
+        );
+    }
+
+    /// E09 B1: a destination dispatch must not receive into a guest this node is
+    /// still sending. Clearing the source intent unconditionally would turn this
+    /// node into the second writer the handoff exists to prevent.
+    #[tokio::test]
+    async fn migrate_vm_destination_refuses_a_guest_still_sending_here() {
+        let server = test_server();
+        server
+            .cache
+            .lock()
+            .await
+            .record_migration_intent("vm-1", "op-source", "node-2", 1_000);
+        let task = tokio::spawn(std::future::pending::<()>());
+        server.migration_tasks.insert(
+            "op-source".to_string(),
+            task.abort_handle(),
+            CancellationToken::new(),
+        );
+
+        let req = proto::MigrateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            source_node_id: "node-2".to_string(),
+            destination_node_id: "node-1".to_string(),
+            config: None,
+        };
+        let status = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a node still sending the guest must not receive it");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("MIGRATION_IN_PROGRESS"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            server.cache.lock().await.migration_intent("vm-1").is_some(),
+            "the source intent must survive the refusal"
+        );
+
+        task.abort();
+        let _ = task.await;
     }
 
     /// The source `migrate_vm` handler must register the spawned disk+memory
@@ -6364,6 +7069,11 @@ mod tests {
         lease_releases:
             Arc<std::sync::Mutex<Vec<chv_stord_api::chv_stord_api::ReleaseVolumeLeaseRequest>>>,
         open_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+        /// E09: the `standby` flag on each `open_volume` call, index-aligned
+        /// with `opens`, so a test can pin that a prepared disk never asks
+        /// stord for a write open (and an ordinary disk never asks for
+        /// standby).
+        open_standby: Arc<std::sync::Mutex<Vec<bool>>>,
         closes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         destroys: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
         /// E07.2c: the options map on each `destroy_volume` call,
@@ -6455,6 +7165,7 @@ mod tests {
                     .map(|b| b.options.clone())
                     .unwrap_or_default(),
             );
+            self.opens.open_standby.lock().unwrap().push(inner.standby);
             self.opens.opens.lock().unwrap().push((
                 inner.volume_id.clone(),
                 inner
@@ -7709,6 +8420,10 @@ mod tests {
         get_result: std::sync::Mutex<Option<Option<proto::VolumeLease>>>,
         /// Fail-closed CP error surfaced by `get`.
         get_error: std::sync::Mutex<Option<chv_errors::ChvError>>,
+        /// E09: `(volume_id, purpose)` for every acquire, so a test can pin
+        /// that a prepared disk acquired the `handoff_prepare` ticket rather
+        /// than a write lease.
+        requests: std::sync::Mutex<Vec<(String, i32)>>,
     }
 
     impl MockLeaseAuthority {
@@ -7728,12 +8443,36 @@ mod tests {
             node_id: &str,
             volume_id: &str,
             operation_id: &str,
-            _purpose: proto::VolumeLeasePurpose,
+            purpose: proto::VolumeLeasePurpose,
         ) -> Result<proto::VolumeLease, chv_errors::ChvError> {
             self.acquires
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.requests
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), purpose as i32));
             if let Some(error) = self.acquire_error.lock().unwrap().take() {
                 return Err(error);
+            }
+            if purpose == proto::VolumeLeasePurpose::HandoffPrepare {
+                // E09: the CP hands a destination a non-writable ticket at
+                // E+1 owned by the still-live source. The destination's open
+                // must not present it as a write grant.
+                let handoff_epoch = self.next_epoch.load(std::sync::atomic::Ordering::SeqCst);
+                return Ok(proto::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: "node-source".to_string(),
+                    epoch: handoff_epoch.saturating_sub(1),
+                    state: proto::VolumeLeaseState::HandoffPrepared as i32,
+                    operation_id: operation_id.to_string(),
+                    purpose: proto::VolumeLeasePurpose::HandoffPrepare as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: 1_700_000_030_000,
+                    handoff_destination_node_id: Some(node_id.to_string()),
+                    handoff_epoch: Some(handoff_epoch),
+                    violation_reason: None,
+                });
             }
             Ok(proto::VolumeLease {
                 volume_id: volume_id.to_string(),
@@ -8964,6 +9703,8 @@ mod tests {
                     backend_class: "nfs".to_string(),
                     locator: "/mnt/chv-shared/vol-del-lease.img".to_string(),
                     options: Default::default(),
+                    purpose: String::new(),
+                    handed_off: false,
                 },
             );
         }
@@ -9026,6 +9767,8 @@ mod tests {
                     backend_class: "nfs".to_string(),
                     locator: "/mnt/chv-shared/vol-del-lease-ok.img".to_string(),
                     options: Default::default(),
+                    purpose: String::new(),
+                    handed_off: false,
                 },
             );
         }
@@ -9845,6 +10588,8 @@ mod tests {
                 backend_class: "nfs".to_string(),
                 locator: format!("/mnt/chv-shared/{volume_id}.img"),
                 options: Default::default(),
+                purpose: String::new(),
+                handed_off: false,
             },
         );
     }
@@ -14005,5 +14750,228 @@ mod tests {
             matches!(err, ChvError::Io { .. }),
             "unexpected error: {err}"
         );
+    }
+
+    /// E09 (contract §4 rule 3, spec §5.6 item 1): a migration destination's
+    /// attach acquires only the prepared ticket and opens stord standby with
+    /// no `VolumeLeaseGrant` — presenting E+1 as write authority would fence
+    /// the still-live source.
+    #[tokio::test]
+    async fn attach_with_handoff_prepare_opens_standby_without_a_grant() {
+        let authority = MockLeaseAuthority::granting(8);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec_json = br#"{"backend_class":"nfs","lease_purpose":"handoff_prepare","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(proto::AttachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: "vol-standby".to_string(),
+                    vm_id: "vm-standby".to_string(),
+                    volume_spec_json: spec_json.to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "standby attach must succeed: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(
+            opens.open_standby.lock().unwrap().as_slice(),
+            [true],
+            "stord must be told this open is standby"
+        );
+        assert_eq!(
+            opens.open_leases.lock().unwrap().as_slice(),
+            [None],
+            "a standby open must not carry a write grant"
+        );
+        assert_eq!(
+            authority.requests.lock().unwrap().as_slice(),
+            [(
+                "vol-standby".to_string(),
+                proto::VolumeLeasePurpose::HandoffPrepare as i32,
+            )],
+            "the destination must acquire the handoff_prepare ticket, not a write lease"
+        );
+        let hint = server
+            .cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-standby")
+            .cloned()
+            .expect("the ticket is cached for a later release/promotion");
+        assert!(hint.is_prepared());
+        assert_eq!(hint.epoch, 8, "the hint names the ticket epoch E+1");
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert_eq!(
+            manager.current_open_epoch("vol-standby"),
+            None,
+            "a prepared hint must never become write authority"
+        );
+        assert_eq!(manager.prepared_open_count("vol-standby"), 1);
+    }
+
+    /// E09: the create path takes the same prepared route for a disk whose
+    /// spec carries `lease_purpose = "handoff_prepare"`.
+    #[tokio::test]
+    async fn create_with_a_handoff_prepare_disk_opens_standby() {
+        let authority = MockLeaseAuthority::granting(8);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        let spec_json = r#"{"name":"vm-standby","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-standby","backend_class":"nfs","lease_purpose":"handoff_prepare","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[]}"#;
+
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-standby".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "standby create must succeed: {:?}",
+            resp.err()
+        );
+
+        assert_eq!(opens.open_standby.lock().unwrap().as_slice(), [true]);
+        assert_eq!(opens.open_leases.lock().unwrap().as_slice(), [None]);
+        assert_eq!(
+            authority.requests.lock().unwrap().as_slice(),
+            [(
+                "vol-standby".to_string(),
+                proto::VolumeLeasePurpose::HandoffPrepare as i32,
+            )]
+        );
+        let hint = server
+            .cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-standby")
+            .cloned()
+            .expect("the prepared hint is recorded");
+        assert!(hint.is_prepared());
+        let manager = server.volume_leases.as_ref().expect("lease manager");
+        assert_eq!(
+            manager.current_open_epoch("vol-standby"),
+            None,
+            "record_grant must not pretend a write grant exists for a prepared disk"
+        );
+    }
+
+    /// E09 (contract §4 rule 8): a VM attached to a volume whose only cached
+    /// authority is a prepared ticket is a standby destination. An explicit
+    /// start must be refused with the stable fence marker before any runtime
+    /// or CP call.
+    #[tokio::test]
+    async fn start_is_refused_while_a_prepared_hint_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(8);
+        // If the prepared short-circuit failed to run, `get` would consume
+        // this row and the refusal would name the CP's answer instead.
+        *authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 8)));
+        let (server, cache, adapter, cache_path) =
+            fenced_start_server(dir.path(), authority.clone(), |cache| {
+                insert_start_hint(cache, "vol-1", 8);
+                cache
+                    .volume_leases
+                    .get_mut("vol-1")
+                    .expect("seed hint")
+                    .purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            })
+            .await;
+
+        assert_start_refused_and_fence_survived(
+            &server,
+            &cache,
+            &cache_path,
+            "prepared handoff ticket",
+        )
+        .await;
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Stopped"),
+            "the runtime start must never be called"
+        );
+        assert!(
+            authority.get_result.lock().unwrap().is_some(),
+            "the prepared refusal must not fall through to a CP check"
+        );
+    }
+
+    /// E09 (spec §5.5/§5.6): shared-storage mode moves memory only. The
+    /// destination already holds standby opens, so the source dispatch must
+    /// carry no disk volumes, authorizations, destination stord endpoint, or
+    /// pause-first. Local pre-copy keeps every field exactly as before.
+    #[test]
+    fn shared_storage_mode_source_dispatches_zero_disk_volumes() {
+        let volumes = vec![crate::migration::MigrationVolume {
+            volume_id: "vol-1".to_string(),
+            attachment_handle: "handle-1".to_string(),
+        }];
+        let authorizations = vec![proto::MigrationVolumeAuthorization {
+            volume_id: "vol-1".to_string(),
+            token: "token-1".to_string(),
+        }];
+        let shared = proto::MigrationConfig {
+            mode: proto::MigrationMode::SharedStorageMemory as i32,
+            pause_first: true,
+            volume_authorizations: authorizations.clone(),
+            ..Default::default()
+        };
+        let built = build_source_disk_config(
+            Some(&shared),
+            volumes.clone(),
+            "10.0.0.2",
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            true,
+        );
+        assert!(
+            built.volumes.is_empty(),
+            "shared-storage mode must not dispatch a disk migration"
+        );
+        assert!(built.volume_authorizations.is_empty());
+        assert!(built.dest_stord_endpoint.is_empty());
+        assert!(!built.pause_first);
+        assert!(built.allow_insecure_unauthenticated);
+        assert_eq!(
+            built.stord_socket,
+            std::path::PathBuf::from("/run/chv/stord/api.sock")
+        );
+
+        let local = proto::MigrationConfig {
+            mode: proto::MigrationMode::LocalPrecopy as i32,
+            pause_first: true,
+            volume_authorizations: authorizations,
+            ..Default::default()
+        };
+        let built = build_source_disk_config(
+            Some(&local),
+            volumes,
+            "10.0.0.2",
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            false,
+        );
+        assert_eq!(built.volumes.len(), 1);
+        assert_eq!(built.volume_authorizations.len(), 1);
+        assert_eq!(built.dest_stord_endpoint, "https://10.0.0.2:50052");
+        assert!(built.pause_first);
     }
 }

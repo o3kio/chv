@@ -49,7 +49,7 @@ pub struct VsockSpec {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct DiskSpec {
     pub volume_id: String,
     #[serde(default)]
@@ -85,6 +85,37 @@ pub struct DiskSpec {
     /// [`DiskSpec::locator_options`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<bool>,
+    /// E09 (contract §4 rule 3): the lease ticket this disk's open is
+    /// performed under. Absent, `null`, and `"write"` mean the historical
+    /// write lease; `"handoff_prepare"` means a migration destination's
+    /// non-writable `E+1` ticket (standby create, no epoch presented to
+    /// stord). Any other value is refused by
+    /// [`DiskSpec::handoff_prepare`]. `skip_serializing_if` keeps a spec
+    /// without the field byte-identical to the pre-E09 shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_purpose: Option<String>,
+}
+
+/// Validate and normalize the agent-side lease purpose carried by a disk
+/// spec (E09, contract §4 rule 3).
+///
+/// Absent/`null`/`"write"` is the ordinary write lease; only
+/// `"handoff_prepare"` selects the migration-destination standby path.
+/// Anything else is refused here rather than guessed at an open site: a
+/// typo must never silently become a write-grant attempt that would fence
+/// the still-live source.
+pub fn lease_purpose_is_handoff_prepare(purpose: Option<&str>) -> Result<bool, ChvError> {
+    match purpose {
+        None | Some("write") => Ok(false),
+        Some("handoff_prepare") => Ok(true),
+        Some(other) => Err(ChvError::InvalidArgument {
+            field: "lease_purpose".to_string(),
+            reason: format!(
+                "NFS_LEASE_INVALID: unknown disk lease_purpose {other:?}; expected \"write\" or \
+                 \"handoff_prepare\""
+            ),
+        }),
+    }
 }
 
 /// Operator-validated export identity for an `nfs`-class volume (ADR-031).
@@ -92,7 +123,7 @@ pub struct DiskSpec {
 /// Mirrors the `nfs` locator options E07.2a's `NfsLocatorSpec` requires.
 /// The fields are strings/bool rather than enums so the spec model stays
 /// serde-tolerant and the backend remains the validating boundary.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub struct NfsVolumeSpec {
     pub mount_path: String,
     pub fsid: String,
@@ -151,6 +182,15 @@ impl DiskSpec {
     /// I/O.
     pub fn direct_io(&self) -> bool {
         self.direct.unwrap_or(false)
+    }
+
+    /// Whether this disk's open uses the migration-destination
+    /// `handoff_prepare` ticket instead of a write lease (E09).
+    ///
+    /// Delegates to [`lease_purpose_is_handoff_prepare`] so the create and
+    /// attach open sites cannot drift from the validation.
+    pub fn handoff_prepare(&self) -> Result<bool, ChvError> {
+        lease_purpose_is_handoff_prepare(self.lease_purpose.as_deref())
     }
 
     /// Locator options for this disk's stord open. `nfs` requires the export
@@ -546,6 +586,7 @@ mod tests {
                 backend_class: None,
                 nfs: None,
                 direct: None,
+                lease_purpose: None,
             }
         );
 
@@ -560,6 +601,7 @@ mod tests {
                 backend_class: Some("lvm".to_string()),
                 nfs: None,
                 direct: None,
+                lease_purpose: None,
             }
         );
         // Re-parsing the same JSON is deterministic (same value back).
@@ -579,6 +621,63 @@ mod tests {
         assert_eq!(set.backend_class_or_local(), "lvm");
     }
 
+    /// E09: the `lease_purpose` field is purely additive on the wire. A spec
+    /// that does not carry it deserializes to `None` and serializes back to
+    /// the exact pre-E09 byte shape (no `lease_purpose` key at all, not a
+    /// `null`), so no existing produce/parse path changes.
+    #[test]
+    fn disk_spec_lease_purpose_absent_is_byte_identical() {
+        let without = r#"{"volume_id":"vol-1","read_only":true,"size_bytes":1024}"#;
+        let parsed: DiskSpec = serde_json::from_str(without).unwrap();
+        assert_eq!(
+            parsed.lease_purpose, None,
+            "an absent field is the write lease, not a prepared one"
+        );
+        assert!(!parsed.handoff_prepare().unwrap());
+
+        // The pre-E09 serialization of the same struct, pinned exactly: the
+        // additive field must not appear at all.
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"volume_id":"vol-1","read_only":true,"size_bytes":1024,"backend_class":null,"nfs":null}"#
+        );
+        assert!(!serialized.contains("lease_purpose"));
+
+        // `null` and the explicit `"write"` spelling are the same write
+        // lease, and only `"handoff_prepare"` selects the prepared path.
+        let null: DiskSpec =
+            serde_json::from_str(r#"{"volume_id":"v","lease_purpose":null}"#).unwrap();
+        assert!(!null.handoff_prepare().unwrap());
+        let write: DiskSpec =
+            serde_json::from_str(r#"{"volume_id":"v","lease_purpose":"write"}"#).unwrap();
+        assert!(!write.handoff_prepare().unwrap());
+        let prepared: DiskSpec =
+            serde_json::from_str(r#"{"volume_id":"v","lease_purpose":"handoff_prepare"}"#).unwrap();
+        assert!(prepared.handoff_prepare().unwrap());
+    }
+
+    /// E09: an unrecognized `lease_purpose` is refused at the one validation
+    /// seam instead of being guessed at an open site (a typo must never
+    /// become a write-grant attempt that fences the live source).
+    #[test]
+    fn disk_spec_refuses_unknown_lease_purpose() {
+        let disk: DiskSpec =
+            serde_json::from_str(r#"{"volume_id":"v","lease_purpose":"handoff"}"#).unwrap();
+        let error = disk.handoff_prepare().unwrap_err();
+        match error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "lease_purpose");
+                assert!(
+                    reason.starts_with("NFS_LEASE_INVALID:"),
+                    "the stable marker must survive: {reason}"
+                );
+                assert!(reason.contains("handoff"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
     fn nfs_spec(mount: &str, fsid: &str, image_type: &str, migratable: bool) -> NfsVolumeSpec {
         NfsVolumeSpec {
             mount_path: mount.to_string(),
@@ -596,6 +695,7 @@ mod tests {
             backend_class: class.map(str::to_string),
             nfs,
             direct: None,
+            lease_purpose: None,
         }
     }
 

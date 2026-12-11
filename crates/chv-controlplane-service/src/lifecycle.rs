@@ -285,6 +285,13 @@ pub struct LifecycleServiceImplementation {
     /// How long `remove_node` waits for graceful stops before escalating to
     /// `ForceStopVm`. Defaults to half of [`Self::removal_timeout`].
     removal_graceful_timeout: Duration,
+    /// E09 §3.3/§5.2: the operator-declared exclusive migration segment, if
+    /// any. `migrate_vm` runs the read-only shared-storage preflight
+    /// synchronously so a deterministic refusal is a 409 on the request
+    /// instead of a journaled operation the caller must poll. Unset means
+    /// every shared-storage request is refused (`MIGRATION_NETWORK_UNISOLATED`),
+    /// matching the orchestrator's dispatch-time gate.
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
 }
 
 /// Control-plane → agent egress for operator relays.
@@ -311,7 +318,16 @@ impl LifecycleServiceImplementation {
             removal_timeout: Duration::from_secs(60),
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
+            migration_network_cidr: None,
         }
+    }
+
+    /// E09: wires the declared migration segment so `migrate_vm` can run the
+    /// shared-storage admission preflight before journaling. The orchestrator
+    /// still re-runs the same read-only checks at dispatch (TOCTOU recheck).
+    pub fn with_migration_network_cidr(mut self, cidr: Option<chv_config::Ipv4Cidr>) -> Self {
+        self.migration_network_cidr = cidr;
+        self
     }
 
     /// Override the bounded removal wait (tests use a short timeout and poll
@@ -381,6 +397,7 @@ impl LifecycleServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: summary.into(),
+                receiver_url: String::new(),
             }),
         }
     }
@@ -3242,8 +3259,37 @@ impl LifecycleService for LifecycleServiceImplementation {
         // touching state, creating an operation, or dispatching anything.
         // Do NOT coerce false to true: that would claim a stop-the-world
         // pause the caller did not request.
+        //
+        // E09 (ADR-033 §3): `shared_storage_memory` is admitted without
+        // pause-first (no disk copy exists to pause for) but MUST refuse
+        // `pause_first=true` with the contract code. An absent/UNSPECIFIED
+        // mode keeps the legacy local-precopy gate byte-identically.
+        let mode_value = request.config.as_ref().map(|c| c.mode).unwrap_or(0);
+        if !crate::migration::MigrationMode::is_valid_proto(mode_value) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "unknown migration mode {mode_value}: expected \
+                 MIGRATION_MODE_LOCAL_PRECOPY or MIGRATION_MODE_SHARED_STORAGE_MEMORY"
+            )));
+        }
         let pause_first = request.config.as_ref().is_some_and(|c| c.pause_first);
-        if !pause_first {
+        let shared_storage = mode_value == proto::MigrationMode::SharedStorageMemory as i32;
+        if shared_storage {
+            if pause_first {
+                return Err(ControlPlaneServiceError::ClusterApi {
+                    // `chv-live-migration-v1` §5.1 lists this code among the
+                    // preflight refusals, and the contract maps those to
+                    // FAILED_PRECONDITION/409. Keep the code and the status
+                    // together here so the two surfaces cannot drift.
+                    status: 409,
+                    code: chv_errors::ErrorCode::MIGRATION_PAUSE_FIRST_UNSUPPORTED.to_string(),
+                    message: "pause_first=true is not supported with \
+                              mode=shared_storage_memory; shared-storage migration transfers \
+                              memory only, so pause-first has no disk copy to protect. Send \
+                              pause_first=true only with mode=local_precopy"
+                        .into(),
+                });
+            }
+        } else if !pause_first {
             return Err(ControlPlaneServiceError::InvalidArgument(
                 "live/concurrent-write migration is not supported until #394 is proven; \
                  set pause_first=true (stop-the-world)"
@@ -3329,16 +3375,85 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
+        // `chv-live-migration-v1` §6.1: an idempotent replay must return the
+        // operation it already accepted, even if the freshness-sensitive
+        // admission checks would now refuse. Heartbeats, inventory and
+        // observed state can expire while a caller retries a lost response;
+        // running the preflight first would turn a successful accept into an
+        // unreplayable 409. Only a genuinely new request runs the preflight.
+        // `meta.operation_id` is the caller's idempotency token; the journal
+        // stores it as `request:<token>` and assigns its own operation id.
+        let replay_of_accepted_request = if meta.operation_id.trim().is_empty() {
+            false
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                r#"SELECT 1
+                     FROM operations
+                    WHERE idempotency_key = ?
+                      AND operation_type = 'MigrateVm'
+                      AND resource_kind = 'vm'
+                      AND resource_id = ?"#,
+            )
+            .bind(format!("request:{}", meta.operation_id.trim()))
+            .bind(vm_id.as_str())
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to look up the replayed migration operation: {e}"
+                ))
+            })?
+            .is_some()
+        };
+
+        // E09 (ADR-033 §4 check 14, contract §3.3/§5.2): every deterministic
+        // shared-storage admission check runs here, read-only, before the
+        // operation is journaled. A refusal is then `FAILED_PRECONDITION`/409
+        // on the request instead of a failed operation the caller has to poll
+        // — and the dispatcher must not retry it. The state machine re-runs
+        // the same checks at dispatch as the fenced TOCTOU recheck.
+        //
+        // An idempotent replay of an already-accepted request skips these
+        // checks (see `replay_of_accepted_request` above): freshness can
+        // expire while the caller retries, and §6.1 requires the replay to
+        // return the accepted operation.
+        if shared_storage && !replay_of_accepted_request {
+            crate::migration_shared::preflight_shared_request(
+                self.operation_repo.pool(),
+                self.migration_network_cidr,
+                vm_id.as_str(),
+                &request.source_node_id,
+                &request.destination_node_id,
+            )
+            .await
+            .map_err(|e| match e {
+                chv_errors::ChvError::Precondition { code, reason } => {
+                    ControlPlaneServiceError::ClusterApi {
+                        status: 409,
+                        code,
+                        message: reason,
+                    }
+                }
+                other => ControlPlaneServiceError::Internal(format!(
+                    "failed to preflight shared-storage migration: {other}"
+                )),
+            })?;
+        }
+
         // Issue #394 Option C: the operator's stop-the-world opt-in must
         // ride the migration metadata built below (source/dest plus the
         // optional `pause_first=true` key); the orchestrator rebuilds the
         // config from it via `from_correlation_id`. Dropping the key here
         // would silently downgrade the request to quiescent-assumed.
+        let mode_suffix = crate::migration::MigrationMode::from_proto(mode_value)
+            .map(|mode| format!(":mode={}", mode.as_str()))
+            .unwrap_or_default();
         let correlation_id = format!(
-            "source={}:dest={}{}",
+            "source={}:dest={}{}{}",
             request.source_node_id,
             request.destination_node_id,
-            if pause_first { ":pause_first=true" } else { "" }
+            if pause_first { ":pause_first=true" } else { "" },
+            mode_suffix,
         );
         // Write the discriminator in the same INSERT as the operation. The
         // migration state machine reads source/dest/config from

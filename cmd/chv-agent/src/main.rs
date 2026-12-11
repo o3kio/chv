@@ -1779,6 +1779,74 @@ fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
         .unwrap_or(true)
 }
 
+/// Resolve `[migration] advertise_address` once for inventory and the
+/// destination role (E09 §5.7).
+///
+/// `load_agent_config` already validated it, so an error here only means a
+/// programmatically constructed config skipped validation. Never substitute a
+/// management/interface address: log and report "not advertised", which
+/// refuses every shared-storage migration involving this node.
+fn parsed_migration_advertise_addr(config: &AgentConfig) -> Option<std::net::Ipv4Addr> {
+    match config.migration.parsed_advertise_address() {
+        Ok(addr) => addr,
+        Err(error) => {
+            warn!(
+                error = %error,
+                "invalid [migration] advertise_address; not advertising or binding a migration address"
+            );
+            None
+        }
+    }
+}
+
+/// Seed the runtime bookkeeping for VM VMMs adopted at startup.
+///
+/// This is the missing half of `adopt_running_vms`: the adapter rebuilds the
+/// process map, this restores the runtime records telemetry and reconciliation
+/// read. Only VMs with a desired-state fragment are recovered (the fragment
+/// supplies the generation and sizing); the state comes from Cloud Hypervisor,
+/// and a VMM that cannot answer is skipped rather than guessed at.
+async fn recover_adopted_vm_records(
+    adapter: &ProcessCloudHypervisorAdapter,
+    vm_runtime: &VmRuntime,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) {
+    for vm_id in adapter.tracked_vm_ids().await {
+        let Some(state) = adapter.observed_vm_state(&vm_id).await else {
+            warn!(
+                vm_id = %vm_id,
+                "adopted vm did not answer vm.info; leaving its runtime record unset"
+            );
+            continue;
+        };
+        let recovered = {
+            let cache = cache.lock().await;
+            cache.vm_fragments.get(&vm_id).and_then(|fragment| {
+                let raw = std::str::from_utf8(&fragment.spec_json).ok()?;
+                let spec = chv_agent_core::spec::VmSpec::from_json(raw).ok()?;
+                Some((fragment.generation.clone(), spec.cpus, spec.memory_bytes))
+            })
+        };
+        let Some((generation, cpus, memory_bytes)) = recovered else {
+            warn!(
+                vm_id = %vm_id,
+                "adopted vm has no decodable desired-state fragment; leaving its runtime record unset"
+            );
+            continue;
+        };
+        let runtime_status = VmRuntime::runtime_status_from_ch_state(&state);
+        vm_runtime
+            .record_adopted(&vm_id, generation, cpus, memory_bytes, runtime_status)
+            .await;
+        info!(
+            vm_id = %vm_id,
+            state = %state,
+            runtime_status = %runtime_status,
+            "recovered adopted vm runtime record"
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
@@ -1894,7 +1962,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let reporter = InventoryReporter::new(&cache.node_id, &hostname)
                         .with_stord_backend(stord_backend.clone())
                         .with_authority_mode(config.authority_mode.clone())
-                        .with_agent_grpc(config.agent.grpc.clone());
+                        .with_agent_grpc(config.agent.grpc.clone())
+                        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
                     // Best-effort fabric identity (ADR-021): nwd may not be
                     // up yet during enrollment; the empty identity is
                     // reported then and re-sent on the periodic inventory
@@ -1998,6 +2067,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm_runtime = VmRuntime::new(adapter.clone());
 
     let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+    // E09 lab finding: startup adoption rebuilds the adapter's process map but
+    // not the runtime bookkeeping. Without this, an agent restart makes
+    // reconciliation treat a live VM as missing (and try to re-create it over
+    // its own VMM), `start_vm` fail with NotFound, and telemetry stop
+    // refreshing the control plane's observed state. Seed the record from the
+    // state Cloud Hypervisor itself reports plus the desired-state fragment.
+    recover_adopted_vm_records(&process_adapter, &vm_runtime, &cache).await;
 
     // E01.3a §5 (upgrade window): a control plane upgraded before its agents
     // already minted a `server_certificate_serial` for a keypair this node
@@ -2125,6 +2202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_stord_backend(stord_backend.clone())
     .with_volume_leases(volume_leases.clone())
+    .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
@@ -2423,7 +2501,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inventory_reporter = InventoryReporter::new(&node_id, hostname)
         .with_stord_backend(stord_backend.clone())
         .with_authority_mode(config.authority_mode.clone())
-        .with_agent_grpc(config.agent.grpc.clone());
+        .with_agent_grpc(config.agent.grpc.clone())
+        .with_migration_advertise_addr(parsed_migration_advertise_addr(&config));
     let mut tick_count = 0u64;
     let mut consecutive_health_failures = 0u32;
     let mut consecutive_reconcile_failures: u32 = 0;
@@ -2512,6 +2591,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("connectivity restored; pending control-plane messages drain on this tick");
         }
         prev_connectivity = current_connectivity;
+
+        // Publish the outbound tracker state on the cache the inbound RPC
+        // server reads. The split-brain guards in `create_vm`/`migrate_vm`
+        // consult `cache.connectivity_state`; it starts `Disconnected` and
+        // was only ever written by test helpers, so every direct gRPC create
+        // or migrate saw a permanently "unreachable" control plane even
+        // while heartbeats succeeded. That refused real live migrations at
+        // the destination with a misleading split-brain error.
+        {
+            let mut cache = cache.lock().await;
+            cache.connectivity_state = current_connectivity;
+        }
 
         // #582: drain the pending control-plane queue on every tick
         // while connected — migration progress reports (and other
@@ -3429,6 +3520,8 @@ mod tests {
                 backend_class: "nfs".to_string(),
                 locator: "/mnt/chv-shared/vol-1.img".to_string(),
                 options: std::collections::HashMap::new(),
+                purpose: String::new(),
+                handed_off: false,
             },
         );
         saved.record_lease_fence(
@@ -3654,6 +3747,7 @@ mod tests {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "bootstrap reported".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }

@@ -148,6 +148,25 @@ Runtime: `MIGRATION_PRECONDITION_FAILED` (re-preflight),
 - Evidence (proposed): `docs/evidence/cluster-1.0/E09-live-migration.md` with the run
   matrix, blackout percentiles, and rollback results.
 
+### 9.1 Lane split (E09-lab vs E09-qual)
+
+The program is delivered in two lanes so the functional work is not blocked on
+hardware:
+
+- **E09-lab** (this phase): the two-node nested-KVM lab on a real NFS export and
+  a dedicated migration tunnel. It proves the phase machine, the
+  `handoff_prepared` → pause → activate handoff, standby create + `direct=true`
+  + `memory.shared=true`, dual dispatch, cutover bookkeeping, `NeedsAttention`
+  after `send_migration`, and the no-source-resume rule. It claims **no**
+  blackout SLO and **no** multi-host qualification.
+- **E09-qual** (after E03): the 3- and 5-node lanes, the 100-migration runs, the
+  blackout p99 claims, split-VM injection at scale, and the capability claim.
+  E03's VLAN lane is a hard dependency because preflight check 8 needs the
+  network realization on both sides.
+
+Nothing in E09-lab may be reported as production readiness; the evidence doc
+records the lane explicitly.
+
 ## 10. Risks and rollback
 
 - Risk: two hosts write the same disk. Mitigation: the destination gets only a

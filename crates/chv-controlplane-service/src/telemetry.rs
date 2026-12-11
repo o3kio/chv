@@ -144,6 +144,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: gen.to_string(),
                 error_code: "".into(),
                 human_summary: SUMMARY_NODE_STATE_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -220,6 +221,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: gen.to_string(),
                 error_code: "".into(),
                 human_summary: SUMMARY_VM_STATE_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -268,6 +270,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: gen.to_string(),
                 error_code: "".into(),
                 human_summary: SUMMARY_VOLUME_STATE_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -330,6 +333,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: gen.to_string(),
                 error_code: "".into(),
                 human_summary: SUMMARY_NETWORK_STATE_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -403,6 +407,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_EVENT_PUBLISHED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -495,6 +500,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_ALERT_PUBLISHED.into(),
+                receiver_url: String::new(),
             }),
         })
     }
@@ -556,6 +562,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: "migration progress updated".into(),
+                receiver_url: String::new(),
             }),
         })
     }

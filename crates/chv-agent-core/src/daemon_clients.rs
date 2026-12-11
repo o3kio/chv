@@ -115,6 +115,7 @@ impl StordClient {
         backend_class: &str,
         locator: &str,
         lease: Option<VolumeLeaseGrant>,
+        standby: bool,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         self.open_volume_with_options(
@@ -123,11 +124,17 @@ impl StordClient {
             locator,
             std::collections::HashMap::new(),
             lease,
+            standby,
             operation_id,
         )
         .await
     }
 
+    // The standby flag (E09) makes the option-carrying form exceed the
+    // argument lint. The open site already threads class/locator/options/
+    // lease/standby as a coherent unit; a struct would only move the same
+    // fields and obscure the one call shape stord validates.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_volume_with_options(
         &mut self,
         volume_id: &str,
@@ -135,6 +142,7 @@ impl StordClient {
         locator: &str,
         mut options: std::collections::HashMap<String, String>,
         lease: Option<VolumeLeaseGrant>,
+        standby: bool,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
         options
@@ -158,6 +166,10 @@ impl StordClient {
             // E07.3: a class-`nfs` open must carry the committed CP grant;
             // non-`nfs` callers pass `None` and keep the historical bytes.
             lease,
+            // E09: a migration destination's standby create presents NO grant
+            // and sets this flag so stord never compares/writes the witness
+            // epoch (a `E+1` epoch here would fence the live source).
+            standby,
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
@@ -1755,6 +1767,14 @@ mod tests {
         /// destination at its admission ceiling whose slot is later
         /// released, so the agent's bounded retry can be exercised.
         resource_exhausted_first: std::sync::atomic::AtomicU32,
+        /// E09: capture the `OpenVolumeRequest` so a test can pin that the
+        /// client's `standby` argument reaches the wire field. `None` keeps
+        /// the historical `unimplemented` stub for every other test.
+        capture_open: Option<
+            std::sync::Arc<
+                std::sync::Mutex<Option<chv_stord_api::chv_stord_api::OpenVolumeRequest>>,
+            >,
+        >,
     }
 
     #[tonic::async_trait]
@@ -1773,9 +1793,26 @@ mod tests {
         // Stub remaining methods
         async fn open_volume(
             &self,
-            _req: Request<chv_stord_api::chv_stord_api::OpenVolumeRequest>,
+            req: Request<chv_stord_api::chv_stord_api::OpenVolumeRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::OpenVolumeResponse>, Status> {
-            Err(Status::unimplemented(""))
+            let Some(capture) = &self.capture_open else {
+                return Err(Status::unimplemented(""));
+            };
+            let inner = req.into_inner();
+            *capture.lock().unwrap() = Some(inner.clone());
+            Ok(Response::new(
+                chv_stord_api::chv_stord_api::OpenVolumeResponse {
+                    result: Some(chv_stord_api::chv_stord_api::Result {
+                        status: "OK".to_string(),
+                        error_code: "OK".to_string(),
+                        human_summary: String::new(),
+                    }),
+                    volume_id: inner.volume_id,
+                    attachment_handle: "handle-1".to_string(),
+                    export_kind: String::new(),
+                    export_path: String::new(),
+                },
+            ))
         }
         async fn close_volume(
             &self,
@@ -2226,6 +2263,7 @@ mod tests {
             capture_trigger: Some(captured.clone()),
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
+            capture_open: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2299,6 +2337,7 @@ mod tests {
             capture_trigger: Some(captured.clone()),
             skew_no_echo: true,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
+            capture_open: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2389,6 +2428,7 @@ mod tests {
             capture_trigger: Some(captured.clone()),
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(resource_exhausted_first),
+            capture_open: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2667,5 +2707,67 @@ mod tests {
         assert_eq!(recorded[0].fabric_domain_id, "fabric-1");
         assert_eq!(recorded[0].peers.len(), 1);
         assert_eq!(recorded[0].peers[0].public_key, "wg-pub-node-2");
+    }
+
+    /// E09: the `standby` argument is the agent's only way to tell stord that
+    /// a migration destination's open carries no epoch. It must reach
+    /// `OpenVolumeRequest.standby` verbatim (`false` keeps the historical
+    /// bytes for every existing caller).
+    #[tokio::test]
+    async fn standby_flag_reaches_open_volume_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service = MockStord {
+                capture_open: Some(captured.clone()),
+                ..MockStord::default()
+            };
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            service,
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut client = StordClient::connect(&socket).await.unwrap();
+        client
+            .open_volume(
+                "vol-standby",
+                "nfs",
+                "/mnt/chv-shared/vol-standby.img",
+                None,
+                true,
+                Some("op-standby"),
+            )
+            .await
+            .expect("standby open succeeds");
+        let request = captured.lock().unwrap().clone().expect("open captured");
+        assert!(request.standby, "the standby flag must reach the wire");
+        assert!(
+            request.lease.is_none(),
+            "a standby open carries no VolumeLeaseGrant"
+        );
+
+        client
+            .open_volume(
+                "vol-write",
+                "nfs",
+                "/mnt/chv-shared/vol-write.img",
+                None,
+                false,
+                Some("op-write"),
+            )
+            .await
+            .expect("write open succeeds");
+        let request = captured.lock().unwrap().clone().expect("open captured");
+        assert!(!request.standby, "an ordinary open keeps standby = false");
     }
 }

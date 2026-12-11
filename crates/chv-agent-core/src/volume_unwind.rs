@@ -43,8 +43,13 @@ struct PreparedVolume {
     /// The stord session handle this path opened. `None` until the open
     /// returns — and forever when the open failed without returning one.
     handle: Option<String>,
-    /// The committed CP epoch the open presents, if any.
+    /// The committed CP epoch the open presents, if any. `None` for a
+    /// prepared handoff standby open, which presents no epoch.
     lease_epoch: Option<u64>,
+    /// E09: this volume was opened standby under a destination's prepared
+    /// handoff ticket. It has no write grant; a confirmed close releases only
+    /// the ticket (the client handles that).
+    prepared: bool,
     /// The class/locator this open used, kept in the cancellation plan so the
     /// cleanup can identify the resource even though the lease hint also
     /// carries them.
@@ -173,6 +178,25 @@ impl PreparedVolumes {
             locator: locator.to_string(),
             attached: false,
             cache_handle_recorded: false,
+            prepared: false,
+        });
+    }
+
+    /// Record a standby open acquired under a prepared handoff ticket (E09).
+    ///
+    /// It deliberately records no `lease_epoch`: a prepared disk has no write
+    /// grant, so the failure accounting must never present one. A confirmed
+    /// close still releases the ticket via the shared release path.
+    pub fn record_prepared(&mut self, volume_id: &str, backend_class: &str, locator: &str) {
+        self.volumes.push(PreparedVolume {
+            volume_id: volume_id.to_string(),
+            handle: None,
+            lease_epoch: None,
+            backend_class: backend_class.to_string(),
+            locator: locator.to_string(),
+            attached: false,
+            cache_handle_recorded: false,
+            prepared: true,
         });
     }
 
@@ -467,12 +491,13 @@ async fn run_cleanup(
                         cache.volume_handles.remove(&volume.volume_id);
                     }
                 }
-                if volume.lease_epoch.is_some() {
+                if volume.lease_epoch.is_some() || volume.prepared {
                     if let Some(manager) = &leases {
                         if let Err(error) = manager.release(&volume.volume_id, &reason).await {
                             tracing::warn!(
                                 vm_id = %vm_id,
                                 volume_id = %volume.volume_id,
+                                prepared = volume.prepared,
                                 error = %error,
                                 "volume lease release while unwinding a prepared VM failed"
                             );

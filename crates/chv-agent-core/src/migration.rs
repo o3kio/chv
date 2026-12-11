@@ -11,7 +11,7 @@ use crate::migration_registry::TransferWindow;
 use crate::vm_runtime::VmRuntime;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -31,6 +31,36 @@ const TRIGGER_ADMISSION_RETRY_ATTEMPTS: u32 = 4;
 const TRIGGER_ADMISSION_RETRY_BASE_DELAY: std::time::Duration =
     std::time::Duration::from_millis(250);
 const TRIGGER_ADMISSION_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// E09 B1 (ADR-033 §5 step 3, contract §4 rule 7): the durable source intent
+/// is written **immediately before** `send-migration` and persisted with the
+/// node cache.
+///
+/// It must not be written earlier: a failure during disk pre-copy is provably
+/// pre-send, and recording then would make a later automatic restart of a
+/// still-authoritative source impossible after a crash. It must not be written
+/// later either: once `send-migration` is invoked the source may already be
+/// streaming, so a restart that resumed the guest would create a second
+/// divergent copy after cutover.
+pub struct SourceIntentSink {
+    cache: Arc<Mutex<crate::cache::NodeCache>>,
+    cache_path: Option<std::path::PathBuf>,
+    destination_node_id: String,
+}
+
+impl SourceIntentSink {
+    pub fn new(
+        cache: Arc<Mutex<crate::cache::NodeCache>>,
+        cache_path: Option<std::path::PathBuf>,
+        destination_node_id: String,
+    ) -> Self {
+        Self {
+            cache,
+            cache_path,
+            destination_node_id,
+        }
+    }
+}
 
 /// The role this agent plays in a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,27 +84,63 @@ pub fn determine_role(
     }
 }
 
-/// Allocate a port from the migration port range (49152-49200).
-/// Returns the bound TcpListener which holds the port reservation.
-/// The caller should extract the port with `.local_addr()` and pass the
-/// listener or drop it only when ready to bind the actual migration socket.
-pub fn allocate_migration_port() -> Result<(u16, TcpListener), &'static str> {
+/// Allocate a port from the migration port range (49152-49200), bound to the
+/// node's configured `[migration] advertise_address`.
+///
+/// E09 §5.7: the receiver binds **exactly** the advertised address, never a
+/// wildcard. Binding `0.0.0.0` would accept the plaintext memory stream on
+/// every interface (including management/public), defeating the migration
+/// network proof. Returns the bound `TcpListener`, which holds the port
+/// reservation; the caller extracts the port with `.local_addr()` and passes
+/// the listener (or drops it only when ready to bind the actual migration
+/// socket).
+pub fn allocate_migration_port(bind_addr: Ipv4Addr) -> Result<(u16, TcpListener), String> {
     for port in MIGRATION_PORT_RANGE_START..=MIGRATION_PORT_RANGE_END {
-        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = TcpListener::bind(SocketAddr::from((bind_addr, port))) {
             return Ok((port, listener));
         }
     }
-    Err("no available migration port in range 49152-49200")
+    Err("no available migration port in range 49152-49200".to_string())
 }
 
-/// Build a receiver URL for the destination agent.
-pub fn build_receiver_url(port: u16) -> String {
-    format!("tcp://0.0.0.0:{}", port)
+/// Build a receiver URL for the destination agent from the address the
+/// listener actually bound. Never `0.0.0.0` (E09 §5.7).
+pub fn build_receiver_url(bind_addr: Ipv4Addr, port: u16) -> String {
+    format!("tcp://{}:{}", bind_addr, port)
 }
 
 /// Build a destination URL for the source agent to connect to.
 pub fn build_destination_url(dest_host: &str, port: u16) -> String {
     format!("tcp://{}:{}", dest_host, port)
+}
+
+/// E09: choose the source's destination URL.
+///
+/// The destination agent binds a receiver socket and reports its URL in the
+/// `MigrateVm` ack; the CP forwards a non-empty value in
+/// `MigrationConfig.receiver_url`. An empty value (legacy CP or a peer that
+/// did not bind) keeps the fixed-port fallback, so pre-E09 dispatches are
+/// byte-identical.
+pub fn resolve_destination_url(dest_host: &str, config_receiver_url: &str) -> String {
+    if config_receiver_url.is_empty() {
+        build_destination_url(dest_host, DEFAULT_MIGRATION_PORT)
+    } else {
+        config_receiver_url.to_string()
+    }
+}
+
+/// E09: the source arm's destination URL, read from the dispatched
+/// `MigrationConfig.receiver_url` (the destination agent's bound endpoint).
+pub fn resolve_source_destination_url(
+    dest_host: &str,
+    config: Option<&proto::MigrationConfig>,
+) -> String {
+    resolve_destination_url(
+        dest_host,
+        config
+            .map(|config| config.receiver_url.as_str())
+            .unwrap_or(""),
+    )
 }
 
 /// Extract the destination host address from the MigrateVmRequest.
@@ -136,6 +202,12 @@ pub fn spawn_destination_migration(
 
         match result {
             Ok(()) => {
+                // E09 §5.1: Cloud Hypervisor's receiver resumes the guest as
+                // part of accepting the final state, so no `start_vm` observes
+                // the transition. Record it here or reconciliation sees the
+                // standby record as `Created` and starts an already-running
+                // VM. A missing record is left alone (`mark_running` no-ops).
+                vm_runtime.mark_running(&vm_id).await;
                 info!(
                     vm_id = %vm_id,
                     operation_id = %operation_id,
@@ -150,6 +222,24 @@ pub fn spawn_destination_migration(
                     error = %e,
                     "destination agent: receive-migration failed"
                 );
+                // A *definitive* receive failure means Cloud Hypervisor
+                // aborted the migration and the source resumed, so this
+                // standby VMM holds no guest. Leaving it behind keeps a live
+                // VMM on the destination: the retry's standby create is
+                // refused (`ensure_no_live_vmm`), and the control plane reads
+                // that as `MIGRATION_DEST_CONFLICT` forever. `is_outcome_unknown`
+                // is excluded deliberately — the receive worker may still be
+                // running and committing, so its VMM must survive.
+                if !is_outcome_unknown(&e) {
+                    if let Err(cleanup) = vm_runtime.delete_vm(&vm_id, Some(&operation_id)).await {
+                        warn!(
+                            vm_id = %vm_id,
+                            operation_id = %operation_id,
+                            error = %cleanup,
+                            "destination agent: failed to remove the aborted standby VMM"
+                        );
+                    }
+                }
                 Err(e.to_string())
             }
         }
@@ -664,6 +754,7 @@ pub async fn source_migration_with_disk_precopy(
     progress_reporter: Option<ProgressReporter>,
     cancel_token: CancellationToken,
     transfer: Arc<TransferWindow>,
+    intent: Option<SourceIntentSink>,
 ) -> Result<(), String> {
     info!(
         vm_id = %vm_id,
@@ -694,26 +785,38 @@ pub async fn source_migration_with_disk_precopy(
     // Phase boundary 1: before stord connect.
     check_cancel!("pre-stord-connect");
 
-    // Phase 1: Disk pre-copy
-    let mut stord_client = match StordClient::connect(Path::new(&disk_config.stord_socket)).await {
-        Ok(client) => client,
-        Err(e) => {
-            error!(
-                vm_id = %vm_id,
-                operation_id = %operation_id,
-                error = %e,
-                "source agent: failed to connect to local stord for disk pre-copy"
-            );
-            return Err(format!(
-                "disk pre-copy failed: cannot connect to stord: {e}"
-            ));
-        }
+    // Phase 1: Disk pre-copy. Shared-storage mode moves memory only, so the
+    // volume list is empty and there is no stord work at all. Do not even
+    // connect: a shared migration must not depend on stord being running,
+    // prepared, or reachable (E09 review M1).
+    let mut stord_client = if disk_config.volumes.is_empty() {
+        None
+    } else {
+        Some(
+            match StordClient::connect(Path::new(&disk_config.stord_socket)).await {
+                Ok(client) => client,
+                Err(e) => {
+                    error!(
+                        vm_id = %vm_id,
+                        operation_id = %operation_id,
+                        error = %e,
+                        "source agent: failed to connect to local stord for disk pre-copy"
+                    );
+                    return Err(format!(
+                        "disk pre-copy failed: cannot connect to stord: {e}"
+                    ));
+                }
+            },
+        )
     };
 
     let mut volume_migrations: Vec<(String, String)> = Vec::new();
     // (volume_id, migration_id)
 
     if !disk_config.volumes.is_empty() {
+        let stord_client = stord_client
+            .as_mut()
+            .expect("stord client is connected for a non-empty disk migration");
         info!(
             vm_id = %vm_id,
             operation_id = %operation_id,
@@ -744,7 +847,7 @@ pub async fn source_migration_with_disk_precopy(
             );
 
             let migration_id = match trigger_disk_migration_with_admission_retry(
-                &mut stord_client,
+                stord_client,
                 volume,
                 &disk_config.dest_stord_endpoint,
                 &migration_authorization,
@@ -785,7 +888,7 @@ pub async fn source_migration_with_disk_precopy(
         // drives the pause/resume handshake with stord and best-effort
         // resumes the VM on every post-pause failure path.
         run_disk_precopy_poll(
-            &mut stord_client,
+            stord_client,
             &volume_migrations,
             std::time::Duration::from_secs(5),
             disk_config.pause_first,
@@ -828,6 +931,7 @@ pub async fn source_migration_with_disk_precopy(
         progress_reporter.as_ref(),
         &mut pause_guard,
         &transfer,
+        intent.as_ref(),
     )
     .await
 }
@@ -850,6 +954,7 @@ async fn send_memory_migration(
     progress_reporter: Option<&ProgressReporter>,
     pause_guard: &mut PausedVmGuard,
     transfer: &TransferWindow,
+    intent: Option<&SourceIntentSink>,
 ) -> Result<(), String> {
     // Phase 2: Memory migration
     info!(
@@ -887,6 +992,44 @@ async fn send_memory_migration(
         pause_guard.resume_if_paused().await;
         return Err("migration cancelled before memory migration".to_string());
     }
+
+    // E09 B1: the durable intent MUST be on disk before `send-migration` can
+    // reach the VMM. If it cannot be persisted, fail closed *pre-send*: undo
+    // the in-memory record, end the transfer window, and resume a source the
+    // disk phase may have paused. Nothing has been sent, so this is safe.
+    if let Some(sink) = intent {
+        let persisted = {
+            let mut cache = sink.cache.lock().await;
+            cache.record_migration_intent(
+                vm_id,
+                operation_id,
+                &sink.destination_node_id,
+                chv_common::now_unix_ms(),
+            );
+            match &sink.cache_path {
+                Some(path) => cache.save(path).await.map_err(|e| e.to_string()),
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = persisted {
+            tracing::error!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                error = %e,
+                "source agent: failed to persist the migration intent; refusing send-migration"
+            );
+            {
+                let mut cache = sink.cache.lock().await;
+                cache.clear_migration_intent_for(vm_id, operation_id);
+            }
+            transfer.end();
+            pause_guard.resume_if_paused().await;
+            return Err(format!(
+                "failed to persist the migration intent before send-migration: {e}"
+            ));
+        }
+    }
+
     let send_result = vm_runtime
         .send_migration(vm_id, destination_url, Some(operation_id))
         .await;
@@ -933,7 +1076,46 @@ async fn send_memory_migration(
             // leave the VM paused for the reaper / operator (the sealed window
             // keeps the cancel unconfirmed).
             settle_paused_source_after_send_failure(&e, pause_guard, vm_id, operation_id).await;
+            // E09 B1: the durable intent exists to stop this node from being
+            // the source of two streams. When the VMM answers definitively, it
+            // is no longer sending and the source has just been resumed as the
+            // writer, so the handoff cannot complete: keeping the intent would
+            // permanently refuse every later dispatch for this VM on this
+            // node. It is kept on an unknown outcome, where the transfer may
+            // still be live, and on success, where the point of no return was
+            // crossed.
+            if source_should_resume_after_send_failure(&e) {
+                if let Some(sink) = intent {
+                    clear_persisted_migration_intent(sink, vm_id, operation_id).await;
+                }
+            }
             Err(format!("memory migration failed: {e}"))
+        }
+    }
+}
+
+/// Clear this node's durable migration intent if `operation_id` still owns it.
+///
+/// Operation-scoped: a stale task that finishes late must never clear a newer
+/// attempt's intent. A failed persistence is logged and left fail-closed (the
+/// on-disk intent keeps blocking automatic starts until the next write).
+async fn clear_persisted_migration_intent(
+    sink: &SourceIntentSink,
+    vm_id: &str,
+    operation_id: &str,
+) {
+    let mut cache = sink.cache.lock().await;
+    if !cache.clear_migration_intent_for(vm_id, operation_id) {
+        return;
+    }
+    if let Some(path) = sink.cache_path.as_ref() {
+        if let Err(e) = cache.save(path).await {
+            tracing::warn!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                error = %e,
+                "source agent: cleared the in-memory migration intent but could not persist it"
+            );
         }
     }
 }
@@ -1032,27 +1214,73 @@ mod tests {
     }
 
     #[test]
-    fn allocate_port_succeeds() {
+    fn allocate_port_binds_the_advertised_address() {
         // This test may fail if all ports in range are busy, but should work in CI.
-        let result = allocate_migration_port();
+        let bind_addr = Ipv4Addr::new(127, 0, 0, 1);
+        let result = allocate_migration_port(bind_addr);
         assert!(result.is_ok());
         let (port, listener) = result.unwrap();
         assert!(port >= MIGRATION_PORT_RANGE_START);
         assert!(port <= MIGRATION_PORT_RANGE_END);
-        // The listener holds the port open — verify it matches
-        assert_eq!(listener.local_addr().unwrap().port(), port);
+        // The listener holds the port open — verify it matches and the bind
+        // is the exact advertised address, never a wildcard.
+        let local = listener.local_addr().unwrap();
+        assert_eq!(local.port(), port);
+        assert_eq!(local.ip(), bind_addr);
+        assert!(!local.ip().is_unspecified());
     }
 
     #[test]
-    fn build_receiver_url_format() {
-        let url = build_receiver_url(49155);
-        assert_eq!(url, "tcp://0.0.0.0:49155");
+    fn build_receiver_url_uses_the_bound_address() {
+        let url = build_receiver_url(Ipv4Addr::new(10, 44, 0, 11), 49155);
+        assert_eq!(url, "tcp://10.44.0.11:49155");
     }
 
     #[test]
     fn build_destination_url_format() {
         let url = build_destination_url("192.168.1.10", 49155);
         assert_eq!(url, "tcp://192.168.1.10:49155");
+    }
+
+    #[test]
+    fn resolve_destination_url_prefers_the_supplied_receiver_url() {
+        assert_eq!(
+            resolve_destination_url("node-b", "tcp://0.0.0.0:49177"),
+            "tcp://0.0.0.0:49177",
+            "a supplied receiver URL must win over the fixed-port fallback"
+        );
+        assert_eq!(
+            resolve_destination_url("node-b", ""),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an empty receiver URL keeps the legacy fallback"
+        );
+    }
+
+    /// E09: the source arm consumes the receiver URL carried on the
+    /// dispatched config. An absent config or an empty field is the legacy
+    /// fixed-port path.
+    #[test]
+    fn resolve_source_destination_url_reads_the_dispatched_config() {
+        let config = proto::MigrationConfig {
+            receiver_url: "tcp://10.1.2.3:49201".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_source_destination_url("node-b", Some(&config)),
+            "tcp://10.1.2.3:49201",
+            "the source must use the destination's bound receiver URL"
+        );
+        assert_eq!(
+            resolve_source_destination_url("node-b", None),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an absent config keeps the legacy fallback"
+        );
+        let empty = proto::MigrationConfig::default();
+        assert_eq!(
+            resolve_source_destination_url("node-b", Some(&empty)),
+            format!("tcp://node-b:{DEFAULT_MIGRATION_PORT}"),
+            "an empty receiver URL keeps the legacy fallback"
+        );
     }
 
     #[test]
@@ -1587,6 +1815,7 @@ mod tests {
             task.abort_handle(),
             CancellationToken::new(),
             transfer.clone(),
+            std::time::Instant::now(),
         );
         assert!(registry.cancel("op-timeout"));
         assert!(
@@ -1721,6 +1950,7 @@ mod tests {
                 None,
                 &mut guard,
                 &transfer,
+                None,
             )
             .await
             .expect_err("the mock must report an unknown outcome");
@@ -1803,6 +2033,36 @@ mod tests {
         assert!(!transfer.in_progress());
     }
 
+    /// E09: the destination's successful `receive-migration` resumes the guest
+    /// inside Cloud Hypervisor, so the runtime record must be promoted to
+    /// `Running` without a `start_vm` call. Before the fix it stayed `Created`
+    /// and reconciliation started an already-running VM.
+    #[tokio::test]
+    async fn destination_success_marks_the_runtime_running() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        assert_eq!(rt.get("vm-1").await.unwrap().runtime_status, "Created");
+
+        let transfer = Arc::new(TransferWindow::default());
+        spawn_destination_migration(
+            rt.clone(),
+            "vm-1".to_string(),
+            "op-1".to_string(),
+            "tcp://127.0.0.1:1".to_string(),
+            transfer,
+        )
+        .await
+        .expect("task joins")
+        .expect("the mock receive succeeds");
+
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "the resumed destination must not stay Created"
+        );
+        assert_eq!(rt.consecutive_failures("vm-1").await, 0);
+    }
+
     /// The success and definitive-failure arms must end (not seal) the window.
     /// A stuck `TRANSFER_ACTIVE` would make a cancel that lands while the entry
     /// is still tracked return `Unavailable` and skip the registry's delayed
@@ -1824,6 +2084,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect("the mock send succeeds");
@@ -1854,6 +2115,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect_err("the mock reports a definitive failure");
@@ -1867,6 +2129,183 @@ mod tests {
             rt.get("vm-1").await.unwrap().runtime_status,
             "Running",
             "a definitive failure must resume the source"
+        );
+    }
+
+    /// Review B1: the source intent must be durable on disk before the VMM
+    /// send is invoked, so an agent restart cannot resurrect the source.
+    #[tokio::test]
+    async fn source_send_persists_the_migration_intent_before_dispatch() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect("the mock send succeeds");
+
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("the intent was persisted");
+        let intent = persisted
+            .migration_intent("vm-1")
+            .expect("the intent survives a restart");
+        assert_eq!(intent.operation_id, "op-1");
+        assert_eq!(intent.destination_node_id, "node-2");
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "the in-memory intent matches the durable one"
+        );
+    }
+
+    /// If the intent cannot be persisted, the send must not start. The
+    /// in-memory intent is rolled back and a paused source is resumed.
+    #[tokio::test]
+    async fn source_send_refuses_when_the_intent_cannot_be_persisted() {
+        let (rt, _mock) = test_runtime();
+        create_vm_record(&rt).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory as the cache path makes `save` fail deterministically.
+        let unwritable = dir.path().join("cache-dir");
+        std::fs::create_dir(&unwritable).expect("create directory");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(unwritable), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        let err = send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("an unpersisted intent must refuse the send");
+        assert!(
+            err.contains("failed to persist the migration intent"),
+            "{err}"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_none(),
+            "the failed record must not linger in memory"
+        );
+        assert!(!transfer.in_progress(), "the window must be ended");
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "nothing was sent, so the paused source is resumed"
+        );
+    }
+
+    /// B1: a definitive send failure resumes the source as the writer, so the
+    /// intent must stop refusing later dispatches; the clear is durable and
+    /// operation-scoped.
+    #[tokio::test]
+    async fn definitive_send_failure_clears_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_definitive_failure.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports a definitive failure");
+
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "the source is the writer again"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_none(),
+            "a definitive failure must clear the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_none(),
+            "the cleared intent must be durable"
+        );
+    }
+
+    /// B1: an unknown outcome keeps the intent — the source may still be
+    /// streaming, so no later dispatch may start a second one.
+    #[tokio::test]
+    async fn unknown_send_outcome_keeps_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_timeout.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports an unknown outcome");
+
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "an unknown outcome must keep the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_some(),
+            "an unknown outcome must keep the durable intent"
         );
     }
 
@@ -1890,6 +2329,7 @@ mod tests {
             None,
             &mut guard,
             &transfer,
+            None,
         )
         .await
         .expect_err("a pre-armed cancel must not start send-migration");

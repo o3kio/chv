@@ -382,6 +382,37 @@ async fn acquire_export_witness(
     locator: &BackendLocator,
     request: &proto::OpenVolumeRequest,
 ) -> Result<(), ChvError> {
+    // E09: a standby open is an `nfs`-only, grant-less open that verifies the
+    // source's live witness and leaves it untouched. Refuse it everywhere else
+    // so the flag can never become a way around the write-lease gate.
+    if request.standby {
+        if locator.backend_class != "nfs" {
+            return Err(ChvError::InvalidArgument {
+                field: "standby".to_string(),
+                reason: format!(
+                    "NFS_LEASE_INVALID: standby is only valid for class nfs, got '{}'",
+                    locator.backend_class
+                ),
+            });
+        }
+        if request.lease.as_ref().is_some_and(|grant| {
+            grant.lease_epoch > 0 || !grant.lease_holder_node_id.trim().is_empty()
+        }) {
+            // Presenting `E+1` here would look like the next epoch to the
+            // witness and fence the still-live source.
+            return Err(ChvError::InvalidArgument {
+                field: "standby".to_string(),
+                reason: format!(
+                    "NFS_LEASE_INVALID: standby open of volume {} must not present a lease \
+                     grant; a standby create carries no epoch",
+                    request.volume_id
+                ),
+            });
+        }
+        let witness = LeaseWitness::resolve(locator)?;
+        witness.verify_standby(&request.volume_id).await?;
+        return Ok(());
+    }
     if locator.backend_class != "nfs" {
         return Ok(());
     }
@@ -2295,6 +2326,7 @@ mod tests {
             backend: Some(nfs_locator(mount)),
             policy: None,
             lease,
+            standby: false,
         }
     }
 
@@ -2459,6 +2491,90 @@ mod tests {
         assert!(witness_path(dir.path()).exists());
     }
 
+    /// E09: a standby open is grant-less, verifies the source's live witness,
+    /// and leaves the witness untouched.
+    #[tokio::test]
+    async fn standby_open_accepts_a_live_witness_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+
+        proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap();
+        let before = std::fs::read(witness_path(dir.path())).unwrap();
+
+        let standby = proto::OpenVolumeRequest {
+            standby: true,
+            ..nfs_open_request(dir.path(), None)
+        };
+        let response =
+            proto::storage_service_server::StorageService::open_volume(&svc, Request::new(standby))
+                .await
+                .unwrap()
+                .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+        assert_eq!(status, "OK", "standby open should succeed: {summary}");
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            before,
+            "a standby open must not write, rewrite, or delete the witness"
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_open_refuses_a_presented_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+        let standby = proto::OpenVolumeRequest {
+            standby: true,
+            ..nfs_open_request(dir.path(), Some(lease_grant(2, "node-dst", "op-dst")))
+        };
+
+        let response =
+            proto::storage_service_server::StorageService::open_volume(&svc, Request::new(standby))
+                .await
+                .unwrap()
+                .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_INVALID:"),
+            "a standby open must refuse an epoch: {summary}"
+        );
+        assert!(
+            !witness_path(dir.path()).exists(),
+            "a refused standby open must not write a witness"
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_open_refuses_without_a_live_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+        let standby = proto::OpenVolumeRequest {
+            standby: true,
+            ..nfs_open_request(dir.path(), None)
+        };
+
+        let response =
+            proto::storage_service_server::StorageService::open_volume(&svc, Request::new(standby))
+                .await
+                .unwrap()
+                .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_INVALID:"),
+            "a standby open needs a live held witness: {summary}"
+        );
+    }
+
     #[tokio::test]
     async fn release_volume_lease_refuses_another_nodes_epoch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2518,6 +2634,7 @@ mod tests {
                 }),
                 policy: None,
                 lease: None,
+                standby: false,
             }),
         )
         .await

@@ -274,6 +274,7 @@ mod tests {
                     node_observed_generation: "".to_string(),
                     error_code: "".to_string(),
                     human_summary: "enrolled".to_string(),
+                    receiver_url: String::new(),
                 }),
                 issued_node_id: "node-123".to_string(),
                 certificate_pem: b"cert-pem".to_vec(),
@@ -295,6 +296,7 @@ mod tests {
                     node_observed_generation: "".to_string(),
                     error_code: "".to_string(),
                     human_summary: "rotated".to_string(),
+                    receiver_url: String::new(),
                 }),
                 certificate_pem: b"rotated-cert".to_vec(),
                 private_key_pem: b"rotated-key".to_vec(),
@@ -315,6 +317,7 @@ mod tests {
                     node_observed_generation: "".to_string(),
                     error_code: "".to_string(),
                     human_summary: "reported".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -362,6 +365,7 @@ mod tests {
             agent_advertise_addr: String::new(),
             agent_grpc_port: 0,
             nfs_mount: None,
+            migration_advertise_addr: String::new(),
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

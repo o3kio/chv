@@ -622,6 +622,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_NODE_ENROLLED.into(),
+                receiver_url: String::new(),
             }),
             issued_node_id: node_id.to_string(),
             certificate_pem: identities.client.certificate_pem,
@@ -809,6 +810,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_CERT_ROTATED.into(),
+                receiver_url: String::new(),
             }),
             certificate_pem: identities.client.certificate_pem,
             private_key_pem: identities.client.private_key_pem,
@@ -864,6 +866,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 node_observed_generation: "".into(),
                 error_code: "".into(),
                 human_summary: SUMMARY_BOOTSTRAP_REPORTED.into(),
+                receiver_url: String::new(),
             }),
         })
     }

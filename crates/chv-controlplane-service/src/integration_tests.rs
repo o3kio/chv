@@ -5,8 +5,8 @@
 //! clients (no real gRPC connections or VMs).
 
 use crate::migration::{
-    create_migration_record, update_migration_progress, MigrationConfig, MigrationPhase,
-    MigrationState, PhaseTimeouts,
+    create_migration_record, update_migration_progress, MigrationConfig, MigrationMode,
+    MigrationPhase, MigrationState, PhaseTimeouts,
 };
 use crate::node_client_pool::NodeClientPool;
 use crate::overlay::OverlayManager;
@@ -412,6 +412,7 @@ async fn test_disk_convergence_dirty_block_decrease() {
             total_timeout_seconds: 0,
             timeout_multiplier: 1.0,
             pause_first: false,
+            mode: MigrationMode::LocalPrecopy,
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -949,6 +950,7 @@ async fn test_performance_baseline_block_streaming_throughput() {
             total_timeout_seconds: 0,
             timeout_multiplier: 1.0,
             pause_first: false,
+            mode: MigrationMode::LocalPrecopy,
         },
         bytes_transferred: 0,
         total_bytes: 0,
@@ -1268,6 +1270,7 @@ async fn test_migration_config_roundtrip_via_correlation_id() {
         total_timeout_seconds: 5400,
         timeout_multiplier: 1.0,
         pause_first: false,
+        mode: MigrationMode::LocalPrecopy,
     };
 
     let correlation_id = format!(
@@ -1619,6 +1622,7 @@ mod fabric_dispatch {
                     node_observed_generation: String::new(),
                     error_code: String::new(),
                     human_summary: "fabric plan applied".into(),
+                    receiver_url: String::new(),
                 }),
             }))
         }

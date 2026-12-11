@@ -7,8 +7,9 @@ use crate::overlay::OverlayManager;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
-    HypervisorSettingsRow, NfsMountRepository, NodeRepository, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, StorePool, VolumeLeaseRepository,
+    HypervisorSettingsRow, NfsMountRecord, NfsMountRepository, NodeRepository,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, StorePool,
+    VolumeLeaseRepository,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -253,6 +254,52 @@ fn nfs_capacity_refusal(
     })
 }
 
+/// E07.2b/E09: the single fresh `nfs`-facts resolver for a dispatch surface.
+///
+/// Runs the same fail-closed placement gate the volume create/delete arms
+/// use (`NFS_FACTS_STALE` / `NFS_EXPORT_UNMOUNTED`) and then reads the
+/// validated mount record. The CP `AttachVolume` carrier reuses this so an
+/// `nfs` attach can never shape its export identity from a different (older
+/// or laxer) facts read than the create path.
+///
+/// A refusal is returned as `InvalidArgument { field: "nfs" }`; the
+/// create/delete callers re-map its reason through their own `refuse`
+/// closure so their error class is preserved. Store failures stay
+/// `Internal`.
+pub(crate) async fn resolve_nfs_mount_record(
+    pool: &StorePool,
+    node_id: &str,
+    surface: &str,
+) -> Result<NfsMountRecord, ChvError> {
+    let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid node id on {surface}: {e}"),
+    })?;
+    if let Some(reason) = NodeRepository::new(pool.clone())
+        .node_nfs_placement_rejection(&node, surface)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
+        })?
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "nfs".to_string(),
+            reason,
+        });
+    }
+    NfsMountRepository::new(pool.clone())
+        .get(&node)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
+        })?
+        .ok_or_else(|| ChvError::InvalidArgument {
+            field: "nfs".to_string(),
+            reason: format!(
+                "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
+            ),
+        })
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -276,6 +323,10 @@ pub struct Orchestrator {
     migration_signing_secret: Option<Vec<u8>>,
     migration_token_ttl: Duration,
     allow_insecure_migration_authorization: bool,
+    /// E09 (§5.7): the operator's exclusive migration segment. `None` means
+    /// every shared-storage migration is refused with
+    /// `MIGRATION_NETWORK_UNISOLATED` (fail closed, no default).
+    migration_network_cidr: Option<chv_config::Ipv4Cidr>,
 }
 
 impl Orchestrator {
@@ -304,7 +355,34 @@ impl Orchestrator {
             migration_signing_secret: None,
             migration_token_ttl: chv_common::migration_auth::DEFAULT_MIGRATION_TOKEN_TTL,
             allow_insecure_migration_authorization: false,
+            migration_network_cidr: None,
         }
+    }
+
+    /// Declare the E09 migration-network segment. Unset refuses every
+    /// shared-storage migration at preflight (fail closed).
+    pub fn with_migration_network_cidr(
+        mut self,
+        network_cidr: Option<chv_config::Ipv4Cidr>,
+    ) -> Self {
+        self.migration_network_cidr = network_cidr;
+        self
+    }
+
+    pub(crate) fn store_pool(&self) -> &StorePool {
+        &self.pool
+    }
+
+    pub(crate) fn node_clients(&self) -> &NodeClientPool {
+        &self.node_client_pool
+    }
+
+    pub(crate) fn agent_transport_config(&self) -> &AgentTransportConfig {
+        &self.agent_transport
+    }
+
+    pub(crate) fn migration_network_cidr(&self) -> Option<chv_config::Ipv4Cidr> {
+        self.migration_network_cidr
     }
 
     /// Configure control-plane migration authorization minting (issue #663).
@@ -677,6 +755,35 @@ impl Orchestrator {
                         );
                     }
                     continue;
+                }
+
+                // MigrateVm has its own durable retry classification. A
+                // post-send row must not re-enter the retry arm (the generic
+                // arm has no status guard and would resurrect the Failed
+                // operation), and an in-flight row belongs to recovery or
+                // the reaper, not to a second state machine.
+                if row.operation_type == "MigrateVm" {
+                    let migration_id = format!("mig-{}", row.operation_id);
+                    match crate::migration::migration_retry_disposition(&self.pool, &migration_id)
+                        .await
+                    {
+                        Ok(crate::migration::MigrationRetryDisposition::RestartPreSend) => {}
+                        Ok(disposition) => {
+                            info!(
+                                operation_id = %row.operation_id,
+                                ?disposition,
+                                "migration dispatch is not retryable; leaving the terminal operation"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                operation_id = %row.operation_id,
+                                error = %err,
+                                "failed to classify migration retry; falling back to the generic arm"
+                            );
+                        }
+                    }
                 }
 
                 // Check current retry count
@@ -1228,28 +1335,11 @@ impl Orchestrator {
         if row.volume_storage_class.as_deref() != Some("nfs") {
             return Ok(None);
         }
-        let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
-            reason: format!("invalid node id on {surface}: {e}"),
-        })?;
-        if let Some(reason) = NodeRepository::new(self.pool.clone())
-            .node_nfs_placement_rejection(&node, surface)
+        let record = resolve_nfs_mount_record(&self.pool, node_id, surface)
             .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
-            })?
-        {
-            return Err(refuse(reason));
-        }
-        let record = NfsMountRepository::new(self.pool.clone())
-            .get(&node)
-            .await
-            .map_err(|e| ChvError::Internal {
-                reason: format!("failed to read nfs facts for node {node_id} on {surface}: {e}"),
-            })?
-            .ok_or_else(|| {
-                refuse(format!(
-                    "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface}"
-                ))
+            .map_err(|error| match error {
+                ChvError::InvalidArgument { reason, .. } => refuse(reason),
+                other => other,
             })?;
         if let Some(requested_bytes) = requested_capacity_bytes {
             if let Some(refusal) =
@@ -1482,6 +1572,26 @@ impl Orchestrator {
             "AttachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
                 let vm_id = corr.strip_prefix("vm=").unwrap_or(corr);
+                // E07/E09: an `nfs` attach carries the same fresh export
+                // identity the create carrier does, so the agent's open and
+                // lease hint cannot disagree with the dispatch that minted
+                // (or will later share) the volume.
+                let nfs_spec = if row.volume_storage_class.as_deref() == Some("nfs") {
+                    let record =
+                        resolve_nfs_mount_record(&self.pool, node_id, "volume attach dispatch")
+                            .await?;
+                    Some(AgentNfsSpec {
+                        mount_path: record.mount_path,
+                        fsid: record.fsid,
+                        image_type: row
+                            .volume_image_type
+                            .clone()
+                            .unwrap_or_else(|| "raw".to_string()),
+                        migratable: row.volume_migratable.unwrap_or(false),
+                    })
+                } else {
+                    None
+                };
                 client
                     .attach_volume(
                         node_id,
@@ -1502,6 +1612,7 @@ impl Orchestrator {
                         // file — the #522 delete's DP4 destroy targets
                         // the carrier locator exactly.
                         row.volume_kind.as_deref(),
+                        nfs_spec.as_ref(),
                     )
                     .await
             }
@@ -1919,6 +2030,83 @@ impl Orchestrator {
                 }
 
                 let migration_id = format!("mig-{}", row.operation_id);
+
+                // MigrateVm is retried by the generic dispatch arm below, but
+                // the migration state machine is not resumable. Classify the
+                // row a previous attempt left behind before journaling a new
+                // one:
+                //   * pre-send failure  -> discard it and retry the attempt;
+                //   * send invoked / NeedsAttention / Completed -> terminal,
+                //     never re-run (the guest may already be on the
+                //     destination);
+                //   * non-terminal pre-send -> recovery/reaper owns it, never
+                //     start a second machine.
+                let retry_disposition =
+                    crate::migration::migration_retry_disposition(&self.pool, &migration_id)
+                        .await?;
+                match retry_disposition {
+                    crate::migration::MigrationRetryDisposition::RestartPreSend => {
+                        // Only a terminal pre-send row is safe to replace. A
+                        // no-op delete leaves a fresh operation untouched.
+                        sqlx::query(
+                            "DELETE FROM migrations WHERE migration_id = ? \
+                             AND send_invoked_at IS NULL \
+                             AND phase IN ('Failed', 'RolledBack')",
+                        )
+                        .bind(&migration_id)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to replace a pre-send migration row on retry: {e}"
+                            ),
+                        })?;
+                    }
+                    crate::migration::MigrationRetryDisposition::Terminal
+                    | crate::migration::MigrationRetryDisposition::InFlight => {
+                        let (code, summary) = match retry_disposition {
+                            crate::migration::MigrationRetryDisposition::Terminal => (
+                                "MIGRATION_NEEDS_ATTENTION",
+                                "the previous attempt invoked the source send or is terminal; \
+                                 a new migration must not be started automatically",
+                            ),
+                            _ => (
+                                "MIGRATION_IN_PROGRESS",
+                                "a non-terminal migration row already exists; recovery or the \
+                                 reaper owns it",
+                            ),
+                        };
+                        self.operation_repo
+                            .update_status(&OperationStatusUpdateInput {
+                                operation_id: OperationId::new(row.operation_id.clone()).map_err(
+                                    |e| ChvError::Internal {
+                                        reason: format!("invalid operation_id: {e}"),
+                                    },
+                                )?,
+                                status: OperationStatus::Failed,
+                                error_code: Some(code.into()),
+                                error_message: Some(format!(
+                                    "{code}: migration {} cannot be retried: {summary}",
+                                    migration_id
+                                )),
+                                observed_generation: None,
+                                updated_by: Some("orchestrator".into()),
+                                updated_unix_ms: now_unix_ms(),
+                            })
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                    "failed to terminalise non-retryable migration: {e}"
+                                ),
+                            })?;
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "{code}: migration {migration_id} cannot be retried: {summary}"
+                            ),
+                        });
+                    }
+                }
+
                 // Capture the generation before the migration starts; the
                 // completion CAS refuses if a concurrent placement moved the
                 // VM in the meantime.
@@ -1950,17 +2138,26 @@ impl Orchestrator {
                 // Create migration record in DB
                 crate::migration::create_migration_record(&self.pool, &state).await?;
 
-                // Execute the migration state machine
-                let result = crate::migration::execute_migration(
-                    &self.pool,
-                    &self.node_client_pool,
-                    &self.agent_transport,
-                    &mut state,
-                    self.migration_signing_secret.as_deref(),
-                    self.migration_token_ttl,
-                    self.allow_insecure_migration_authorization,
-                )
-                .await;
+                // Execute the migration state machine. `mode` is durable at
+                // journal time and selects the data path: the legacy
+                // disk-precopy machine or E09's shared-storage memory-only
+                // handoff.
+                let result =
+                    if state.config.mode == crate::migration::MigrationMode::SharedStorageMemory {
+                        crate::migration_shared::execute_shared_storage_migration(self, &mut state)
+                            .await
+                    } else {
+                        crate::migration::execute_migration(
+                            &self.pool,
+                            &self.node_client_pool,
+                            &self.agent_transport,
+                            &mut state,
+                            self.migration_signing_secret.as_deref(),
+                            self.migration_token_ttl,
+                            self.allow_insecure_migration_authorization,
+                        )
+                        .await
+                    };
 
                 // Mark the operation based on migration result
                 let (final_status, error_message) = match &result {
@@ -1976,8 +2173,8 @@ impl Orchestrator {
                             }
                         })?,
                         status: final_status,
-                        error_code: if result.is_err() {
-                            Some("MIGRATION_FAILED".into())
+                        error_code: if let Err(e) = &result {
+                            Some(crate::migration::migration_error_code(e))
                         } else {
                             None
                         },
@@ -2678,6 +2875,33 @@ impl Orchestrator {
 
     /// Build the agent-compatible VmSpec JSON from control-plane DB records.
     pub(crate) async fn build_agent_vm_spec(&self, vm_id: &str) -> Result<String, ChvError> {
+        self.build_agent_vm_spec_inner(vm_id, None, false).await
+    }
+
+    /// E09: build the destination's **standby** spec.
+    ///
+    /// Identical to the ordinary create spec except that the `nfs` export
+    /// identity comes from `destination_node_id` (placement has not moved
+    /// yet) and every disk carries `lease_purpose = "handoff_prepare"`, so
+    /// the agent opens a non-writable `E+1` ticket instead of taking the
+    /// source's write lease. `desired_state` stays the VM's configured value;
+    /// the agent's prepared-hint gate keeps the standby unbooted until the
+    /// control plane activates the handoff.
+    pub(crate) async fn build_destination_standby_spec(
+        &self,
+        vm_id: &str,
+        destination_node_id: &str,
+    ) -> Result<String, ChvError> {
+        self.build_agent_vm_spec_inner(vm_id, Some(destination_node_id), true)
+            .await
+    }
+
+    async fn build_agent_vm_spec_inner(
+        &self,
+        vm_id: &str,
+        nfs_node_override: Option<&str>,
+        standby: bool,
+    ) -> Result<String, ChvError> {
         let vm_row = sqlx::query_as::<_, VmDesiredStateRow>(
             r#"
             SELECT
@@ -2841,14 +3065,12 @@ impl Orchestrator {
             .iter()
             .any(|v| v.storage_class.as_deref() == Some("nfs"));
         let nfs_record = if needs_nfs {
-            let node_id =
-                vm_row
-                    .target_node_id
-                    .as_deref()
-                    .ok_or_else(|| ChvError::InvalidArgument {
-                        field: "nfs".to_string(),
-                        reason: format!("vm {vm_id} has an nfs disk but no target node"),
-                    })?;
+            let node_id = nfs_node_override
+                .or(vm_row.target_node_id.as_deref())
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason: format!("vm {vm_id} has an nfs disk but no target node"),
+                })?;
             let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
                 reason: format!("invalid target node id '{node_id}': {e}"),
             })?;
@@ -2882,6 +3104,20 @@ impl Orchestrator {
         } else {
             None
         };
+
+        if standby
+            && volume_rows
+                .iter()
+                .any(|v| v.storage_class.as_deref() != Some("nfs"))
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "standby".to_string(),
+                reason: format!(
+                    "MIGRATION_UNSUPPORTED_LOCAL_STORAGE: vm {vm_id} has a non-nfs disk; a \
+                     standby handoff create is only valid for shared-storage migration"
+                ),
+            });
+        }
 
         let disks: Vec<AgentDiskSpec> = volume_rows
             .into_iter()
@@ -2921,6 +3157,10 @@ impl Orchestrator {
                     } else {
                         None
                     },
+                    // E09: only the migration-destination standby create
+                    // presents prepared tickets. Every other create keeps
+                    // the pre-E09 wire shape (absent = write lease).
+                    lease_purpose: (standby && is_nfs).then(|| "handoff_prepare".to_string()),
                 }
             })
             .collect();
@@ -3019,11 +3259,23 @@ impl Orchestrator {
             rng_src: Some(vm_row.hv_rng_src.unwrap_or_else(|| global.rng_src.clone())),
             watchdog: Some(vm_row.hv_watchdog.unwrap_or(global.watchdog)),
             landlock_enable: Some(vm_row.hv_landlock_enable.unwrap_or(global.landlock_enable)),
-            serial_mode: Some(
+            // E09 standby: the destination's pre-created VMM must not bind
+            // the serial unix socket. Cloud Hypervisor's receive path
+            // creates the console devices for the *incoming* config before
+            // dropping the ones it already holds, so a standby listener on
+            // the same path makes `UnixListener::bind` fail with
+            // EADDRINUSE and aborts the migration at the Config step
+            // (observed in the lab: "Failed to receive migratable
+            // component snapshot"). The source config carried by the
+            // migration recreates the Socket serial device on the
+            // destination.
+            serial_mode: Some(if standby {
+                "Off".to_string()
+            } else {
                 vm_row
                     .hv_serial_mode
-                    .unwrap_or_else(|| global.serial_mode.clone()),
-            ),
+                    .unwrap_or_else(|| global.serial_mode.clone())
+            }),
             console_mode: Some(
                 vm_row
                     .hv_console_mode
@@ -3336,6 +3588,11 @@ struct AgentDiskSpec {
     /// the pre-E07.2d wire bytes. The CP never sends `Some(false)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     direct: Option<bool>,
+    /// E09 (contract §4 rule 3): `"handoff_prepare"` for a migration
+    /// destination's standby disks. Omitted everywhere else so the
+    /// pre-E09 wire bytes are unchanged (absence means "write").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_purpose: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -4878,6 +5135,7 @@ mod tests {
             backend_class: None,
             nfs: None,
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&spec).unwrap(),
@@ -4894,6 +5152,7 @@ mod tests {
             backend_class: Some("lvm".to_string()),
             nfs: None,
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&lvm).unwrap(),
@@ -4916,6 +5175,7 @@ mod tests {
                 migratable: true,
             }),
             direct: Some(true),
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs).unwrap(),
@@ -4937,6 +5197,7 @@ mod tests {
                 migratable: false,
             }),
             direct: None,
+            lease_purpose: None,
         };
         assert_eq!(
             serde_json::to_vec(&nfs_static).unwrap(),
@@ -7965,6 +8226,7 @@ mod tests {
                 node_observed_generation: String::new(),
                 error_code: String::new(),
                 human_summary: String::new(),
+                receiver_url: String::new(),
             }),
         }
     }
@@ -8227,6 +8489,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume created".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8295,6 +8558,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "vm deleted".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8320,6 +8584,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume deleted".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8345,6 +8610,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "network policy applied".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8395,6 +8661,7 @@ mod tests {
                     node_observed_generation: "1".to_string(),
                     error_code: "".to_string(),
                     human_summary: "volume attached".to_string(),
+                    receiver_url: String::new(),
                 }),
             }))
         }
@@ -8585,6 +8852,7 @@ mod tests {
                         node_observed_generation: String::new(),
                         error_code: String::new(),
                         human_summary: "fabric plan applied".into(),
+                        receiver_url: String::new(),
                     }),
                 })),
             }

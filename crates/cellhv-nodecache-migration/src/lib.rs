@@ -501,6 +501,13 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     lease_fenced_vms: BTreeMap<String, serde_json::Value>,
+    /// E09 B1: durable source migration intents. They describe an in-flight
+    /// agent-side handoff, not Core desired state; the imported VM starts from
+    /// the operator's requested power state, so the field is accepted and
+    /// ignored instead of rejected by `deny_unknown_fields`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    migration_intents: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pending_control_plane: Vec<serde_json::Value>,
     #[serde(default)]

@@ -994,7 +994,7 @@ impl NodeClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn attach_volume(
+    pub(crate) async fn attach_volume(
         &mut self,
         node_id: &str,
         volume_id: &str,
@@ -1004,6 +1004,7 @@ impl NodeClient {
         requested_by: Option<&str>,
         backend_class: Option<&str>,
         volume_kind: Option<&str>,
+        nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::AttachVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1022,7 +1023,12 @@ impl NodeClient {
                 // volume's KIND rides it too, so a standalone volume's
                 // attach opens at the #513 create carrier's locator
                 // instead of the bare-id default's second file.
-                volume_spec_json: volume_attach_spec_json(volume_id, backend_class, volume_kind),
+                volume_spec_json: volume_attach_spec_json(
+                    volume_id,
+                    backend_class,
+                    volume_kind,
+                    nfs,
+                ),
             }),
         };
         let method = "attach_volume";
@@ -1706,6 +1712,47 @@ impl NodeClient {
         result
     }
 
+    /// E09: probe whether the agent knows the VM's VMM. Used to prove the
+    /// destination standby definition exists before dispatching
+    /// `receive-migration` — the legacy create is asynchronous, so the
+    /// `ApplyVmDesiredState` ack only means "fragment stored".
+    ///
+    /// The RPC carries no `RequestMeta`; the transport metadata still carries
+    /// the operation id and node auth token. A failure means "not created yet"
+    /// (or the VMM is wedged); the caller polls with a bounded deadline.
+    pub async fn ping_vmm(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+    ) -> Result<proto::PingVmmResponse, ChvError> {
+        let req = proto::PingVmmRequest {
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let method = "ping_vmm";
+        let span = tracing::info_span!("ping_vmm", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .ping_vmm(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     pub async fn resume_vm(
         &mut self,
         node_id: &str,
@@ -2294,10 +2341,17 @@ fn now_unix_ms() -> i64 {
 /// volume (NULL kind — all pre-#513 lineage, boot disks, imports,
 /// templates) keeps the pre-#533 bytes byte-exactly: no locator key,
 /// the A4 bare-id default, the vm-nested A1 path untouched.
+///
+/// **E07/E09 (`nfs` attach carrier):** an `nfs`-class volume carries the
+/// same `nfs` object the create carrier sends (`mount_path`, `fsid`,
+/// `image_type`, `migratable`), resolved by the caller from the same
+/// fresh NFS-facts resolver the create/delete arms use. Non-`nfs` calls
+/// pass `None` and stay byte-identical to the pre-E07 payload.
 pub(crate) fn volume_attach_spec_json(
     volume_id: &str,
     storage_class: Option<&str>,
     volume_kind: Option<&str>,
+    nfs: Option<&NfsSpec>,
 ) -> Vec<u8> {
     let standalone = volume_kind == Some("data");
     let mut payload = serde_json::Map::new();
@@ -2309,6 +2363,13 @@ pub(crate) fn volume_attach_spec_json(
             "locator".to_string(),
             serde_json::json!(format!("{}.img", volume_id)),
         );
+    }
+    if let Some(nfs) = nfs {
+        // Infallible for this field set; a serialization failure would
+        // only drop the block, which the agent then refuses (fail closed).
+        if let Ok(value) = serde_json::to_value(nfs) {
+            payload.insert("nfs".to_string(), value);
+        }
     }
     // Infallible for these string-valued keys; an empty fallback would
     // merely mean the agent's default path.
@@ -2581,9 +2642,12 @@ mod tests {
         );
         // The attach producer's embedded legs are unchanged beside the
         // new one (re-pinned here so the #533 change cannot drift them).
-        assert_eq!(volume_attach_spec_json("vol-x", None, None), b"{}".to_vec());
         assert_eq!(
-            volume_attach_spec_json("vol-x", Some("lvm"), None),
+            volume_attach_spec_json("vol-x", None, None, None),
+            b"{}".to_vec()
+        );
+        assert_eq!(
+            volume_attach_spec_json("vol-x", Some("lvm"), None, None),
             br#"{"backend_class":"lvm"}"#.to_vec()
         );
     }
@@ -2626,39 +2690,39 @@ mod tests {
         // Standalone + NULL class (the #513 route's own row shape):
         // exactly the locator key — no backend_class, no "local".
         assert_eq!(
-            volume_attach_spec_json("vol-std", None, Some("data")),
+            volume_attach_spec_json("vol-std", None, Some("data"), None),
             br#"{"locator":"vol-std.img"}"#.to_vec(),
             "a standalone NULL-class attach carries exactly the carrier locator key"
         );
         // Standalone + LVM: no locator key — the agent's LVM default
         // shapes the carrier's dm-path token itself.
         assert_eq!(
-            volume_attach_spec_json("vol-std", Some("lvm"), Some("data")),
+            volume_attach_spec_json("vol-std", Some("lvm"), Some("data"), None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "a standalone LVM attach keeps the class-only shape (the agent's LVM default is the carrier locator)"
         );
         // Standalone + a non-LVM class: the class key AND the locator.
         assert_eq!(
-            volume_attach_spec_json("vol-std", Some("ceph"), Some("data")),
+            volume_attach_spec_json("vol-std", Some("ceph"), Some("data"), None),
             br#"{"backend_class":"ceph","locator":"vol-std.img"}"#.to_vec(),
             "a standalone class-carrying attach adds the carrier locator beside the class"
         );
         // Embedded (NULL kind): byte-exact pre-#533 legs — the A4
         // bare-id default applies, the A1 vm-nested path is untouched.
         assert_eq!(
-            volume_attach_spec_json("vol-emb", None, None),
+            volume_attach_spec_json("vol-emb", None, None, None),
             b"{}".to_vec(),
             "an embedded NULL-class attach stays the empty object"
         );
         assert_eq!(
-            volume_attach_spec_json("vol-emb", Some("lvm"), None),
+            volume_attach_spec_json("vol-emb", Some("lvm"), None, None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "an embedded LVM attach stays the class-only shape"
         );
         // A non-'data' kind value (none exists in production today) is
         // NOT standalone: only the DP8 stamp discriminates.
         assert_eq!(
-            volume_attach_spec_json("vol-disk", None, Some("disk")),
+            volume_attach_spec_json("vol-disk", None, Some("disk"), None),
             b"{}".to_vec(),
             "a non-'data' kind keeps the embedded shape (the DP8 stamp is the discriminator)"
         );

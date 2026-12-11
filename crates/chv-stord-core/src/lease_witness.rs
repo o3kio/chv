@@ -155,6 +155,59 @@ impl LeaseWitness {
         .await
         .map_err(|error| unavailable(format!("witness release task failed: {error}")))?
     }
+
+    /// Verify that a live `held` witness exists for `volume_id` **without
+    /// writing, rewriting, or deleting it** (E09 standby open,
+    /// `live-migration-cluster-spec` §5.6).
+    ///
+    /// A standby open carries no CP grant: the destination must not present
+    /// `E+1` because stord would read that as the next epoch and fence the
+    /// still-live source. What stord can still enforce without CP access is
+    /// that a source really holds a live witness (a standby open cannot mint
+    /// authority over a free volume) and that the witness names the same
+    /// export. The agent is the enforcement point for the control-plane
+    /// `handoff_prepared` ticket.
+    pub async fn verify_standby(&self, volume_id: &str) -> Result<LeaseRecord, ChvError> {
+        let location = self.location.clone();
+        let volume_id = volume_id.to_string();
+        tokio::task::spawn_blocking(move || verify_standby_blocking(&location, &volume_id))
+            .await
+            .map_err(|error| unavailable(format!("witness standby task failed: {error}")))?
+    }
+}
+
+fn verify_standby_blocking(
+    location: &NfsLeaseLocation,
+    volume_id: &str,
+) -> Result<LeaseRecord, ChvError> {
+    let paths = WitnessPaths::prepare(location)?;
+    let Some(record) = paths.read_record(volume_id)? else {
+        return Err(ChvError::InvalidArgument {
+            field: "standby".to_string(),
+            reason: format!(
+                "NFS_LEASE_INVALID: standby open of volume {volume_id} has no live witness; \
+                 no source holds a lease to stand by"
+            ),
+        });
+    };
+    if record.export_fsid != location.fsid {
+        return Err(identity_mismatch(
+            volume_id,
+            &record.export_fsid,
+            &location.fsid,
+        ));
+    }
+    if record.state != WitnessState::Held {
+        return Err(ChvError::InvalidArgument {
+            field: "standby".to_string(),
+            reason: format!(
+                "NFS_LEASE_INVALID: standby open of volume {volume_id} requires a live held \
+                 witness, found '{}'",
+                record.state.as_str()
+            ),
+        });
+    }
+    Ok(record)
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +780,66 @@ mod tests {
         assert_eq!(record.epoch, 1);
         assert_eq!(record.owner_node, "node-a");
         assert_eq!(read_raw(dir.path()), record);
+    }
+
+    /// E09: a standby open verifies the source's live `held` witness and
+    /// leaves the bytes untouched, so a rolled-back transfer needs no witness
+    /// repair and the source is never fenced by its own destination.
+    #[tokio::test]
+    async fn standby_verify_accepts_a_live_held_witness_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw(dir.path(), &held(1, "node-src", "op-src"));
+        let before = fs::read(record_path(dir.path())).unwrap();
+
+        let record = witness(dir.path()).verify_standby("vol-1").await.unwrap();
+
+        assert_eq!(record.owner_node, "node-src");
+        assert_eq!(record.epoch, 1);
+        assert_eq!(
+            fs::read(record_path(dir.path())).unwrap(),
+            before,
+            "a standby open must not write, rewrite, or delete the witness"
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_verify_refuses_a_missing_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = witness(dir.path())
+            .verify_standby("vol-1")
+            .await
+            .unwrap_err();
+        assert_code(&error, "NFS_LEASE_INVALID:");
+        assert!(!record_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn standby_verify_refuses_a_released_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = held(1, "node-src", "op-src");
+        record.state = WitnessState::Released;
+        write_raw(dir.path(), &record);
+
+        let error = witness(dir.path())
+            .verify_standby("vol-1")
+            .await
+            .unwrap_err();
+        assert_code(&error, "NFS_LEASE_INVALID:");
+        assert_eq!(read_raw(dir.path()).state, WitnessState::Released);
+    }
+
+    #[tokio::test]
+    async fn standby_verify_refuses_an_export_identity_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = held(1, "node-src", "op-src");
+        record.export_fsid = "ffffffffffffffff".to_string();
+        write_raw(dir.path(), &record);
+
+        let error = witness(dir.path())
+            .verify_standby("vol-1")
+            .await
+            .unwrap_err();
+        assert_code(&error, "NFS_EXPORT_IDENTITY_MISMATCH:");
     }
 
     #[tokio::test]
