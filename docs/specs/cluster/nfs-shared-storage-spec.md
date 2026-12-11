@@ -367,26 +367,77 @@ holder keeps writing until its renewal path fails, then pauses/stops per the
 enforcement rule. This is deliberately availability-negative and
 safety-positive.
 
-### 5.7 Offline local→NFS copy tool
+### 5.7 Offline local→NFS copy (`MigrateVolume`)
 
-`chvctl volume copy --to nfs:<export_id>/…` (Proposed); downtime is explicit.
+`chvctl volume migrate <volume_id> --to-class nfs --expected-generation N
+[--wait]` (Proposed). **Offline**: the volume must be detached, not merely have
+a stopped VM (a stop does not release the lease; detach does). The copy is
+executed by stord, which serves both classes in one process, and orchestrated
+and journaled by the CP.
 
-1. **Preflight:** VM stopped (refuse otherwise); source healthy; target export
-   validated; free ≥ allocated source bytes + 10 %; destination absent or
-   `--force` (audited).
-2. **Reserve:** sparse-create the destination and acquire lease epoch 1 under a
-   `copy` holder.
-3. **Copy:** `copy_file_range`/`sendfile` with periodic `fsync`; preserve
-   sparseness where supported, else full allocation (reported).
-4. **Verify:** SHA-256 of allocated extents + `st_size`; mismatch aborts.
-5. **Swap:** update locator + `storage_pool_ref` in one CP transaction; release
-   the destination lease with a new epoch; source file untouched.
-6. **Cleanup:** the source is not deleted automatically; the operator deletes
-   after the VM boots from the target.
+1. **Preflight (read-only, before journaling).** Volume exists, is
+   `local`/`local-file`/`localdisk`, `raw`, not tombstoned; it is
+   `volume_desired_state.attached_vm_id IS NULL` and its VM is not Running; the
+   volume's `node_id` is the copying node and that node advertises a healthy,
+   writable `nfs` export; free bytes ≥ `capacity_bytes` **fully allocated** plus
+   headroom (a sparse source is materialised, §5.7.1). Refusals are typed and
+   terminal: `VOLUME_MIGRATION_SOURCE_BUSY`, `VOLUME_MIGRATION_UNSUPPORTED`,
+   `NFS_CAPACITY_EXHAUSTED`, `NFS_EXPORT_IDENTITY_MISMATCH`.
+2. **Journal.** One `MigrateVolume` operation and one `volume_migrations` row in
+   `BEGIN IMMEDIATE`, idempotency key `migrate-volume-{volume_id}`, carrying the
+   caller's `expected_generation`. A second non-terminal `MigrateVolume` for the
+   volume is `VOLUME_MIGRATION_IN_PROGRESS`; a replay with a different
+   generation is 409.
+3. **Reserve.** The CP acquires a `held` write lease for the copying node at the
+   next epoch (D-CL1: the CP row is the sole arbiter, the export record is a
+   fence witness) and journals the temp locator
+   `{mount}/{volume_id}.migr-{op8}.img`. There is **no** `handoff_prepared`
+   ticket: nothing boots on the destination.
+4. **Copy (stord).** `CopyVolume` opens the source read-only, creates the temp
+   with `O_EXCL`, sizes it to `capacity_bytes`, copies in bounded chunks, and
+   **fsyncs the file and the parent directory before any digest is computed**.
+   A missing `fsync` would let a digest be computed from page cache and a power
+   loss truncate an apparently "verified" volume.
+5. **Verify.** SHA-256 (`"sha256:" || 32 bytes`) over the full logical range,
+   computed by stord for the source and the temp and compared by the CP. Equal
+   size is not evidence. A mismatch is `VOLUME_MIGRATION_CHECKSUM_MISMATCH`: the
+   temp is quarantined, never renamed, the source stays authoritative. The trust
+   model is node-attested — the same posture as live migration (§9.10 of the
+   contract); the CP records both digests rather than claiming it verified bytes
+   itself.
+6. **Commit.** `rename(2)` the temp to its final `nfs` path in the same parent,
+   fsync the directory, then one CP transaction switches
+   `storage_class`/`image_type = raw`/`migratable`/locator/`storage_pool_ref` and
+   bumps `volume_desired_state.desired_generation`. The `volume_id` does not
+   change: VM specs, snapshots, and lease rows key on it. The destination lease
+   stays `held` by the copying node; `direct=true` is set at the next attach, not
+   here (there is no guest during the copy, so buffered I/O is correct and
+   `O_DIRECT` would only slow it).
+7. **Rollback.** Before commit, cancel or error destroys the temp and releases
+   the lease (`RolledBack`). After commit the source locator and bytes are
+   retained, so rollback is a reverse locator swap performed by the operator
+   while the volume is detached. `VOLUME_MIGRATION_ROLLBACK_INCOMPLETE` is
+   terminal and surfaced for an operator, never retried.
+8. **No attach during the operation.** Accept-time (BFF/CP) and dispatch-time
+   guards reject attach/start while a `MigrateVolume` for the volume is
+   non-terminal, and stord's live copy session refuses a second `OpenVolume`, so
+   a racing attach fails closed even if a CP guard is bypassed. The copy session
+   is closed only after the CP commit, so the window between rename and locator
+   switch is covered.
+9. **Reaper.** A dedicated `VolumeCopyReaper` (not the VM-shaped
+   `MigrationReaper`) terminalises stale rows and destroys every temp named by a
+   terminal or missing operation after a grace window. Destroy is idempotent and
+   session-gated, which is what makes reclaim safe; it never touches a live copy.
 
-Abort before step 5 deletes the destination and releases the lease; after step
-5 rollback is a reverse locator swap (source still present). The tool prints the
-measured duration and does not claim zero downtime.
+**5.7.1 Sparse sources.** The local backend has no `SEEK_HOLE`/`FIEMAP` fast path
+and writes zeros for holes, so a copy materialises them. Capacity is therefore
+budgeted on `capacity_bytes`, never on `st_blocks`, and the digest is over the
+full logical range on both sides (comparing "allocated extents" would make the
+digest copy-dependent). Hole-preserving copy is a follow-up that must keep the
+digest over the logical volume.
+
+The tool prints the measured duration and does not claim zero downtime, live
+migration, or that the source may be deleted automatically.
 
 ## 6. State machines
 
@@ -429,6 +480,7 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `ValidateExport(export_id)` | §5.3 + identity, options, capacity, findings. |
 | `AcquireVolumeLease` / `RenewVolumeLease` / `ReleaseVolumeLease` | §5.6; returns/uses `lease_epoch`; release idempotent. |
 | `GetExportHealth(export_id)` | capacity, latency probe, last error, degraded reason. |
+| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;

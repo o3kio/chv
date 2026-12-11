@@ -107,8 +107,25 @@ committed. `ROLLBACK_INCOMPLETE` is surfaced for an operator, not retried.
 - `docs/specs/adr/031-shared-storage-migration-substrate.md`
 - `docs/specs/adr/004-storage-datapath.md`
 - `docs/specs/contracts/chv-cluster-storage-profile-v1.md` (§3.2, §6)
-- `docs/specs/cluster/nfs-shared-storage-spec.md`
+- `docs/specs/cluster/nfs-shared-storage-spec.md` (§5.7, the normative procedure)
 - `docs/specs/component/live-migration-spec.md` (#394 boundary)
+
+## 12. Design decisions (2026-12-11)
+
+These refine §6 and supersede its "proposed" file sketch where they differ.
+The normative procedure is
+[`nfs-shared-storage-spec.md` §5.7](../../specs/cluster/nfs-shared-storage-spec.md).
+
+| ID | Decision | Why |
+|---|---|---|
+| D-E08-1 | The byte loop runs **in stord**; the agent is a carrier (`CopyVolume` → stord), the CP orchestrates and journals. | `LocalFileBackend` serves `local` and `nfs` in one process, so source and destination are co-resident and the copy is file-to-file. The CP has no datapath and must not mount the export (ADR-004, ADR-031); the agent only relays session RPCs. |
+| D-E08-2 | The entry gate is **detached**, not "VM stopped". | `stop_vm` does not release the write lease; only detach does. A stopped-but-attached volume is exactly `VOLUME_MIGRATION_SOURCE_BUSY`. |
+| D-E08-3 | The `volume_id` is kept; commit swaps `storage_class`/`image_type`/`migratable`/locator in one CP transaction after verification. Commit is **automatic** once the digests match; post-commit rollback is a reverse locator swap while detached. | Specs, snapshots, and lease rows key on `volume_id`. Automatic commit avoids a new indefinite `Verified` state whose temp the reaper must never reclaim. This narrows §1's "until the operator commits" to "the operation commits"; recorded as a wording deviation, not a safety one, because the source locator and bytes are retained. |
+| D-E08-4 | SHA-256 over the **full logical range**, computed by stord on both sides and compared by the CP; node-attested. `fsync` of file and parent directory precedes the destination digest and follows the rename. | Holes are materialised by the backend, so an "allocated extents" digest would be copy-dependent; the existing `compute_volume_digest` is the only implementation permitted. The backend's `write_block` does **not** fsync today, so a new sync primitive is part of the work — without it `fsync=true` would be a lie. |
+| D-E08-5 | Capacity is budgeted on `capacity_bytes` fully allocated, never `st_blocks`. | Sparse sources materialise; budgeting allocated bytes would pass preflight and ENOSPC mid-copy. |
+| D-E08-6 | A non-terminal `MigrateVolume` blocks attach/start of that volume, and stord refuses a second `OpenVolume` while the copy session is live; the copy session closes only after the CP commit. | Closes the window between `rename` and the locator switch, where a racing attach would write the old class and split the volume. |
+| D-E08-7 | A dedicated `VolumeCopyReaper` reclaims stale rows and terminal/missing operations' temps. | `MigrationReaper` is VM-shaped (phases, source resume, agent cancel); overloading it would entangle two state machines. Destroy is idempotent and session-gated. |
+| D-E08-8 | The three 409 codes use `ChvError::Precondition { code, reason }`; capacity is `ResourceExhausted` (`NFS_CAPACITY_EXHAUSTED`); unsupported is `Unimplemented` (501). | `ChvError::Conflict` has no code field and would surface a bare `CONFLICT`. Same mapping E09 uses for its preflight refusals. |
 
 **No capability claim.** Offline copy is not live storage migration; do not
 advertise zero-downtime volume moves.
