@@ -1605,6 +1605,72 @@ network, no real NFS server. The cross-host 3-node lane is not claimed.
 | `cargo test -p chv-agent-runtime-ch` | 134 passed, 13 failed — **environment**: the `linux_observation`/`process` tests require a trusted (non-world-writable) directory chain; this worktree is under `/tmp` (mode `1777`), so `require_trusted_directory` returns `UnsafePath` before the test body. Not a diff regression; CI runs from a trusted workspace. The new hotplug test passes. |
 | `cargo fmt --all --check` | clean |
 
+## Second independent re-review fixes (2026-12-12)
+
+Hermetic unit/integration fixes only; no multi-host lane was added or claimed.
+The confirmed-sound lease/epoch/witness design is unchanged.
+
+- **B2 — the live hot-plug body carries O_DIRECT.** The `vm.add-disk`
+  request body was built inline and omitted `direct`, so a migratable NFS disk
+  was opened buffered while the Core projection (and the migration preflight)
+  said `direct=true`. Body construction now lives in one
+  `add_disk_body` helper that emits `"direct": true` when
+  `AddDiskParams.direct` is set; a buffered caller keeps the pre-B2 key set
+  (Cloud Hypervisor treats an absent `direct` as false). Proved by
+  `chv-agent-runtime-ch::process::tests::live_add_disk_body_carries_direct`
+  (serialized body), with
+  `chv-agent-runtime-ch::core_runtime_test::migratable_attach_carries_direct_to_the_adapter`
+  still pinning the adapter seam.
+- **B1 — a redispatch replays the journaled expected version.** The legacy
+  adapter read the live VM version for the idempotency fingerprint. After a
+  first accept bumped the version `V → V+1`, a redispatch of the same
+  operation id hashed a different fingerprint, was refused
+  `IdempotencyConflict`/`AGENT_REJECTED`, and could end `DISPATCH_FAILED`.
+  `legacy_expected_core_version` now derives the journaled Core operation id
+  and reuses its recorded `expected_vm_version`; only a first arrival reads the
+  live version, and a genuinely different payload still conflicts because the
+  fingerprint covers the command. Applied to start/stop/reboot/delete and
+  attach/detach. Proved by
+  `chv-agent-core::agent_server::tests::core_managed_attach_redispatch_replays_instead_of_conflicting`
+  (accept once, version bumps, same operation id/key replays `ok` without a
+  second execution).
+- **Major 3 — topology convergence after a terminal executor failure.** The
+  accept path advances the durable desired topology before execution, so a
+  terminal failure used to make a fresh retry fail as "already attached"/"not
+  attached". `desired_state` now treats an *identical* attachment as an
+  idempotent version bump and a detach of a *missing* attachment as an
+  idempotent no-op; a different spec under the same id or a second id for the
+  same backing volume still conflicts. Proved by
+  `cellhv-core-operations::tests::terminal_attach_or_detach_failure_then_retry_converges`
+  and the updated
+  `volume_attach_detach_build_the_next_topology_through_the_journal`.
+- **Major 4 — every terminal attach/detach path reverts, atomically, and
+  restores the prior attachment.** The accept-time optimistic write is now
+  reverted on the retry-exhaustion `DISPATCH_FAILED` path, the pre-dispatch
+  `NODE_REMOVED` path, the node-removal transaction that fails queued
+  attach/detach rows, the agent-ack `!ok` path, and the first-dispatch
+  `UNSUPPORTED_BY_AGENT` fast-fail. The status write and the
+  generation-CAS'd revert commit in one store transaction
+  (`OperationRepository::complete_volume_topology_failure`, and the removal
+  transaction for queued rows), so a failed status write cannot leave a
+  redispatched row behind an already-reverted topology. Attach accept records
+  the prior attachment as `prev=` in the operation correlation, so a failed
+  attach-to-B restores A instead of clearing it; one parser
+  (`volume_topology_revert_target`) serves every call site. Proved by
+  `chv-controlplane-service::orchestrator::tests::terminal_attach_failure_restores_the_prior_attachment_atomically`,
+  `node_removed_before_dispatch_reverts_the_attach_topology`,
+  `dispatch_failed_after_retries_reverts_the_attach_topology`,
+  `chv-controlplane-store::tests::tombstone_node_reverts_a_queued_attach_topology`,
+  and the existing detach/stale-generation tests.
+- **Minors.** `persist_disk_for_next_boot` writes the `vm.create` payload via a
+  same-directory temp file + fsync + rename (preserving the existing mode), so
+  a stopped-VM attach's only durable effect cannot be torn; comments no longer
+  call the executor-terminal `RuntimeUnavailable` "retryable"; the post-submit
+  journal wait polls with 25 ms → 500 ms backoff instead of a fixed 50 ms; and
+  the indeterminate-liveness and persist-failure arms have tests
+  (`indeterminate_vm_probe_fails_closed_and_unwinds_the_attach`,
+  `persist_for_next_boot_failure_fails_and_unwinds_the_attach`).
+
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export

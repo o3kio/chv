@@ -791,9 +791,10 @@ impl CloudHypervisorCoreRuntime {
                 if let Err(error) = self.adapter.add_disk(vm_id, &params, Some(op_id)).await {
                     // The guest never received the disk: detach and close so
                     // the volume is not left attached/leased to a VM that does
-                    // not use it. A cleanup failure is escalated to a retryable
-                    // failure (the lease may still be held); otherwise the
-                    // original error is the cause.
+                    // not use it. A cleanup failure is escalated as a
+                    // `RuntimeUnavailable` terminal failure (the lease may
+                    // still be held); otherwise the original error is the
+                    // cause.
                     let clean = self
                         .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
                         .await;
@@ -851,7 +852,7 @@ impl CloudHypervisorCoreRuntime {
     /// Undo the stord side of a dynamic attach that will not be used by the
     /// guest. Returns `true` when both the detach and the close succeeded;
     /// a failed step is escalated to `error!` and the caller reports a
-    /// retryable `RuntimeUnavailable` so the leaked lease is not silent
+    /// terminal `RuntimeUnavailable` so the leaked lease is not silent
     /// (M2: never warn-only when release fails).
     async fn unwind_dynamic_attach(
         &self,

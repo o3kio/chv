@@ -2323,7 +2323,7 @@ async fn detach_close_failure_escalates_after_device_removal() {
         .await;
     assert!(
         matches!(result, Err(RuntimeFailure::Internal)),
-        "a failed release must be a retryable failure, got {result:?}"
+        "a failed release must surface as a terminal effect failure, got {result:?}"
     );
     assert_eq!(
         h.adapter.removed_devices.lock().unwrap().as_slice(),
@@ -2338,6 +2338,146 @@ async fn detach_close_failure_escalates_after_device_removal() {
     assert!(
         !log.iter().any(|call| call == "close:vol-closefail"),
         "the injected close failure must not be recorded as a success: {log:?}"
+    );
+}
+
+/// m4: when liveness cannot be determined (a probe error that is not
+/// `NotFound`), the attach must fail closed rather than guess "stopped" and
+/// silently defer the disk. The stord session is unwound so no lease leaks.
+#[tokio::test]
+async fn indeterminate_vm_probe_fails_closed_and_unwinds_the_attach() {
+    let h = harness(None);
+    let vm_id = "vm-probe-unknown";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-probe-unknown",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    h.adapter.fail_next_get_vm_state();
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-probe-unknown".to_string(),
+        storage_ref: "vol-probe-unknown".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-probe-unknown",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "an indeterminate liveness probe must fail the attach, got {result:?}"
+    );
+    assert!(
+        h.adapter.added_disks.lock().unwrap().is_empty(),
+        "no hot-plug may run when liveness is unknown"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "open:vol-probe-unknown",
+                "attach:vol-probe-unknown",
+                "detach:vol-probe-unknown",
+                "close:vol-probe-unknown"
+            ]
+        ),
+        "the failed attach must unwind the session: {log:?}"
+    );
+}
+
+/// m4: for a stopped VM the persisted `vm.create` payload is the only effect.
+/// If it cannot be updated (here unparseable), the attach must fail and unwind
+/// rather than claim the disk will be there on the next boot.
+#[tokio::test]
+async fn persist_for_next_boot_failure_fails_and_unwinds_the_attach() {
+    let h = harness(None);
+    let vm_id = "vm-persist-fail";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-persist-fail",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    // A VMM that exited (NotFound) makes the persisted payload the only
+    // destination; make that payload unusable.
+    let vm_dir = vm_dir_path(&h, vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(vm_config_file(&vm_dir), "not-json").expect("corrupt payload");
+    h.adapter.vms.lock().unwrap().remove(vm_id);
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-persist-fail".to_string(),
+        storage_ref: "vol-persist-fail".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-persist-fail",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "an unpersistable stopped attach must fail, got {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "open:vol-persist-fail",
+                "attach:vol-persist-fail",
+                "detach:vol-persist-fail",
+                "close:vol-persist-fail"
+            ]
+        ),
+        "the failed persist must unwind the session: {log:?}"
     );
 }
 

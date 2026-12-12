@@ -2235,8 +2235,13 @@ fn fabric_plan_to_nwd(plan: &proto::FabricPlan) -> chv_nwd_api::chv_nwd_api::Fab
 /// dispatch timeout so the timeout arm is returned as a retryable status
 /// instead of racing the transport deadline.
 const CORE_TOPOLOGY_TERMINAL_WAIT: Duration = Duration::from_secs(20);
-/// Poll cadence while waiting for the executor's terminal journal state.
-const CORE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Initial poll cadence while waiting for the executor's terminal journal
+/// state. Doubles up to [`CORE_TOPOLOGY_MAX_POLL_INTERVAL`] so a 20 s wait
+/// costs tens of reads instead of hundreds, without delaying the common
+/// fast-executor case.
+const CORE_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Upper bound on the poll cadence.
+const CORE_TOPOLOGY_MAX_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The outcome an attach/detach handler reports for a core-managed operation.
 struct CoreTopologyOutcome {
@@ -2266,6 +2271,7 @@ async fn await_core_topology_outcome(
 
     let operation_id = id.as_str();
     let deadline = Instant::now() + CORE_TOPOLOGY_TERMINAL_WAIT;
+    let mut poll_interval = CORE_TOPOLOGY_POLL_INTERVAL;
     loop {
         let entry = authority.operation(id.clone()).await.map_err(|error| {
             // Fail closed and let the control plane retry: a journal row this
@@ -2314,7 +2320,8 @@ async fn await_core_topology_outcome(
                 CORE_TOPOLOGY_TERMINAL_WAIT.as_secs()
             )));
         }
-        tokio::time::sleep(CORE_TOPOLOGY_POLL_INTERVAL).await;
+        tokio::time::sleep(poll_interval).await;
+        poll_interval = (poll_interval * 2).min(CORE_TOPOLOGY_MAX_POLL_INTERVAL);
     }
 }
 
@@ -2332,6 +2339,35 @@ async fn authority_vm_version_or_status(
         Ok(vm) => Ok(vm.resource_version),
         Err(error) => Err(map_authority_error(error)),
     }
+}
+
+/// B1 replay: a retried legacy dispatch derives the same durable Core
+/// operation id. Because the first accept advanced the VM version, re-reading
+/// the live version would change the idempotency fingerprint and the retry
+/// would be refused as `IdempotencyConflict` (then `AGENT_REJECTED` /
+/// `DISPATCH_FAILED`). Prefer the expected version recorded in the
+/// already-journaled request; only a first arrival reads the live version. A
+/// genuinely different payload under the same operation id still conflicts
+/// because the fingerprint covers the command.
+async fn legacy_expected_core_version(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    node_id: &str,
+    vm_id: &cellhv_core_types::VmId,
+    operation_id: &str,
+) -> Result<cellhv_core_types::ResourceVersion, Status> {
+    let derived = crate::legacy_core_adapter::legacy_operation_id(node_id, vm_id, operation_id)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    if let Ok(entry) = authority.operation(derived).await {
+        if let Some(version) = entry
+            .request
+            .get("expected_vm_version")
+            .and_then(|value| value.as_u64())
+            .and_then(|value| cellhv_core_types::ResourceVersion::new(value).ok())
+        {
+            return Ok(version);
+        }
+    }
+    authority_vm_version_or_status(authority, vm_id.clone()).await
 }
 
 #[tonic::async_trait]
@@ -3717,7 +3753,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -3825,7 +3867,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -3907,7 +3955,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -3994,7 +4048,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -4142,7 +4202,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&vol.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -4246,7 +4312,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             };
             let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -14329,6 +14401,166 @@ mod tests {
         assert_eq!(
             journaled.operation.status,
             cellhv_core_types::OperationStatus::Failed
+        );
+        executor.shutdown().await.unwrap();
+    }
+
+    /// B1 replay: after a first attach accept bumps the VM version, a
+    /// redispatch of the same legacy operation id must replay the journaled
+    /// request instead of re-reading the (now higher) live version, which
+    /// would change the idempotency fingerprint and conflict.
+    #[tokio::test]
+    async fn core_managed_attach_redispatch_replays_instead_of_conflicting() {
+        struct SucceedingAttachRuntime {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl cellhv_core_executor::CoreVmRuntime for SucceedingAttachRuntime {
+            async fn execute(
+                &self,
+                operation: cellhv_core_operations::OperationJournalEntry,
+            ) -> std::result::Result<Option<serde_json::Value>, cellhv_core_executor::RuntimeFailure>
+            {
+                assert_eq!(
+                    operation.operation.kind,
+                    cellhv_core_types::OperationKind::AttachVolume
+                );
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let (server, authority, _dir, _join) = shim_server().await;
+        let spec = r#"{"name":"vm-replay","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                submit_meta("1"),
+                "vm-replay",
+                "vm-replay",
+                spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        // Converge the create so the attach is admitted against a live VM.
+        let execution = authority.execution_handle();
+        let latest = authority
+            .latest_create_state(cellhv_core_types::VmId::new("vm-replay").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let token = cellhv_core_operations::AttemptToken::new("attempt-create-replay").unwrap();
+        let create_id = latest.operation_id.clone();
+        assert!(matches!(
+            execution
+                .claim_attempt(create_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        execution
+            .finish(
+                create_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(Some(
+                    serde_json::json!({"runtime": "created"}),
+                )),
+            )
+            .await
+            .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executor = cellhv_core_executor::JournalExecutor::start(
+            authority.execution_handle(),
+            Arc::new(SucceedingAttachRuntime {
+                calls: calls.clone(),
+            }),
+            1,
+            4,
+        )
+        .unwrap();
+
+        let make_request = || proto::AttachVolumeRequest {
+            meta: Some(lifecycle_meta("op-attach-replay", "2")),
+            node_id: "node-1".to_string(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-replay".to_string(),
+                vm_id: "vm-replay".to_string(),
+                volume_spec_json: br#"{"backend_class":"local"}"#.to_vec(),
+            }),
+        };
+
+        // First dispatch: accepted, executed, acked ok.
+        let first = tokio::spawn({
+            let server = server.clone();
+            let request = make_request();
+            async move {
+                proto::lifecycle_service_server::LifecycleService::attach_volume(
+                    &server,
+                    Request::new(request),
+                )
+                .await
+            }
+        });
+        let attach_id = loop {
+            let ready = authority
+                .operations()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| {
+                    entry.operation.kind == cellhv_core_types::OperationKind::AttachVolume
+                });
+            if let Some(entry) = ready {
+                break entry.operation.id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        executor.scan_ready().await.unwrap();
+        let first = first
+            .await
+            .expect("the RPC must return an ack")
+            .expect("the first attach must succeed");
+        assert_eq!(first.into_inner().result.expect("ack result").status, "ok");
+
+        let bumped = authority
+            .vm(cellhv_core_types::VmId::new("vm-replay").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            bumped.resource_version.get(),
+            2,
+            "the first accept advances the VM version"
+        );
+
+        // Redispatch the SAME legacy operation id/generation. The live version
+        // is now 2; the handler must replay the journaled request rather than
+        // build a fingerprint with the bumped version (which conflicts).
+        let second = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(make_request()),
+        )
+        .await
+        .expect("a redispatch of the same operation must replay, not conflict")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(second.status, "ok", "the replayed terminal success acks ok");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the replay must not re-execute the attach"
+        );
+        let journaled = authority
+            .operation(attach_id)
+            .await
+            .expect("the attach row stays journaled");
+        assert_eq!(
+            journaled.operation.status,
+            cellhv_core_types::OperationStatus::Succeeded
         );
         executor.shutdown().await.unwrap();
     }

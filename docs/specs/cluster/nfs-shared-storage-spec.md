@@ -590,8 +590,13 @@ never transfers authority.
   lease, hot-plugs via `add_disk`, and removes the device before closing and
   releasing. A typical stopped VM still keeps its lease (next bullet), and a
   forced detach is refused in Core mode rather than silently downgraded. The
-  legacy (non-Core) path is unchanged. Multi-host attach/detach verification
-  remains part of the pending 3-node lane.
+  legacy (non-Core) path is unchanged. An identical attach/detach retry after
+  a terminal executor failure converges — the authority treats an
+  already-applied attachment as an idempotent version bump and a detach of a
+  missing attachment as a no-op — and every terminal CP failure reverts the
+  optimistic desired attachment atomically with the status write (a failed
+  attach restores the attachment it displaced). Multi-host attach/detach
+  verification remains part of the pending 3-node lane.
 - **A stopped VM keeps its volume lease.** `DetachVolume` and `DeleteVolume`
   release after a confirmed close, but a plain `StopVm` does not: the epoch
   stays owned until something detaches or deletes the volume. That is the

@@ -1919,14 +1919,36 @@ impl LifecycleService for LifecycleServiceImplementation {
             )));
         }
 
+        // Capture the attachment this volume had before the optimistic write
+        // so a terminal failure can restore it rather than clearing an
+        // existing attachment A when attach-to-B fails (review major 4).
+        let prior_attached: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read the volume's prior attachment: {e}"
+            ))
+        })?
+        .flatten();
+        let correlation_id = format!(
+            "vm={}:prev={}",
+            vm_id.as_str(),
+            prior_attached.as_deref().unwrap_or("")
+        );
+
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "AttachVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
                 Some(format!("vm={}", vm_id)),
+                Some(correlation_id),
             )
             .await?;
 
@@ -1962,12 +1984,13 @@ impl LifecycleService for LifecycleServiceImplementation {
         let volume_id = Self::parse_volume_id(request.volume_id)?;
 
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "DetachVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
+                Some(format!("vm={}:force={}", attached_vm_id, request.force)),
                 Some(format!("vm={}:force={}", attached_vm_id, request.force)),
             )
             .await?;

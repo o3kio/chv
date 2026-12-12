@@ -389,6 +389,10 @@ pub struct MockCloudHypervisorAdapter {
     pub fail_add_disk: Arc<Mutex<bool>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
+    /// When true, the next `get_vm_state` fails with a non-`NotFound`
+    /// `Internal` error, exercising the attach path's indeterminate-probe
+    /// fail-closed arm. Consumed on use; per-instance state.
+    pub fail_get_vm_state: Arc<Mutex<bool>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -396,6 +400,12 @@ impl MockCloudHypervisorAdapter {
     /// next hot-plug so the attach error-unwind path can be pinned.
     pub fn fail_next_add_disk(&self) {
         *self.fail_add_disk.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot `get_vm_state` failure that is *not* `NotFound`, so the
+    /// attach path's "cannot determine liveness → fail closed" arm is pinned.
+    pub fn fail_next_get_vm_state(&self) {
+        *self.fail_get_vm_state.lock().unwrap() = true;
     }
 
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
@@ -724,6 +734,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
+        if std::mem::take(&mut *self.fail_get_vm_state.lock().unwrap()) {
+            return Err(ChvError::Internal {
+                reason: "forced get_vm_state failure (fail_get_vm_state knob)".to_string(),
+            });
+        }
         let present = self.vms.lock().unwrap().contains_key(vm_id);
         if present {
             // Report the recorded power state (a stopped/paused mock VM is

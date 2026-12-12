@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use std::collections::HashMap;
-use std::io::{Read as _, Seek, SeekFrom};
+use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2289,6 +2289,34 @@ async fn live_vm_has_disk(api_socket: &Path, params: &AddDiskParams) -> Result<b
     }))
 }
 
+/// Build the body of a live `vm.add-disk` request.
+///
+/// `direct` must ride the live request, not just the persisted
+/// `vm-config.json` entry: the migration preflight trusts the projection
+/// (which records the attachment as O_DIRECT), so a live device opened
+/// buffered would let that preflight admit a disk the destination can read
+/// stale data from (B2). Cloud Hypervisor's `DiskConfig.direct` is
+/// `#[serde(default)]`, so the key is emitted only when the caller asked for
+/// O_DIRECT — a legacy buffered caller keeps the pre-B2 body bytes.
+fn add_disk_body(params: &AddDiskParams) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "path".to_string(),
+        serde_json::Value::from(params.path.to_string_lossy().to_string()),
+    );
+    obj.insert(
+        "readonly".to_string(),
+        serde_json::Value::from(params.read_only),
+    );
+    if let Some(ref id) = params.id {
+        obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
+    }
+    if params.direct {
+        obj.insert("direct".to_string(), serde_json::Value::from(true));
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
 /// Append a hot-added disk to the persisted `vm.create` payload so a VMM
 /// respawn replays it. Best effort: a write failure is warned and never fails
 /// an already-applied hotplug (the guest has the disk either way; only the
@@ -2301,6 +2329,57 @@ fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
             "hot-added disk not persisted; the VMM respawn would drop it"
         );
     }
+}
+
+/// Replace the persisted `vm.create` payload atomically: write a sibling
+/// temporary file, fsync it, then rename over the destination.
+///
+/// For a stopped VM this file is the attach's *only* durable effect, so a torn
+/// write must not leave a config the next respawn cannot parse. The temp file
+/// is created in the same directory so the rename stays on one filesystem, and
+/// a failed attempt removes it rather than leaving debris.
+fn write_vm_config_atomically(path: &Path, payload: &str) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vm config path has no file name",
+        )
+    })?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        seq
+    ));
+    // Preserve the existing config's mode across the rename; a fresh file
+    // takes the same 0644 the previous `std::fs::write` produced under the
+    // default umask.
+    let mode = std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+        .unwrap_or(0o644);
+    let result = (|| {
+        let mut temp = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp_path)?;
+        temp.write_all(payload.as_bytes())?;
+        temp.flush()?;
+        temp.sync_all()?;
+        std::fs::rename(&temp_path, path)?;
+        // Persist the directory entry as well as the file contents.
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
 }
 
 /// Fallible form of [`persist_hot_added_disk`] for the case where persistence
@@ -2378,7 +2457,7 @@ pub(crate) fn persist_disk_for_next_boot(
         disk_obj.insert("direct".into(), serde_json::Value::from(true));
     }
     disks.push(serde_json::Value::Object(disk_obj));
-    std::fs::write(&path, payload.to_string()).map_err(|error| ChvError::Internal {
+    write_vm_config_atomically(&path, &payload.to_string()).map_err(|error| ChvError::Internal {
         reason: format!(
             "cannot persist disk for the next boot: writing {} failed: {error}",
             path.display()
@@ -5640,19 +5719,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "hot-adding disk via ch api");
 
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "path".to_string(),
-            serde_json::Value::from(params.path.to_string_lossy().to_string()),
-        );
-        obj.insert(
-            "readonly".to_string(),
-            serde_json::Value::from(params.read_only),
-        );
-        if let Some(ref id) = params.id {
-            obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
-        }
-        let body = serde_json::Value::Object(obj).to_string();
+        let body = add_disk_body(params);
 
         let (status, response_body) = match Self::ch_api_request_with_body(
             &api_socket,
@@ -6777,6 +6844,7 @@ impl ProcessCloudHypervisorAdapter {
 
 #[cfg(test)]
 mod tests {
+    use super::add_disk_body;
     use super::build_cpus_config;
     use super::build_vm_create_payload;
     use super::cloud_init_meta_data;
@@ -6801,6 +6869,37 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn live_add_disk_body_carries_direct() {
+        use chv_hypervisor_api::AddDiskParams;
+        let direct = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            direct: true,
+        };
+        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&direct)).unwrap();
+        assert_eq!(body["path"], "/mnt/chv-shared/vol-live.img");
+        assert_eq!(body["id"], "vol-live");
+        assert_eq!(body["readonly"], false);
+        assert_eq!(
+            body["direct"], true,
+            "the live vm.add-disk body must carry O_DIRECT, not only the persisted projection"
+        );
+
+        // A buffered caller keeps the pre-B2 key set (Cloud Hypervisor treats
+        // an absent `direct` as false).
+        let buffered = AddDiskParams {
+            direct: false,
+            ..direct
+        };
+        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&buffered)).unwrap();
+        assert!(
+            body.get("direct").is_none(),
+            "a buffered hot-plug must not invent a direct key: {body}"
+        );
+    }
 
     #[test]
     fn hot_added_disk_is_persisted_for_respawn() {

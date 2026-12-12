@@ -616,6 +616,21 @@ WHERE operation_id != $1
   )
 "#;
 
+/// The queued Attach/Detach operations that removal will fail, captured
+/// before the mass terminal write so their optimistic volume topology can be
+/// reverted in the same transaction (review major 4). The predicate mirrors
+/// [`FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL`] restricted to volume topology
+/// mutations.
+const FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL: &str = r#"
+SELECT operation_type, resource_id, desired_generation, correlation_id
+FROM operations
+WHERE operation_id != $1
+  AND operation_type IN ('AttachVolume', 'DetachVolume')
+  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  AND LOWER(resource_kind) = 'volume'
+  AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+"#;
+
 const RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
 SELECT operation_id
 FROM operations
@@ -1764,6 +1779,18 @@ impl NodeRepository {
         // Every other non-terminal operation is now known to be queued (or a
         // stop intent). Terminalize it in the same transaction as the
         // tombstone so nothing can be claimed afterwards.
+        //
+        // Capture the queued Attach/Detach intents first: each carries its
+        // optimistic desired generation and the `vm=`/`prev=` correlation
+        // naming the attachment to restore. Both are reverted in this same
+        // transaction so a removed node's queued attach/detach never strands
+        // the volume's desired topology (review major 4).
+        let volume_topology_ops: Vec<(String, String, Option<i64>, Option<String>)> =
+            sqlx::query_as(FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
         let error_message = format!("node {} was removed", input.node_id);
         sqlx::query(FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL)
             .bind(&input.operation_id)
@@ -1772,6 +1799,26 @@ impl NodeRepository {
             .bind(input.removed_unix_ms)
             .execute(&mut *tx)
             .await?;
+        for (operation_type, volume_id, desired_generation, correlation_id) in volume_topology_ops {
+            let Some(desired_generation) = desired_generation else {
+                continue;
+            };
+            let Some(attached_vm_id) = crate::operations::volume_topology_revert_target(
+                &operation_type,
+                correlation_id.as_deref(),
+            ) else {
+                continue;
+            };
+            sqlx::query(
+                "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+                 WHERE volume_id = ?2 AND desired_generation = ?3",
+            )
+            .bind(attached_vm_id)
+            .bind(&volume_id)
+            .bind(desired_generation)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(TOMBSTONE_NODE_SQL)
             .bind(input.node_id.as_str())
