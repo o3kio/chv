@@ -941,14 +941,19 @@ impl CloudHypervisorCoreRuntime {
             }
             Err(ChvError::NotFound { .. }) => {
                 if let Err(error) = crate::process::persist_disk_for_next_boot(&vm_dir, &params) {
-                    let clean = self
-                        .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
-                        .await;
-                    return Err(if clean {
-                        Self::map_err(error)
-                    } else {
-                        RuntimeFailure::RuntimeUnavailable
-                    });
+                    // Persistence can fail after the atomic rename (a failed
+                    // directory fsync), so the next-boot payload may already
+                    // contain the disk. The session must not be unwound on an
+                    // outcome that is not provably pre-write; report the
+                    // failure and preserve the lease.
+                    error!(
+                        vm_id,
+                        volume_id = %attachment.storage_ref,
+                        operation_id = op_id,
+                        error = %error,
+                        "next-boot disk persistence failed with an indeterminate write outcome; preserving the stord session"
+                    );
+                    return Err(Self::map_err(error));
                 }
                 info!(
                     vm_id,

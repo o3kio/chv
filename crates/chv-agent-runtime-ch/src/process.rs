@@ -2351,7 +2351,8 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
     let matches: Vec<&serde_json::Value> = disks
         .iter()
         .filter(|disk| {
-            disk_field(disk, "id") == id || disk_field(disk, "path") == Some(path.as_ref())
+            id.is_some_and(|wanted| disk_field(disk, "id") == Some(wanted))
+                || disk_field(disk, "path") == Some(path.as_ref())
         })
         .collect();
     if matches.len() > 1 {
@@ -7383,6 +7384,25 @@ mod tests {
             LiveDiskState::Absent
         );
 
+        // An id-less request must not treat every id-less live disk as a
+        // match: an unrelated root disk at another path is not the requested
+        // device.
+        let idless = AddDiskParams {
+            id: None,
+            path: PathBuf::from("/mnt/chv-shared/vol-new.img"),
+            ..params.clone()
+        };
+        let unrelated_idless = serde_json::json!({
+            "config": {"disks": [
+                {"path": "/mnt/chv-shared/root.img", "direct": false},
+            ]}
+        });
+        assert_eq!(
+            live_disk_state_from_info(&unrelated_idless, &idless),
+            LiveDiskState::Absent,
+            "an unrelated id-less disk must not block an id-less hot-add"
+        );
+
         // A missing/non-object config or a wrong-typed disks field cannot
         // prove absence: blind add-disk could duplicate a device.
         for malformed in [
@@ -7824,6 +7844,71 @@ mod tests {
             requests[2].starts_with("GET /api/v1/vm.info"),
             "the replay must see the body-applied direct device: {requests:?}"
         );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// An id-less hot-add must still run against a VM that already has an
+    /// ordinary id-less disk at another path: the absent request path is a
+    /// real hot-plug, not an ambiguous match against the root disk.
+    #[tokio::test]
+    async fn idless_hot_add_is_not_blocked_by_an_unrelated_idless_disk() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-idless-hotadd";
+        let root = "/mnt/chv-shared/root.img";
+        let new_path = "/mnt/chv-shared/vol-idless.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({"path": root, "direct": false})],
+            2,
+        )
+        .await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"path": root, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(new_path),
+            read_only: false,
+            id: None,
+            direct: true,
+        };
+
+        adapter
+            .add_disk(vm_id, &params, Some("op-idless"))
+            .await
+            .expect("an id-less hot-add at a new path must be applied");
+
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the absent path must issue GET then PUT, not a refusal: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(
+            requests[1].starts_with("PUT /api/v1/vm.add-disk"),
+            "the disk must actually be hot-added: {requests:?}"
+        );
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        let disks = persisted["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 2, "{persisted}");
+        let added = disks
+            .iter()
+            .find(|disk| disk.get("path").and_then(|v| v.as_str()) == Some(new_path))
+            .expect("the new disk must be persisted for the next boot");
+        assert!(added.get("id").is_none(), "{added}");
+        assert_eq!(added["direct"], true);
 
         teardown_watchdog_vm(&adapter, vm_id).await;
     }

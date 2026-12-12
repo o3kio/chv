@@ -2918,11 +2918,13 @@ async fn indeterminate_vm_probe_fails_closed_without_unwinding_the_attach() {
     );
 }
 
-/// m4: for a stopped VM the persisted `vm.create` payload is the only effect.
-/// If it cannot be updated (here unparseable), the attach must fail and unwind
-/// rather than claim the disk will be there on the next boot.
+/// m4/#936: for a stopped VM the persisted `vm.create` payload is the only
+/// effect. If it cannot be updated (here unparseable), the attach must fail
+/// without unwinding: a persistence error can occur after the atomic rename,
+/// so the next-boot config may already carry the disk and the lease must not
+/// be revoked.
 #[tokio::test]
-async fn persist_for_next_boot_failure_fails_and_unwinds_the_attach() {
+async fn persist_for_next_boot_failure_fails_without_unwinding_the_attach() {
     let h = harness(None);
     let vm_id = "vm-persist-fail";
     h.runtime
@@ -2976,16 +2978,16 @@ async fn persist_for_next_boot_failure_fails_and_unwinds_the_attach() {
     );
     let log = calls(&h.controller);
     assert!(
-        is_subsequence(
-            &log,
-            &[
-                "open:vol-persist-fail",
-                "attach:vol-persist-fail",
-                "detach:vol-persist-fail",
-                "close:vol-persist-fail"
-            ]
-        ),
-        "the failed persist must unwind the session: {log:?}"
+        is_subsequence(&log, &["open:vol-persist-fail", "attach:vol-persist-fail"]),
+        "the session must be opened/attached before persistence: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("detach:")),
+        "a persistence failure must not detach the session: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("close:")),
+        "a persistence failure must not close the session: {log:?}"
     );
 }
 
