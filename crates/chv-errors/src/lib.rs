@@ -506,6 +506,18 @@ mod tests {
         };
         assert_eq!(in_doubt.error_code(), ErrorCode::OPERATION_IN_DOUBT);
         assert_eq!(tonic::Status::from(in_doubt).code(), tonic::Code::Aborted);
+
+        // #939: a copy-time capacity failure uses the existing
+        // resource-exhausted class, not `BACKEND_UNAVAILABLE`, on both the
+        // structured code and the gRPC status.
+        let exhausted = ChvError::ResourceExhausted {
+            reason: "CAPACITY_EXHAUSTED: failed to copy file: No space left on device".to_string(),
+        };
+        assert_eq!(exhausted.error_code(), ErrorCode::RESOURCE_EXHAUSTED);
+        assert_eq!(
+            tonic::Status::from(exhausted).code(),
+            tonic::Code::ResourceExhausted
+        );
     }
 
     /// E00: a built-but-disabled cluster feature is `FEATURE_DISABLED`, not

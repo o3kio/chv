@@ -441,7 +441,9 @@ impl CloudHypervisorCoreRuntime {
             // terminal outcome (same family as the old fail-closed arm).
             ChvError::SnapshotUnsupportedBackend { .. } => RuntimeFailure::Unsupported,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
-            ChvError::CloneCapacity { .. } => RuntimeFailure::ResourceExhausted,
+            ChvError::CloneCapacity { .. } | ChvError::ResourceExhausted { .. } => {
+                RuntimeFailure::ResourceExhausted
+            }
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -1986,6 +1988,17 @@ mod tests {
             CloudHypervisorCoreRuntime::map_err(ChvError::CloneCapacity {
                 volume_id: "vol-1".to_string(),
                 reason: "destination full".to_string(),
+            }),
+            RuntimeFailure::ResourceExhausted
+        ));
+        // #939: a copy-time ENOSPC/EDQUOT arrives as `ResourceExhausted`
+        // (not `CloneCapacity`) and must keep that class instead of
+        // becoming `RuntimeUnavailable`.
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(ChvError::ResourceExhausted {
+                reason: "CAPACITY_EXHAUSTED: failed to copy file for snapshot: \
+                         No space left on device (os error 28)"
+                    .to_string(),
             }),
             RuntimeFailure::ResourceExhausted
         ));
