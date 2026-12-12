@@ -9963,6 +9963,16 @@ mod tests {
     async fn unimplemented_dispatch_fails_fast_without_retry() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-1").await;
+        // The dispatch payload rides `operations.correlation_id`; seed it so
+        // the test also pins that the orchestrator forwards it verbatim
+        // (E04 live-leg regression: the lifecycle used to leave it NULL and
+        // the agent received an empty snapshot name).
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'ff-snap' WHERE operation_id = 'op-ff-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed snapshot correlation_id");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -10040,6 +10050,11 @@ mod tests {
             agent.snapshot_calls.lock().unwrap().len(),
             1,
             "exactly one agent dispatch across all ticks"
+        );
+        assert_eq!(
+            agent.snapshot_calls.lock().unwrap()[0].snapshot_name,
+            "ff-snap",
+            "the dispatched snapshot name must come from correlation_id"
         );
         let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, "op-ff-1").await;
         assert_eq!(status, "Failed", "the terminal row stays terminal");
