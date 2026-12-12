@@ -2153,11 +2153,13 @@ fn build_source_disk_config(
     }
 }
 
-/// M6a: translate a Core acceptance into the legacy AckResponse fields.
+/// M6a: translate a Core acceptance into the legacy AckResponse fields for
+/// the submit-only lifecycle verbs.
 ///
-/// The three E04 handlers journal and then ack immediately. A first submit
-/// is `Accepted`/`Running` (or already `Succeeded`), so `"ok"` is truthful.
-/// An idempotent REPLAY can, however, return an operation that is already
+/// These handlers report the acceptance, not the executor outcome: a first
+/// submit is `Accepted`/`Running` (or already `Succeeded`), so `"ok"` is the
+/// truthful accept ack the control plane expects from this family. An
+/// idempotent REPLAY can, however, return an operation that is already
 /// terminally `Failed`/`Unsupported`; acking `"ok"` there would report a
 /// success the Core journal does not claim. Such a replay returns a non-ok
 /// status plus the journaled error code and message so the CP records the
@@ -2173,13 +2175,78 @@ async fn core_accept_ack_result(
     );
     if !terminal_failure {
         return (
-            "ok".to_string(),
+            chv_common::ACK_STATUS_OK.to_string(),
             String::new(),
             format!("{:?}", accepted.disposition),
         );
     }
 
-    let (code, reason) = match authority.operation(accepted.operation.id.clone()).await {
+    let (code, reason) = core_terminal_failure_details(authority, accepted).await;
+    (
+        chv_common::ACK_STATUS_FAILED.to_string(),
+        code,
+        format!(
+            "core operation {} is terminally {:?}: {}",
+            accepted.operation.id, accepted.operation.status, reason
+        ),
+    )
+}
+
+/// Translate a Core acceptance for the three asynchronous execution handlers
+/// (`snapshot_volume`, `clone_volume`, `snapshot_vm`).
+///
+/// `authority.submit` only journals the command; the Core executor applies it
+/// asynchronously. Acking `"ok"` for a merely `Accepted`/`Running` row would
+/// tell the control plane the snapshot/clone succeeded before the executor ran
+/// — exactly the E04 defect where a refused snapshot (`SNAPSHOT_IN_USE`) was
+/// recorded as CP `Succeeded`. This variant therefore reports:
+///
+/// * `Succeeded` → `"ok"`;
+/// * `Accepted`/`Running` → `"in_progress"`, so the control plane re-dispatches
+///   the same operation id on a short cadence; the Core store replays the
+///   existing journal row (it never re-executes) until a terminal status is
+///   observed;
+/// * `Failed`/`Unsupported` → `"failed"` plus the journaled typed code.
+async fn core_accept_ack_result_wait_for_terminal(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    accepted: &cellhv_core_operations::AcceptedOperation,
+) -> (String, String, String) {
+    use cellhv_core_types::OperationStatus;
+    match accepted.operation.status {
+        OperationStatus::Succeeded => (
+            chv_common::ACK_STATUS_OK.to_string(),
+            String::new(),
+            format!("core operation {} succeeded", accepted.operation.id),
+        ),
+        OperationStatus::Failed | OperationStatus::Unsupported => {
+            let (code, reason) = core_terminal_failure_details(authority, accepted).await;
+            (
+                chv_common::ACK_STATUS_FAILED.to_string(),
+                code,
+                format!(
+                    "core operation {} is terminally {:?}: {}",
+                    accepted.operation.id, accepted.operation.status, reason
+                ),
+            )
+        }
+        OperationStatus::Accepted | OperationStatus::Running => (
+            chv_common::ACK_STATUS_IN_PROGRESS.to_string(),
+            String::new(),
+            format!(
+                "core operation {} is {:?}; the executor has not reached a terminal state",
+                accepted.operation.id, accepted.operation.status
+            ),
+        ),
+    }
+}
+
+/// Read the journaled terminal failure code/reason for an accepted operation
+/// that the Core store already reports `Failed`/`Unsupported`.
+async fn core_terminal_failure_details(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    accepted: &cellhv_core_operations::AcceptedOperation,
+) -> (String, String) {
+    match authority.operation(accepted.operation.id.clone()).await {
         Ok(entry) => {
             let code = entry
                 .error
@@ -2201,15 +2268,7 @@ async fn core_accept_ack_result(
             "CORE_OPERATION_FAILED".to_string(),
             "core operation is terminal".to_string(),
         ),
-    };
-    (
-        "failed".to_string(),
-        code,
-        format!(
-            "core operation {} is terminally {:?}: {}",
-            accepted.operation.id, accepted.operation.status, reason
-        ),
-    )
+    }
 }
 
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
@@ -4625,7 +4684,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .await
                 .map_err(map_authority_error)?;
             let (status, error_code, human_summary) =
-                core_accept_ack_result(authority, &accepted).await;
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -4827,7 +4886,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .await
                 .map_err(map_authority_error)?;
             let (status, error_code, human_summary) =
-                core_accept_ack_result(authority, &accepted).await;
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -5414,7 +5473,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .await
                 .map_err(map_authority_error)?;
             let (status, error_code, human_summary) =
-                core_accept_ack_result(authority, &accepted).await;
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -14237,7 +14296,11 @@ mod tests {
         )
         .await
         .expect("core-managed volume snapshot must be accepted");
-        assert_eq!(snapshot.into_inner().result.unwrap().status, "ok");
+        assert_eq!(
+            snapshot.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted snapshot is in progress, never ok"
+        );
 
         let clone = proto::lifecycle_service_server::LifecycleService::clone_volume(
             &server,
@@ -14250,7 +14313,11 @@ mod tests {
         )
         .await
         .expect("core-managed clone must be accepted");
-        assert_eq!(clone.into_inner().result.unwrap().status, "ok");
+        assert_eq!(
+            clone.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted clone is in progress, never ok"
+        );
 
         let vm_id = cellhv_core_types::VmId::new("vm-e04-snapshot").unwrap();
         authority
@@ -14296,7 +14363,11 @@ mod tests {
         )
         .await
         .expect("core-managed VM snapshot must be accepted");
-        assert_eq!(vm_snapshot.into_inner().result.unwrap().status, "ok");
+        assert_eq!(
+            vm_snapshot.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted VM snapshot is in progress, never ok"
+        );
 
         let operations = authority.operations().await.unwrap();
         // The journal identity is derived from (node, subject, caller
@@ -14370,12 +14441,14 @@ mod tests {
         join.join().await.unwrap();
     }
 
-    /// M6a: an idempotent replay of a snapshot operation whose Core journal
-    /// entry is terminally FAILED must not be acked `"ok"`. The first
-    /// submission is an accept (`"ok"`); after the executor terminalizes the
-    /// Core operation, re-dispatching the same operation id returns the
-    /// existing journal row, and the handler must surface that failure (with
-    /// its journaled code) so the CP does not record a false success.
+    /// M6a/#938: an idempotent replay of a snapshot operation whose Core
+    /// journal entry is terminally FAILED must not be acked `"ok"`. The first
+    /// submission only journals the command (`"in_progress"`), and a replay
+    /// while the executor holds it is still `"in_progress"`; after the
+    /// executor terminalizes the Core operation, re-dispatching the same
+    /// operation id returns the existing journal row, and the handler must
+    /// surface that failure (with its journaled code) so the CP does not
+    /// record a false success.
     #[tokio::test]
     async fn core_routed_snapshot_replay_of_terminal_failure_is_not_acked_ok() {
         let (server, authority, _dir, join) = shim_server().await;
@@ -14392,7 +14465,11 @@ mod tests {
         )
         .await
         .expect("first core-managed snapshot must be accepted");
-        assert_eq!(first.into_inner().result.unwrap().status, "ok");
+        assert_eq!(
+            first.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "submit alone is not success"
+        );
 
         let entry = authority
             .operations()
@@ -14408,6 +14485,20 @@ mod tests {
             .claim_attempt(operation_id.clone(), token.clone())
             .await
             .expect("claim the accepted snapshot");
+
+        // Running is still not success: the executor has not finished.
+        let running = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("a replay while running must return an ack");
+        assert_eq!(
+            running.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a Running journal row is in progress"
+        );
+
         execution
             .finish(
                 operation_id,
@@ -14427,13 +14518,82 @@ mod tests {
         .await
         .expect("replay must return an ack, not an RPC error");
         let ack = replay.into_inner().result.expect("ack result");
-        assert_ne!(ack.status, "ok", "a terminal Core failure is not an ok ack");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_FAILED,
+            "a terminal Core failure is not an ok ack"
+        );
         assert_eq!(ack.error_code, "SNAPSHOT_IN_USE");
         assert!(
             ack.human_summary.contains("terminally"),
             "the ack must name the journaled terminal state: {}",
             ack.human_summary
         );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #938: a snapshot replayed after the executor terminalized it
+    /// `Succeeded` is the only journal state that acks `"ok"`.
+    #[tokio::test]
+    async fn core_routed_snapshot_replay_of_terminal_success_is_acked_ok() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || proto::SnapshotVolumeRequest {
+            meta: Some(lifecycle_meta("op-e04-success", "3")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-e04-success".to_string(),
+            snapshot_name: "snap-success".to_string(),
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("first core-managed snapshot must be accepted");
+        assert_eq!(
+            first.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "submit alone is not success"
+        );
+
+        let entry = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::SnapshotVolume)
+            .expect("snapshot operation must be journaled");
+        let operation_id = entry.operation.id.clone();
+        let execution = authority.execution_handle();
+        let token = cellhv_core_operations::AttemptToken::new("terminal-success-attempt").unwrap();
+        execution
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim the accepted snapshot");
+        execution
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .expect("terminalize the snapshot as succeeded");
+
+        let replay = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("replay must return an ack, not an RPC error");
+        let ack = replay.into_inner().result.expect("ack result");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_OK,
+            "only a Succeeded journal row may ack ok"
+        );
+        assert_eq!(ack.error_code, "");
 
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();

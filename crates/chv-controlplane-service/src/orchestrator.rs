@@ -23,6 +23,25 @@ use chv_common::hypervisor::HypervisorOverrides;
 
 const MAX_DISPATCH_RETRIES: i32 = 3;
 
+/// Short re-dispatch cadence for a core-managed async operation the agent
+/// reported `in_progress` (#938). The tick claims `RetryPending` rows whose
+/// `next_retry_at` has passed, so the same operation id is replayed until the
+/// Core journal reaches `Succeeded`/`Failed`.
+const CORE_OPERATION_POLL_INTERVAL_SECONDS: i64 = 2;
+
+/// Durable bound on the `in_progress` polling loop (#938). An operation that
+/// has not reached a terminal Core state within this window is terminalised
+/// `Failed/CORE_OPERATION_TIMEOUT` instead of polling forever.
+const CORE_OPERATION_POLL_WINDOW_SECONDS: i64 = 30 * 60;
+
+/// Terminal error code written when a core-managed async operation never
+/// reaches a terminal Core state inside [`CORE_OPERATION_POLL_WINDOW_SECONDS`].
+const CORE_OPERATION_TIMEOUT_ERROR_CODE: &str = "CORE_OPERATION_TIMEOUT";
+
+/// Public-safe explanation attached to a `CORE_OPERATION_TIMEOUT` row.
+const CORE_OPERATION_TIMEOUT_MESSAGE: &str =
+    "the node did not report a terminal outcome for this operation within the polling window";
+
 /// Error code written when a lifecycle operation is abandoned because a
 /// newer mutation for the same VM was accepted while this one was still
 /// undelivered. Distinct from `DISPATCH_FAILED` (retries exhausted): the
@@ -2269,16 +2288,45 @@ impl Orchestrator {
 
         match ack {
             Ok(result) => {
-                // B1: the agent reports `"ok"` only after the executor
-                // reached a terminal success. A terminal Core failure carries
-                // its typed code in `error_code`; carry it through to the
-                // operation row instead of discarding it, so the operator
-                // surface keeps the machine-readable cause.
+                // B1: the ack status is a SUBMIT result for the synchronous
+                // lifecycle verbs (the agent journaled/accepted the intent)
+                // and an EXECUTION result for the core-managed async family
+                // (`snapshot_volume`/`clone_volume`/`snapshot_vm`). The latter
+                // report `in_progress` until the Core executor reaches a
+                // terminal state; only `ok` (Succeeded) or `failed` may write
+                // a terminal CP row. A terminal Core failure carries its typed
+                // code in `error_code`; carry it through to the operation row
+                // instead of discarding it, so the operator surface keeps the
+                // machine-readable cause.
                 let (status, agent_error_code, human_summary) = match result.result {
                     Some(meta) => (meta.status, meta.error_code, meta.human_summary),
-                    None => ("OK".to_string(), String::new(), String::new()),
+                    None => (
+                        chv_common::ACK_STATUS_OK.to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
                 };
-                let accepted = status.eq_ignore_ascii_case("ok");
+                if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) {
+                    if matches!(
+                        row.operation_type.as_str(),
+                        "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                    ) {
+                        // The executor is still running. Leave the row
+                        // non-terminal (no status write, no topology revert,
+                        // no `snapshot_op` clear) and schedule a short
+                        // re-dispatch that replays the same operation id.
+                        return self.poll_core_operation_in_progress(row).await;
+                    }
+                    // Outside the three async execution types `in_progress`
+                    // is a contract violation. Never silently succeed: fall
+                    // through to the ordinary non-ok (Failed) path.
+                    warn!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        "agent acked `in_progress` for an operation type outside the core-managed async execution set; treating it as a failure"
+                    );
+                }
+                let accepted = status.eq_ignore_ascii_case(chv_common::ACK_STATUS_OK);
                 let final_status = if accepted {
                     OperationStatus::Succeeded
                 } else {
@@ -2551,6 +2599,120 @@ impl Orchestrator {
                 Err(e)
             }
         }
+    }
+
+    /// #938: keep a core-managed async operation alive while the agent's Core
+    /// executor is still working.
+    ///
+    /// The agent acked `in_progress` for an `Accepted`/`Running` journal row.
+    /// Schedule the same operation id for a short re-dispatch without
+    /// consuming the ordinary dispatch-retry budget: `retry_count` is read and
+    /// written back unchanged so a long-but-healthy execution cannot exhaust
+    /// `MAX_DISPATCH_RETRIES`. The tick replays the id and the Core store
+    /// returns the existing row (a terminal row replays; it does not
+    /// re-execute), so `Succeeded`/`Failed` eventually arrives.
+    ///
+    /// Durability without a schema migration: `operations.created_at` bounds
+    /// the loop. Once the elapsed time exceeds
+    /// [`CORE_OPERATION_POLL_WINDOW_SECONDS`] the row is terminalised
+    /// `Failed/CORE_OPERATION_TIMEOUT`, and a snapshot's in-flight
+    /// `snapshot_op` marker is cleared exactly as on any other terminal
+    /// transition.
+    async fn poll_core_operation_in_progress(
+        &self,
+        row: &AcceptedOperationRow,
+    ) -> Result<(), ChvError> {
+        let operation_id =
+            OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                reason: format!("invalid operation_id: {e}"),
+            })?;
+        let created_at: Option<String> =
+            sqlx::query_scalar("SELECT created_at FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to read created_at for {}: {e}", row.operation_id),
+                })?;
+        let now = time::OffsetDateTime::now_utc();
+        let expired = created_at
+            .as_deref()
+            .and_then(|value| chv_common::datetime::parse_rfc3339(value).ok())
+            .is_some_and(|created| {
+                now - created >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
+            });
+
+        if expired {
+            let status_update = OperationStatusUpdateInput {
+                operation_id: operation_id.clone(),
+                status: OperationStatus::Failed,
+                error_code: Some(CORE_OPERATION_TIMEOUT_ERROR_CODE.into()),
+                error_message: Some(CORE_OPERATION_TIMEOUT_MESSAGE.into()),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: now_unix_ms(),
+            };
+            self.operation_repo
+                .update_status(&status_update)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to terminalise timed-out core operation {}: {e}",
+                        row.operation_id
+                    ),
+                })?;
+            // The operation is terminal now; a snapshot must not leave its
+            // durable in-flight marker behind.
+            self.clear_volume_snapshot_intent(
+                &row.operation_type,
+                &row.resource_id,
+                row.desired_generation,
+                &row.operation_id,
+            )
+            .await;
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                window_seconds = CORE_OPERATION_POLL_WINDOW_SECONDS,
+                "core-managed operation did not reach a terminal state within the polling window; marked Failed"
+            );
+            return Ok(());
+        }
+
+        // Poll without burning the failure budget: a still-running executor is
+        // not a dispatch failure.
+        let retry_count: i32 =
+            sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+        let next_retry_at = chv_common::datetime::format_rfc3339(
+            now + time::Duration::seconds(CORE_OPERATION_POLL_INTERVAL_SECONDS),
+        );
+        self.operation_repo
+            .mark_for_retry(
+                &operation_id,
+                retry_count,
+                &next_retry_at,
+                "core-managed operation is still executing on the node; polling for its terminal state",
+                now_unix_ms(),
+            )
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to schedule the in-progress poll for {}: {e}",
+                    row.operation_id
+                ),
+            })?;
+        debug!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            retry_count,
+            next_retry_at = %next_retry_at,
+            "core-managed operation still in progress; scheduled a short re-dispatch"
+        );
+        Ok(())
     }
 
     /// M2: revert the accept-time volume topology after a terminal
@@ -4997,6 +5159,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -5099,6 +5262,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -6554,6 +6718,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -6682,6 +6847,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -6796,6 +6962,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -6898,6 +7065,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -6984,6 +7152,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7077,6 +7246,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7167,6 +7337,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7266,6 +7437,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7379,6 +7551,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7489,6 +7662,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7570,6 +7744,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7699,6 +7874,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7780,6 +7956,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7861,6 +8038,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -7939,6 +8117,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -8112,6 +8291,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -8209,6 +8389,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -8379,6 +8560,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -8427,6 +8609,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -8622,6 +8805,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -9189,6 +9373,10 @@ mod tests {
         vm_applies: std::sync::Arc<std::sync::Mutex<Vec<proto::ApplyVmDesiredStateRequest>>>,
         volume_generation_observations:
             std::sync::Arc<std::sync::Mutex<Vec<proto::ObserveVolumeGenerationRequest>>>,
+        /// #938: status reported by every ApplyVmDesiredState ack. Empty
+        /// means the historical `ok`; tests set `in_progress` to model an
+        /// async ack on a non-async execution operation.
+        ack_status: std::sync::Arc<std::sync::Mutex<String>>,
     }
 
     fn mock_ok_ack(operation_id: &str) -> proto::AckResponse {
@@ -9224,7 +9412,14 @@ mod tests {
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
             self.vm_applies.lock().unwrap().push(inner);
-            Ok(tonic::Response::new(mock_ok_ack(&operation_id)))
+            let status = self.ack_status.lock().unwrap().clone();
+            let mut ack = mock_ok_ack(&operation_id);
+            if !status.is_empty() {
+                if let Some(meta) = ack.result.as_mut() {
+                    meta.status = status;
+                }
+            }
+            Ok(tonic::Response::new(ack))
         }
 
         async fn apply_volume_desired_state(
@@ -9371,10 +9566,24 @@ mod tests {
     /// orchestrator classification. `UpdateOverlay` is answered per node
     /// (`overlay_status_by_node`); a node with no entry gets the OK ack,
     /// so the same mock serves the fabric fan-out legs.
+    /// #938: a canned `AckResponse.result` payload. Tests use this to model
+    /// the agent observing the Core journal move `Accepted`/`Running` →
+    /// `in_progress` and later `Succeeded`/`Failed`.
+    #[derive(Clone, Default)]
+    struct MockAck {
+        status: String,
+        error_code: String,
+        human_summary: String,
+    }
+
     #[derive(Clone)]
     struct MockLifecycleAgent {
         snapshot_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::SnapshotVolumeRequest>>>,
         snapshot_status: tonic::Status,
+        /// #938: per-method ack overrides keyed by the lifecycle RPC name.
+        /// An absent entry preserves the mock's historical behavior
+        /// (`snapshot_volume` acks ok, `create_vm` is unimplemented).
+        ack_overrides: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, MockAck>>>,
         snapshot_vm_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::SnapshotVmRequest>>>,
         snapshot_vm_status: tonic::Status,
         overlay_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::UpdateOverlayRequest>>>,
@@ -9421,6 +9630,48 @@ mod tests {
         supersede_on_stop: Option<(chv_controlplane_store::StorePool, String, i64)>,
     }
 
+    /// A lifecycle mock with the historical defaults (snapshot acks ok, every
+    /// other verb fails closed). #938 tests layer ack overrides on top.
+    fn mock_lifecycle_agent() -> MockLifecycleAgent {
+        MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::ok(""),
+            ack_overrides: std::sync::Arc::default(),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+            create_status: tonic::Status::ok(""),
+        }
+    }
+
+    impl MockLifecycleAgent {
+        fn set_ack(&self, method: &str, status: &str, error_code: &str, human_summary: &str) {
+            self.ack_overrides.lock().unwrap().insert(
+                method.to_string(),
+                MockAck {
+                    status: status.to_string(),
+                    error_code: error_code.to_string(),
+                    human_summary: human_summary.to_string(),
+                },
+            );
+        }
+
+        fn ack_override(&self, method: &str) -> Option<MockAck> {
+            self.ack_overrides.lock().unwrap().get(method).cloned()
+        }
+    }
+
     #[tonic::async_trait]
     impl proto::lifecycle_service_server::LifecycleService for MockLifecycleAgent {
         async fn snapshot_volume(
@@ -9437,13 +9688,20 @@ mod tests {
             if self.snapshot_status.code() != tonic::Code::Ok {
                 return Err(self.snapshot_status.clone());
             }
+            let ack = self
+                .ack_override("snapshot_volume")
+                .unwrap_or_else(|| MockAck {
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    error_code: String::new(),
+                    human_summary: "snapshot accepted".to_string(),
+                });
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
-                    status: "ok".to_string(),
+                    status: ack.status,
                     node_observed_generation: "1".to_string(),
-                    error_code: "".to_string(),
-                    human_summary: "snapshot accepted".to_string(),
+                    error_code: ack.error_code,
+                    human_summary: ack.human_summary,
                     receiver_url: String::new(),
                 }),
             }))
@@ -9987,6 +10245,7 @@ mod tests {
                 "snapshot_volume is unsupported in core-managed mode",
             ),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10089,6 +10348,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(
                 "snapshot_vm is unsupported in core-managed mode",
             ),
@@ -10182,6 +10442,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unavailable("agent restarting"),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unavailable("agent restarting"),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10281,6 +10542,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::ok(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::ok(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10344,6 +10606,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unavailable("agent restarting"),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10379,6 +10642,294 @@ mod tests {
             Some("create"),
             "a retry keeps the in-flight snapshot marker"
         );
+    }
+
+    /// #938: an `in_progress` ack from the agent means the Core executor is
+    /// still running. The CP must keep the row non-terminal, schedule a short
+    /// re-dispatch, preserve the in-flight snapshot intent, and NOT consume
+    /// the dispatch failure budget.
+    #[tokio::test]
+    async fn in_progress_snapshot_ack_polls_without_burning_the_retry_budget() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938", "vol-938", "op-938-inprogress").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
+             VALUES ('vol-938', 1, 'Available', 'create', 'snap-938')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed snapshot intent");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick 1");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-inprogress").await;
+        assert_eq!(
+            status, "RetryPending",
+            "in_progress keeps the operation non-terminal"
+        );
+        assert_eq!(
+            retry_count, 0,
+            "polling a live executor must not consume MAX_DISPATCH_RETRIES"
+        );
+        assert!(
+            next_retry_at.is_some(),
+            "the short re-dispatch must be scheduled"
+        );
+        assert_eq!(completed_at, None, "no terminal timestamp is written");
+        assert_eq!(error_code, None, "no failure cause is written");
+        let intent: Option<String> = sqlx::query_scalar(
+            "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-938'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read snapshot intent");
+        assert_eq!(
+            intent.as_deref(),
+            Some("create"),
+            "the in-flight snapshot marker survives a poll"
+        );
+        assert_eq!(
+            agent.snapshot_calls.lock().unwrap().len(),
+            1,
+            "one dispatch on the first poll tick"
+        );
+    }
+
+    /// #938: the re-dispatch replays the same operation id and a later `ok`
+    /// (the Core journal reached `Succeeded`) terminalises the row without
+    /// ever burning the retry budget.
+    #[tokio::test]
+    async fn in_progress_then_ok_snapshot_ack_reaches_succeeded() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-ok", "vol-938-ok", "op-938-ok").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938-ok", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("poll tick");
+        let (status, _, _, retry_count, _, _) = op_row(&pool, "op-938-ok").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(retry_count, 0);
+
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "snapshot done",
+        );
+        sqlx::query(
+            "UPDATE operations SET next_retry_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-938-ok'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate the poll anchor");
+        orchestrator.tick().await.expect("re-dispatch tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, "op-938-ok").await;
+        assert_eq!(status, "Succeeded", "the eventual terminal success lands");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0, "the poll never consumed the failure budget");
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.snapshot_calls.lock().unwrap().len(),
+            2,
+            "the same operation id was replayed, not re-created"
+        );
+    }
+
+    /// #938 / E04: the lab symptom is a refused snapshot
+    /// (`SNAPSHOT_IN_USE`) that used to appear as CP `Succeeded`. A `failed`
+    /// ack must terminalise the row with the agent's journaled code.
+    #[tokio::test]
+    async fn failed_snapshot_ack_terminalises_with_the_agents_code() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-fail", "vol-938-fail", "op-938-fail").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "SNAPSHOT_IN_USE",
+            "core operation is terminally Failed: source attached to vm-live",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938-fail", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-fail").await;
+        assert_eq!(
+            status, "Failed",
+            "a refused snapshot must never be CP Succeeded"
+        );
+        assert_eq!(error_code.as_deref(), Some("SNAPSHOT_IN_USE"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("source attached to vm-live"),
+            "the journaled reason rides the terminal row: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "a terminal failure does not retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(agent.snapshot_calls.lock().unwrap().len(), 1);
+    }
+
+    /// #938: `in_progress` is only meaningful for the three core-managed
+    /// async execution types. An ack of `in_progress` for any other operation
+    /// is a contract violation and must fail (never silently succeed).
+    #[tokio::test]
+    async fn in_progress_ack_on_create_vm_does_not_succeed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-938-cvm").await;
+        seed_node_tenant_ready(&pool, "node-938-cvm").await;
+        seed_vm(&pool, "vm-938-cvm", "node-938-cvm").await;
+        seed_accepted_op(
+            &pool,
+            "op-938-cvm",
+            "vm",
+            "vm-938-cvm",
+            "CreateVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockReconcileAgent::default();
+        *agent.ack_status.lock().unwrap() = chv_common::ACK_STATUS_IN_PROGRESS.to_string();
+        {
+            let socket = pattern.replace("{node_id}", "node-938-cvm");
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service =
+                proto::reconcile_service_server::ReconcileServiceServer::new(agent.clone());
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-cvm").await;
+        assert_eq!(
+            status, "Failed",
+            "in_progress outside the async execution set is a failure, not success"
+        );
+        assert_ne!(status, "Succeeded");
+        assert_eq!(error_code, None, "no agent error code was supplied");
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+    }
+
+    /// #938: the polling loop is durably bounded by `operations.created_at`.
+    /// Once the window is exceeded the row terminalises with the public-safe
+    /// timeout cause instead of polling forever (no schema migration needed).
+    #[tokio::test]
+    async fn in_progress_snapshot_ack_times_out_after_the_window() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-to", "vol-938-to", "op-938-to").await;
+        sqlx::query(
+            "UPDATE operations \
+             SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
+             WHERE operation_id = 'op-938-to'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate created_at beyond the polling window");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938-to", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-to").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("CORE_OPERATION_TIMEOUT"),
+            "the bound names its own cause"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("polling window"),
+            "the message is public-safe and explains the timeout: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
     }
 
     /// Control for the fast-fail, transport class: an unreachable agent
@@ -10571,6 +11122,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10696,6 +11248,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
@@ -10819,6 +11372,7 @@ mod tests {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::unimplemented(""),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ack_overrides: std::sync::Arc::default(),
             snapshot_vm_status: tonic::Status::unimplemented(""),
             overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
