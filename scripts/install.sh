@@ -372,7 +372,10 @@ fi
 
 # Test hook: validate the role/flag combination and exit before any host
 # mutation or root check. tests/scripts/install-role-negative.sh uses this to
-# prove a role install parses without running it.
+# prove a role install parses without running it. This is parse-only: it must
+# not read role input files, because those tests pass literal paths that need
+# not exist. Normal installs validate and stage the files at the top of main()
+# before wipe_deployment (#932).
 if [ "${CHV_INSTALL_ROLE_VALIDATE_ONLY:-0}" = "1" ]; then
     printf 'role-ok: %s\n' "$INSTALL_CHV_ROLE"
     exit 0
@@ -2992,6 +2995,14 @@ remove_agent_authority_state() {
 }
 
 wipe_deployment() {
+    # Test hook: scripts/install-role-negative.sh must prove an invalid role
+    # install is refused before this destructive path is entered, without
+    # running as root and without ever wiping the host it runs on. When the
+    # marker path is set, record entry and stop before touching any state.
+    if [ -n "${CHV_INSTALL_TEST_WIPE_MARKER:-}" ]; then
+        printf 'wipe_deployment\n' >> "$CHV_INSTALL_TEST_WIPE_MARKER"
+        exit 0
+    fi
     info "Wiping previous CHV deployment (--wipe)..."
     # Stop the control plane and the agent first so nothing reconciles the VMs
     # back to life, terminate the VMMs the agent leaves running (KillMode=process
@@ -3557,8 +3568,13 @@ ensure_role_stage_dir() {
     if [ -n "${ROLE_STAGE_DIR:-}" ]; then
         return 0
     fi
-    ROLE_STAGE_DIR="$(mktemp -d "${CHV_RUN_DIR}/role-install.XXXXXX")" \
-        || fatal "could not create a role input staging directory under ${CHV_RUN_DIR}"
+    # Role inputs are validated and staged BEFORE --wipe can remove
+    # ${CHV_RUN_DIR}, so the staging directory must live somewhere that is
+    # safe pre-wipe. cleanup() removes it on exit. The directory is root-owned
+    # and 0700, so only the installer can swap the staged bytes after
+    # validation.
+    ROLE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/chv-role-install.XXXXXX")" \
+        || fatal "could not create a role input staging directory under ${TMPDIR:-/tmp}"
     chmod 0700 "$ROLE_STAGE_DIR"
 }
 
@@ -3602,6 +3618,12 @@ refuse_control_plane_keys_on_node() {
 prepare_node_role() {
     local node_id="$CHV_NODE_ID"
     local cert_identity cert_pub key_pub eku jwt_secret="" bootstrap_token=""
+
+    # This runs before install_dependencies and before --wipe, so openssl may
+    # not have been installed by the installer yet. Fail closed with an
+    # actionable message instead of reporting a bogus PEM error.
+    cmd_exists openssl \
+        || fatal "openssl is required to validate node role inputs before any teardown; install openssl and retry"
 
     ensure_role_stage_dir
 
@@ -3830,6 +3852,16 @@ main() {
 
     trap cleanup EXIT
 
+    # Validate and stage every node input BEFORE any destructive step. A
+    # --wipe run must not destroy the existing node state and only then abort
+    # because a credential path was wrong (#932). prepare_node_role() stages
+    # the exact bytes in a pre-wipe-safe temp dir and validates that copy, so
+    # the later install consumes what was validated.
+    if [ "$INSTALL_CHV_ROLE" = "node" ]; then
+        CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
+        prepare_node_role
+    fi
+
     if [ "$INSTALL_CHV_WIPE" = "1" ]; then
         wipe_deployment
     fi
@@ -3844,9 +3876,6 @@ main() {
     # A control-plane-only host has no node identity; a node role must use the
     # operator-supplied --node-id so its bootstrap credential and inventory
     # row agree.
-    if [ "$INSTALL_CHV_ROLE" = "node" ]; then
-        CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
-    fi
     if [ "$INSTALL_CHV_ROLE" != "control-plane" ]; then
         resolve_node_id
     fi
@@ -3938,13 +3967,18 @@ database, rerun with INSTALL_CHV_WIPE=1 (or --wipe/--fresh)."
 }
 
 # cluster-1.0 E01: role installs validate and stage every input, and stage the
-# release, BEFORE any destructive teardown. The service stop happens only after
-# the role guard proves no workloads are running. all-in-one keeps the qualified
-# path below unchanged.
+# release, BEFORE any destructive teardown. A node's file inputs are staged and
+# validated at the top of main(), before --wipe; the control-plane PKI is
+# generated here because it needs the post-wipe config root. The service stop
+# happens only after the role guard proves no workloads are running. all-in-one
+# keeps the qualified path below unchanged.
 if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
     case "$INSTALL_CHV_ROLE" in
         control-plane) prepare_control_plane_role ;;
-        node) prepare_node_role ;;
+        # A node install staged and validated its inputs at the top of main(),
+        # before wipe_deployment. Re-staging here would re-read the caller's
+        # paths and reintroduce the swap-after-validation window (#932).
+        node) ;;
         *) fatal "unhandled role ${INSTALL_CHV_ROLE}" ;;
     esac
 

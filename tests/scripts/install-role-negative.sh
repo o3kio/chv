@@ -241,6 +241,150 @@ fi
 [ ! -e "${conv}/pki/node-ca.key" ] && [ ! -e "${conv}/certs/ca.key" ] \
     || FAIL "node conversion did not delete CP keys after --confirm-clean-pki"
 
+# #932: --wipe must not run until every node input has been staged and
+# validated. main() is invoked (not sourced), so the root check has to be
+# bypassed with an `id` stub while keeping the real `id` for everything else.
+# CHV_INSTALL_TEST_WIPE_MARKER makes wipe_deployment record that it was entered
+# and stop, so a regression can never destroy the test host.
+prewipe="${guard_tmp}/prewipe"
+mkdir -p "${prewipe}/bin"
+real_id="$(command -v id)"
+cat > "${prewipe}/bin/id" <<EOF
+#!/bin/sh
+if [ "\$1" = "-u" ]; then printf '0\\n'; exit 0; fi
+exec "${real_id}" "\$@"
+EOF
+chmod +x "${prewipe}/bin/id"
+
+run_prewipe() {
+    local marker="$1"
+    shift
+    PATH="${prewipe}/bin:${PATH}" \
+        CHV_INSTALL_TEST_WIPE_MARKER="${marker}" \
+        bash "${INSTALL}" "$@"
+}
+
+missing_cert_marker="${prewipe}/wipe-missing-cert"
+set +e
+missing_cert_out="$(run_prewipe "${missing_cert_marker}" \
+    --role=node --wipe \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-cert "${prewipe}/does-not-exist.crt" \
+    --bootstrap-key "${prewipe}/does-not-exist.key" \
+    --control-plane-ca-cert "${prewipe}/does-not-exist-ca.crt" \
+    --client-ca-cert "${prewipe}/does-not-exist-client-ca.crt" 2>&1)"
+missing_cert_status=$?
+set -e
+if [ "${missing_cert_status}" -eq 0 ]; then
+    FAIL "node --wipe with a missing bootstrap cert was accepted"
+elif [[ "${missing_cert_out}" != *"required role input is missing or empty"* ]]; then
+    FAIL "missing bootstrap cert did not report the refused input; output: ${missing_cert_out}"
+fi
+[ ! -e "${missing_cert_marker}" ] \
+    || FAIL "missing bootstrap cert reached --wipe (destructive marker written)"
+
+# A valid staged credential set is required to reach the bootstrap-token check,
+# so generate a throwaway identity. Then prove an unreadable/unstgable token
+# source is refused before --wipe, and that the same shape with a readable
+# token DOES reach the (test-stubbed) wipe. The positive control keeps the
+# marker assertion above honest: it shows the marker is reachable.
+if command -v openssl >/dev/null 2>&1; then
+    pki="${prewipe}/pki"
+    mkdir -p "${pki}"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${pki}/ca.key" -out "${pki}/ca.crt" \
+        -subj "/CN=chv-role-test-ca" -days 1 >/dev/null 2>&1
+    openssl req -newkey rsa:2048 -nodes \
+        -keyout "${pki}/bootstrap.key" -out "${pki}/bootstrap.csr" \
+        -subj "/CN=node-a" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:node-a\nextendedKeyUsage=clientAuth\n' \
+        > "${pki}/extensions.cnf"
+    openssl x509 -req -in "${pki}/bootstrap.csr" \
+        -CA "${pki}/ca.crt" -CAkey "${pki}/ca.key" -CAcreateserial \
+        -out "${pki}/bootstrap.crt" -days 1 \
+        -extfile "${pki}/extensions.cnf" >/dev/null 2>&1
+    printf '%s\n' '0123456789abcdef0123456789abcdef' > "${pki}/jwt.secret"
+
+    token_src="${pki}/unreadable.token"
+    printf 'deadbeef\n' > "${token_src}"
+    chmod 000 "${token_src}"
+    if [ -r "${token_src}" ]; then
+        # Running as root can read a 000 file; a directory is still an
+        # unstgable token source and exercises the same refusal path.
+        token_src="${pki}/token-is-a-directory"
+        mkdir -p "${token_src}"
+    fi
+
+    unreadable_token_marker="${prewipe}/wipe-unreadable-token"
+    set +e
+    unreadable_token_out="$(run_prewipe "${unreadable_token_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${token_src}" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    unreadable_token_status=$?
+    set -e
+    if [ "${unreadable_token_status}" -eq 0 ]; then
+        FAIL "node --wipe with an unreadable bootstrap token source was accepted"
+    elif [[ "${unreadable_token_out}" != *"could not stage role input"* ]]; then
+        FAIL "unreadable bootstrap token source did not report the refused input; output: ${unreadable_token_out}"
+    fi
+    [ ! -e "${unreadable_token_marker}" ] \
+        || FAIL "unreadable bootstrap token source reached --wipe (destructive marker written)"
+
+    printf 'deadbeef\n' > "${pki}/readable.token"
+    printf 'not a PEM certificate\n' > "${pki}/malformed-ca.crt"
+    malformed_cert_marker="${prewipe}/wipe-malformed-ca"
+    set +e
+    malformed_cert_out="$(run_prewipe "${malformed_cert_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${pki}/readable.token" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/malformed-ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    malformed_cert_status=$?
+    set -e
+    if [ "${malformed_cert_status}" -eq 0 ]; then
+        FAIL "node --wipe with a malformed control-plane CA was accepted"
+    elif [[ "${malformed_cert_out}" != *"not a valid PEM certificate"* ]]; then
+        FAIL "malformed control-plane CA did not report the refused input; output: ${malformed_cert_out}"
+    fi
+    [ ! -e "${malformed_cert_marker}" ] \
+        || FAIL "malformed control-plane CA reached --wipe (destructive marker written)"
+
+    control_marker="${prewipe}/wipe-valid-inputs"
+    set +e
+    control_out="$(run_prewipe "${control_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${pki}/readable.token" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    control_status=$?
+    set -e
+    if [ "${control_status}" -ne 0 ]; then
+        FAIL "valid node inputs did not reach the wipe marker; status=${control_status} output: ${control_out}"
+    fi
+    [ -e "${control_marker}" ] \
+        || FAIL "valid node inputs never reached wipe_deployment; the marker assertion above is not meaningful"
+else
+    echo "SKIP: openssl is not installed; token-ordering cases need a bootstrap cert." >&2
+fi
+
 if [ "${failures}" -ne 0 ]; then
     echo "install role negative test FAILED (${failures} failure(s))." >&2
     exit 1
