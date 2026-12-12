@@ -3,7 +3,7 @@ use cellhv_core_operations::{AuthorityActor, MutationCommand, OperationService, 
 use cellhv_core_store::CoreStore;
 use cellhv_core_types::{
     BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, OperationRequestMetadata,
-    RequestedPowerState, ResourceVersion, VmDefinition,
+    RequestedPowerState, ResourceVersion, VmDefinition, VolumeId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -218,6 +218,76 @@ async fn invalid_result_is_not_finished_and_quarantines_vm() {
         f.execution.restart_operations().await.unwrap()[0].disposition,
         RestartDisposition::InspectRequired
     );
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn restart_mid_clone_never_reaches_the_runtime() {
+    // E04 restart safety: a clone claimed (Running) when the agent died may
+    // have partially written the target. Restart classification must surface
+    // it as `InspectRequired` and the executor must never hand it to the
+    // runtime, which is asserted here with a runtime that would count calls.
+    let f = fixture();
+    let operation_id = OperationId::new("op-restart-clone").unwrap();
+    let target = VolumeId::new("vol-restart-dst").unwrap();
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: operation_id.clone(),
+            idempotency_scope: "e04-restart".into(),
+            idempotency_key: IdempotencyKey::new("op-restart-clone").unwrap(),
+            expected_vm_version: None,
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "op-restart-clone".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: Some(1),
+            },
+            command: MutationCommand::CloneVolume {
+                source_volume_id: VolumeId::new("vol-restart-src").unwrap(),
+                target_volume_id: target.clone(),
+                snapshot_name: target.as_str().to_string(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+            },
+        })
+        .await
+        .expect("clone must journal");
+
+    // The dead agent's attempt claimed the clone, then the process died
+    // mid-copy. Production startup marks it in doubt.
+    f.execution
+        .claim_attempt(
+            operation_id.clone(),
+            AttemptToken::new("dead-attempt").unwrap(),
+        )
+        .await
+        .expect("claim");
+    f.execution
+        .classify_restart_interrupted()
+        .await
+        .expect("classify");
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor =
+        JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).expect("executor");
+    let report = executor.scan_ready().await.expect("scan");
+    assert_eq!(
+        report.inspect_required,
+        vec![operation_id],
+        "a mid-copy clone must be surfaced for inspection"
+    );
+    assert!(
+        report.scheduled.is_empty(),
+        "an in-doubt copy must never be retried automatically"
+    );
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "the runtime must not run any storage effect"
+    );
+    executor.shutdown().await.expect("executor shutdown");
     stop(f).await;
 }
 
@@ -1759,6 +1829,64 @@ async fn resolving_inspect_required_clone_unquarantines_source_and_target() {
         .contains(&OperationId::new("snap-tgt").unwrap()));
     executor.shutdown().await.unwrap();
     assert_eq!(runtime.calls.load(Ordering::SeqCst), 2);
+    stop(f).await;
+}
+
+/// E04 restart-mid-copy: a volume operation that was Running when the agent
+/// died must surface as `InspectRequired` and never be re-executed blindly
+/// (the copy may have partially written the artifact).
+#[tokio::test]
+async fn restart_mid_copy_marks_a_running_volume_operation_inspect_required() {
+    let f = fixture();
+    f.authority
+        .submit(submit_snapshot_volume("vol-copy", "snap-copy"))
+        .await
+        .unwrap();
+    f.execution
+        .claim_attempt(
+            OperationId::new("snap-copy").unwrap(),
+            AttemptToken::new("prior-attempt").unwrap(),
+        )
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let entry = f
+        .authority
+        .operation(OperationId::new("snap-copy").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        entry.operation.status,
+        cellhv_core_types::OperationStatus::Running,
+        "a mid-copy operation is still non-terminal"
+    );
+    assert!(
+        entry.recovery_assessment.is_some(),
+        "the restart classifier must mark it in doubt"
+    );
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: Some(serde_json::json!({"ok": true})),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    let report = executor.scan_ready().await.unwrap();
+    assert_eq!(
+        report.inspect_required,
+        vec![OperationId::new("snap-copy").unwrap()],
+        "the interrupted copy must be inspect-required, not ready"
+    );
+    assert!(
+        report.scheduled.is_empty(),
+        "an in-doubt copy must never be retried automatically"
+    );
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "the runtime must not be invoked for an in-doubt copy"
+    );
+    executor.shutdown().await.unwrap();
     stop(f).await;
 }
 

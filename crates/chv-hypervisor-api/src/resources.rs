@@ -467,6 +467,37 @@ pub trait HostResourceController: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<usize, ChvError>;
 
+    /// Materialize a snapshot of an open source volume (E04).
+    ///
+    /// The Core executor calls this only while holding the source volume's
+    /// single-writer lock. The stord backend requires a live session for the
+    /// volume; a volume with no session is a `NotFound` failure (never a
+    /// silent success). Backend refusals are surfaced as typed
+    /// `ChvError::SnapshotInUse` / `SnapshotUnsupportedBackend` where stord
+    /// reports the corresponding contract code.
+    async fn prepare_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError>;
+
+    /// Materialize a clone of `source_volume_id` under the artifact name
+    /// `clone_name` (E04).
+    ///
+    /// In the migrated legacy RPC path `clone_name` is the target volume's
+    /// id, which is also the executor's journal/lock subject. The executor
+    /// holds both volume locks for the copy window: the source is read-only
+    /// for the copy and the target is the only writer of the new artifact.
+    /// Same session and typed-refusal rules as
+    /// [`Self::prepare_volume_snapshot`].
+    async fn prepare_volume_clone(
+        &self,
+        source_volume_id: &str,
+        clone_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError>;
+
     /// Ensure a network's bridge topology exists.
     ///
     /// `l2` carries the E03 access-mode identity (ADR-032). `None` is the

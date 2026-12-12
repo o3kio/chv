@@ -1424,18 +1424,20 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     .submit(intent.submission)
                     .await
                     .map_err(map_authority_error)?;
+                let (status, error_code, human_summary) =
+                    core_accept_ack_result(authority, &accepted).await;
                 return Ok(Response::new(proto::AckResponse {
                     result: Some(proto::ResultMeta {
                         operation_id: meta.operation_id.clone(),
-                        status: "ok".to_string(),
+                        status,
                         node_observed_generation: self
                             .cache
                             .lock()
                             .await
                             .observed_generation
                             .clone(),
-                        error_code: "".to_string(),
-                        human_summary: format!("{:?}", accepted.disposition),
+                        error_code,
+                        human_summary,
                         receiver_url: String::new(),
                     }),
                 }));
@@ -1525,13 +1527,15 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -2077,13 +2081,14 @@ async fn dispatch_create_redrive(
         .requeue_failed_create(redrive)
         .await
         .map_err(map_authority_error)?;
+    let (status, error_code, human_summary) = core_accept_ack_result(authority, &accepted).await;
     Ok(proto::AckResponse {
         result: Some(proto::ResultMeta {
             operation_id: legacy_meta.operation_id.clone(),
-            status: "ok".to_string(),
+            status,
             node_observed_generation: server.cache.lock().await.observed_generation.clone(),
-            error_code: "".to_string(),
-            human_summary: format!("{:?}", accepted.disposition),
+            error_code,
+            human_summary,
             receiver_url: String::new(),
         }),
     })
@@ -2146,6 +2151,65 @@ fn build_source_disk_config(
         // a local-pre-copy concept; shared mode is never pause-first.
         pause_first: !shared_storage && config.is_some_and(|config| config.pause_first),
     }
+}
+
+/// M6a: translate a Core acceptance into the legacy AckResponse fields.
+///
+/// The three E04 handlers journal and then ack immediately. A first submit
+/// is `Accepted`/`Running` (or already `Succeeded`), so `"ok"` is truthful.
+/// An idempotent REPLAY can, however, return an operation that is already
+/// terminally `Failed`/`Unsupported`; acking `"ok"` there would report a
+/// success the Core journal does not claim. Such a replay returns a non-ok
+/// status plus the journaled error code and message so the CP records the
+/// terminal failure instead of a false success.
+async fn core_accept_ack_result(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    accepted: &cellhv_core_operations::AcceptedOperation,
+) -> (String, String, String) {
+    use cellhv_core_types::OperationStatus;
+    let terminal_failure = matches!(
+        accepted.operation.status,
+        OperationStatus::Failed | OperationStatus::Unsupported
+    );
+    if !terminal_failure {
+        return (
+            "ok".to_string(),
+            String::new(),
+            format!("{:?}", accepted.disposition),
+        );
+    }
+
+    let (code, reason) = match authority.operation(accepted.operation.id.clone()).await {
+        Ok(entry) => {
+            let code = entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("CORE_OPERATION_FAILED")
+                .to_string();
+            let reason = entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("reason"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "core operation is terminal".to_string());
+            (code, reason)
+        }
+        Err(_) => (
+            "CORE_OPERATION_FAILED".to_string(),
+            "core operation is terminal".to_string(),
+        ),
+    };
+    (
+        "failed".to_string(),
+        code,
+        format!(
+            "core operation {} is terminally {:?}: {}",
+            accepted.operation.id, accepted.operation.status, reason
+        ),
+    )
 }
 
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
@@ -2290,13 +2354,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3659,13 +3725,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     return Err(map_authority_error(error));
                 }
             };
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3752,13 +3820,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3846,13 +3916,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     return Err(map_authority_error(error));
                 }
             };
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3921,13 +3993,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -4271,19 +4345,50 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_volume")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy stord volume snapshot side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "snapshot_volume is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // E04: the snapshot family is an execution operation, not a side
+        // channel. In core-managed mode it is journaled as a Core
+        // `SnapshotVolume` command and executed by the Core executor under
+        // the source volume's single-writer lock. The legacy direct-stord
+        // path below is unchanged for non-core-managed nodes.
+        if let Some(ref authority) = self.core_authority {
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Snapshot {
+                    volume_id: inner.volume_id.clone(),
+                    snapshot_name: inner.snapshot_name.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
@@ -4439,19 +4544,53 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "clone_volume")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy stord volume clone side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "clone_volume is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // E04: journal the clone as a Core `CloneVolume` command. The
+        // executor holds BOTH the target and source volume locks for the
+        // copy window; the legacy direct-stord path below stays unchanged
+        // for non-core-managed nodes.
+        if let Some(ref authority) = self.core_authority {
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Clone {
+                    source_volume_id: inner.source_volume_id.clone(),
+                    target_volume_id: inner.target_volume_id.clone(),
+                    // The legacy clone RPC names the materialized artifact by
+                    // the target volume id; the Core command carries that same
+                    // name so the stord backend writes `{target}.img`.
+                    clone_name: inner.target_volume_id.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(
@@ -4987,19 +5126,57 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_vm")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy hypervisor snapshot side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "snapshot_vm is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // E04: journal the VM snapshot as a Core `SnapshotVm` command. The
+        // executor pauses a running guest, snapshots the consistent paused
+        // state, and resumes it; the legacy direct-hypervisor path below is
+        // unchanged for non-core-managed nodes.
+        if let Some(ref authority) = self.core_authority {
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::Snapshot {
+                    vm_id: inner.vm_id.clone(),
+                    // The legacy RPC carries the artifact path in
+                    // `destination`; the Core command carries that same path
+                    // as its snapshot name so the hypervisor writes the
+                    // caller-selected artifact.
+                    snapshot_name: inner.destination.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -13062,14 +13239,6 @@ mod tests {
             }),
         )
         .await;
-        let snap_vol = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
-            &server,
-            Request::new(proto::SnapshotVolumeRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
         // #513 DP7: the standalone volume-create carrier joins the
         // storage-plane fail-closed set (provisioning is a legacy-path
         // stord side effect behind Core's back).
@@ -13094,9 +13263,11 @@ mod tests {
             }),
         )
         .await;
+        // E04 moved snapshot_volume (and clone_volume) onto the Core
+        // journal path, so they are no longer part of this fail-closed
+        // legacy-effector set; the dedicated E04 tests pin their accept path.
         for (name, result) in [
             ("resize_volume", resize),
-            ("snapshot_volume", snap_vol),
             ("create_volume", create_vol),
             ("delete_volume", delete_vol),
         ] {
@@ -13772,6 +13943,227 @@ mod tests {
             tonic::Code::NotFound,
             "unknown VM must surface as not_found, never a guessed version-1 CAS"
         );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// E04: in core-managed mode the three snapshot/clone RPCs journal Core
+    /// commands (volume-subject for volume snapshot/clone, VM-subject for a
+    /// VM snapshot) instead of running a legacy side channel. No stord or
+    /// hypervisor call happens in the handler — the executor owns it.
+    #[tokio::test]
+    async fn core_routed_snapshot_and_clone_journal_core_commands() {
+        let (server, authority, _dir, join) = shim_server().await;
+
+        let snapshot = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(proto::SnapshotVolumeRequest {
+                meta: Some(lifecycle_meta("op-e04-snapshot", "3")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-e04".to_string(),
+                snapshot_name: "snap-1".to_string(),
+            }),
+        )
+        .await
+        .expect("core-managed volume snapshot must be accepted");
+        assert_eq!(snapshot.into_inner().result.unwrap().status, "ok");
+
+        let clone = proto::lifecycle_service_server::LifecycleService::clone_volume(
+            &server,
+            Request::new(proto::CloneVolumeRequest {
+                meta: Some(lifecycle_meta("op-e04-clone", "4")),
+                node_id: "node-1".to_string(),
+                source_volume_id: "vol-e04-src".to_string(),
+                target_volume_id: "vol-e04-dst".to_string(),
+            }),
+        )
+        .await
+        .expect("core-managed clone must be accepted");
+        assert_eq!(clone.into_inner().result.unwrap().status, "ok");
+
+        let vm_id = cellhv_core_types::VmId::new("vm-e04-snapshot").unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: cellhv_core_types::OperationId::new("op-e04-create").unwrap(),
+                idempotency_scope: "e04-handler-tests".to_owned(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("e04-create").unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::new(1).unwrap()),
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: "e04-create".to_owned(),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: cellhv_core_types::VmDefinition {
+                        id: vm_id.clone(),
+                        name: "vm-e04-snapshot".to_owned(),
+                        boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                        compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                        storage: vec![],
+                        networks: vec![],
+                        requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+                        observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                        resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        cloud_init_userdata: None,
+                        hypervisor_tuning: None,
+                        vsock: None,
+                    },
+                },
+            })
+            .await
+            .expect("VM create must journal");
+
+        let vm_snapshot = proto::lifecycle_service_server::LifecycleService::snapshot_vm(
+            &server,
+            Request::new(proto::SnapshotVmRequest {
+                meta: Some(lifecycle_meta("op-e04-vm-snapshot", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.as_str().to_string(),
+                destination: "/var/lib/chv/snapshots/vm-e04-snapshot".to_string(),
+            }),
+        )
+        .await
+        .expect("core-managed VM snapshot must be accepted");
+        assert_eq!(vm_snapshot.into_inner().result.unwrap().status, "ok");
+
+        let operations = authority.operations().await.unwrap();
+        // The journal identity is derived from (node, subject, caller
+        // operation id); the caller's own id rides as external metadata.
+        let snapshot_id = crate::legacy_core_adapter::legacy_volume_operation_id(
+            "node-1",
+            &cellhv_core_types::VolumeId::new("vol-e04").unwrap(),
+            "op-e04-snapshot",
+        )
+        .unwrap();
+        let snapshot_entry = operations
+            .iter()
+            .find(|entry| entry.operation.id == snapshot_id)
+            .expect("volume snapshot operation must be journaled");
+        assert_eq!(
+            snapshot_entry.operation.kind,
+            cellhv_core_types::OperationKind::SnapshotVolume
+        );
+        assert_eq!(
+            snapshot_entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-e04").unwrap()
+            )
+        );
+        assert_eq!(
+            snapshot_entry
+                .request_metadata
+                .as_ref()
+                .expect("request metadata")
+                .external_operation_id,
+            "op-e04-snapshot"
+        );
+        let clone_id = crate::legacy_core_adapter::legacy_volume_operation_id(
+            "node-1",
+            &cellhv_core_types::VolumeId::new("vol-e04-dst").unwrap(),
+            "op-e04-clone",
+        )
+        .unwrap();
+        let clone_entry = operations
+            .iter()
+            .find(|entry| entry.operation.id == clone_id)
+            .expect("clone operation must be journaled");
+        assert_eq!(
+            clone_entry.operation.kind,
+            cellhv_core_types::OperationKind::CloneVolume
+        );
+        assert_eq!(
+            clone_entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-e04-dst").unwrap()
+            ),
+            "a clone journals against its target volume"
+        );
+        let vm_snapshot_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm_id, "op-e04-vm-snapshot")
+                .unwrap();
+        let vm_entry = operations
+            .iter()
+            .find(|entry| entry.operation.id == vm_snapshot_id)
+            .expect("VM snapshot operation must be journaled");
+        assert_eq!(
+            vm_entry.operation.kind,
+            cellhv_core_types::OperationKind::SnapshotVm
+        );
+        assert_eq!(
+            vm_entry.operation.subject,
+            cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// M6a: an idempotent replay of a snapshot operation whose Core journal
+    /// entry is terminally FAILED must not be acked `"ok"`. The first
+    /// submission is an accept (`"ok"`); after the executor terminalizes the
+    /// Core operation, re-dispatching the same operation id returns the
+    /// existing journal row, and the handler must surface that failure (with
+    /// its journaled code) so the CP does not record a false success.
+    #[tokio::test]
+    async fn core_routed_snapshot_replay_of_terminal_failure_is_not_acked_ok() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || proto::SnapshotVolumeRequest {
+            meta: Some(lifecycle_meta("op-e04-replay", "3")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-e04-replay".to_string(),
+            snapshot_name: "snap-replay".to_string(),
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("first core-managed snapshot must be accepted");
+        assert_eq!(first.into_inner().result.unwrap().status, "ok");
+
+        let entry = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::SnapshotVolume)
+            .expect("snapshot operation must be journaled");
+        let operation_id = entry.operation.id.clone();
+        let execution = authority.execution_handle();
+        let token = cellhv_core_operations::AttemptToken::new("terminal-replay-attempt").unwrap();
+        execution
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim the accepted snapshot");
+        execution
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                    "code": "SNAPSHOT_IN_USE",
+                    "reason": "source attached to vm-live",
+                })),
+            )
+            .await
+            .expect("terminalize the snapshot as failed");
+
+        let replay = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("replay must return an ack, not an RPC error");
+        let ack = replay.into_inner().result.expect("ack result");
+        assert_ne!(ack.status, "ok", "a terminal Core failure is not an ok ack");
+        assert_eq!(ack.error_code, "SNAPSHOT_IN_USE");
+        assert!(
+            ack.human_summary.contains("terminally"),
+            "the ack must name the journaled terminal state: {}",
+            ack.human_summary
+        );
+
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
     }
