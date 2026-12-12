@@ -6,9 +6,11 @@ byte-identical artifacts. The original lane at `f6a36b07` found that the CP
 operation row did not report the execution outcome (F1 / #938); the 2026-12-12
 re-run at `1d9f56a5` (§7) re-checked that live and the CP now reports
 `Failed/SNAPSHOT_IN_USE` for a refusal and `Succeeded` only for a terminal
-success on this family. Running-VM snapshot, agent restart mid-copy, and the
+success on this family (`SnapshotVolume`/`CloneVolume`; `SnapshotVm` is the
+running-VM snapshot). Running-VM snapshot, agent restart mid-copy, and the
 5-node lane were not run; the 3-node lane (snapshot+clone on node1 and on
-node3, no cross-node artifact access) was run in §7.
+node3; node3 artifacts were absent on node1, cross-node attach/denial not
+exercised) was run in §7.
 
 Lab only: nested VMs under one lab hypervisor host, `192.168.122.0/24`
 management network. This is not bare metal and not qualification.
@@ -181,7 +183,7 @@ maps that to `RUNTIME_UNAVAILABLE` rather than the existing
   #933's lane). `volume delete` of the clone is refused by design, so the
   `e04clone3` rows and artifact are left in place and recorded here.
 
-## 6. What this proves / does not prove
+## 6. What the original lane (`f6a36b07`) proves / does not prove
 
 Proves, on `f6a36b07`, one node, shipped default `core-managed`:
 
@@ -192,15 +194,17 @@ Proves, on `f6a36b07`, one node, shipped default `core-managed`:
   nodes.
 - The in-use gate refuses a snapshot during an unfinished stop.
 
-Does **not** prove:
+Does **not** prove (scoped to that original lane):
 
-- the CP operation status reflects execution (F1 / #938 — it does not);
+- the CP operation status reflects execution (F1 / #938 — it did not at
+  `f6a36b07`; re-checked at `1d9f56a5` in §7);
 - running-VM snapshot with the pause window, or agent restart mid-copy
   (`InspectRequired` recovery);
 - no second writer under a concurrent attach/migration;
-- the 3-node lane ("snapshot on each node, no cross-node access") or the 5-node
-  concurrent lane;
+- the 3-node lane (not run there; run in §7) or the 5-node concurrent lane;
 - any guest I/O, export/backup (E11), or qualification.
+
+The current not-run coverage for the re-run and 3-node lane is in §7.5.
 
 Raw operator logs: `/tmp/opencode/e04-lane2/logs/` on the lab operator host:
 `cp-reinstall.txt`, `cp-post-reinstall.txt`, `create-vm.txt`, `boot-volume.txt`,
@@ -272,7 +276,12 @@ Artifacts on node1 (all three byte-identical, 3,758,096,384 bytes):
 
 The CP now reflects terminal success as `Succeeded` and terminal refusal as
 `Failed` for the snapshot family at this commit; that is the #938 fix in the
-live lane, not only in unit tests.
+live lane, not only in unit tests. The shared code path covers `SnapshotVolume`,
+`CloneVolume`, and `SnapshotVm`; this lane exercised the two volume operations.
+`SnapshotVm` is the running-VM snapshot, which is not run. The CP
+`CloneVolume-f9a2371b…` row was observed `RetryPending` in the live poll while
+the Core copy ran; the retained extract is terminal-only because the operations
+table has no history.
 
 ### 7.3 Snapshot and clone on node3 (second node)
 
@@ -299,8 +308,12 @@ error=BackendUnavailable { backend: "stord", reason: "code: 'The operation was c
 The agent/CP requeue then recovered: a `create_vm` row `succeeded` at
 `20:59:46.327Z`, the CP created `RecreateVm-77febae6…` (Succeeded) and
 `RecreateVm-20087d8d…` (transient `RetryPending/AGENT_REJECTED`, then
-Succeeded with `retry_count=1`), and `vm_observed_state` reached
-`Running`. **Observation:** the CP `CreateVm` row was already `Succeeded` at
+Succeeded with `retry_count=1`), and `vm_observed_state` was observed
+`Running/Unknown` at `20:59:51Z` in the live poll (the retained row is later
+`Stopped/Unknown`, because the lane then stopped the VM; the table is
+current-state, not history). The transient `RetryPending` states above were
+live observations; the retained extract shows terminal rows.
+**Observation:** the CP `CreateVm` row was already `Succeeded` at
 `20:58:54Z`, before the first Core attempt failed; the create family is
 accept-level on this path (unlike the snapshot family fixed by #938), so its
 CP status alone is not execution truth.
@@ -325,27 +338,32 @@ Artifacts on node3 (all three byte-identical, 3,758,096,384 bytes):
 | snapshot `/var/lib/chv/storage/localdisk/bd198655…-e04snap4.img` | `9eb6d35e9d82a6298943159893bb87f56ea95001c1f93ad06ae6a2d7608e2475` |
 | clone `/var/lib/chv/storage/localdisk/e04clone4.img` | `9eb6d35e9d82a6298943159893bb87f56ea95001c1f93ad06ae6a2d7608e2475` |
 
-**No cross-node artifact access:** a `find /var/lib/chv -name e04clone4.img`
-(or `*e04snap4*`) on node1 returns nothing; the node3 artifacts are local to
-node3. The lane did not attempt to attach a node3 artifact to a node1 VM, so it
-proves local execution on each node, not a cross-node denial path.
+**Local artifacts / one-direction absence check:** on node1,
+`find /var/lib/chv -name e04clone4.img -o -name '*e04snap4*'` returns nothing
+(command and exit status in the log extract), while the node3 files are local
+to node3. The lane did not attempt to attach a node3 artifact to a node1 VM or
+to have a node1 process open it, so this proves local execution on each node,
+**not** a cross-node attach/denial path.
 
 ### 7.4 Capacity truth observation (#953)
 
 `--disk-size-gb 1` materialized a 3,758,096,384-byte (3.5 GiB) file, because the
 seed image is 3.5 GiB and the stord seed path copies it rather than shrinking
-it; the CP still records `volumes.capacity_bytes = 1073741824` (1 GiB). The
-clone inherits the source's logical 3 GiB (`capacity_bytes = 3221225472`) while
-its artifact is also 3.5 GiB. Filed as #953; this lane records the artifact
-size, not `capacity_bytes`, as the truth.
+it; the CP still records `volumes.capacity_bytes = 1073741824` (1 GiB) for
+`e04vm4-disk` and for `e04clone4` (`e04clone4` is the node3 clone; its source
+is the same 1 GiB logical volume, and its artifact is 3.5 GiB). The node1 clone
+`e04clone3b` inherits its source's logical 3 GiB
+(`capacity_bytes = 3221225472`) while its artifact is also 3.5 GiB. Both clones
+therefore report a logical size that does not match the bytes copied. Filed as
+#953; this lane records the artifact size, not `capacity_bytes`, as the truth.
 
 ### 7.5 What §7 does and does not prove
 
 | Statement | Status |
 |---|---|
-| A refused snapshot in the unfinished-stop window is `Failed/SNAPSHOT_IN_USE` at the CP, not `Succeeded` (#938) | **lab-observed at `1d9f56a5`** |
+| A refused snapshot in the unfinished-stop window is `Failed/SNAPSHOT_IN_USE` at the CP, not `Succeeded` (#938; `SnapshotVolume`/`CloneVolume` path) | **lab-observed at `1d9f56a5`** |
 | A terminal snapshot success is `Succeeded` at the CP and byte-identical to the source | **lab-observed** |
-| The same stopped-volume snapshot+clone executes on a second node, with local artifacts and no cross-node access | **lab-observed (3-node topology)** |
+| The same stopped-volume snapshot+clone executes on a second node, with local artifacts; node3 artifacts are absent on node1 (cross-node attach/denial not exercised) | **lab-observed (3-node topology)** |
 | Running-VM snapshot with the pause window | **not run** |
 | Agent restart mid-copy (`InspectRequired` recovery) | **not run** |
 | Concurrent attach/migration second-writer protection, `ENOSPC`, `ESTALE` | **not run** |
