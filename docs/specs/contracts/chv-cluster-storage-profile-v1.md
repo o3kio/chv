@@ -184,11 +184,14 @@ degrades to `unknown`.
    `write_unfenced: pause and stop both unconfirmed`). It is evidence, never a
    grant. Reconciliation is admin-only and fail-closed:
    `POST /admin/volumes/:id/lease/force-release` clears only a
-   `suspect`/`fenced` row, requires the observed holder + epoch and a
-   non-empty reason, records `operator-force-release: <admin>: <reason>` in
-   `release_reason`, and emits an admin audit row. A healthy `held`/handoff
-   row is refused (`NFS_FORCE_RELEASE_REFUSED`); there is no automatic or
-   bulk reconciliation.
+   `suspect`/`fenced` row, requires the observed holder + epoch, a second
+   confirmation re-typing the holder (and, for `suspect`, echoing its
+   recorded `violation_reason`), and a non-empty reason, records
+   `operator-force-release: <admin>: <reason>` in `release_reason`, and emits
+   an admin audit row. It is an operator attestation, not a liveness proof: a
+   partitioned holder may keep writing until its renewal ladder self-pauses. A
+   healthy `held`/handoff row is refused (`NFS_FORCE_RELEASE_REFUSED`); there
+   is no automatic or bulk reconciliation.
 6. `epoch` is allocated by the CP and persisted in the CP store. An agent MUST
    NOT invent, increment, or reuse an epoch. A lease grant carries the epoch
    the agent is authorized to claim. A witness epoch higher than the grant is

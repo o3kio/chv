@@ -1048,8 +1048,10 @@ Proved by:
   this model, not add a second locator).
 - **Operator reconciliation is admin-only and evidence-recording**: the
   `suspect`/`fenced` force-release route exists (holder + epoch precondition,
-  non-empty reason, audit row); it deliberately cannot clear a healthy `held`
-  row, and there is no bulk or automatic reconciliation.
+  a second confirmation re-typing the holder and, for `suspect`, echoing its
+  `violation_reason`, non-empty reason, audit row); it deliberately cannot
+  clear a healthy `held` row, there is no bulk or automatic reconciliation,
+  and it is an attestation rather than a proof of holder death.
 - **CP restart / HA reconciliation** of in-flight handoffs.
 - **Core-native hint visibility**: core-native persists lease hints only in
   `<cache_path>.lease-hints.json`, never in `cache.json` (the native-only
@@ -1566,9 +1568,12 @@ pending.
 - **Operator reconciliation**: an admin-only
   `POST /admin/volumes/:id/lease/force-release` (and
   `chvctl volume force-release-lease`) clears only `suspect`/`fenced` rows,
-  requires the observed holder + epoch and a non-empty reason, records
-  `operator-force-release: …` as durable evidence, and refuses a healthy
-  `held` row.
+  requires the observed holder + epoch, a second confirmation re-typing the
+  holder (and, for `suspect`, echoing its recorded `violation_reason`), and a
+  non-empty reason, records `operator-force-release: …` as durable evidence,
+  and refuses a healthy `held` row. It is an attestation, not proof the old
+  holder is dead: a partitioned holder can keep writing until its renewal
+  ladder self-pauses.
 - **Deferred**: portable `export_ref` registry/resolver (single #893 blocker).
 
 ### Hermetic single-node NFS harness
