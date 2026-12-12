@@ -1,16 +1,11 @@
 #!/bin/bash
-# cluster-1.0 E00: scripts/install.sh role selection.
+# cluster-1.0 E01: scripts/install.sh role selection and refusals.
 #
-# A node-only host can now be installed without a control plane (ADR-029 P2.1).
-# The multi-host transport and enrollment a role install needs are implemented
-# (E01) and documented in docs/runbooks/multi-host-pki.md, but the installer
-# still emits only the single-host all-in-one shape (one CA, loopback control
-# plane). Both roles therefore fail closed with exit 2 and point at the manual
-# path. Refusing is deliberate: silently installing the all-in-one shape under
-# a different name is the bug this flag prevents.
-#
-# Every case below exits during argument parsing, before any host mutation, so
-# this test is safe to run unprivileged.
+# all-in-one stays the default. control-plane and node are real multi-host
+# installs now, so the interesting cases are the fail-closed refusals: unknown
+# roles, missing role inputs, and mixing a role with a flag only the other
+# shape owns. CHV_INSTALL_ROLE_VALIDATE_ONLY=1 stops after validation, before
+# any host mutation or root check, so every case is safe unprivileged.
 #
 # Usage: ./tests/scripts/install-role-negative.sh
 
@@ -44,19 +39,110 @@ expect_refusal() {
     esac
 }
 
-# Roles that need the multi-host PKI/config path fail closed.
-expect_refusal "not automated yet" --role=node
-expect_refusal "not automated yet" --role=control-plane
-expect_refusal "not automated yet" --role=controlplane
-expect_refusal "not automated yet" --role control-plane
-# The refusal must point at the working manual path, not just say no.
-expect_refusal "docs/runbooks/multi-host-pki.md" --role=node
-expect_refusal "docs/runbooks/multi-host-pki.md" --role=control-plane
+expect_validation_ok() {
+    local role="$1"
+    shift
+    local out status
+    set +e
+    out="$(CHV_INSTALL_ROLE_VALIDATE_ONLY=1 bash "${INSTALL}" "$@" 2>&1)"
+    status=$?
+    set -e
+    if [ "${status}" -ne 0 ]; then
+        FAIL "'install.sh $*' failed validation with ${status}; output: ${out}"
+        return
+    fi
+    case "${out}" in
+        "role-ok: ${role}") ;;
+        *) FAIL "'install.sh $*' did not validate as ${role}; output: ${out}" ;;
+    esac
+}
 
-# Bad input is a usage error, not a silent fallback to all-in-one.
-expect_refusal "requires a value" --role
+# Unknown and malformed role values stay usage errors.
 expect_refusal "invalid --role value" --role=galaxy
+expect_refusal "requires a value" --role
+
+# A node install needs its control-plane URL, id, bootstrap credential/token,
+# CA certificates and endpoint. Each omission names the missing input.
+expect_refusal "--control-plane-url" --role=node
+expect_refusal "--node-id" --role=node --control-plane-url https://192.0.2.12:8443
+expect_refusal "invalid --node-id" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id 'bad/id'
+expect_refusal "https:// URL" --role=node \
+    --control-plane-url http://192.0.2.12:8443 --node-id node-a
+expect_refusal "--advertise-addr" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a
+expect_refusal "unicast management address" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a --advertise-addr 127.0.0.1
+expect_refusal "IP literal" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a --advertise-addr node-a.lab
+
+node_base=(
+    --role=node
+    --control-plane-url https://192.0.2.12:8443
+    --node-id node-a
+    --advertise-addr 192.0.2.11
+    --bootstrap-cert /nonexistent/bootstrap-node-a.crt
+    --bootstrap-key /nonexistent/bootstrap-node-a.key
+    --control-plane-ca-cert /nonexistent/cp-server-ca.crt
+    --client-ca-cert /nonexistent/cp-client-ca.crt
+)
+expect_refusal "bootstrap token" "${node_base[@]}"
+
+# Missing CA/cert inputs are also explicit.
+expect_refusal "--bootstrap-cert" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-key /nonexistent/k --control-plane-ca-cert /nonexistent/ca \
+    --client-ca-cert /nonexistent/client-ca
+expect_refusal "--control-plane-ca-cert" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-cert /nonexistent/c --bootstrap-key /nonexistent/k \
+    --client-ca-cert /nonexistent/client-ca
+expect_refusal "--client-ca-cert" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-cert /nonexistent/c --bootstrap-key /nonexistent/k \
+    --control-plane-ca-cert /nonexistent/ca
+
+# Mixing shapes is refused, not silently downgraded.
+expect_refusal "not valid with --role=control-plane" --role=control-plane --node-id node-a
+expect_refusal "not valid with --role=node" "${node_base[@]}" --bootstrap-token deadbeef \
+    --control-plane-address 192.0.2.12
+expect_refusal "not valid with --role=node" "${node_base[@]}" --bootstrap-token deadbeef \
+    --control-plane-dns chv-cp.lab
+# All-in-one-only environment flags are refused for roles.
+set +e
+out="$(INSTALL_CHV_NO_SEED=1 CHV_INSTALL_ROLE_VALIDATE_ONLY=1 bash "${INSTALL}" \
+    --role=node "${node_base[@]}" --bootstrap-token deadbeef 2>&1)"
+status=$?
+set -e
+if [ "${status}" -ne 2 ] || [[ "${out}" != *"INSTALL_CHV_NO_SEED"* ]]; then
+    FAIL "role=node with INSTALL_CHV_NO_SEED did not fail closed; status=${status} output=${out}"
+fi
+set +e
+out="$(INSTALL_CHV_BRIDGE_IFACE=ens3 CHV_INSTALL_ROLE_VALIDATE_ONLY=1 bash "${INSTALL}" \
+    --role=control-plane 2>&1)"
+status=$?
+set -e
+if [ "${status}" -ne 2 ] || [[ "${out}" != *"INSTALL_CHV_BRIDGE_IFACE"* ]]; then
+    FAIL "role=control-plane with a bridge override did not fail closed; status=${status} output=${out}"
+fi
+
+# Role options without a role are refused instead of being ignored.
+expect_refusal "requires --role=control-plane or --role=node" --node-id node-a
+expect_refusal "requires --role=control-plane or --role=node" \
+    --control-plane-url https://192.0.2.12:8443
+
+# Bad input is still a usage error.
 expect_refusal "unknown argument" --bogus
+
+# Positive parsing: shapes that satisfy every required input validate. No host
+# mutation runs because CHV_INSTALL_ROLE_VALIDATE_ONLY=1 stops first.
+expect_validation_ok control-plane --role=control-plane --control-plane-address 192.0.2.12
+expect_validation_ok control-plane --role=controlplane --control-plane-address 192.0.2.12
+expect_validation_ok node "${node_base[@]}" --bootstrap-token deadbeef
+expect_validation_ok node "${node_base[@]}" --bootstrap-token-file /nonexistent/bootstrap.token
 
 # The default (no arguments) stays all-in-one. Source the installer without
 # running main; scripts/install.sh only parses arguments at source time.
