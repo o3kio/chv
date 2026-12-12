@@ -825,6 +825,7 @@ async fn g4b_real_vm_alerting_and_signed_notifications() {
             path: root_disk,
             read_only: false,
             id: None,
+            image_type: None,
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {

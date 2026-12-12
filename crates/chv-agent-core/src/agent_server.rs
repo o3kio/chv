@@ -2830,6 +2830,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     read_only: disk.read_only,
                     id: Some(disk.volume_id.clone()),
                     // E07.2d: the spec decides the open mode.
+                    image_type: None,
                     direct: disk.direct_io(),
                 });
                 {
@@ -5275,6 +5276,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             } else {
                 Some(inner.disk_id.clone())
             },
+            image_type: None,
             direct: false,
         };
         self.vm_runtime

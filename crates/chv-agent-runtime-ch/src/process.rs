@@ -72,7 +72,7 @@ impl Drop for VmOpGuard {
 }
 
 use crate::adapter::{
-    AddDiskParams, AddNetParams, CloudHypervisorAdapter, VmConfig, VmCounters, VmInfo,
+    AddDiskParams, AddNetParams, CloudHypervisorAdapter, VmConfig, VmCounters, VmDiskConfig, VmInfo,
 };
 use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
@@ -2085,6 +2085,46 @@ fn build_cpus_config(config: &VmConfig) -> serde_json::Value {
     cpus
 }
 
+/// Infer the Cloud Hypervisor disk image type from the path extension.
+///
+/// Used only as the boot/create fallback when no declared type is known.
+/// NFS volumes are always exported as `{volume_id}.img` even when their
+/// content is qcow2, so this inference must never override a declared type
+/// and must never run on the live hot-add path.
+fn disk_image_type(path: &Path) -> &'static str {
+    if path.extension().map(|e| e == "qcow2").unwrap_or(false) {
+        "Qcow2"
+    } else {
+        "Raw"
+    }
+}
+
+/// Map a declared storage `image_type` (`raw`/`qcow2`, case-insensitive) to
+/// Cloud Hypervisor's wire spelling. Unknown values return `None` so no layer
+/// silently invents `Raw`; the attach path rejects them before they get here.
+fn cloud_hypervisor_image_type(declared: &str) -> Option<&'static str> {
+    if declared.eq_ignore_ascii_case("raw") {
+        Some("Raw")
+    } else if declared.eq_ignore_ascii_case("qcow2") {
+        Some("Qcow2")
+    } else {
+        None
+    }
+}
+
+/// Cloud Hypervisor `image_type` for a boot-payload disk.
+///
+/// A valid declared type wins over the path extension. With no declaration
+/// the historical extension inference is preserved byte-for-byte: every
+/// pre-existing boot payload keeps the same value. An unrecognized
+/// declaration falls back to the extension rather than inventing a type.
+fn boot_disk_image_type(disk: &VmDiskConfig) -> &'static str {
+    disk.image_type
+        .as_deref()
+        .and_then(cloud_hypervisor_image_type)
+        .unwrap_or_else(|| disk_image_type(&disk.path))
+}
+
 /// Build the `vm.create` REST payload (the exact JSON persisted as
 /// `vm-config.json` and replayed on VMM respawn). Pure so the device
 /// surface is unit-testable end to end.
@@ -2109,11 +2149,7 @@ fn build_vm_create_payload(
         if let Some(ref id) = disk.id {
             disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
         }
-        let image_type = if disk.path.extension().map(|e| e == "qcow2").unwrap_or(false) {
-            "Qcow2"
-        } else {
-            "Raw"
-        };
+        let image_type = boot_disk_image_type(disk);
         disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
         // E07.2d (ADR-031 §3): O_DIRECT for a migratable nfs disk. Emitted
         // ONLY when set — no `"direct": false` key — so every pre-E07.2d
@@ -2257,14 +2293,50 @@ fn build_vm_create_payload(
     vm_config_json
 }
 
+/// The live disk format Cloud Hypervisor reports in `vm.info`, resolved to
+/// the two spellings the wire accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveDiskImageType {
+    Raw,
+    Qcow2,
+}
+
+impl LiveDiskImageType {
+    /// Cloud Hypervisor's wire spelling, used for the replay comparison and
+    /// in public-safe refusal reasons.
+    fn canonical(self) -> &'static str {
+        match self {
+            Self::Raw => "Raw",
+            Self::Qcow2 => "Qcow2",
+        }
+    }
+}
+
+/// Resolve a live disk's `image_type` field, case-insensitively. A missing or
+/// unrecognized value is unresolved (`None`) rather than guessed.
+fn live_disk_image_type(disk: &serde_json::Value) -> Option<LiveDiskImageType> {
+    let declared = disk.get("image_type").and_then(|v| v.as_str())?;
+    if declared.eq_ignore_ascii_case("raw") {
+        Some(LiveDiskImageType::Raw)
+    } else if declared.eq_ignore_ascii_case("qcow2") {
+        Some(LiveDiskImageType::Qcow2)
+    } else {
+        None
+    }
+}
+
 /// The live VMM's view of a disk matching an attach request (read from
 /// `vm.info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveDiskState {
     /// No disk in the live config matches the requested id/path.
     Absent,
-    /// The disk is present and its live `config.direct` is known.
-    Present { direct: bool },
+    /// The disk is present; its live `config.direct` is known and its
+    /// `config.image_type` is resolved when the document names one.
+    Present {
+        direct: bool,
+        image_type: Option<LiveDiskImageType>,
+    },
     /// The disk matched, but its live `config.direct` is missing or not a
     /// boolean. Refuse rather than assume how it was opened.
     Uninspectable,
@@ -2279,23 +2351,51 @@ enum DiskReplayDecision {
     Accept,
     /// The live device is buffered but the caller asked for direct I/O.
     RefuseBuffered,
+    /// The caller declared an image type, but the live device was opened as a
+    /// different type or its type is unresolved.
+    RefuseImageTypeMismatch {
+        live: Option<LiveDiskImageType>,
+        declared: &'static str,
+    },
     /// The live device exists but its open mode cannot be read.
     RefuseUninspectable,
 }
 
 /// Decide whether an already-present live disk satisfies an attach request.
 ///
-/// A direct device satisfies a buffered request (stronger guarantee), but a
-/// buffered device can never satisfy a direct request: migration/precopy would
-/// read a page-cache-backed image and silently violate the O_DIRECT contract.
-fn disk_replay_decision(requested_direct: bool, live: LiveDiskState) -> DiskReplayDecision {
+/// Idempotent replay is intent-complete: path/id (established by the parser),
+/// `direct`, and the declared `image_type` must all agree. A direct device
+/// satisfies a buffered request (stronger guarantee), but a buffered device
+/// can never satisfy a direct request: migration/precopy would read a
+/// page-cache-backed image and silently violate the O_DIRECT contract.
+///
+/// A declared type is strict: the live device must resolve to the same type,
+/// because reporting success while the guest keeps a differently-formatted fd
+/// would make the persisted payload lie about the running device. An
+/// unresolved live type fails closed. With no declaration, the live type is a
+/// compatibility wildcard.
+fn disk_replay_decision(params: &AddDiskParams, live: LiveDiskState) -> DiskReplayDecision {
     match live {
         LiveDiskState::Absent => DiskReplayDecision::NotPresent,
-        LiveDiskState::Present { direct: true } => DiskReplayDecision::Accept,
-        LiveDiskState::Present { direct: false } if requested_direct => {
-            DiskReplayDecision::RefuseBuffered
+        LiveDiskState::Present { direct, image_type } => {
+            if let Some(declared) = params
+                .image_type
+                .as_deref()
+                .and_then(cloud_hypervisor_image_type)
+            {
+                if image_type.map(LiveDiskImageType::canonical) != Some(declared) {
+                    return DiskReplayDecision::RefuseImageTypeMismatch {
+                        live: image_type,
+                        declared,
+                    };
+                }
+            }
+            match (direct, params.direct) {
+                (true, _) => DiskReplayDecision::Accept,
+                (false, true) => DiskReplayDecision::RefuseBuffered,
+                (false, false) => DiskReplayDecision::Accept,
+            }
         }
-        LiveDiskState::Present { direct: false } => DiskReplayDecision::Accept,
         LiveDiskState::Uninspectable => DiskReplayDecision::RefuseUninspectable,
     }
 }
@@ -2371,7 +2471,10 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
         return LiveDiskState::Uninspectable;
     }
     match disk.get("direct").and_then(|v| v.as_bool()) {
-        Some(direct) => LiveDiskState::Present { direct },
+        Some(direct) => LiveDiskState::Present {
+            direct,
+            image_type: live_disk_image_type(disk),
+        },
         // Cloud Hypervisor always serializes `DiskConfig.direct`; a missing or
         // non-boolean field means this config cannot be trusted to prove the
         // open mode, so fail closed instead of assuming buffered or direct.
@@ -2407,6 +2510,28 @@ fn uninspectable_live_disk_refusal(params: &AddDiskParams) -> ChvError {
     }
 }
 
+/// Typed refusal when the caller declared an image type but the live device
+/// was opened as a different (or unresolved) one. Reporting success would
+/// leave the guest on the live format while the persisted payload claims the
+/// requested one, so the payload is deliberately left untouched.
+fn image_type_mismatch_refusal(
+    params: &AddDiskParams,
+    live: Option<LiveDiskImageType>,
+    declared: &str,
+) -> ChvError {
+    let live = live
+        .map(LiveDiskImageType::canonical)
+        .unwrap_or("unresolved");
+    ChvError::AttachDiskLiveSpecUnresolved {
+        attachment_id: disk_identity(params),
+        reason: format!(
+            "the live device's image_type is {live}, but the caller declared {declared}; \
+             refusing an idempotent replay that would report success while the device stays \
+             {live}; detach and re-attach to change the format"
+        ),
+    }
+}
+
 /// The public-safe identity of a disk in refusals: the attachment id when the
 /// caller supplied one, otherwise the path (an add-disk without an id).
 fn disk_identity(params: &AddDiskParams) -> String {
@@ -2438,6 +2563,11 @@ fn disk_not_applied(reason: impl std::fmt::Display) -> ChvError {
 
 /// Build the body of a live `vm.add-disk` request.
 ///
+/// `image_type` rides the live request only when the storage attachment
+/// declared one (`raw`/`qcow2`). When it is absent the key is omitted so Cloud
+/// Hypervisor autodetects exactly as before; the live body never infers a type
+/// from the path, because an NFS qcow2 volume is exported as `{id}.img`.
+///
 /// `direct` must ride the live request, not just the persisted
 /// `vm-config.json` entry: the migration preflight trusts the projection
 /// (which records the attachment as O_DIRECT), so a live device opened
@@ -2457,6 +2587,16 @@ fn add_disk_body(params: &AddDiskParams) -> String {
     );
     if let Some(ref id) = params.id {
         obj.insert("id".to_string(), serde_json::Value::from(id.clone()));
+    }
+    if let Some(image_type) = params
+        .image_type
+        .as_deref()
+        .and_then(cloud_hypervisor_image_type)
+    {
+        obj.insert(
+            "image_type".to_string(),
+            serde_json::Value::from(image_type),
+        );
     }
     if params.direct {
         obj.insert("direct".to_string(), serde_json::Value::from(true));
@@ -2614,6 +2754,23 @@ fn verify_persisted_disk(
                 params.direct
             ),
         });
+    }
+    if let Some(expected_image_type) = params
+        .image_type
+        .as_deref()
+        .and_then(cloud_hypervisor_image_type)
+    {
+        let persisted_image_type = disk.get("image_type").and_then(|v| v.as_str());
+        if persisted_image_type != Some(expected_image_type) {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: {} entry image_type {:?} does not match {:?}",
+                    config_path.display(),
+                    persisted_image_type,
+                    expected_image_type
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -2820,6 +2977,17 @@ where
         } else {
             disk_obj.remove("readonly");
         }
+        // A declared type always wins: upgrade an entry that lacks it or
+        // disagrees. With no declaration, keep whatever the payload already
+        // records (including an older agent's extension-inferred value) rather
+        // than erasing the persisted intent.
+        if let Some(image_type) = params
+            .image_type
+            .as_deref()
+            .and_then(cloud_hypervisor_image_type)
+        {
+            disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+        }
         if params.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
         } else {
@@ -2834,17 +3002,13 @@ where
         if let Some(ref id) = params.id {
             disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
         }
-        let image_type = if params
-            .path
-            .extension()
-            .map(|e| e == "qcow2")
-            .unwrap_or(false)
+        if let Some(image_type) = params
+            .image_type
+            .as_deref()
+            .and_then(cloud_hypervisor_image_type)
         {
-            "Qcow2"
-        } else {
-            "Raw"
-        };
-        disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+            disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+        }
         if params.direct {
             disk_obj.insert("direct".into(), serde_json::Value::from(true));
         }
@@ -6151,8 +6315,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // replayed AttachVolume whose first attempt already hot-plugged the
         // disk (but died before the journal recorded success) must converge,
         // not fail forever on a duplicate device id. Query the live VMM
-        // rather than guessing from the error text (#936: also prove the live
-        // device's open mode matches a direct-intent request).
+        // rather than guessing from the error text. Idempotent replay is
+        // intent-complete — path/id, `direct`, and a declared `image_type`
+        // must all agree (#936, #950).
         let live_disk = match inspect_live_disk(&api_socket, params).await {
             Ok(state) => state,
             Err(error) => {
@@ -6167,7 +6332,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 ));
             }
         };
-        match disk_replay_decision(params.direct, live_disk) {
+        match disk_replay_decision(params, live_disk) {
             DiskReplayDecision::NotPresent => {}
             DiskReplayDecision::Accept => {
                 info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "disk already present in the VMM; treating hot-add as an idempotent replay");
@@ -6190,6 +6355,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // while the VMM keeps the buffered fd would make the
                 // migration preflight admit a device it cannot trust.
                 return Err(buffered_live_disk_refusal(params));
+            }
+            DiskReplayDecision::RefuseImageTypeMismatch { live, declared } => {
+                warn!(
+                    vm_id = %vm_id,
+                    path = %params.path.display(),
+                    op = operation_id.unwrap_or("-"),
+                    marker = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
+                    "refusing an attach: the live device image_type does not match the declared type"
+                );
+                // Never persist here: the running device keeps its live
+                // format, so the payload must keep describing that format.
+                return Err(image_type_mismatch_refusal(params, live, declared));
             }
             DiskReplayDecision::RefuseUninspectable => {
                 warn!(
@@ -6225,13 +6402,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // still refuses (#936); an unreadable re-inspection is an
                 // indeterminate live state, never a safe unwind.
                 return match inspect_live_disk(&api_socket, params).await {
-                    Ok(state) => match disk_replay_decision(params.direct, state) {
+                    Ok(state) => match disk_replay_decision(params, state) {
                         DiskReplayDecision::Accept => {
                             persist_hot_added_disk(&vm_dir, params)?;
                             Ok(String::new())
                         }
                         DiskReplayDecision::RefuseBuffered => {
                             Err(buffered_live_disk_refusal(params))
+                        }
+                        DiskReplayDecision::RefuseImageTypeMismatch { live, declared } => {
+                            Err(image_type_mismatch_refusal(params, live, declared))
                         }
                         DiskReplayDecision::RefuseUninspectable => {
                             Err(uninspectable_live_disk_refusal(params))
@@ -6253,12 +6433,15 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             // the add before returning a non-2xx or while the response was
             // dropped.
             return match inspect_live_disk(&api_socket, params).await {
-                Ok(state) => match disk_replay_decision(params.direct, state) {
+                Ok(state) => match disk_replay_decision(params, state) {
                     DiskReplayDecision::Accept => {
                         persist_hot_added_disk(&vm_dir, params)?;
                         Ok(response_body)
                     }
                     DiskReplayDecision::RefuseBuffered => Err(buffered_live_disk_refusal(params)),
+                    DiskReplayDecision::RefuseImageTypeMismatch { live, declared } => {
+                        Err(image_type_mismatch_refusal(params, live, declared))
+                    }
                     DiskReplayDecision::RefuseUninspectable => {
                         Err(uninspectable_live_disk_refusal(params))
                     }
@@ -7380,6 +7563,7 @@ mod tests {
     use super::ConsoleFanout;
     use super::ConsoleLogMode;
     use super::DiskReplayDecision;
+    use super::LiveDiskImageType;
     use super::LiveDiskState;
     use super::ProcessCloudHypervisorAdapter;
     use super::SerialTransport;
@@ -7396,18 +7580,27 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn live_add_disk_body_carries_direct() {
+    fn live_add_disk_body_uses_declared_image_type_only() {
         use chv_hypervisor_api::AddDiskParams;
-        let direct = AddDiskParams {
+        let base = AddDiskParams {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            image_type: None,
             direct: true,
         };
-        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&direct)).unwrap();
+
+        // No declared type: omit the key so Cloud Hypervisor autodetects
+        // exactly as before this fix. In particular, never infer from the
+        // `.img` extension — that is the qcow2-on-`.img` regression.
+        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&base)).unwrap();
         assert_eq!(body["path"], "/mnt/chv-shared/vol-live.img");
         assert_eq!(body["id"], "vol-live");
         assert_eq!(body["readonly"], false);
+        assert!(
+            body.get("image_type").is_none(),
+            "an undeclared type must preserve CH autodetect: {body}"
+        );
         assert_eq!(
             body["direct"], true,
             "the live vm.add-disk body must carry O_DIRECT, not only the persisted projection"
@@ -7417,51 +7610,339 @@ mod tests {
         // an absent `direct` as false).
         let buffered = AddDiskParams {
             direct: false,
-            ..direct
+            ..base.clone()
         };
         let body: serde_json::Value = serde_json::from_str(&add_disk_body(&buffered)).unwrap();
         assert!(
             body.get("direct").is_none(),
             "a buffered hot-plug must not invent a direct key: {body}"
         );
+
+        // Declared qcow2 wins over the `.img` extension. This is the supported
+        // NFS shape: `{volume_id}.img` with qcow2 content.
+        let declared_qcow2 = AddDiskParams {
+            image_type: Some("qcow2".to_string()),
+            ..base.clone()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&add_disk_body(&declared_qcow2)).unwrap();
+        assert_eq!(body["image_type"], "Qcow2");
+
+        // Declared raw wins over a `.qcow2` extension, and the declaration is
+        // case-insensitive. An id-less, read-only attach keeps the
+        // pre-existing key behavior.
+        let declared_raw = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.qcow2"),
+            read_only: true,
+            id: None,
+            image_type: Some("RAW".to_string()),
+            direct: false,
+        };
+        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&declared_raw)).unwrap();
+        assert_eq!(body["image_type"], "Raw");
+        assert_eq!(body["readonly"], true);
+        assert!(body.get("id").is_none(), "{body}");
+        assert!(body.get("direct").is_none(), "{body}");
+
+        // An unrecognized declaration never becomes Raw: omit it. The attach
+        // path rejects such a value before it reaches this builder.
+        let unknown = AddDiskParams {
+            image_type: Some("vmdk".to_string()),
+            ..base
+        };
+        let body: serde_json::Value = serde_json::from_str(&add_disk_body(&unknown)).unwrap();
+        assert!(
+            body.get("image_type").is_none(),
+            "an unknown declared type must not silently become Raw: {body}"
+        );
+    }
+
+    #[test]
+    fn hot_added_declared_image_type_is_persisted_and_replayed() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-image-type");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let path = "/mnt/chv-shared/vol-agree.img";
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-agree".to_string()),
+            image_type: Some("qcow2".to_string()),
+            direct: true,
+        };
+
+        let live: serde_json::Value = serde_json::from_str(&add_disk_body(&params)).unwrap();
+        assert_eq!(live["image_type"], "Qcow2");
+
+        // New entry: the persisted payload must carry the live value.
+        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted_body = std::fs::read_to_string(&config).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
+        assert_eq!(persisted["disks"][0]["image_type"], "Qcow2");
+        assert_eq!(
+            persisted["disks"][0]["image_type"], live["image_type"],
+            "a respawn must replay the same image_type the live device was opened with"
+        );
+
+        // The actual respawn replays these persisted bytes verbatim.
+        let replayed: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
+        assert_eq!(replayed["disks"][0]["image_type"], "Qcow2");
+
+        // Rebuild a vm.create payload from the persisted disk (the shape an
+        // inverse parser feeds back into `VmDiskConfig`): the declared type is
+        // retained rather than reverting to extension inference.
+        let persisted_disk = &persisted["disks"][0];
+        let resumed = VmConfig {
+            vm_id: "vm-image-type".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![VmDiskConfig {
+                path: PathBuf::from(persisted_disk["path"].as_str().unwrap()),
+                read_only: persisted_disk["readonly"].as_bool().unwrap_or(false),
+                id: persisted_disk["id"].as_str().map(str::to_string),
+                image_type: persisted_disk["image_type"].as_str().map(str::to_string),
+                direct: persisted_disk["direct"].as_bool().unwrap_or(false),
+            }],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        let rebuilt = build_vm_create_payload(&resumed, None, &vm_dir);
+        assert_eq!(rebuilt["disks"][0]["image_type"], "Qcow2");
+
+        // A conflicting persisted value is upgraded in place, not duplicated.
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-agree", "path": path, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(persisted["disks"].as_array().unwrap().len(), 1);
+        assert_eq!(persisted["disks"][0]["image_type"], "Qcow2");
+    }
+
+    #[test]
+    fn pre_fix_hot_added_entry_without_image_type_still_verifies() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-pre-fix");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let path = "/mnt/chv-shared/vol-pre-fix.img";
+
+        // A pre-fix entry has no image_type. A caller that also declares none
+        // must still converge and verify (no new failure).
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-pre-fix", "path": path}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-pre-fix".to_string()),
+            image_type: None,
+            direct: false,
+        };
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(persisted["disks"].as_array().unwrap().len(), 1);
+        assert!(
+            persisted["disks"][0].get("image_type").is_none(),
+            "an undeclared hot-add must not erase or invent the persisted type: {persisted}"
+        );
+
+        // Conversely, an existing persisted type is kept when the caller
+        // declares none (it remains the next respawn's intent).
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-pre-fix", "path": path, "image_type": "Qcow2"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(persisted["disks"][0]["image_type"], "Qcow2");
     }
 
     #[test]
     fn direct_attach_decision_table_is_fail_closed() {
-        let direct = LiveDiskState::Present { direct: true };
-        let buffered = LiveDiskState::Present { direct: false };
+        use chv_hypervisor_api::AddDiskParams;
+        let direct = LiveDiskState::Present {
+            direct: true,
+            image_type: None,
+        };
+        let buffered = LiveDiskState::Present {
+            direct: false,
+            image_type: None,
+        };
+        let request = |direct: bool| AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            image_type: None,
+            direct,
+        };
 
         assert_eq!(
-            disk_replay_decision(true, LiveDiskState::Absent),
+            disk_replay_decision(&request(true), LiveDiskState::Absent),
             DiskReplayDecision::NotPresent
         );
         assert_eq!(
-            disk_replay_decision(true, direct),
+            disk_replay_decision(&request(true), direct),
             DiskReplayDecision::Accept
         );
         // A direct device satisfies a buffered request (stronger guarantee).
         assert_eq!(
-            disk_replay_decision(false, direct),
+            disk_replay_decision(&request(false), direct),
             DiskReplayDecision::Accept
         );
         assert_eq!(
-            disk_replay_decision(false, buffered),
+            disk_replay_decision(&request(false), buffered),
             DiskReplayDecision::Accept
         );
         // A buffered device can never satisfy a direct-intent attach.
         assert_eq!(
-            disk_replay_decision(true, buffered),
+            disk_replay_decision(&request(true), buffered),
             DiskReplayDecision::RefuseBuffered
         );
         // Unknown open mode refuses in both directions rather than assuming.
         assert_eq!(
-            disk_replay_decision(true, LiveDiskState::Uninspectable),
+            disk_replay_decision(&request(true), LiveDiskState::Uninspectable),
             DiskReplayDecision::RefuseUninspectable
         );
         assert_eq!(
-            disk_replay_decision(false, LiveDiskState::Uninspectable),
+            disk_replay_decision(&request(false), LiveDiskState::Uninspectable),
             DiskReplayDecision::RefuseUninspectable
         );
+    }
+
+    /// An idempotent replay is intent-complete: a declared type must match the
+    /// live one, an unresolved live type fails closed, and no declaration is
+    /// the compatibility wildcard.
+    #[test]
+    fn disk_replay_decision_requires_a_declared_image_type_to_match() {
+        use chv_hypervisor_api::AddDiskParams;
+        let request = |image_type: Option<&str>| AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            image_type: image_type.map(str::to_string),
+            direct: false,
+        };
+        let live = |image_type: Option<LiveDiskImageType>| LiveDiskState::Present {
+            direct: false,
+            image_type,
+        };
+
+        // Running Raw + declared Qcow2: refuse, not a false success.
+        assert_eq!(
+            disk_replay_decision(&request(Some("qcow2")), live(Some(LiveDiskImageType::Raw))),
+            DiskReplayDecision::RefuseImageTypeMismatch {
+                live: Some(LiveDiskImageType::Raw),
+                declared: "Qcow2",
+            }
+        );
+
+        // Matching types (case-insensitive request) replay idempotently.
+        assert_eq!(
+            disk_replay_decision(
+                &request(Some("QCOW2")),
+                live(Some(LiveDiskImageType::Qcow2))
+            ),
+            DiskReplayDecision::Accept
+        );
+
+        // An unresolved live type cannot satisfy a declared one.
+        assert_eq!(
+            disk_replay_decision(&request(Some("qcow2")), live(None)),
+            DiskReplayDecision::RefuseImageTypeMismatch {
+                live: None,
+                declared: "Qcow2",
+            }
+        );
+
+        // No declaration keeps the compatibility wildcard.
+        assert_eq!(
+            disk_replay_decision(&request(None), live(Some(LiveDiskImageType::Qcow2))),
+            DiskReplayDecision::Accept
+        );
+        assert_eq!(
+            disk_replay_decision(&request(None), live(None)),
+            DiskReplayDecision::Accept
+        );
+    }
+
+    #[test]
+    fn live_disk_image_type_is_parsed_case_insensitively() {
+        use chv_hypervisor_api::AddDiskParams;
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            image_type: None,
+            direct: false,
+        };
+        let state = |image_type: serde_json::Value| {
+            live_disk_state_from_info(
+                &serde_json::json!({
+                    "config": {"disks": [{
+                        "id": "vol-live",
+                        "path": "/mnt/chv-shared/vol-live.img",
+                        "direct": false,
+                        "image_type": image_type,
+                    }]}
+                }),
+                &params,
+            )
+        };
+        assert_eq!(
+            state(serde_json::json!("Raw")),
+            LiveDiskState::Present {
+                direct: false,
+                image_type: Some(LiveDiskImageType::Raw),
+            }
+        );
+        assert_eq!(
+            state(serde_json::json!("qcow2")),
+            LiveDiskState::Present {
+                direct: false,
+                image_type: Some(LiveDiskImageType::Qcow2),
+            }
+        );
+        // Unknown/absent is unresolved, never guessed.
+        for unknown in [serde_json::json!("vmdk"), serde_json::json!(null)] {
+            assert_eq!(
+                state(unknown.clone()),
+                LiveDiskState::Present {
+                    direct: false,
+                    image_type: None,
+                },
+                "{unknown}"
+            );
+        }
     }
 
     #[test]
@@ -7471,6 +7952,7 @@ mod tests {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            image_type: None,
             direct: true,
         };
         let info = serde_json::json!({
@@ -7478,7 +7960,10 @@ mod tests {
         });
         assert_eq!(
             live_disk_state_from_info(&info, &params),
-            LiveDiskState::Present { direct: false }
+            LiveDiskState::Present {
+                direct: false,
+                image_type: None,
+            }
         );
 
         let malformed = serde_json::json!({
@@ -7551,6 +8036,7 @@ mod tests {
             path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
             read_only: false,
             id: Some("vol-live".to_string()),
+            image_type: None,
             direct: true,
         };
         let path = "/mnt/chv-shared/vol-live.img";
@@ -7616,6 +8102,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-post-rename".to_string()),
+            image_type: None,
             direct: true,
         }
     }
@@ -7894,6 +8381,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-buffered".to_string()),
+            image_type: None,
             direct: true,
         };
         let error = adapter
@@ -7971,6 +8459,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-direct".to_string()),
+            image_type: None,
             direct: true,
         };
         let response = adapter
@@ -7994,6 +8483,255 @@ mod tests {
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
+    /// #950: a declared Qcow2 attach that finds the same id/path already open
+    /// as Raw must refuse, not report success while the guest keeps a Raw fd,
+    /// and the persisted payload must keep describing the running device.
+    #[tokio::test]
+    async fn declared_qcow2_refuses_a_live_raw_device_and_keeps_the_payload() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-type-mismatch";
+        let path = "/mnt/chv-shared/vol-type-mismatch.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-type-mismatch",
+                "path": path,
+                "direct": false,
+                "image_type": "Raw",
+            })],
+            1,
+        )
+        .await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-type-mismatch", "path": path, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-type-mismatch".to_string()),
+            image_type: Some("qcow2".to_string()),
+            direct: false,
+        };
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-type-mismatch"))
+            .await
+            .expect_err("a declared Qcow2 attach must not accept a live Raw device");
+        match error {
+            ChvError::AttachDiskLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, "vol-type-mismatch");
+                assert!(
+                    reason.contains("Raw") && reason.contains("Qcow2"),
+                    "the refusal must name the live and declared types: {reason}"
+                );
+            }
+            other => panic!("expected a typed live-spec refusal, got {other:?}"),
+        }
+
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the refusal must not issue add-disk: {requests:?}"
+        );
+        assert!(
+            requests[0].starts_with("GET /api/v1/vm.info"),
+            "{requests:?}"
+        );
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["disks"][0]["image_type"], "Raw",
+            "the refusal must not rewrite the payload to the requested type: {persisted}"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #950: a matching live Qcow2 device is a safe idempotent replay, and
+    /// only then may the persisted entry converge to the declared type.
+    #[tokio::test]
+    async fn declared_qcow2_replays_a_live_qcow2_device() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-type-match";
+        let path = "/mnt/chv-shared/vol-type-match.img";
+        let (adapter, mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-type-match",
+                "path": path,
+                "direct": false,
+                "image_type": "Qcow2",
+            })],
+            1,
+        )
+        .await;
+        // A pre-fix entry can still say Raw; the verified live match repairs it.
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-type-match", "path": path, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-type-match".to_string()),
+            image_type: Some("qcow2".to_string()),
+            direct: false,
+        };
+        let response = adapter
+            .add_disk(vm_id, &params, Some("op-type-match"))
+            .await
+            .expect("a matching live Qcow2 device must replay idempotently");
+        assert_eq!(response, "already-present");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("GET /api/v1/vm.info"),
+            "{requests:?}"
+        );
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["disks"][0]["image_type"], "Qcow2");
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #950: an unresolved live type cannot satisfy a declared type; "unknown"
+    /// is never "matching", and the payload is left untouched.
+    #[tokio::test]
+    async fn declared_qcow2_refuses_an_unresolved_live_type() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-type-unknown";
+        let path = "/mnt/chv-shared/vol-type-unknown.img";
+        let (adapter, _mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-type-unknown",
+                "path": path,
+                "direct": false,
+            })],
+            1,
+        )
+        .await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-type-unknown", "path": path, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-type-unknown".to_string()),
+            image_type: Some("qcow2".to_string()),
+            direct: false,
+        };
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-type-unknown"))
+            .await
+            .expect_err("an unresolved live type must not satisfy a declared type");
+        match error {
+            ChvError::AttachDiskLiveSpecUnresolved { reason, .. } => {
+                assert!(
+                    reason.contains("unresolved") && reason.contains("Qcow2"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a typed live-spec refusal, got {other:?}"),
+        }
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["disks"][0]["image_type"], "Raw");
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #950: with no declared type the live type is a compatibility wildcard,
+    /// and the existing persisted value is preserved rather than reconciled.
+    #[tokio::test]
+    async fn undeclared_type_replays_a_live_qcow2_device_and_preserves_the_payload() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-live-type-wildcard";
+        let path = "/mnt/chv-shared/vol-type-wildcard.img";
+        let (adapter, _mock, _console_peer, vm_dir) = hotplug_test_adapter(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": "vol-type-wildcard",
+                "path": path,
+                "direct": false,
+                "image_type": "Qcow2",
+            })],
+            1,
+        )
+        .await;
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{"id": "vol-type-wildcard", "path": path, "image_type": "Raw"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-type-wildcard".to_string()),
+            image_type: None,
+            direct: false,
+        };
+        let response = adapter
+            .add_disk(vm_id, &params, Some("op-type-wildcard"))
+            .await
+            .expect("an undeclared type must accept any live type");
+        assert_eq!(response, "already-present");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(
+            persisted["disks"][0]["image_type"], "Raw",
+            "an undeclared replay must not rewrite the existing persisted value: {persisted}"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
     /// A disk that is present but whose live `direct` flag cannot be read must
     /// refuse: "unknown" is never "buffered" or "direct".
     #[tokio::test]
@@ -8008,6 +8746,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-unknown".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8073,6 +8812,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-buffered".to_string()),
+            image_type: None,
             direct: true,
         };
         let error = adapter
@@ -8142,6 +8882,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-direct".to_string()),
+            image_type: None,
             direct: true,
         };
         adapter
@@ -8183,6 +8924,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-wire".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8238,6 +8980,7 @@ mod tests {
             path: PathBuf::from(new_path),
             read_only: false,
             id: None,
+            image_type: None,
             direct: true,
         };
 
@@ -8289,6 +9032,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-dropped".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8323,6 +9067,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-unknown".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8359,6 +9104,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-lost-absent".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8395,6 +9141,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: false,
             id: Some("vol-unpersistable".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8426,6 +9173,7 @@ mod tests {
             path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
             read_only: true,
             id: Some("vol-hot".to_string()),
+            image_type: Some("raw".to_string()),
             direct: true,
         };
         persist_hot_added_disk(&vm_dir, &params).unwrap();
@@ -8483,6 +9231,7 @@ mod tests {
             path: PathBuf::from(path),
             read_only: true,
             id: Some("vol-upsert".to_string()),
+            image_type: None,
             direct: true,
         };
 
@@ -8533,6 +9282,7 @@ mod tests {
             path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
             read_only: false,
             id: Some("vol-hot".to_string()),
+            image_type: None,
             direct: false,
         };
         // Missing config: a live hot-add cannot claim durable success when no
@@ -13252,6 +14002,7 @@ mod tests {
                 path: disk,
                 read_only: false,
                 id: None,
+                image_type: None,
                 direct: false,
             }],
             nics: vec![],
@@ -13347,6 +14098,7 @@ mod tests {
                 path: PathBuf::from("/mnt/chv-shared/vol-direct.img"),
                 read_only: false,
                 id: Some("5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c".to_string()),
+                image_type: None,
                 direct: true,
             }],
             nics: vec![],
@@ -13413,6 +14165,60 @@ mod tests {
         );
     }
 
+    /// A declared `VmDiskConfig.image_type` wins over the path extension,
+    /// while `None` keeps the historical extension inference byte-for-byte
+    /// (`.img` → Raw, `.qcow2` → Qcow2). This is what lets a persisted
+    /// hot-added qcow2-on-`.img` disk replay with Qcow2.
+    #[test]
+    fn vm_create_payload_prefers_declared_image_type_over_extension() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-image-type");
+        let base = VmConfig {
+            vm_id: "vm-image-type".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: PathBuf::from("/tmp/kernel"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        let disk = |path: &str, image_type: Option<&str>| VmDiskConfig {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: None,
+            image_type: image_type.map(str::to_string),
+            direct: false,
+        };
+
+        let mut fallback = base.clone();
+        fallback.disks = vec![
+            disk("/mnt/chv-shared/vol.img", None),
+            disk("/mnt/chv-shared/vol.qcow2", None),
+        ];
+        let payload = build_vm_create_payload(&fallback, None, &vm_dir);
+        assert_eq!(payload["disks"][0]["image_type"], "Raw");
+        assert_eq!(payload["disks"][1]["image_type"], "Qcow2");
+
+        let mut declared = base;
+        declared.disks = vec![
+            disk("/mnt/chv-shared/vol.img", Some("qcow2")),
+            disk("/mnt/chv-shared/vol.qcow2", Some("raw")),
+        ];
+        let payload = build_vm_create_payload(&declared, None, &vm_dir);
+        assert_eq!(
+            payload["disks"][0]["image_type"], "Qcow2",
+            "a declared qcow2 type must override the .img extension"
+        );
+        assert_eq!(
+            payload["disks"][1]["image_type"], "Raw",
+            "a declared raw type must override the .qcow2 extension"
+        );
+    }
+
     /// E07.2d: `respawn_vmm` replays `vm-config.json` verbatim as the
     /// `vm.create` body, so a migratable disk's `direct` flag must survive
     /// the persist/read cycle intact — a respawn must never silently
@@ -13432,6 +14238,7 @@ mod tests {
                 path: PathBuf::from("/mnt/chv-shared/vol-respawn.img"),
                 read_only: false,
                 id: None,
+                image_type: None,
                 direct: true,
             }],
             nics: vec![],

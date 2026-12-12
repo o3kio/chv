@@ -2561,6 +2561,120 @@ async fn migratable_attach_carries_direct_to_the_adapter() {
         params[0].direct,
         "a migratable nfs attach must hot-plug with O_DIRECT, got {params:?}"
     );
+    assert_eq!(
+        params[0].image_type.as_deref(),
+        Some("raw"),
+        "the declared nfs image_type must reach the adapter, got {params:?}"
+    );
+}
+
+/// #950: an NFS volume is exported as `{volume_id}.img` even when its content
+/// is qcow2. The declared type must reach the hot-plug request instead of being
+/// re-inferred from the path (which would wrongly say Raw).
+#[tokio::test]
+async fn attach_carries_declared_qcow2_type_for_an_img_path() {
+    let h = harness(None);
+    let vm_id = "vm-attach-qcow2";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-qcow2",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-qcow2".to_string(),
+        storage_ref: "vol-qcow2".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("QCOW2".to_string()),
+        migratable: Some(false),
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-qcow2",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "qcow2 attach must succeed: {result:?}");
+    let params = h.adapter.added_disk_params.lock().unwrap();
+    assert_eq!(params.len(), 1, "exactly one hot-plug");
+    assert_eq!(
+        params[0].image_type.as_deref(),
+        Some("qcow2"),
+        "the declared qcow2 type must not be re-inferred from the .img path: {params:?}"
+    );
+}
+
+/// #950: an unrecognized declared type is refused before any stord side effect
+/// rather than silently becoming Raw.
+#[tokio::test]
+async fn attach_rejects_an_unknown_declared_image_type() {
+    let h = harness(None);
+    let vm_id = "vm-attach-vmdk";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-vmdk",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-vmdk".to_string(),
+        storage_ref: "vol-vmdk".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("vmdk".to_string()),
+        migratable: Some(true),
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-vmdk",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "an unknown declared image_type must be InvalidRequest, got {result:?}"
+    );
+    assert!(
+        h.adapter.added_disk_params.lock().unwrap().is_empty(),
+        "the refusal must precede any hot-plug"
+    );
 }
 
 /// m4/#936: only an add-disk proven not to have reached the VMM may unwind
@@ -3649,6 +3763,105 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
         "a migratable nfs disk must be created with O_DIRECT"
     );
     assert!(!config.disks[0].read_only);
+}
+
+/// #950: a create-time NFS volume is exported as `{volume_id}.img` even when
+/// its content is qcow2. The declared type must reach the adapter's
+/// `VmDiskConfig` (and the stord open, canonicalized) instead of the create
+/// path passing `None` and letting the boot payload infer Raw from `.img`.
+#[tokio::test]
+async fn create_vm_nfs_carries_declared_qcow2_image_type_for_img_locator() {
+    let h = harness(None);
+    let vm_id = "vm-nfs-qcow2";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-qcow2".to_string(),
+        storage_ref: "vol-nfs-qcow2".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("qcow2".to_string()),
+        migratable: Some(false),
+        direct: None,
+        locator: None,
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-nfs-qcow2",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a qcow2-on-img nfs create must open through the Core runtime");
+
+    // The `.img` locator is the NFS shape; its content is declared qcow2.
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[(
+            "vol-nfs-qcow2".to_string(),
+            "/mnt/chv-shared/vol-nfs-qcow2.img".to_string()
+        )],
+        "the nfs locator stays `{{volume_id}}.img`"
+    );
+
+    // The canonical token reaches stord's locator options, not the raw input.
+    let opens = h.controller.open_options.lock().expect("options lock");
+    assert_eq!(
+        opens[0].2.get("image_type").map(String::as_str),
+        Some("qcow2")
+    );
+
+    // The create path must hand the declared type to the adapter; before the
+    // fix this disk reached `create_vm` with `image_type: None`, so the
+    // persisted `vm.create` payload inferred Raw from the `.img` path.
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(config.disks.len(), 1);
+    assert_eq!(
+        config.disks[0].image_type.as_deref(),
+        Some("qcow2"),
+        "the create path must carry the declared qcow2 type, got {:?}",
+        config.disks[0].image_type
+    );
+}
+
+/// #950: with no declared type the create path keeps `None`, so the
+/// `vm.create` payload's historical extension fallback still emits `Raw` for
+/// a `.img` disk (pinned by `process.rs`'s
+/// `vm_create_payload_prefers_declared_image_type_over_extension`).
+#[tokio::test]
+async fn create_vm_without_declared_image_type_keeps_none_for_img_fallback() {
+    let h = harness(None);
+    let vm_id = "vm-no-image-type";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-no-image-type",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 1, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert!(
+        locators[0].1.ends_with("/vol-0.img"),
+        "the local locator is the historical `.img` path: {locators:?}"
+    );
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(
+        config.disks[0].image_type, None,
+        "an undeclared type must stay None so the payload keeps its extension fallback"
+    );
 }
 
 /// E07 regression: a non-`nfs` Core open keeps the historical VM-dir

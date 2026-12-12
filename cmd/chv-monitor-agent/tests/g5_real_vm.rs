@@ -834,6 +834,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             path: root_disk,
             read_only: false,
             id: None,
+            image_type: None,
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {
@@ -1302,6 +1303,7 @@ async fn g5_real_vm_vsock_transport_and_lifecycle_matrix() {
             path: root_disk_2,
             read_only: false,
             id: None,
+            image_type: None,
             direct: false,
         }],
         nics: vec![],
