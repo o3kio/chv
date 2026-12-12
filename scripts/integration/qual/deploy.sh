@@ -854,11 +854,26 @@ assert_contains "node enrolled and visible via BFF" "$NODE_LIST" "${NODE_ID}" ||
 assert_contains "node state TenantReady" "$NODE_LIST" "TenantReady" || true
 assert_contains "node health healthy" "$NODE_LIST" '"health": "healthy"' || true
 
-# NOTE: `chvctl health check|cluster|report` all target /v1/health* routes
-# that the BFF-backed control-plane HTTP surface does not implement (501/
-# 404 NOT_IMPLEMENTED) — a chvctl/BFF surface gap recorded in the M4.1
-# evidence and tracked in an issue, not a deployment failure. The node-list
-# checks above (state TenantReady + health healthy) are the readiness gate.
+# Management-plane health surface. `chvctl health check|report|cluster` map to
+# /v1/health, /v1/nodes/{id}/health and /v1/cluster/health, which the BFF does
+# implement (#320/#330); the old note here claimed they were 501/404 and was
+# stale. Assert liveness and, separately, that the node's health evidence is
+# fresh: a node whose inventory has aged out still lists its observed state
+# (`TenantReady`), and `chvctl health report` is the surface that exposes the
+# derived `stale` flag. The m4.7 F3 refusal (`PLACEMENT_UNSATISFIABLE:
+# inventory is stale`) came from an agent restart mid-scenario, which this
+# pre-scenario gate cannot observe — it guards the deployed starting point.
+HEALTH_CHECK="$(qual_chvctl --output json health check 2>/dev/null || true)"
+qual_info "health check: ${HEALTH_CHECK}"
+assert_contains "control-plane health check status ok" "$HEALTH_CHECK" '"status": "ok"' || true
+
+node_health_report_is_fresh() {
+    qual_chvctl --output json health report "$NODE_ID" 2>/dev/null | grep -q '"stale": false'
+}
+# Bounded wait, not a one-shot sample: the first inventory tick after a restart
+# may still be queued when the deploy checks run.
+wait_for "node health report fresh (heartbeat/inventory within 45 s)" 15 node_health_report_is_fresh || true
+qual_info "node health report: $(qual_chvctl --output json health report "$NODE_ID" 2>/dev/null || true)"
 
 # ---------------------------------------------------------------------------
 # 5. Deployment map (for scenario scripts) + summary
