@@ -3413,26 +3413,39 @@ impl Orchestrator {
         }
 
         // Validate disk seed image path exists before dispatching to agent.
-        // NOTE: This validation only works in all-in-one deployments where controlplane
-        // and agent share a filesystem. In multi-node setups, the agent-side reconciler
-        // handles missing images via backoff retry.
+        //
+        // That stat is only meaningful when the control plane shares a
+        // filesystem with the target agent (all-in-one). Under
+        // `deployment.topology = multi-host` the image may exist only on the
+        // target node, so a local `stat` would reject a valid placement. The
+        // agent-side reconciler already checks the seed and retries with
+        // backoff; do not pre-empt it with a control-plane filesystem probe.
         let disk_seed_path = self.resolve_disk_seed_path(vm_row.image_ref.as_deref());
         let disk_seed_path = match disk_seed_path {
             Some(Err(error)) => return Err(error),
             Some(Ok(path)) => Some(path),
             None => None,
         };
-        if let Some(ref seed_path) = disk_seed_path {
-            let path = std::path::Path::new(seed_path);
-            if !path.exists() {
-                return Err(ChvError::InvalidArgument {
-                    field: "image_ref".to_string(),
-                    reason: format!(
-                        "image file not found at resolved path: {}. Import the image first.",
-                        seed_path
-                    ),
-                });
+        if !self.agent_transport.require_tcp {
+            if let Some(ref seed_path) = disk_seed_path {
+                let path = std::path::Path::new(seed_path);
+                if !path.exists() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "image_ref".to_string(),
+                        reason: format!(
+                            "image file not found at resolved path: {}. Import the image first.",
+                            seed_path
+                        ),
+                    });
+                }
             }
+        } else if let Some(ref seed_path) = disk_seed_path {
+            debug!(
+                image_ref = ?vm_row.image_ref,
+                resolved_path = %seed_path,
+                "multi-host dispatch: skipping local disk-seed existence check; the agent \
+                 validates and retries the seed on its own filesystem"
+            );
         }
 
         let spec = AgentVmSpec {
@@ -5268,6 +5281,81 @@ mod tests {
         assert!(
             by_volume("vol-cls-null").get("backend_class").is_none(),
             "a NULL class must OMIT the key (never materialize 'local'): {spec}"
+        );
+    }
+
+    /// Multi-host dispatch must not reject a seed image that exists only on the
+    /// target node. The control plane cannot see that filesystem; the agent's
+    /// reconciler owns the existence check and backoff.
+    #[tokio::test]
+    async fn build_agent_vm_spec_does_not_stat_a_seed_image_on_multi_host() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-multihost-seed", "node-a").await;
+        let missing = format!("/tmp/chv-e01-missing-seed-{}.img", std::process::id());
+        sqlx::query("UPDATE vm_desired_state SET image_ref = ? WHERE vm_id = ?")
+            .bind(&missing)
+            .bind("vm-multihost-seed")
+            .execute(&pool)
+            .await
+            .expect("set image_ref");
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            AgentTransportConfig {
+                require_tcp: true,
+                ..Default::default()
+            },
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-multihost-seed")
+            .await
+            .expect("multi-host must not fail on a local seed-image stat");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        assert_eq!(
+            spec["disk_seed_path"].as_str(),
+            Some(missing.as_str()),
+            "the resolved seed still rides the spec for the agent: {spec}"
+        );
+    }
+
+    /// The all-in-one path keeps its early, local refusal: it shares a
+    /// filesystem with the agent, so a missing seed is a permanent request
+    /// error, not something to retry.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_a_missing_seed_image_on_single_host() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-singlehost-seed", "node-a").await;
+        let missing = format!("/tmp/chv-e01-missing-seed-{}.img", std::process::id());
+        sqlx::query("UPDATE vm_desired_state SET image_ref = ? WHERE vm_id = ?")
+            .bind(&missing)
+            .bind("vm-singlehost-seed")
+            .execute(&pool)
+            .await
+            .expect("set image_ref");
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let err = orchestrator
+            .build_agent_vm_spec("vm-singlehost-seed")
+            .await
+            .expect_err("single-host must refuse a missing seed image");
+        assert!(
+            err.to_string().contains("image file not found"),
+            "expected the local seed refusal, got: {err}"
         );
     }
 

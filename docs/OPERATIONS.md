@@ -351,9 +351,11 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > five-node nested-KVM lane, but there is no bare-metal 3-/5-node
 > qualification, no control-plane HA, and no live migration. The qualified
 > topology is the single-host all-in-one install.
-> `scripts/install.sh --role=node|control-plane` is still refused because the
-> installer only generates the single-host certificate set; a multi-host
-> deployment is configured by hand from the runbook below.
+> `scripts/install.sh --role=control-plane` / `--role=node` generates the
+> multi-host three-CA shape and writes the corresponding TOMLs (covered by
+> offline contract tests and tarball assembly, not by a bare-metal qualification
+> lane). The runbook below remains authoritative for the trust model and for
+> hand-configured deployments.
 
 ### Add a hypervisor-only node
 
@@ -373,12 +375,11 @@ fields. In outline:
    mint that node's **one-time bootstrap client credential** with
    `scripts/gen-node-bootstrap-cert.sh <pki-dir> <node-id> <outdir>`. Its
    CN/DNS SAN must equal the node id.
-3. **On the node**, install the `chv-node` package (agent, stord, nwd) and the
-   pinned Cloud Hypervisor VMM plus `rust-hypervisor-firmware` separately — the
-   package deliberately does not ship either (see
-   [`docs/PACKAGING.md`](PACKAGING.md); `scripts/install.sh` is what downloads
-   them, and it cannot install a node role yet). Then write `agent.toml` with
-   the control-plane address, the control-plane **server CA**
+3. **On the node**, run `install.sh --role=node` (or install the `chv-node`
+   package plus the pinned Cloud Hypervisor VMM and `rust-hypervisor-firmware`
+   separately — the package deliberately does not ship the VMM or firmware; see
+   [`docs/PACKAGING.md`](PACKAGING.md)). The role install writes `agent.toml`
+   with the control-plane address, the control-plane **server CA**
    (`control_plane_ca_cert_path`), the bootstrap pair
    (`tls_cert_path`/`tls_key_path`), and the `[agent.grpc]` TCP listener:
    `bind`, `allow_wildcard_bind`, `advertise_addr` (the address the control

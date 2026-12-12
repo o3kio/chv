@@ -65,6 +65,30 @@ INSTALL_CHV_NO_BRIDGE="${INSTALL_CHV_NO_BRIDGE:-0}"
 INSTALL_CHV_WIPE="${INSTALL_CHV_WIPE:-0}"
 INSTALL_CHV_ROLE="${INSTALL_CHV_ROLE:-all-in-one}"
 
+# cluster-1.0 E01 role-install inputs. Empty means "not supplied".
+INSTALL_CHV_CONTROL_PLANE_URL="${INSTALL_CHV_CONTROL_PLANE_URL:-}"
+INSTALL_CHV_NODE_ID="${INSTALL_CHV_NODE_ID:-}"
+INSTALL_CHV_BOOTSTRAP_TOKEN="${INSTALL_CHV_BOOTSTRAP_TOKEN:-}"
+INSTALL_CHV_BOOTSTRAP_TOKEN_FILE="${INSTALL_CHV_BOOTSTRAP_TOKEN_FILE:-}"
+INSTALL_CHV_BOOTSTRAP_CERT="${INSTALL_CHV_BOOTSTRAP_CERT:-}"
+INSTALL_CHV_BOOTSTRAP_KEY="${INSTALL_CHV_BOOTSTRAP_KEY:-}"
+INSTALL_CHV_CONTROL_PLANE_CA_CERT="${INSTALL_CHV_CONTROL_PLANE_CA_CERT:-}"
+INSTALL_CHV_CLIENT_CA_CERT="${INSTALL_CHV_CLIENT_CA_CERT:-}"
+INSTALL_CHV_ADVERTISE_ADDR="${INSTALL_CHV_ADVERTISE_ADDR:-}"
+INSTALL_CHV_CONTROL_PLANE_ADDRESS="${INSTALL_CHV_CONTROL_PLANE_ADDRESS:-}"
+INSTALL_CHV_CONTROL_PLANE_DNS="${INSTALL_CHV_CONTROL_PLANE_DNS:-}"
+INSTALL_CHV_GRPC_BIND="${INSTALL_CHV_GRPC_BIND:-0.0.0.0:8443}"
+INSTALL_CHV_AGENT_BIND="${INSTALL_CHV_AGENT_BIND:-0.0.0.0:9443}"
+INSTALL_CHV_GRPC_BIND_WAS_SET=0
+INSTALL_CHV_AGENT_BIND_WAS_SET=0
+INSTALL_CHV_JWT_SECRET_FILE="${INSTALL_CHV_JWT_SECRET_FILE:-}"
+# Role re-run controls. A control-plane re-run reuses the existing shared
+# secret unless the operator explicitly asks to rotate it; a node install on a
+# host that still carries control-plane private keys refuses unless the operator
+# confirms (or wipes) so an agent user cannot inherit control-plane authority.
+INSTALL_CHV_ROTATE_JWT_SECRET="${INSTALL_CHV_ROTATE_JWT_SECRET:-0}"
+INSTALL_CHV_CONFIRM_CLEAN_PKI="${INSTALL_CHV_CONFIRM_CLEAN_PKI:-0}"
+
 # Parse CLI flags
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -78,47 +102,281 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --role=*) INSTALL_CHV_ROLE="${1#--role=}" ;;
+        --control-plane-url)
+            INSTALL_CHV_CONTROL_PLANE_URL="${2:?--control-plane-url requires a value}"
+            shift
+            ;;
+        --control-plane-url=*) INSTALL_CHV_CONTROL_PLANE_URL="${1#*=}" ;;
+        --node-id)
+            INSTALL_CHV_NODE_ID="${2:?--node-id requires a value}"
+            shift
+            ;;
+        --node-id=*) INSTALL_CHV_NODE_ID="${1#*=}" ;;
+        --bootstrap-token)
+            INSTALL_CHV_BOOTSTRAP_TOKEN="${2:?--bootstrap-token requires a value}"
+            shift
+            ;;
+        --bootstrap-token=*) INSTALL_CHV_BOOTSTRAP_TOKEN="${1#*=}" ;;
+        --bootstrap-token-file)
+            INSTALL_CHV_BOOTSTRAP_TOKEN_FILE="${2:?--bootstrap-token-file requires a value}"
+            shift
+            ;;
+        --bootstrap-token-file=*) INSTALL_CHV_BOOTSTRAP_TOKEN_FILE="${1#*=}" ;;
+        --bootstrap-cert)
+            INSTALL_CHV_BOOTSTRAP_CERT="${2:?--bootstrap-cert requires a value}"
+            shift
+            ;;
+        --bootstrap-cert=*) INSTALL_CHV_BOOTSTRAP_CERT="${1#*=}" ;;
+        --bootstrap-key)
+            INSTALL_CHV_BOOTSTRAP_KEY="${2:?--bootstrap-key requires a value}"
+            shift
+            ;;
+        --bootstrap-key=*) INSTALL_CHV_BOOTSTRAP_KEY="${1#*=}" ;;
+        --control-plane-ca-cert)
+            INSTALL_CHV_CONTROL_PLANE_CA_CERT="${2:?--control-plane-ca-cert requires a value}"
+            shift
+            ;;
+        --control-plane-ca-cert=*) INSTALL_CHV_CONTROL_PLANE_CA_CERT="${1#*=}" ;;
+        --client-ca-cert)
+            INSTALL_CHV_CLIENT_CA_CERT="${2:?--client-ca-cert requires a value}"
+            shift
+            ;;
+        --client-ca-cert=*) INSTALL_CHV_CLIENT_CA_CERT="${1#*=}" ;;
+        --advertise-addr)
+            INSTALL_CHV_ADVERTISE_ADDR="${2:?--advertise-addr requires a value}"
+            shift
+            ;;
+        --advertise-addr=*) INSTALL_CHV_ADVERTISE_ADDR="${1#*=}" ;;
+        --control-plane-address)
+            INSTALL_CHV_CONTROL_PLANE_ADDRESS="${2:?--control-plane-address requires a value}"
+            shift
+            ;;
+        --control-plane-address=*) INSTALL_CHV_CONTROL_PLANE_ADDRESS="${1#*=}" ;;
+        --control-plane-dns)
+            INSTALL_CHV_CONTROL_PLANE_DNS="${2:?--control-plane-dns requires a value}"
+            shift
+            ;;
+        --control-plane-dns=*) INSTALL_CHV_CONTROL_PLANE_DNS="${1#*=}" ;;
+        --grpc-bind)
+            INSTALL_CHV_GRPC_BIND="${2:?--grpc-bind requires a value}"
+            INSTALL_CHV_GRPC_BIND_WAS_SET=1
+            shift
+            ;;
+        --grpc-bind=*) INSTALL_CHV_GRPC_BIND="${1#*=}"; INSTALL_CHV_GRPC_BIND_WAS_SET=1 ;;
+        --agent-bind)
+            INSTALL_CHV_AGENT_BIND="${2:?--agent-bind requires a value}"
+            INSTALL_CHV_AGENT_BIND_WAS_SET=1
+            shift
+            ;;
+        --agent-bind=*) INSTALL_CHV_AGENT_BIND="${1#*=}"; INSTALL_CHV_AGENT_BIND_WAS_SET=1 ;;
+        --jwt-secret-file)
+            INSTALL_CHV_JWT_SECRET_FILE="${2:?--jwt-secret-file requires a value}"
+            shift
+            ;;
+        --jwt-secret-file=*) INSTALL_CHV_JWT_SECRET_FILE="${1#*=}" ;;
+        --rotate-jwt-secret) INSTALL_CHV_ROTATE_JWT_SECRET=1 ;;
+        --confirm-clean-pki) INSTALL_CHV_CONFIRM_CLEAN_PKI=1 ;;
         --)
             shift
             break
             ;;
         *)
             echo "install.sh: unknown argument: $1" >&2
-            echo "usage: install.sh [--wipe|--fresh] [--role=all-in-one|control-plane|node]" >&2
+            echo "usage: install.sh [--wipe|--fresh] [--role=all-in-one|control-plane|node] [role options]" >&2
             exit 2
             ;;
     esac
     shift
 done
 
-# ADR-029 P2.1 / cluster-1.0 E00: the packaging split makes a node-only host
-# possible. The transport, enrollment, rotation and revocation that a role
-# install needs are implemented (E01) and documented in
-# docs/runbooks/multi-host-pki.md, but this installer still writes only the
-# single-host all-in-one configuration: it mints one CA for everything and a
-# loopback control-plane address. A `--role` install therefore has no safe
-# automated shape yet — it needs the three-CA PKI, a per-node bootstrap
-# credential, and an operator-supplied node/endpoint address. Refusing is
-# deliberate: silently installing the all-in-one shape under a different name
-# is the bug this flag exists to prevent. Track the automation in E01 (#863).
+# ADR-029 P2.1 / cluster-1.0 E01: `--role` is a real installation shape.
+# all-in-one remains the default and is byte-for-byte the qualified path below;
+# control-plane and node write the three-CA multi-host configuration described
+# in docs/runbooks/multi-host-pki.md. Validation happens before any host
+# mutation (and before the root check in main) so a bad role fails closed with
+# exit 2 and no side effects.
 case "$INSTALL_CHV_ROLE" in
-    all-in-one) ;;
-    control-plane|controlplane|node)
-        echo "install.sh: --role=${INSTALL_CHV_ROLE} is not automated yet." >&2
-        echo "  Multi-host transport and enrollment are implemented (cluster-1.0" >&2
-        echo "  E01). This installer only generates the single-host all-in-one" >&2
-        echo "  shape (one CA, loopback control-plane address), which a" >&2
-        echo "  multi-host control plane refuses by design." >&2
-        echo "  Configure a node or control plane manually as described in" >&2
-        echo "  docs/runbooks/multi-host-pki.md, then start the units." >&2
-        exit 2
+    controlplane) INSTALL_CHV_ROLE="control-plane" ;;
+esac
+
+role_usage_error() {
+    echo "install.sh: $*" >&2
+    exit 2
+}
+
+# Parse-time network validation. These run before main() and before any host
+# mutation, so a typo cannot stop a running deployment first.
+is_ipv4_literal() {
+    local ip="$1" octet
+    local -a octets
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        [ "$octet" -le 255 ] || return 1
+    done
+    return 0
+}
+
+is_ipv6_literal() {
+    [[ "$1" == *:* && "$1" =~ ^[0-9A-Fa-f:.]+$ ]]
+}
+
+is_ip_literal() {
+    is_ipv4_literal "$1" || is_ipv6_literal "$1"
+}
+
+is_dns_name() {
+    local name="$1"
+    [ -n "$name" ] && [ "${#name}" -le 253 ] \
+        && [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+is_bind_spec() {
+    local spec="$1" host port
+    [[ "$spec" == *:* ]] || return 1
+    host="${spec%:*}"
+    port="${spec##*:}"
+    host="${host#[}"
+    host="${host%]}"
+    [ -n "$host" ] && is_ip_literal "$host" || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
+is_loopback_or_unspecified() {
+    case "$1" in
+        127.*|0.0.0.0|::1|::) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+case "$INSTALL_CHV_ROLE" in
+    all-in-one)
+        for role_flag in \
+            INSTALL_CHV_CONTROL_PLANE_URL INSTALL_CHV_NODE_ID \
+            INSTALL_CHV_BOOTSTRAP_TOKEN INSTALL_CHV_BOOTSTRAP_TOKEN_FILE \
+            INSTALL_CHV_BOOTSTRAP_CERT INSTALL_CHV_BOOTSTRAP_KEY \
+            INSTALL_CHV_CONTROL_PLANE_CA_CERT INSTALL_CHV_CLIENT_CA_CERT \
+            INSTALL_CHV_ADVERTISE_ADDR INSTALL_CHV_CONTROL_PLANE_ADDRESS \
+            INSTALL_CHV_CONTROL_PLANE_DNS INSTALL_CHV_JWT_SECRET_FILE; do
+            if [ -n "${!role_flag:-}" ]; then
+                role_usage_error "role option ${role_flag} requires --role=control-plane or --role=node (all-in-one was selected)"
+            fi
+        done
+        if [ "$INSTALL_CHV_GRPC_BIND_WAS_SET" = "1" ] || [ "$INSTALL_CHV_AGENT_BIND_WAS_SET" = "1" ]; then
+            role_usage_error "--grpc-bind/--agent-bind require --role=control-plane or --role=node (all-in-one was selected)"
+        fi
+        if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ] || [ "$INSTALL_CHV_CONFIRM_CLEAN_PKI" = "1" ]; then
+            role_usage_error "--rotate-jwt-secret/--confirm-clean-pki require a role install"
+        fi
+        ;;
+    control-plane)
+        for node_flag in \
+            INSTALL_CHV_CONTROL_PLANE_URL INSTALL_CHV_NODE_ID \
+            INSTALL_CHV_BOOTSTRAP_TOKEN INSTALL_CHV_BOOTSTRAP_TOKEN_FILE \
+            INSTALL_CHV_BOOTSTRAP_CERT INSTALL_CHV_BOOTSTRAP_KEY \
+            INSTALL_CHV_ADVERTISE_ADDR INSTALL_CHV_JWT_SECRET_FILE; do
+            if [ -n "${!node_flag:-}" ]; then
+                role_usage_error "node option ${node_flag} is not valid with --role=control-plane"
+            fi
+        done
+        if [ "$INSTALL_CHV_AGENT_BIND_WAS_SET" = "1" ]; then
+            role_usage_error "--agent-bind is a node option and is not valid with --role=control-plane"
+        fi
+        if [ "$INSTALL_CHV_CONFIRM_CLEAN_PKI" = "1" ]; then
+            role_usage_error "--confirm-clean-pki is a node option and is not valid with --role=control-plane"
+        fi
+        if [ -n "${INSTALL_CHV_CONTROL_PLANE_ADDRESS:-}" ]; then
+            [ -n "${INSTALL_CHV_CONTROL_PLANE_ADDRESS// /}" ] \
+                || role_usage_error "--control-plane-address must not be blank"
+            is_ip_literal "$INSTALL_CHV_CONTROL_PLANE_ADDRESS" \
+                || role_usage_error "--control-plane-address must be an IP literal (got '${INSTALL_CHV_CONTROL_PLANE_ADDRESS}')"
+            is_loopback_or_unspecified "$INSTALL_CHV_CONTROL_PLANE_ADDRESS" \
+                && role_usage_error "--control-plane-address must be a non-loopback management address (got '${INSTALL_CHV_CONTROL_PLANE_ADDRESS}')"
+        fi
+        if [ -n "${INSTALL_CHV_CONTROL_PLANE_DNS:-}" ]; then
+            is_dns_name "$INSTALL_CHV_CONTROL_PLANE_DNS" \
+                || role_usage_error "--control-plane-dns must be a DNS name (got '${INSTALL_CHV_CONTROL_PLANE_DNS}')"
+        fi
+        is_bind_spec "$INSTALL_CHV_GRPC_BIND" \
+            || role_usage_error "--grpc-bind must be an IP:port socket address (got '${INSTALL_CHV_GRPC_BIND}')"
+        ;;
+    node)
+        if [ "$INSTALL_CHV_GRPC_BIND_WAS_SET" = "1" ]; then
+            role_usage_error "--grpc-bind is a control-plane option and is not valid with --role=node"
+        fi
+        if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ]; then
+            role_usage_error "--rotate-jwt-secret is a control-plane option and is not valid with --role=node"
+        fi
+        for cp_flag in INSTALL_CHV_CONTROL_PLANE_ADDRESS INSTALL_CHV_CONTROL_PLANE_DNS; do
+            if [ -n "${!cp_flag:-}" ]; then
+                role_usage_error "control-plane option ${cp_flag} is not valid with --role=node"
+            fi
+        done
+        [ -n "$INSTALL_CHV_CONTROL_PLANE_URL" ] \
+            || role_usage_error "--role=node requires --control-plane-url (the CP HTTPS endpoint, e.g. https://192.168.122.12:8443)"
+        [ -n "$INSTALL_CHV_NODE_ID" ] \
+            || role_usage_error "--role=node requires --node-id"
+        if [ "${#INSTALL_CHV_NODE_ID}" -gt 253 ] \
+            || [[ ! "$INSTALL_CHV_NODE_ID" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+            role_usage_error "invalid --node-id '${INSTALL_CHV_NODE_ID}': expected 1-253 characters matching [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"
+        fi
+        case "$INSTALL_CHV_CONTROL_PLANE_URL" in
+            https://?*) ;;
+            *) role_usage_error "--control-plane-url must be an https:// URL (got '${INSTALL_CHV_CONTROL_PLANE_URL}')" ;;
+        esac
+        [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ] \
+            || role_usage_error "--role=node requires --advertise-addr (the unicast management address the control plane dials)"
+        is_ip_literal "$INSTALL_CHV_ADVERTISE_ADDR" \
+            || role_usage_error "--advertise-addr must be an IP literal (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+        case "$INSTALL_CHV_ADVERTISE_ADDR" in
+            127.*|0.0.0.0|::1|::|fe80:*|ff*)
+                role_usage_error "--advertise-addr must be a unicast management address, not loopback/unspecified/link-local/multicast (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                ;;
+        esac
+        is_bind_spec "$INSTALL_CHV_AGENT_BIND" \
+            || role_usage_error "--agent-bind must be an IP:port socket address (got '${INSTALL_CHV_AGENT_BIND}')"
+        if [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN" ] \
+            && [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ] \
+            && [ -z "${CHV_BOOTSTRAP_TOKEN:-}" ]; then
+            role_usage_error "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
+        fi
+        [ -n "$INSTALL_CHV_BOOTSTRAP_CERT" ] \
+            || role_usage_error "--role=node requires --bootstrap-cert (minted on the control plane by scripts/mint-node-bootstrap.sh)"
+        [ -n "$INSTALL_CHV_BOOTSTRAP_KEY" ] \
+            || role_usage_error "--role=node requires --bootstrap-key"
+        [ -n "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" ] \
+            || role_usage_error "--role=node requires --control-plane-ca-cert (cp-server-ca.crt from the control plane)"
+        [ -n "$INSTALL_CHV_CLIENT_CA_CERT" ] \
+            || role_usage_error "--role=node requires --client-ca-cert (cp-client-ca.crt from the control plane)"
         ;;
     *)
-        echo "install.sh: invalid --role value: ${INSTALL_CHV_ROLE}" >&2
-        echo "usage: install.sh [--wipe|--fresh] [--role=all-in-one|control-plane|node]" >&2
-        exit 2
+        role_usage_error "invalid --role value: ${INSTALL_CHV_ROLE} (expected all-in-one, control-plane, or node)"
         ;;
 esac
+
+# The bridge/default-network flags configure the all-in-one dev topology. A
+# role install must never silently mix them in.
+if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
+    if [ "${INSTALL_CHV_NO_SEED:-0}" = "1" ]; then
+        role_usage_error "INSTALL_CHV_NO_SEED is an all-in-one option and is not valid with --role=$INSTALL_CHV_ROLE"
+    fi
+    if [ "${INSTALL_CHV_NO_BRIDGE:-0}" = "1" ]; then
+        role_usage_error "INSTALL_CHV_NO_BRIDGE is an all-in-one option and is not valid with --role=$INSTALL_CHV_ROLE"
+    fi
+    for bridge_var in INSTALL_CHV_BRIDGE_IFACE INSTALL_CHV_BRIDGE_NAME INSTALL_CHV_BRIDGE_CIDR; do
+        if [ -n "${!bridge_var:-}" ]; then
+            role_usage_error "${bridge_var} is an all-in-one option and is not valid with --role=$INSTALL_CHV_ROLE"
+        fi
+    done
+fi
+
+# Test hook: validate the role/flag combination and exit before any host
+# mutation or root check. tests/scripts/install-role-negative.sh uses this to
+# prove a role install parses without running it.
+if [ "${CHV_INSTALL_ROLE_VALIDATE_ONLY:-0}" = "1" ]; then
+    printf 'role-ok: %s\n' "$INSTALL_CHV_ROLE"
+    exit 0
+fi
 
 # Network defaults
 INSTALL_CHV_BRIDGE_IFACE="${INSTALL_CHV_BRIDGE_IFACE:-ens19}"
@@ -147,6 +405,14 @@ RELEASE_GPG_HOME=""
 JWT_SECRET=""
 BOOTSTRAP_TOKEN=""
 CHV_NODE_ID=""
+# Populated by the role preflight before any teardown.
+CP_ADDRESS=""
+ROLE_STAGE_DIR=""
+NODE_BOOTSTRAP_CERT_STAGED=""
+NODE_BOOTSTRAP_KEY_STAGED=""
+NODE_BOOTSTRAP_TOKEN_STAGED=""
+NODE_CP_CA_STAGED=""
+NODE_CLIENT_CA_STAGED=""
 # Set only when this run temporarily clears the bootstrap admin's
 # must_change_password flag. cleanup() must not mutate an existing deployment
 # when a re-run refuses at the persistent-data guard.
@@ -2395,6 +2661,8 @@ server {
     # the short-lived ticket travels in the Sec-WebSocket-Protocol header
     # (#660), not the URL. We strip the node_id and forward
     # /vms/{vm_id}/console to the agent.
+    # On a control-plane-only role no local agent listens on 8444, so this
+    # location is intentionally inert until a local agent is installed.
     location ~ ^/ws/vms/[^/]+/(.*)$ {
         proxy_pass http://127.0.0.1:8444/vms/$1$is_args$args;
         proxy_http_version 1.1;
@@ -2772,6 +3040,9 @@ cleanup() {
     if [ -n "${CLEANUP_TMPDIR:-}" ] && [ -d "$CLEANUP_TMPDIR" ]; then
         rm -rf "$CLEANUP_TMPDIR"
     fi
+    if [ -n "${ROLE_STAGE_DIR:-}" ] && [ -d "$ROLE_STAGE_DIR" ]; then
+        rm -rf "$ROLE_STAGE_DIR"
+    fi
     if [ -n "${RELEASE_GPG_HOME:-}" ] && [ -d "$RELEASE_GPG_HOME" ]; then
         rm -rf "$RELEASE_GPG_HOME"
     fi
@@ -2781,6 +3052,730 @@ cleanup() {
 # -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Multi-host role install (cluster-1.0 E01)
+# -----------------------------------------------------------------------------
+# These functions are shared with tests/scripts/role-install-config-contract.sh.
+# They write configuration only; the caller owns ownership, services and
+# startup. Keep the emitted keys in sync with docs/runbooks/multi-host-pki.md.
+
+# Render the multi-host control-plane TOML. Paths come from the installer's
+# globals so a role install and an all-in-one install cannot disagree about
+# where the database, migrations and PKI live.
+render_controlplane_multihost_config() {
+    local out="$1" grpc_bind="$2" jwt_secret="$3"
+    local pki_dir="${CHV_CONFIG_DIR}/pki"
+
+    mkdir -p "$(dirname "$out")"
+    write_role_config "$out" 0640 "$CHV_USER" <<EOF
+deployment.topology = "multi-host"
+
+grpc_bind = "${grpc_bind}"
+http_bind = "127.0.0.1:8080"
+# Dedicated Prometheus listener (unauthenticated, loopback).
+metrics_bind = "127.0.0.1:9103"
+log_level = "info"
+runtime_dir = "/run/chv/controlplane"
+jwt_secret = "${jwt_secret}"
+
+[database]
+url = "sqlite://${CHV_DB_PATH}"
+migrations_dir = "${CHV_MIGRATIONS_DIR}"
+max_connections = 4
+min_connections = 1
+acquire_timeout_secs = 5
+
+[monitoring]
+enabled = true
+database_url = "sqlite://${CHV_DATA_DIR}/monitoring/monitoring.db"
+migrations_dir = "${CHV_MONITORING_MIGRATIONS_DIR}"
+
+[tls]
+server_cert_path = "${pki_dir}/cp-server.crt"
+server_key_path  = "${pki_dir}/cp-server.key"
+client_ca_path   = "${pki_dir}/node-ca.crt"
+ca_cert_path     = "${pki_dir}/node-ca.crt"
+ca_key_path      = "${pki_dir}/node-ca.key"
+
+[agent_transport]
+mode = "tcp"
+
+[agent_transport.tls]
+client_cert_path = "${pki_dir}/cp-client.crt"
+client_key_path  = "${pki_dir}/cp-client.key"
+ca_cert_path     = "${pki_dir}/node-ca.crt"
+
+[webui]
+enabled = true
+dir = "${CHV_UI_DIR}"
+EOF
+}
+
+# Render the multi-host agent TOML. The node never receives a CA key; the
+# bootstrap pair and the two public CP CAs are the only PKI files copied here.
+render_agent_multihost_config() {
+    local out="$1" cp_url="$2" node_id="$3" jwt_secret="$4"
+    local agent_bind="$5" advertise_addr="$6"
+    local bootstrap_crt="$7" bootstrap_key="$8"
+    local pki_dir="${CHV_CONFIG_DIR}/pki"
+
+    mkdir -p "$(dirname "$out")"
+    write_role_config "$out" 0640 "$CHV_USER" <<EOF
+deployment.topology = "multi-host"
+
+socket_path = "/run/chv/agent/api.sock"
+runtime_dir = "${CHV_DATA_DIR}/agent"
+log_level = "info"
+control_plane_addr = "${cp_url}"
+control_plane_ca_cert_path = "${pki_dir}/cp-server-ca.crt"
+node_id = "${node_id}"
+metrics_bind = "127.0.0.1:9901"
+stord_socket = "/run/chv/stord/api.sock"
+nwd_socket = "/run/chv/nwd/api.sock"
+chv_binary_path = "/usr/bin/cloud-hypervisor"
+stord_binary_path = "/usr/bin/chv-stord"
+nwd_binary_path = "/usr/bin/chv-nwd"
+cache_path = "${CHV_DATA_DIR}/cache/agent-cache.json"
+authority_mode = "core-managed"
+core_store_path = "${CHV_DATA_DIR}/agent/core.db"
+core_api_socket_path = "/run/chv/core/core-v1.sock"
+core_archive_path = "${CHV_DATA_DIR}/agent/node-cache-v1.archive"
+storage_base_dir = "${CHV_DATA_DIR}/storage"
+bootstrap_token_path = "${CHV_CONFIG_DIR}/bootstrap.token"
+tls_cert_path = "${bootstrap_crt}"
+tls_key_path = "${bootstrap_key}"
+console_bind = "127.0.0.1:8444"
+jwt_secret = "${jwt_secret}"
+
+stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
+stord_config_path = "${CHV_CONFIG_DIR}/stord.toml"
+nwd_config_path = "${CHV_CONFIG_DIR}/nwd.toml"
+
+[agent.grpc]
+bind = "${agent_bind}"
+allow_wildcard_bind = true
+advertise_addr = "${advertise_addr}"
+port = 9443
+client_ca_path = "${pki_dir}/cp-client-ca.crt"
+allowed_client_identity = "chv-controlplane-client"
+EOF
+}
+
+# Install only the payload the role runs. A control-plane-only host has no
+# agent/stord/nwd; a node has no control plane, UI, or migrations.
+install_role_binaries() {
+    case "$INSTALL_CHV_ROLE" in
+        control-plane)
+            info "Installing control-plane binaries and assets..."
+            install -m 755 "${EXTRACT_DIR}/bin/chv-controlplane" /usr/bin/
+            if [ -f "${EXTRACT_DIR}/bin/chvctl" ]; then
+                install -m 755 "${EXTRACT_DIR}/bin/chvctl" /usr/bin/
+            fi
+            rm -rf "${CHV_UI_DIR:?}"/*
+            cp -r "${EXTRACT_DIR}/ui/"* "$CHV_UI_DIR/"
+            chown -R "$CHV_USER:$CHV_USER" "$CHV_UI_DIR"
+            mkdir -p "$CHV_MIGRATIONS_DIR"
+            cp -r "${EXTRACT_DIR}/migrations/"* "$CHV_MIGRATIONS_DIR/"
+            chown -R "$CHV_USER:$CHV_USER" "$CHV_MIGRATIONS_DIR"
+            mkdir -p "$CHV_MONITORING_MIGRATIONS_DIR" "$CHV_DATA_DIR/monitoring"
+            if [ -d "${EXTRACT_DIR}/monitoring-migrations" ]; then
+                cp -r "${EXTRACT_DIR}/monitoring-migrations/"* "$CHV_MONITORING_MIGRATIONS_DIR/"
+            else
+                warn "Release tarball carries no monitoring-migrations/; monitoring store stays degraded."
+            fi
+            chown -R "$CHV_USER:$CHV_USER" "$CHV_MONITORING_MIGRATIONS_DIR" "$CHV_DATA_DIR/monitoring"
+            ;;
+        node)
+            info "Installing node binaries..."
+            install -m 755 "${EXTRACT_DIR}/bin/chv-agent" /usr/bin/
+            install -m 755 "${EXTRACT_DIR}/bin/chv-stord" /usr/bin/
+            install -m 755 "${EXTRACT_DIR}/bin/chv-nwd"   /usr/bin/
+            ;;
+        *)
+            fatal "install_role_binaries called with role ${INSTALL_CHV_ROLE}"
+            ;;
+    esac
+}
+
+# Locate scripts/gen-multi-host-pki.sh. A repository checkout has it beside
+# install.sh (scripts/); a v0.4.0-rc.19+ release tarball has install.sh at the
+# root and the helpers under scripts/. Fail closed with the manual fallback.
+locate_multi_host_pki_script() {
+    local candidate
+    for candidate in \
+        "${SCRIPT_DIR}/gen-multi-host-pki.sh" \
+        "${SCRIPT_DIR}/../scripts/gen-multi-host-pki.sh" \
+        "${SCRIPT_DIR}/scripts/gen-multi-host-pki.sh"; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Directory that holds the shipped role helpers for printed instructions.
+# Repository checkout: <repo>/scripts; tarball: <extracted>/scripts.
+locate_role_scripts_dir() {
+    if [ -x "${SCRIPT_DIR}/mint-node-bootstrap.sh" ]; then
+        printf '%s\n' "$SCRIPT_DIR"
+    else
+        printf '%s\n' "${SCRIPT_DIR}/scripts"
+    fi
+}
+
+# Atomically replace a config/credential file: write a same-directory temp
+# file, apply mode/ownership, then rename. A failed role re-run therefore leaves
+# the previous working file in place instead of truncating it first.
+write_role_config() {
+    local out="$1" mode="$2" group="$3" tmp
+    mkdir -p "$(dirname "$out")"
+    tmp="$(mktemp "${out}.tmp.XXXXXX")" \
+        || fatal "could not create a temporary file beside ${out}"
+    if ! cat > "$tmp"; then
+        rm -f "$tmp"
+        fatal "could not write ${out}"
+    fi
+    chmod "$mode" "$tmp"
+    chown root:"$group" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$out" || {
+        rm -f "$tmp"
+        fatal "could not install ${out}"
+    }
+}
+
+# Final installed modes for the multi-host PKI. The generator intentionally
+# writes transient 0600 keys in a root-owned staging directory; the control
+# plane runs as User=chv, so the installed set is root:chv with 0640 keys and
+# 0644 certificates. Keep the runbook and the contract test in sync with this.
+secure_multi_host_pki_modes() {
+    local pki_dir="$1"
+    mkdir -p "$pki_dir"
+    chmod 0750 "$pki_dir"
+    chown root:"$CHV_USER" "$pki_dir" 2>/dev/null || true
+    chown root:"$CHV_USER" "${pki_dir}"/*.key "${pki_dir}"/*.crt 2>/dev/null || true
+    chmod 0640 "${pki_dir}"/*.key 2>/dev/null || true
+    chmod 0644 "${pki_dir}"/*.crt 2>/dev/null || true
+}
+
+cert_has_ip_san() {
+    local cert="$1" address="$2"
+    openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+        | grep -Fq "IP Address:${address}"
+}
+
+# A present file is not a usable identity: the leaf must still chain to its
+# issuing CA and the private key must match the certificate. Both properties are
+# safe to restore by reissuing only the control-plane leaves.
+leaf_chains_to_ca() {
+    local cert="$1" ca="$2"
+    openssl verify -CAfile "$ca" "$cert" >/dev/null 2>&1
+}
+
+cert_key_match() {
+    local cert="$1" key="$2" cert_pub key_pub
+    cert_pub="$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null \
+        | sha256sum | awk '{print $1}')"
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
+
+cert_has_dns_san() {
+    local cert="$1" dns="$2"
+    openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+        | grep -Fq "DNS:${dns}"
+}
+
+warn_if_cert_expires_soon() {
+    local cert="$1" label="$2"
+    if ! openssl x509 -in "$cert" -noout -checkend $((30 * 24 * 60 * 60)) >/dev/null 2>&1; then
+        warn "${label} expires within 30 days: ${cert}"
+    fi
+}
+
+# Reuse a complete PKI set instead of rotating it on rerun. Rotation is not
+# idempotent: enrolled nodes pin the node CA, so a rerun must never replace it.
+# Only the two control-plane leaves may be safely reissued from the existing
+# CAs when they are missing or no longer cover the configured address/DNS.
+ensure_multi_host_pki() {
+    local pki_dir="$1" cp_address="$2" cp_dns="${3:-}" pki_script
+    local ca_files=(node-ca.crt node-ca.key cp-server-ca.crt cp-server-ca.key \
+        cp-client-ca.crt cp-client-ca.key)
+    local leaf_files=(cp-server.crt cp-server.key cp-client.crt cp-client.key)
+    local f present=0 missing_ca=0 missing_leaf=0 need_refresh=0
+
+    mkdir -p "$pki_dir"
+    chmod 0750 "$pki_dir"
+    chown root:"$CHV_USER" "$pki_dir" 2>/dev/null || true
+
+    for f in "${ca_files[@]}" "${leaf_files[@]}"; do
+        [ -s "${pki_dir}/${f}" ] && present=$((present + 1))
+    done
+    for f in "${ca_files[@]}"; do
+        [ -s "${pki_dir}/${f}" ] || missing_ca=1
+    done
+    for f in "${leaf_files[@]}"; do
+        [ -s "${pki_dir}/${f}" ] || missing_leaf=1
+    done
+
+    if [ "$present" -eq 0 ]; then
+        pki_script="$(locate_multi_host_pki_script)" || {
+            fatal "multi-host PKI helper not found. Reinstall from a v0.4.0-rc.19+ tarball (scripts/gen-multi-host-pki.sh), run from a repository checkout, or generate the PKI manually as described in docs/runbooks/multi-host-pki.md §2."
+        }
+        info "Generating the multi-host three-CA PKI in ${pki_dir}..."
+        if [ -n "$cp_dns" ]; then
+            "$pki_script" "$pki_dir" "$cp_address" "$cp_dns"
+        else
+            "$pki_script" "$pki_dir" "$cp_address"
+        fi
+    elif [ "$missing_ca" -eq 1 ]; then
+        fatal "the multi-host PKI in ${pki_dir} is incomplete: a CA certificate or CA private key is missing. Restore the missing file from backup, or rotate the whole PKI with --wipe and re-enroll every node. Refusing to rotate the node CA in place."
+    else
+        if [ "$missing_leaf" -eq 1 ]; then
+            warn "multi-host PKI is missing a control-plane leaf; reissuing the leaves from the existing CAs (enrolled nodes keep their trust)."
+            need_refresh=1
+        elif ! cert_has_ip_san "${pki_dir}/cp-server.crt" "$cp_address"; then
+            warn "cp-server.crt has no SAN for ${cp_address}; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        elif [ -n "$cp_dns" ] && ! cert_has_dns_san "${pki_dir}/cp-server.crt" "$cp_dns"; then
+            warn "cp-server.crt has no SAN for ${cp_dns}; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        elif ! leaf_chains_to_ca "${pki_dir}/cp-server.crt" "${pki_dir}/cp-server-ca.crt"; then
+            warn "cp-server.crt does not chain to cp-server-ca.crt; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        elif ! leaf_chains_to_ca "${pki_dir}/cp-client.crt" "${pki_dir}/cp-client-ca.crt"; then
+            warn "cp-client.crt does not chain to cp-client-ca.crt; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        elif ! cert_key_match "${pki_dir}/cp-server.crt" "${pki_dir}/cp-server.key"; then
+            warn "cp-server.key does not match cp-server.crt; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        elif ! cert_key_match "${pki_dir}/cp-client.crt" "${pki_dir}/cp-client.key"; then
+            warn "cp-client.key does not match cp-client.crt; reissuing the control-plane leaves from the existing CAs."
+            need_refresh=1
+        fi
+
+        if [ "$need_refresh" -eq 1 ]; then
+            pki_script="$(locate_multi_host_pki_script)" || {
+                fatal "multi-host PKI helper not found; cannot reissue the control-plane leaves. Restore ${pki_dir} or use --wipe."
+            }
+            if [ -n "$cp_dns" ]; then
+                "$pki_script" --refresh-leaves "$pki_dir" "$cp_address" "$cp_dns"
+            else
+                "$pki_script" --refresh-leaves "$pki_dir" "$cp_address"
+            fi
+        else
+            info "Reusing the existing multi-host PKI in ${pki_dir} (not rotating enrolled identities)."
+        fi
+    fi
+
+    secure_multi_host_pki_modes "$pki_dir"
+    warn_if_cert_expires_soon "${pki_dir}/cp-server.crt" "control-plane server certificate"
+}
+
+# Role preflight: validate and stage every input BEFORE any destructive
+# teardown. These functions run after setup_user_and_dirs and before
+# prepare_role_reinstall.
+resolve_control_plane_jwt_secret() {
+    local existing="" candidate="${CHV_JWT_SECRET:-}"
+
+    if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ] && [ -z "$candidate" ]; then
+        fatal "--rotate-jwt-secret requires a new secret in CHV_JWT_SECRET; refusing to rotate to the existing value"
+    fi
+
+    if [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
+        existing="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"
+    fi
+
+    if [ -n "$existing" ]; then
+        if [ -n "$candidate" ] && [ "$candidate" != "$existing" ]; then
+            if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ]; then
+                JWT_SECRET="$candidate"
+                warn "Rotating the shared JWT secret (--rotate-jwt-secret); every node must receive the new ${CHV_CONFIG_DIR}/jwt.secret and re-enroll."
+            else
+                fatal "${CHV_CONFIG_DIR}/jwt.secret already exists and CHV_JWT_SECRET differs. Re-run with --rotate-jwt-secret to replace it deliberately, or unset CHV_JWT_SECRET to reuse the existing secret."
+            fi
+        else
+            JWT_SECRET="$existing"
+            info "Reusing the existing shared JWT secret."
+        fi
+    elif [ -n "$candidate" ]; then
+        JWT_SECRET="$candidate"
+    else
+        JWT_SECRET="$(openssl rand -base64 32 | tr -d '=+/')"
+    fi
+
+    [ "${#JWT_SECRET}" -ge 32 ] \
+        || fatal "the shared JWT secret is shorter than 32 characters; refusing to write a weak control-plane secret"
+}
+
+prepare_control_plane_role() {
+    CP_ADDRESS="$INSTALL_CHV_CONTROL_PLANE_ADDRESS"
+    if [ -z "$CP_ADDRESS" ]; then
+        CP_ADDRESS="$(get_local_ip)"
+    fi
+    is_ip_literal "$CP_ADDRESS" \
+        || fatal "--role=control-plane needs an IP literal management address; pass --control-plane-address (got '${CP_ADDRESS}')"
+    is_loopback_or_unspecified "$CP_ADDRESS" \
+        && fatal "--role=control-plane needs a non-loopback management address; pass --control-plane-address (got '${CP_ADDRESS}')"
+
+    ensure_multi_host_pki "${CHV_CONFIG_DIR}/pki" "$CP_ADDRESS" "$INSTALL_CHV_CONTROL_PLANE_DNS"
+    resolve_control_plane_jwt_secret
+}
+
+install_control_plane_role() {
+    local cp_address="$CP_ADDRESS"
+    local cp_port="${INSTALL_CHV_GRPC_BIND##*:}"
+
+    info "Installing multi-host control plane (agents dial ${cp_address})..."
+
+    write_role_config "${CHV_CONFIG_DIR}/jwt.secret" 0640 "$CHV_USER" \
+        <<< "$JWT_SECRET"
+
+    render_controlplane_multihost_config \
+        "${CHV_CONFIG_DIR}/controlplane.toml" \
+        "$INSTALL_CHV_GRPC_BIND" "$JWT_SECRET"
+
+    create_encryption_env
+    install_systemd_services
+    install_nginx
+
+    systemctl enable --now chv-controlplane
+    local attempt=1
+    while [ $attempt -le 30 ]; do
+        if curl -sf "http://127.0.0.1:8080/health" &>/dev/null; then
+            info "Control plane API is up (migrations applied)."
+            break
+        fi
+        sleep 1
+        ((attempt++))
+    done
+    if [ $attempt -gt 30 ]; then
+        fatal "Control plane did not become healthy within 30s. Check: journalctl -u chv-controlplane -n 50"
+    fi
+
+    seed_admin_user || fatal "Failed to seed bootstrap admin user."
+
+    local role_scripts_dir
+    role_scripts_dir="$(locate_role_scripts_dir)"
+
+    cat <<EOF
+
+===============================================
+  CHV Multi-Host Control Plane Ready
+===============================================
+
+Version:        ${INSTALL_CHV_VERSION}
+Topology:       multi-host
+gRPC bind:      ${INSTALL_CHV_GRPC_BIND}
+Agents dial:    ${cp_address}:${cp_port}
+Database:       ${CHV_DB_PATH}
+PKI:            ${CHV_CONFIG_DIR}/pki
+Shared secret:  ${CHV_CONFIG_DIR}/jwt.secret (copy to each node, root:chv 0640)
+
+Next: mint one bootstrap credential + token per node, then install the node.
+The helper paths below are absolute, so they work from this release tarball or
+a repository checkout alike.
+
+  ${role_scripts_dir}/mint-node-bootstrap.sh ${CHV_CONFIG_DIR}/pki <node-id> /root/<node-id>-bootstrap
+
+That prints the certificate/key paths, a one-time token, and the exact SQLite
+insert for this control plane. Copy these to the node:
+
+  cp-server-ca.crt   cp-client-ca.crt
+  bootstrap-<node-id>.crt
+  bootstrap-<node-id>.key
+  jwt.secret
+
+Then on the node, run:
+
+  sudo ${SCRIPT_DIR}/install.sh --role=node \\
+    --control-plane-url https://${cp_address}:${cp_port} \\
+    --node-id <node-id> \\
+    --advertise-addr <node-management-ip> \\
+    --bootstrap-token-file /root/bootstrap.token \\
+    --bootstrap-cert /root/bootstrap-<node-id>.crt \\
+    --bootstrap-key  /root/bootstrap-<node-id>.key \\
+    --control-plane-ca-cert /root/cp-server-ca.crt \\
+    --client-ca-cert /root/cp-client-ca.crt \\
+    --jwt-secret-file /root/jwt.secret
+
+Verify from this host: chvctl node list   # status TenantReady before placement
+Docs: docs/runbooks/multi-host-pki.md
+
+EOF
+}
+
+ensure_role_stage_dir() {
+    if [ -n "${ROLE_STAGE_DIR:-}" ]; then
+        return 0
+    fi
+    ROLE_STAGE_DIR="$(mktemp -d "${CHV_RUN_DIR}/role-install.XXXXXX")" \
+        || fatal "could not create a role input staging directory under ${CHV_RUN_DIR}"
+    chmod 0700 "$ROLE_STAGE_DIR"
+}
+
+role_stage_input() {
+    local src="$1" dest="$2"
+    [ -s "$src" ] || fatal "required role input is missing or empty: ${src}"
+    install -m 0600 "$src" "$dest" \
+        || fatal "could not stage role input ${src}"
+}
+
+# A node must never inherit control-plane authority. A host converted from
+# control-plane (or all-in-one) can still carry the node CA key, the CP client
+# key, or the all-in-one CA key; the chv agent user can read them. Refuse until
+# the operator either confirms removal or performs a full wipe.
+refuse_control_plane_keys_on_node() {
+    local found=() f
+    for f in \
+        "${CHV_CONFIG_DIR}/pki/node-ca.key" \
+        "${CHV_CONFIG_DIR}/pki/cp-server.key" \
+        "${CHV_CONFIG_DIR}/pki/cp-client.key"; do
+        [ -e "$f" ] && found+=("$f")
+    done
+    for f in "${CHV_CONFIG_DIR}"/certs/*.key; do
+        [ -e "$f" ] || continue
+        found+=("$f")
+    done
+    [ "${#found[@]}" -gt 0 ] || return 0
+
+    if [ "$INSTALL_CHV_WIPE" = "1" ]; then
+        return 0
+    fi
+    if [ "$INSTALL_CHV_CONFIRM_CLEAN_PKI" != "1" ]; then
+        fatal "this host still carries control-plane/all-in-one private keys that a node install must not keep: ${found[*]}. Re-run with --confirm-clean-pki to delete them (destructive), or --wipe for a clean host. A node role never receives CA authority."
+    fi
+
+    warn "Deleting control-plane/all-in-one private keys before the node install: ${found[*]}"
+    rm -f "${found[@]}"
+    rm -f "${CHV_CONFIG_DIR}/pki/cp-server.crt" "${CHV_CONFIG_DIR}/pki/cp-client.crt"
+}
+
+prepare_node_role() {
+    local node_id="$CHV_NODE_ID"
+    local cert_identity cert_pub key_pub eku jwt_secret="" bootstrap_token=""
+
+    ensure_role_stage_dir
+
+    NODE_BOOTSTRAP_CERT_STAGED="${ROLE_STAGE_DIR}/bootstrap.crt"
+    NODE_BOOTSTRAP_KEY_STAGED="${ROLE_STAGE_DIR}/bootstrap.key"
+    NODE_BOOTSTRAP_TOKEN_STAGED="${ROLE_STAGE_DIR}/bootstrap.token"
+    NODE_CP_CA_STAGED="${ROLE_STAGE_DIR}/cp-server-ca.crt"
+    NODE_CLIENT_CA_STAGED="${ROLE_STAGE_DIR}/cp-client-ca.crt"
+
+    role_stage_input "$INSTALL_CHV_BOOTSTRAP_CERT" "$NODE_BOOTSTRAP_CERT_STAGED"
+    role_stage_input "$INSTALL_CHV_BOOTSTRAP_KEY" "$NODE_BOOTSTRAP_KEY_STAGED"
+    role_stage_input "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" "$NODE_CP_CA_STAGED"
+    role_stage_input "$INSTALL_CHV_CLIENT_CA_CERT" "$NODE_CLIENT_CA_STAGED"
+
+    openssl x509 -in "$NODE_CP_CA_STAGED" -noout 2>/dev/null \
+        || fatal "control-plane CA certificate is not a valid PEM certificate: ${INSTALL_CHV_CONTROL_PLANE_CA_CERT}"
+    openssl x509 -in "$NODE_CLIENT_CA_STAGED" -noout 2>/dev/null \
+        || fatal "client CA certificate is not a valid PEM certificate: ${INSTALL_CHV_CLIENT_CA_CERT}"
+    openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout 2>/dev/null \
+        || fatal "bootstrap certificate is not a valid PEM certificate: ${INSTALL_CHV_BOOTSTRAP_CERT}"
+    openssl pkey -in "$NODE_BOOTSTRAP_KEY_STAGED" -noout 2>/dev/null \
+        || fatal "bootstrap key is not a valid PEM private key: ${INSTALL_CHV_BOOTSTRAP_KEY}"
+
+    cert_pub="$(openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout -pubkey 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -in "$NODE_BOOTSTRAP_KEY_STAGED" -pubout -outform DER 2>/dev/null \
+        | sha256sum | awk '{print $1}')"
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] \
+        || fatal "bootstrap certificate and private key do not match: ${INSTALL_CHV_BOOTSTRAP_CERT} / ${INSTALL_CHV_BOOTSTRAP_KEY}"
+
+    eku="$(openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout -ext extendedKeyUsage 2>/dev/null)"
+    case "$eku" in
+        *"TLS Web Client Authentication"*|*clientAuth*) ;;
+        *) fatal "bootstrap certificate lacks the clientAuth EKU required for enrollment: ${INSTALL_CHV_BOOTSTRAP_CERT}" ;;
+    esac
+
+    # The bootstrap credential must name this node: enrollment binds the
+    # asserted inventory node_id to the mTLS peer before the token is used.
+    cert_identity="$(openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS:[[:space:]]*//p' | head -n1)"
+    if [ -z "$cert_identity" ]; then
+        cert_identity="$(openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout -subject -nameopt RFC2253 2>/dev/null \
+            | sed 's/^subject=//' | tr ',' '\n' | sed -n 's/^CN=//p' | head -n1)"
+    fi
+    [ "$cert_identity" = "$node_id" ] \
+        || fatal "bootstrap certificate identity '${cert_identity}' does not match --node-id '${node_id}'"
+
+    if [ -n "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ]; then
+        role_stage_input "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" "$NODE_BOOTSTRAP_TOKEN_STAGED"
+    else
+        bootstrap_token="${INSTALL_CHV_BOOTSTRAP_TOKEN:-${CHV_BOOTSTRAP_TOKEN:-}}"
+        [ -n "$bootstrap_token" ] \
+            || fatal "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
+        printf '%s' "$bootstrap_token" > "$NODE_BOOTSTRAP_TOKEN_STAGED"
+        chmod 0600 "$NODE_BOOTSTRAP_TOKEN_STAGED"
+    fi
+
+    # Resolve the shared secret before any teardown; the staged credential set
+    # is what the install writes afterwards.
+    if [ -n "$INSTALL_CHV_JWT_SECRET_FILE" ]; then
+        [ -s "$INSTALL_CHV_JWT_SECRET_FILE" ] \
+            || fatal "JWT secret file not found: ${INSTALL_CHV_JWT_SECRET_FILE}"
+        jwt_secret="$(tr -d '[:space:]' < "$INSTALL_CHV_JWT_SECRET_FILE")"
+    elif [ -n "${CHV_JWT_SECRET:-}" ]; then
+        jwt_secret="$CHV_JWT_SECRET"
+    elif [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
+        jwt_secret="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"
+    else
+        fatal "--role=node requires the control plane's shared secret (--jwt-secret-file, CHV_JWT_SECRET, or ${CHV_CONFIG_DIR}/jwt.secret)"
+    fi
+    [ "${#jwt_secret}" -ge 32 ] \
+        || fatal "the shared JWT secret is shorter than 32 characters; copy ${CHV_CONFIG_DIR}/jwt.secret from the control plane"
+    JWT_SECRET="$jwt_secret"
+
+    info "Role inputs validated; node ${node_id} will be installed after the release is staged."
+}
+
+install_node_role() {
+    local node_id="$CHV_NODE_ID"
+    local pki_dir="${CHV_CONFIG_DIR}/pki"
+    local bootstrap_crt="${pki_dir}/bootstrap-${node_id}.crt"
+    local bootstrap_key="${pki_dir}/bootstrap-${node_id}.key"
+
+    info "Installing multi-host node ${node_id}..."
+    mkdir -p "$pki_dir"
+    chmod 0750 "$pki_dir"
+    chown root:"$CHV_USER" "$pki_dir" 2>/dev/null || true
+
+    write_role_config "${pki_dir}/cp-server-ca.crt" 0644 "$CHV_USER" < "$NODE_CP_CA_STAGED"
+    write_role_config "${pki_dir}/cp-client-ca.crt" 0644 "$CHV_USER" < "$NODE_CLIENT_CA_STAGED"
+    write_role_config "$bootstrap_crt" 0644 "$CHV_USER" < "$NODE_BOOTSTRAP_CERT_STAGED"
+    write_role_config "$bootstrap_key" 0640 "$CHV_USER" < "$NODE_BOOTSTRAP_KEY_STAGED"
+    write_role_config "${CHV_CONFIG_DIR}/bootstrap.token" 0640 "$CHV_USER" < "$NODE_BOOTSTRAP_TOKEN_STAGED"
+
+    render_agent_multihost_config \
+        "${CHV_CONFIG_DIR}/agent.toml" \
+        "$INSTALL_CHV_CONTROL_PLANE_URL" "$node_id" "$JWT_SECRET" \
+        "$INSTALL_CHV_AGENT_BIND" "$INSTALL_CHV_ADVERTISE_ADDR" \
+        "$bootstrap_crt" "$bootstrap_key"
+
+    write_role_config "${CHV_CONFIG_DIR}/stord.toml" 0640 chv-stord <<EOF
+socket_path = "/run/chv/stord/api.sock"
+runtime_dir = "${CHV_DATA_DIR}/storage/localdisk"
+log_level = "info"
+metrics_bind = "127.0.0.1:9101"
+path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
+device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
+EOF
+
+    write_role_config "${CHV_CONFIG_DIR}/nwd.toml" 0640 "$CHV_USER" <<EOF
+socket_path = "/run/chv/nwd/api.sock"
+runtime_dir = "/run/chv/nwd"
+log_level = "info"
+metrics_bind = "127.0.0.1:9102"
+EOF
+
+    install_systemd_services
+
+    if [ -d "$CHV_DATA_DIR/storage" ]; then
+        chown -R "$CHV_USER:chv-stord" "$CHV_DATA_DIR/storage" 2>/dev/null || true
+        chmod 770 "$CHV_DATA_DIR/storage" "$CHV_DATA_DIR/storage/localdisk" "$CHV_DATA_DIR/storage/lvm" 2>/dev/null || true
+    fi
+    mkdir -p "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+    chown "$CHV_USER:$CHV_USER" "$CHV_DATA_DIR/agent" 2>/dev/null || true
+    chown -R "$CHV_USER:chv-stord" "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+    chmod 700 "$CHV_DATA_DIR/agent" 2>/dev/null || true
+    chmod 775 "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+
+    systemctl enable --now chv-stord chv-nwd
+    systemctl enable --now chv-agent
+
+    cat <<EOF
+
+===============================================
+  CHV Multi-Host Node Ready
+===============================================
+
+Version:        ${INSTALL_CHV_VERSION}
+Node ID:        ${node_id}
+Control plane:  ${INSTALL_CHV_CONTROL_PLANE_URL}
+Advertise:      ${INSTALL_CHV_ADVERTISE_ADDR}:9443
+Bootstrap pair: ${bootstrap_crt} (remove it after enrollment)
+
+The agent is starting and will enroll with the one-time token. Watch it with:
+
+  journalctl -u chv-agent -f
+  # on the control plane: chvctl node list   (status TenantReady)
+
+Docs: docs/runbooks/multi-host-pki.md
+
+EOF
+}
+
+# Role re-runs must never tear down running workloads. A node with VMs is a
+# production host, not a config refresh. The control-plane database is expected
+# on a CP re-run and is preserved; only workload state (VMs, volumes, images)
+# on that host is treated as destructive. --wipe remains the explicit override.
+role_workload_state_present() {
+    if [ -d "${CHV_DATA_DIR}/agent/vms" ] && [ -n "$(ls -A "${CHV_DATA_DIR}/agent/vms" 2>/dev/null)" ]; then
+        return 0
+    fi
+    if [ -d "${CHV_DATA_DIR}/storage/localdisk" ] && [ -n "$(ls -A "${CHV_DATA_DIR}/storage/localdisk" 2>/dev/null)" ]; then
+        return 0
+    fi
+    if [ -d "${CHV_DATA_DIR}/images" ] && [ -n "$(find "${CHV_DATA_DIR}/images" -mindepth 1 -maxdepth 1 ! -name "ubuntu-noble-${CHV_ARCH}.img" ! -name "ubuntu-noble-${CHV_ARCH}.img.tmp" -print -quit 2>/dev/null)" ]; then
+        return 0
+    fi
+    if ls "${CHV_DATA_DIR}/agent/"*.img >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+role_reinstall_guard() {
+    [ "$INSTALL_CHV_WIPE" = "1" ] && return 0
+
+    if [ -n "$(list_chv_vmm_processes)" ]; then
+        fatal "CHV VMs are running on this host. A role re-run would stop the agent and can leave the VMs down. Drain/remove the VMs first, or rerun with --wipe to destroy them deliberately."
+    fi
+
+    case "$INSTALL_CHV_ROLE" in
+        node)
+            if persistent_data_present; then
+                fatal "Persistent CHV node data exists (${CHV_DATA_DIR}/agent/vms, ${CHV_DATA_DIR}/agent/*.img, ${CHV_DATA_DIR}/storage/localdisk, ${CHV_DATA_DIR}/images, or ${CHV_DB_PATH}). Refusing to overwrite a working node on a re-run; drain it and rerun with --wipe to destroy the data deliberately."
+            fi
+            ;;
+        control-plane)
+            if role_workload_state_present; then
+                fatal "This control-plane host also holds CHV workload state (VM disks or images). Refusing to stop the agent on a CP re-run; drain/remove the workloads or rerun with --wipe to destroy them deliberately."
+            fi
+            ;;
+    esac
+}
+
+# Replace role binaries/configs without deleting the configs or credentials the
+# current run already validated. The role installers write the replacements
+# atomically after this returns.
+prepare_role_reinstall() {
+    role_reinstall_guard
+    info "Preparing role reinstall (persistent state and validated inputs are preserved)..."
+
+    for svc in chv-controlplane chv-agent chv-stord chv-nwd; do
+        systemctl stop "$svc" 2>/dev/null || true
+        systemctl disable "$svc" 2>/dev/null || true
+    done
+    remove_running_chv_processes
+    validate_no_chv_processes
+    systemctl reset-failed chv-controlplane chv-agent chv-stord chv-nwd \
+        2>/dev/null || true
+    delete_chv_network_state
+    rm -f "${CHV_RUN_DIR}/agent/api.sock" "${CHV_RUN_DIR}/stord/api.sock" "${CHV_RUN_DIR}/nwd/api.sock"
+    rm -f "${CHV_RUN_DIR}"/nwd/dnsmasq-*.conf "${CHV_RUN_DIR}"/nwd/dnsmasq-*.hosts "${CHV_RUN_DIR}"/nwd/dnsmasq-*.pid "${CHV_RUN_DIR}"/nwd/dnsmasq-*.leases
+    # Replaceable agent-dir artifacts only; configs, bootstrap.token and the
+    # database stay until the role installers atomically replace/write them.
+    rm -f "${CHV_DATA_DIR}/agent/agent.crt" "${CHV_DATA_DIR}/agent/agent.key" \
+          "${CHV_DATA_DIR}/agent/ca.crt" \
+          "${CHV_DATA_DIR}/agent/chv-nwd.toml" "${CHV_DATA_DIR}/agent/chv-stord.toml"
+    rm -f "${CHV_DATA_DIR}/cache/agent-cache.json"
+    info "Previous role services stopped; validated inputs preserved."
+}
+
 main() {
     if [ "$(id -u)" -ne 0 ]; then
         fatal "This installer must be run as root. Try: sudo ./scripts/install.sh"
@@ -2798,7 +3793,16 @@ main() {
     # removes agent.toml and before generate_certs mints the enrollment client
     # certificate. That certificate's CN/SAN must name the same node id the
     # inventory asserts; EnrollNode rejects a peer cert that names another id.
-    resolve_node_id
+    #
+    # A control-plane-only host has no node identity; a node role must use the
+    # operator-supplied --node-id so its bootstrap credential and inventory
+    # row agree.
+    if [ "$INSTALL_CHV_ROLE" = "node" ]; then
+        CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
+    fi
+    if [ "$INSTALL_CHV_ROLE" != "control-plane" ]; then
+        resolve_node_id
+    fi
 
 # Clean up previous installation artifacts
 #
@@ -2836,7 +3840,7 @@ persistent_data_present() {
 clean_previous_install() {
     if [ "$INSTALL_CHV_WIPE" = "1" ]; then
         info "INSTALL_CHV_WIPE=1: persistent VM and control-plane database state will be wiped."
-    elif persistent_data_present; then
+    elif [ "$INSTALL_CHV_ROLE" = "all-in-one" ] && persistent_data_present; then
         fatal "Persistent CHV data exists (${CHV_DATA_DIR}/agent/vms, ${CHV_DATA_DIR}/agent/*.img, ${CHV_DATA_DIR}/storage/localdisk, ${CHV_DATA_DIR}/images, or ${CHV_DB_PATH}).
 Refusing to overwrite it on a re-run. To destroy existing VMs and the control-plane
 database, rerun with INSTALL_CHV_WIPE=1 (or --wipe/--fresh)."
@@ -2885,6 +3889,43 @@ database, rerun with INSTALL_CHV_WIPE=1 (or --wipe/--fresh)."
     rm -f "${CHV_DATA_DIR}/cache/agent-cache.json"
     info "Previous installation cleaned."
 }
+
+# cluster-1.0 E01: role installs validate and stage every input, and stage the
+# release, BEFORE any destructive teardown. The service stop happens only after
+# the role guard proves no workloads are running. all-in-one keeps the qualified
+# path below unchanged.
+if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
+    case "$INSTALL_CHV_ROLE" in
+        control-plane) prepare_control_plane_role ;;
+        node) prepare_node_role ;;
+        *) fatal "unhandled role ${INSTALL_CHV_ROLE}" ;;
+    esac
+
+    resolve_version
+    download_release
+    # Key removal is destructive but is the explicit conversion contract; check
+    # the workload guard first so a refused re-run cannot cost the old keys.
+    if [ "$INSTALL_CHV_ROLE" = "node" ]; then
+        role_reinstall_guard
+        refuse_control_plane_keys_on_node
+    fi
+    prepare_role_reinstall
+    install_role_binaries
+
+    case "$INSTALL_CHV_ROLE" in
+        control-plane)
+            install_control_plane_role
+            ;;
+        node)
+            install_cloud_hypervisor
+            copy_firmware        # explicit local override wins (/root/CLOUDHV.fd)
+            download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
+            install_node_role
+            ;;
+    esac
+    return 0
+fi
+
 clean_previous_install
 
 resolve_version

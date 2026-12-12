@@ -378,13 +378,17 @@ This run used `node_id = "node1"`. `chv-agent` logged
 `enrollment complete node_id=node1` and
 `state transition from=Bootstrapping to=HostReady`.
 
-Multi-host enrollment is **not** part of this run: `scripts/install.sh`
-refuses `--role node|control-plane` because it only writes the single-host
-all-in-one shape (one CA, loopback control-plane address), which a multi-host
-control plane rejects. The transport and enrollment path exists (E01) and is
-documented in [`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md)
-(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`), but
-applying it to a node is still manual.
+Multi-host enrollment was **not** part of this lab run: at the time,
+`scripts/install.sh` refused `--role node|control-plane` because it only wrote
+the single-host all-in-one shape (one CA, loopback control-plane address),
+which a multi-host control plane rejects. The installer now supports
+`--role=control-plane` / `--role=node` (see
+[`docs/DEPLOYMENT.md`](../DEPLOYMENT.md)), and `v0.4.0-rc.19+` release tarballs
+ship the three helpers under `scripts/`; this lab run predates that and still
+configures the nodes by hand. The transport and enrollment path is documented in
+[`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md)
+(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`,
+`scripts/mint-node-bootstrap.sh`).
 
 ## 9. Teardown
 

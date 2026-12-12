@@ -182,10 +182,14 @@ jobs:
         run: ./tests/scripts/install-signature-negative.sh
 
       - name: Installer role negative path
-        # cluster-1.0 E00 (ADR-029 P2.1): node/control-plane role installs fail
-        # closed with exit 2 until the authenticated transport (E01) and remote
-        # enrollment (E02) exist. A silent fallback to all-in-one is the bug.
+        # cluster-1.0 E01: role installs are real now, so the fail-closed gate
+        # covers unknown roles, missing inputs, and mixed all-in-one/role flags.
         run: ./tests/scripts/install-role-negative.sh
+
+      - name: Multi-host PKI and role-config contract
+        # Offline contract for the three-CA generator, bootstrap credential,
+        # mint helper, and the TOMLs rendered by the role installer.
+        run: ./tests/scripts/multi-host-pki-contract.sh
 
       - name: Qualification harness config invariants
         # Offline guards for the self-hosted KVM lane (#659): the shared
