@@ -2508,6 +2508,50 @@ async fn attach_and_detach_volume_hotplug_through_the_runtime() {
     );
 }
 
+/// #949: a failed `vm.remove-device` may only complete the detach when a live
+/// re-inspection proves the device absent. With no inspectable VMM (the mock
+/// adapter has no `vm.info` seam) the existing failure stands and the stord
+/// session is preserved.
+#[tokio::test]
+async fn detach_failed_removal_without_proven_absence_preserves_the_session() {
+    let h = harness(None);
+    let vm_id = "vm-detach-unproven";
+    let volume = "vol-unproven";
+    h.adapter.fail_next_remove_device_with(ChvError::Internal {
+        reason: "vm.remove-device returned an unexpected status 400".to_string(),
+    });
+    h.controller
+        .add_volume_session(volume, vm_id, "handle-unproven");
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachVolume,
+            vm_id,
+            "op-detach-unproven",
+            envelope(MutationCommand::DetachVolume {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: volume.to_string(),
+                storage_ref: volume.to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "unproven absence keeps the existing typed failure: {result:?}"
+    );
+    assert!(
+        h.adapter.removed_devices.lock().unwrap().is_empty(),
+        "a failed removal must not be recorded as a removed device"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        !log.iter()
+            .any(|call| call.starts_with("detach:") || call.starts_with("close:")),
+        "unproven absence must preserve the stord session: {log:?}"
+    );
+}
+
 /// m4: a migratable NFS dynamic attach must carry `direct=true` all the way
 /// to the adapter seam (the create path already mirrors
 /// `direct: nfs.migratable`). Without it the guest mounts a buffered shared

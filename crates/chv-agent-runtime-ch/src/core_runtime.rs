@@ -48,7 +48,7 @@ use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// D-CL1 rule 3, executor half: the durable lease fence consulted before an
 /// explicit `StartVm`/`RebootVm`.
@@ -1086,6 +1086,20 @@ impl CloudHypervisorCoreRuntime {
     /// the write lease). A missing device/session is treated as an
     /// idempotent success: a retried detach after a partially applied attempt
     /// must converge, not fail forever.
+    ///
+    /// Device absence is proven from the live VMM's `vm.info`, using a
+    /// two-part check: the id must be absent from both `config.disks` and the
+    /// live `device_tree`. Cloud Hypervisor drops the config entry immediately
+    /// on remove-device but keeps the device-tree node until the guest handles
+    /// the ACPI eject, so config-absent alone is not proof. The check runs
+    /// before `vm.remove-device` and again after a failed removal. Proven
+    /// absence skips the removal or turns a refused removal into success; a
+    /// present or uninspectable live device is never treated as success (#936
+    /// discipline). A VM left in the pre-fix state — Cloud Hypervisor still
+    /// reserves the device id, so a re-attach fails as
+    /// `ATTACH_DISK_NOT_APPLIED` — is cleared by a stop/start, which rebuilds
+    /// the CH device manager from `vm-config.json`. `IdentifierNotUnique` is
+    /// deliberately not treated as a successful replay.
     async fn detach_volume(
         &self,
         operation: &OperationJournalEntry,
@@ -1107,26 +1121,116 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::InvalidRequest);
         }
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
-        match self
-            .adapter
-            .remove_device(vm_id, attachment_id.as_str(), Some(op_id))
-            .await
+        let api_socket = vm_api_socket(&vm_dir);
+        // Prove absence before the CH call: a device that is already gone
+        // must not turn a retried detach into a failure. Only a live VMM that
+        // positively does not list the id may skip `vm.remove-device`; an
+        // uninspectable VMM falls through to the call (and to its error).
+        let absent_before = match crate::process::inspect_live_device(
+            &api_socket,
+            attachment_id.as_str(),
+        )
+        .await
         {
-            Ok(()) => {}
-            Err(ChvError::NotFound { .. }) => {
-                // A stopped VM has no live VMM device to remove, but the
-                // attachment may have been staged into `vm-config.json` by
-                // M1's stopped-attach path. Drop it there too so the next
-                // boot does not resurrect a volume the desired state removed.
-                crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
-                warn!(
+            Ok(crate::process::LiveDeviceState::Absent) => true,
+            Ok(crate::process::LiveDeviceState::Present) => false,
+            Ok(crate::process::LiveDeviceState::Uninspectable) => {
+                debug!(
                     vm_id,
                     device_id = %attachment_id,
                     operation_id = op_id,
-                    "detach: device is not present in the VMM; treating as already removed"
+                    "detach: live device state is ambiguous; falling back to vm.remove-device"
                 );
+                false
             }
-            Err(error) => return Err(Self::map_err(error)),
+            Err(error) => {
+                debug!(
+                    vm_id,
+                    device_id = %attachment_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "detach: could not inspect the live VMM before vm.remove-device; falling back to the removal call"
+                );
+                false
+            }
+        };
+        if absent_before {
+            // Drop it from the persisted payload too: a stale entry would
+            // resurrect a volume the desired state removed on the next boot.
+            crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+            warn!(
+                vm_id,
+                device_id = %attachment_id,
+                operation_id = op_id,
+                "detach: device is already absent from the live VMM; treating as already removed"
+            );
+        } else {
+            match self
+                .adapter
+                .remove_device(vm_id, attachment_id.as_str(), Some(op_id))
+                .await
+            {
+                Ok(()) => {}
+                Err(ChvError::NotFound { .. }) => {
+                    // A stopped VM has no live VMM device to remove, but the
+                    // attachment may have been staged into `vm-config.json` by
+                    // M1's stopped-attach path. Drop it there too so the next
+                    // boot does not resurrect a volume the desired state removed.
+                    crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+                    warn!(
+                        vm_id,
+                        device_id = %attachment_id,
+                        operation_id = op_id,
+                        "detach: device is not present in the VMM; treating as already removed"
+                    );
+                }
+                Err(error) => {
+                    // Re-inspect instead of parsing CH error text: the removal
+                    // may have applied while the reply was lost, or the device
+                    // may have vanished between the pre-check and the call.
+                    // Only proven absence may complete the detach; a present
+                    // or unreadable live device keeps the existing failure and
+                    // the stord session (#936).
+                    match crate::process::inspect_live_device(&api_socket, attachment_id.as_str())
+                        .await
+                    {
+                        Ok(crate::process::LiveDeviceState::Absent) => {
+                            crate::process::persist_hot_removed_device(
+                                &vm_dir,
+                                attachment_id.as_str(),
+                            );
+                            warn!(
+                                vm_id,
+                                device_id = %attachment_id,
+                                operation_id = op_id,
+                                "detach: vm.remove-device failed but the device is absent from the live VMM; treating as already removed"
+                            );
+                        }
+                        Ok(crate::process::LiveDeviceState::Present) => {
+                            return Err(Self::map_err(error));
+                        }
+                        Ok(crate::process::LiveDeviceState::Uninspectable) => {
+                            warn!(
+                                vm_id,
+                                device_id = %attachment_id,
+                                operation_id = op_id,
+                                "detach: vm.remove-device failed and the live device state is ambiguous; keeping the failure"
+                            );
+                            return Err(Self::map_err(error));
+                        }
+                        Err(inspect_error) => {
+                            warn!(
+                                vm_id,
+                                device_id = %attachment_id,
+                                operation_id = op_id,
+                                error = %inspect_error,
+                                "detach: vm.remove-device failed and the follow-up vm.info also failed; keeping the failure"
+                            );
+                            return Err(Self::map_err(error));
+                        }
+                    }
+                }
+            }
         }
         match self
             .resources

@@ -435,6 +435,9 @@ pub struct MockCloudHypervisorAdapter {
     pub next_add_disk_error: Arc<Mutex<Option<ChvError>>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
+    /// A typed one-shot `remove_device` failure. Lets the detach path's
+    /// "failed call must prove absence" arm be exercised without a live VMM.
+    pub next_remove_device_error: Arc<Mutex<Option<ChvError>>>,
     /// When true, the next `get_vm_state` fails with a non-`NotFound`
     /// `Internal` error, exercising the attach path's indeterminate-probe
     /// fail-closed arm. Consumed on use; per-instance state.
@@ -460,6 +463,12 @@ impl MockCloudHypervisorAdapter {
     /// classification the real adapter produces.
     pub fn fail_next_add_disk_with(&self, error: ChvError) {
         *self.next_add_disk_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed `remove_device` failure, so the detach path can
+    /// prove that a failed removal still fails closed without a live VMM.
+    pub fn fail_next_remove_device_with(&self, error: ChvError) {
+        *self.next_remove_device_error.lock().unwrap() = Some(error);
     }
 
     /// Arm a one-shot `get_vm_state` failure that is *not* `NotFound`, so the
@@ -676,6 +685,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         device_id: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if let Some(error) = self.next_remove_device_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.removed_devices
             .lock()
             .unwrap()
