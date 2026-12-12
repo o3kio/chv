@@ -453,6 +453,114 @@ impl Drop for CopyTempGuard {
     }
 }
 
+/// Copy `source` into `temp`, then atomically publish it as `dest`.
+///
+/// #955/#956/#957: this is the one future-owned copy loop shared by the
+/// snapshot/clone path (`copy_to_part`) and snapshot restore. `tokio::fs::copy`
+/// detaches a blocking `std::fs::copy` on the blocking pool, so dropping the
+/// request future does not stop it and can leave a full-size temporary orphan.
+/// Dropping this future instead stops between one awaited chunk and the next.
+///
+/// `temp` is owned by a [`CopyTempGuard`] created immediately before the
+/// synchronous temp create. No await separates them: tokio's async open is
+/// itself a detached `spawn_blocking`, so cancelling while waiting for it could
+/// let a detached open recreate the path after the guard unlinked it.
+///
+/// The sequence is: chunked copy -> flush -> apply the source's permission bits
+/// via the open temp fd (`std::fs::copy` semantics) -> fsync -> close -> rename
+/// (the commit point) -> disarm the guard -> best-effort parent-directory fsync.
+/// A drop before the rename leaves only the guard-owned temp, which the guard
+/// unlinks; a drop after it may publish a complete, fsynced artifact, never a
+/// partial one.
+async fn copy_file_cancellation_safe(
+    source: &Path,
+    temp: &Path,
+    dest: &Path,
+    op_label: &str,
+) -> Result<(), ChvError> {
+    let mut source_file = tokio::fs::File::open(source)
+        .await
+        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to open copy source", &e))?;
+    let source_permissions = source_file
+        .metadata()
+        .await
+        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to read source metadata", &e))?
+        .permissions();
+
+    // Create the guard and the temp synchronously in this poll; see the
+    // function docs for why no await may separate them.
+    let mut temp_guard = CopyTempGuard::new(temp.to_path_buf());
+    let std_temp = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp)
+        .map_err(|e| {
+            LocalFileBackend::copy_error(op_label, "failed to create copy temporary", &e)
+        })?;
+    let mut temp_file = tokio::fs::File::from_std(std_temp);
+
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = source_file.read(&mut buffer).await.map_err(|e| {
+            LocalFileBackend::copy_error(op_label, "failed to read copy source", &e)
+        })?;
+        if read == 0 {
+            break;
+        }
+        temp_file
+            .write_all(&buffer[..read])
+            .await
+            .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to write copy", &e))?;
+        // Test-only suspend point: guarantees a cancellation test can observe
+        // its own partially copied temp without timing sleeps.
+        #[cfg(test)]
+        if let Some(hook) = copy_loop_hook(temp) {
+            hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    }
+    // `tokio::fs::File` buffers writes and reports write errors from `flush`;
+    // surface them before the fsync so ENOSPC/EDQUOT keep their #939
+    // resource-exhausted classification.
+    temp_file
+        .flush()
+        .await
+        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to flush copy", &e))?;
+    // Preserve `std::fs::copy` semantics: publish the source's mode, not the
+    // umask-filtered default from OpenOptions. Apply it only after the data is
+    // complete in the temp and before the durability barrier and publish, so a
+    // failed/partial copy returns its ENOSPC/EDQUOT error before mutating the
+    // temp's (or a symlinked target's) metadata. fchmod the open temp fd, so a
+    // read-only source mode does not block the writes above and no path is
+    // re-resolved.
+    temp_file
+        .set_permissions(source_permissions)
+        .await
+        .map_err(|e| {
+            LocalFileBackend::copy_error(op_label, "failed to set copy permissions", &e)
+        })?;
+    temp_file
+        .sync_all()
+        .await
+        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to fsync copy", &e))?;
+    // Close the write handle before publishing; `rename` is still atomic.
+    drop(temp_file);
+    tokio::fs::rename(temp, dest)
+        .await
+        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to publish artifact", &e))?;
+    // The rename is the publish point; from here the final name owns the
+    // artifact and the temporary path must not be removed.
+    temp_guard.disarm();
+    // Best-effort directory fsync so the rename survives a crash.
+    if let Some(parent) = dest.parent() {
+        if let Ok(dir) = tokio::fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
+    }
+    Ok(())
+}
+
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
@@ -789,16 +897,10 @@ impl LocalFileBackend {
     /// fsync the data, then rename. A failure/crash leaves only a `.part` file
     /// that no open/restore path navigates, never a truncated final artifact.
     ///
-    /// The copy loop is owned by this future: unlike `tokio::fs::copy`, which
-    /// detaches a blocking `std::fs::copy` that keeps running after the request
-    /// is dropped, dropping this future stops between chunks. The guard is
-    /// created before the temp file so every await in the loop is already
-    /// covered by drop cleanup.
-    ///
-    /// `rename` is the commit point. If the future is dropped after the rename
-    /// is dispatched, a complete, fsynced artifact may be published under its
-    /// final name; that is not a partial artifact. A drop before the rename
-    /// leaves only the guard-owned temp, which the guard removes.
+    /// The copy loop, durability barrier, and publish all live in
+    /// [`copy_file_cancellation_safe`], which owns the temp via
+    /// [`CopyTempGuard`] and stops a dropped request future between chunks
+    /// instead of detaching a full-size `std::fs::copy`.
     async fn copy_to_part(
         &self,
         source: &Path,
@@ -809,87 +911,7 @@ impl LocalFileBackend {
         let part = self
             .runtime_dir
             .join(format!(".{}.{}.part", dest_file, std::process::id()));
-
-        // #955/#956: tonic drops this future when the client cancels at its
-        // 30 s per-request deadline, so the temp must be owned by a guard that
-        // cleans up on drop rather than only in the error branch. Create the
-        // guard before the file so no await can leave an unowned temp.
-        let mut temp = CopyTempGuard::new(part.clone());
-        let mut source_file = tokio::fs::File::open(source)
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to open copy source", &e))?;
-        let source_permissions = source_file
-            .metadata()
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to read source metadata", &e))?
-            .permissions();
-        // Create the temp synchronously in this poll. Tokio's async open is a
-        // detached `spawn_blocking` too, so cancelling while waiting for it
-        // could let the open run after the guard unlinked the path and
-        // recreate the orphan. Guard + create must complete without an await.
-        let std_part = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&part)
-            .map_err(|e| Self::copy_error(op_label, "failed to create copy temporary", &e))?;
-        let mut part_file = tokio::fs::File::from_std(std_part);
-
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-        loop {
-            let read = source_file
-                .read(&mut buffer)
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to read copy source", &e))?;
-            if read == 0 {
-                break;
-            }
-            part_file
-                .write_all(&buffer[..read])
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to write copy", &e))?;
-            // Test-only suspend point: guarantees a cancellation test can
-            // observe its own partially copied temp without timing sleeps.
-            #[cfg(test)]
-            if let Some(hook) = copy_loop_hook(&part) {
-                hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tokio::task::yield_now().await;
-            }
-        }
-        // `tokio::fs::File` buffers writes and reports write errors from
-        // `flush`; surface them before the fsync so ENOSPC/EDQUOT keep their
-        // #939 resource-exhausted classification.
-        part_file
-            .flush()
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to flush copy", &e))?;
-        // Preserve `std::fs::copy` semantics: publish the source's mode, not
-        // the umask-filtered default from OpenOptions. Apply it only after the
-        // data is complete in the temp and before the durability barrier and
-        // publish, so a failed/partial copy returns its ENOSPC/EDQUOT error
-        // before mutating the temp's (or a symlinked target's) metadata.
-        // fchmod the open temp fd, so a read-only source mode does not block
-        // the writes above and no path is re-resolved.
-        part_file
-            .set_permissions(source_permissions)
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to set copy permissions", &e))?;
-        part_file
-            .sync_all()
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to fsync copy", &e))?;
-        // Close the write handle before publishing; `rename` is still atomic.
-        drop(part_file);
-        tokio::fs::rename(&part, &dest)
-            .await
-            .map_err(|e| Self::copy_error(op_label, "failed to publish artifact", &e))?;
-        // The rename is the publish point; from here the final name owns the
-        // artifact and the temporary path must not be removed.
-        temp.disarm();
-        // Best-effort directory fsync so the rename survives a crash.
-        if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
-            let _ = dir.sync_all().await;
-        }
+        copy_file_cancellation_safe(source, &part, &dest, op_label).await?;
         Ok(dest)
     }
 
@@ -1637,23 +1659,15 @@ impl StorageBackend for LocalFileBackend {
 
         // Restore to a temp file first, then atomic rename to avoid
         // corrupting the live volume if the copy fails mid-write.
+        //
+        // #957: this used `tokio::fs::copy`, which detaches a blocking
+        // `std::fs::copy`; a cancelled restore kept copying and could leave a
+        // full-size `*.restore-tmp` orphan. The shared future-owned helper
+        // stops on drop and owns the temp through `CopyTempGuard`. ENOSPC and
+        // EDQUOT now map through `copy_error` to `ResourceExhausted`, matching
+        // snapshot/clone instead of the old `BackendUnavailable`.
         let restore_tmp = path.with_extension("img.restore-tmp");
-        tokio::fs::copy(&snap, &restore_tmp)
-            .await
-            .map_err(|e| ChvError::BackendUnavailable {
-                backend: "local".to_string(),
-                reason: format!("failed to copy snapshot to temp file: {}", e),
-            })?;
-
-        tokio::fs::rename(&restore_tmp, &path).await.map_err(|e| {
-            // Best-effort cleanup of temp file on rename failure.
-            // This runs in the async context but is only the error path.
-            let _ = std::fs::remove_file(&restore_tmp);
-            ChvError::BackendUnavailable {
-                backend: "local".to_string(),
-                reason: format!("failed to rename restored snapshot into place: {}", e),
-            }
-        })?;
+        copy_file_cancellation_safe(&snap, &restore_tmp, &path, "restore").await?;
 
         info!(
             volume_id,
@@ -2775,6 +2789,170 @@ mod tests {
             std::fs::metadata(&source).unwrap().len(),
             SOURCE_BYTES,
             "a cancelled copy must leave the source unchanged"
+        );
+    }
+
+    /// #957: a cancelled restore must not leave a full-size `.restore-tmp`
+    /// orphan. `restore_snapshot` previously used `tokio::fs::copy`, whose
+    /// detached blocking copy kept running after the request future was
+    /// dropped. Drive the REAL restore over a sparse 64 MiB snapshot, wait (by
+    /// yielding, never sleeping) until it created the temp and copied a chunk,
+    /// assert the poll is still `Pending`, then drop it: the temp must be gone,
+    /// the live volume byte-identical, and the snapshot source untouched.
+    #[tokio::test]
+    async fn restore_snapshot_cancellation_removes_restore_tmp_and_keeps_source() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        const SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+        const LIVE_CONTENT: &[u8] = b"live-volume-before-restore";
+
+        // `tokio::fs` opens/reads/writes run on the blocking pool. Await a
+        // no-op blocking task between polls so the test thread parks and lets
+        // those tasks run; this is a scheduler turn, not a timing sleep.
+        async fn blocking_pool_turn() {
+            tokio::task::spawn_blocking(|| {})
+                .await
+                .expect("blocking pool join");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let live = dir.path().join("vol.img");
+        std::fs::write(&live, LIVE_CONTENT).unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+        {
+            let file = std::fs::File::create(&snap).unwrap();
+            file.set_len(SNAPSHOT_BYTES).unwrap();
+        }
+        let restore_tmp = live.with_extension("img.restore-tmp");
+        let chunks = register_copy_hook(&restore_tmp);
+
+        let mut future =
+            Box::pin(backend.restore_snapshot("vol-1", "local-vol-1-vol.img", "snap1"));
+        let mut context = Context::from_waker(Waker::noop());
+
+        // The first polls run the snapshot-existence probe and schedule the
+        // blocking-pool source open; yield to let them run.
+        let mut temp_created = false;
+        for _ in 0..1_000 {
+            assert!(
+                future.as_mut().poll(&mut context).is_pending(),
+                "the restore must not finish before cancellation"
+            );
+            if restore_tmp.exists() {
+                temp_created = true;
+                break;
+            }
+            blocking_pool_turn().await;
+        }
+        assert!(
+            temp_created,
+            "the restore must create its .restore-tmp temp"
+        );
+
+        // Advance until the copy loop processed a chunk and suspended at the
+        // test-only yield, then cancel. 64 MiB cannot finish in one poll.
+        let chunks_before = chunks.load(std::sync::atomic::Ordering::Relaxed);
+        let mut wrote_chunk = false;
+        for _ in 0..10_000 {
+            assert!(
+                future.as_mut().poll(&mut context).is_pending(),
+                "the 64 MiB restore must still be in flight"
+            );
+            if chunks.load(std::sync::atomic::Ordering::Relaxed) > chunks_before {
+                wrote_chunk = true;
+                break;
+            }
+            blocking_pool_turn().await;
+        }
+        assert!(
+            wrote_chunk,
+            "the restore must have started writing (chunks_before={chunks_before}, now={}, temp={:?})",
+            chunks.load(std::sync::atomic::Ordering::Relaxed),
+            std::fs::metadata(&restore_tmp)
+        );
+
+        // Dropping the boxed future is what tonic does on request cancellation.
+        drop(future);
+        unregister_copy_hook(&restore_tmp);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            !restore_tmp.exists(),
+            "a cancelled restore must remove its .restore-tmp temp"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".restore-tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a cancelled restore must not leave any *.restore-tmp entry: {leftovers:?}"
+        );
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            LIVE_CONTENT,
+            "a cancelled restore must leave the live volume unchanged"
+        );
+        assert_eq!(
+            std::fs::metadata(&snap).unwrap().len(),
+            SNAPSHOT_BYTES,
+            "a cancelled restore must leave the snapshot source unchanged"
+        );
+    }
+
+    /// #957: the success path publishes the snapshot over the live volume via
+    /// the temp + atomic rename, preserves the source permission bits, and
+    /// removes the temp. The directory assertion also proves no stray temp
+    /// entries survive.
+    #[tokio::test]
+    async fn restore_snapshot_publishes_and_removes_the_temp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const SNAPSHOT_CONTENT: &[u8] = b"snapshot-payload-after-restore";
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let live = dir.path().join("vol.img");
+        std::fs::write(&live, b"stale-live-content").unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+        std::fs::write(&snap, SNAPSHOT_CONTENT).unwrap();
+        std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        backend
+            .restore_snapshot("vol-1", "local-vol-1-vol.img", "snap1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            SNAPSHOT_CONTENT,
+            "restore must publish the snapshot content over the live volume"
+        );
+        let published = std::fs::metadata(&live).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            published, 0o640,
+            "restore must preserve the snapshot source mode, got {published:o}"
+        );
+        assert!(
+            !live.with_extension("img.restore-tmp").exists(),
+            "a successful restore must remove its .restore-tmp temp"
+        );
+
+        let mut entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["vol-1-snap1.img".to_string(), "vol.img".to_string()],
+            "restore must leave only the live volume and the snapshot source"
         );
     }
 
