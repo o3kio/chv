@@ -79,6 +79,11 @@ fn map_prepare_result(
             volume_id: volume_id.to_string(),
             reason,
         }),
+        // #939: a copy-time ENOSPC/EDQUOT is resource exhaustion, not a
+        // backend outage. Preserve the class so the Core runtime journals
+        // `RESOURCE_EXHAUSTED` instead of flattening it to
+        // `RUNTIME_UNAVAILABLE`.
+        ErrorCode::RESOURCE_EXHAUSTED => Err(ChvError::ResourceExhausted { reason }),
         ErrorCode::NOT_FOUND => Err(ChvError::NotFound {
             resource: "volume".to_string(),
             id: volume_id.to_string(),
@@ -1928,6 +1933,17 @@ mod tests {
                 "vol-a"
             ),
             Err(ChvError::CloneCapacity { .. })
+        ));
+        // #939: a copy-time capacity failure carries its own class across the
+        // stord/agent boundary; it must not be flattened into a backend
+        // outage.
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::RESOURCE_EXHAUSTED),
+                "prepare_snapshot",
+                "vol-a"
+            ),
+            Err(ChvError::ResourceExhausted { .. })
         ));
         assert!(matches!(
             map_prepare_result(

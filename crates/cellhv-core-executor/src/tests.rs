@@ -299,6 +299,14 @@ fn results_and_runtime_errors_are_publicly_bounded() {
         RuntimeFailure::Internal.into_json(),
         serde_json::json!({"code":"INTERNAL"})
     );
+    assert_eq!(
+        RuntimeFailure::ResourceExhausted.into_json(),
+        serde_json::json!({"code":"RESOURCE_EXHAUSTED"})
+    );
+    assert_ne!(
+        RuntimeFailure::ResourceExhausted.into_json(),
+        serde_json::json!({"code":"RUNTIME_UNAVAILABLE"})
+    );
 }
 
 struct Blocking {
@@ -819,6 +827,59 @@ async fn unsupported_runtime_outcome_is_persisted_as_unsupported() {
             .operation
             .status,
         cellhv_core_types::OperationStatus::Unsupported
+    );
+    stop(f).await;
+}
+
+/// #939: a copy-time capacity failure surfaces as the distinct
+/// `RESOURCE_EXHAUSTED` terminal code — never the generic
+/// `RUNTIME_UNAVAILABLE` that `BackendUnavailable`/transport failures use.
+/// This is the last hop: the runtime maps the typed stord class to
+/// `RuntimeFailure::ResourceExhausted`, and the executor persists it verbatim.
+#[tokio::test]
+async fn resource_exhausted_runtime_outcome_is_persisted_as_resource_exhausted() {
+    struct Exhausted;
+    #[async_trait]
+    impl CoreVmRuntime for Exhausted {
+        async fn execute(
+            &self,
+            _: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            Err(RuntimeFailure::ResourceExhausted)
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit_snapshot_volume("vol-a", "snap-exhausted"))
+        .await
+        .unwrap();
+    let executor = JournalExecutor::start(f.execution.clone(), Arc::new(Exhausted), 1, 1).unwrap();
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    let operation = f
+        .authority
+        .operation(OperationId::new("snap-exhausted").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        operation.operation.status,
+        cellhv_core_types::OperationStatus::Failed
+    );
+    assert_eq!(
+        operation
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("RESOURCE_EXHAUSTED")
+    );
+    assert_ne!(
+        operation
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("RUNTIME_UNAVAILABLE")
     );
     stop(f).await;
 }

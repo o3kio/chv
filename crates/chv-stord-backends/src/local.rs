@@ -31,21 +31,25 @@ fn class_is_served_by_local_backend(class: &str) -> bool {
     matches!(class, "local" | "local-file" | "localdisk" | "nfs")
 }
 
-/// E07.5: map a volume-create/open error that says the filesystem is full to a
-/// structured capacity refusal instead of a generic backend/I/O failure.
+/// E07.5/#939: map a volume-create/open/copy error that says the filesystem
+/// is full or a quota is exhausted to a structured capacity refusal instead of
+/// a generic backend/I/O failure.
 ///
-/// The interim `nfs` class carries the contract's machine-readable
-/// `NFS_CAPACITY_EXHAUSTED` prefix (storage-profile contract §5); every other
-/// class gets a generic capacity reason. A non-`ENOSPC` error returns `None` so
-/// the caller keeps its existing class-specific mapping.
+/// Both `ENOSPC` (filesystem full) and `EDQUOT` (project/user quota exhausted)
+/// are resource-exhaustion conditions: retrying the same write cannot succeed
+/// until capacity is freed. The interim `nfs` class carries the contract's
+/// machine-readable `NFS_CAPACITY_EXHAUSTED` prefix (storage-profile contract
+/// §5); every other class gets a generic capacity reason. Any other error
+/// returns `None` so the caller keeps its existing class-specific mapping.
 fn capacity_exhausted_error(
     class: &str,
     context: &str,
     error: &std::io::Error,
 ) -> Option<ChvError> {
-    let disk_full = error.kind() == std::io::ErrorKind::StorageFull
-        || error.raw_os_error() == Some(libc::ENOSPC);
-    if !disk_full {
+    let resource_exhausted = error.kind() == std::io::ErrorKind::StorageFull
+        || error.kind() == std::io::ErrorKind::QuotaExceeded
+        || matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT));
+    if !resource_exhausted {
         return None;
     }
     let reason = if class == "nfs" {
@@ -619,31 +623,19 @@ impl LocalFileBackend {
         let copy_result: Result<(), ChvError> = async {
             tokio::fs::copy(&path, &part)
                 .await
-                .map_err(|e| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to copy file for {}: {}", op_label, e),
-                })?;
+                .map_err(|e| Self::copy_error(op_label, "failed to copy file", &e))?;
             let file = tokio::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&part)
                 .await
-                .map_err(|e| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to reopen {} copy for fsync: {}", op_label, e),
-                })?;
+                .map_err(|e| Self::copy_error(op_label, "failed to reopen copy for fsync", &e))?;
             file.sync_all()
                 .await
-                .map_err(|e| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to fsync {} copy: {}", op_label, e),
-                })?;
+                .map_err(|e| Self::copy_error(op_label, "failed to fsync copy", &e))?;
             tokio::fs::rename(&part, &dest)
                 .await
-                .map_err(|e| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to publish {} artifact: {}", op_label, e),
-                })?;
+                .map_err(|e| Self::copy_error(op_label, "failed to publish artifact", &e))?;
             // Best-effort directory fsync so the rename survives a crash.
             if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
                 let _ = dir.sync_all().await;
@@ -665,6 +657,22 @@ impl LocalFileBackend {
             "prepared local {}", op_label
         );
         Ok(())
+    }
+
+    /// Map a failure from one step of the copy/publish pipeline. A full
+    /// destination (`ENOSPC`) or an exhausted quota (`EDQUOT`) is a
+    /// resource-exhaustion refusal (#939), never `BackendUnavailable`: the
+    /// copy cannot succeed until capacity is freed (retry after remediation),
+    /// so flattening it to `RUNTIME_UNAVAILABLE` misclassifies the cause.
+    /// Every other I/O error keeps the existing backend-unavailable mapping.
+    fn copy_error(op_label: &str, action: &str, error: &std::io::Error) -> ChvError {
+        let context = format!("{action} for {op_label}");
+        capacity_exhausted_error("", &context, error).unwrap_or_else(|| {
+            ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("{context}: {error}"),
+            }
+        })
     }
 
     /// The capacity decision for a clone copy. Extracted so the producer can
@@ -1807,15 +1815,18 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// E07.5: the capacity mapping is one helper for every class. `ENOSPC` is
-    /// the same errno whether it arrives as `ErrorKind::StorageFull` or a raw
-    /// OS error; `nfs` gets the contract's prefix, other classes a generic
-    /// reason, and every other error stays with the caller's mapping.
+    /// E07.5/#939: the capacity mapping is one helper for every class.
+    /// `ENOSPC` and `EDQUOT` are both resource exhaustion whether they arrive
+    /// as a typed `ErrorKind` or a raw OS error; `nfs` gets the contract's
+    /// prefix, other classes a generic reason, and every other error stays
+    /// with the caller's mapping.
     #[test]
-    fn capacity_exhausted_error_maps_enospc_per_class() {
+    fn capacity_exhausted_error_maps_enospc_and_edquot_per_class() {
         for enospc in [
             std::io::Error::from_raw_os_error(libc::ENOSPC),
             std::io::Error::from(std::io::ErrorKind::StorageFull),
+            std::io::Error::from_raw_os_error(libc::EDQUOT),
+            std::io::Error::from(std::io::ErrorKind::QuotaExceeded),
         ] {
             let nfs = capacity_exhausted_error("nfs", "failed to create volume file", &enospc)
                 .expect("ENOSPC on nfs must map to a capacity refusal");
@@ -1841,7 +1852,40 @@ mod tests {
         let denied = std::io::Error::from_raw_os_error(libc::EACCES);
         assert!(
             capacity_exhausted_error("nfs", "failed to create volume file", &denied).is_none(),
-            "non-ENOSPC errors keep their existing mapping"
+            "non-capacity errors keep their existing mapping"
+        );
+    }
+
+    /// #939: the copy/publish pipeline maps `ENOSPC`/`EDQUOT` to the
+    /// resource-exhausted class (the copy cannot succeed on retry), while an
+    /// unrelated I/O failure stays `BackendUnavailable`.
+    #[test]
+    fn copy_errors_classify_capacity_separately_from_backend_outage() {
+        for exhausted in [
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            std::io::Error::from_raw_os_error(libc::EDQUOT),
+        ] {
+            let error = LocalFileBackend::copy_error("snapshot", "failed to copy file", &exhausted);
+            assert!(
+                matches!(error, ChvError::ResourceExhausted { .. }),
+                "capacity failure must be resource exhausted, got {error:?}"
+            );
+            assert_eq!(
+                error.error_code(),
+                chv_errors::ErrorCode::RESOURCE_EXHAUSTED
+            );
+            assert_ne!(
+                error.error_code(),
+                chv_errors::ErrorCode::BACKEND_UNAVAILABLE
+            );
+            assert!(error.to_string().contains("CAPACITY_EXHAUSTED:"));
+        }
+
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        let error = LocalFileBackend::copy_error("snapshot", "failed to copy file", &denied);
+        assert!(
+            matches!(error, ChvError::BackendUnavailable { .. }),
+            "a non-capacity I/O error keeps the backend-unavailable class, got {error:?}"
         );
     }
 
@@ -2231,9 +2275,10 @@ mod tests {
         );
     }
 
-    /// M5: a write failure *during* the copy (the `.part` target is a symlink
-    /// to `/dev/full`, so the first write returns ENOSPC) leaves no
-    /// final-named artifact and removes the temp entry.
+    /// M5/#939: a write failure *during* the copy (the `.part` target is a
+    /// symlink to `/dev/full`, so the first write returns ENOSPC) is a
+    /// resource-exhaustion refusal, leaves no final-named artifact and removes
+    /// the temp entry.
     #[tokio::test]
     async fn local_backend_mid_copy_failure_leaves_no_final_artifact() {
         let dir = tempfile::tempdir().unwrap();
@@ -2257,7 +2302,14 @@ mod tests {
             .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
             .await
             .expect_err("a write failure must fail the snapshot");
-        assert!(matches!(error, ChvError::BackendUnavailable { .. }));
+        assert!(
+            matches!(error, ChvError::ResourceExhausted { .. }),
+            "ENOSPC during the copy must be resource exhausted, got {error:?}"
+        );
+        assert_eq!(
+            error.error_code(),
+            chv_errors::ErrorCode::RESOURCE_EXHAUSTED
+        );
         assert!(
             !dir.path().join("vol-1-snap1.img").exists(),
             "no final artifact may appear after a failed copy"

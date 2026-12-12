@@ -26,7 +26,8 @@ pub enum RuntimeFailure {
     /// E04 snapshot refusal: the source volume is attached to a running VM,
     /// so a crash-consistent copy is not safe without pausing it.
     SnapshotInUse,
-    /// E04 clone capacity refusal: the destination lacks space for the copy.
+    /// E04/#939 snapshot or clone copy capacity exhaustion: the destination
+    /// lacks space for the copy (pre-check or a copy-time `ENOSPC`/`EDQUOT`).
     ResourceExhausted,
     RuntimeUnavailable,
     Internal,
