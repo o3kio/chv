@@ -25,9 +25,19 @@ ladder: an unconfirmed pause is followed by a hard stop under the distinct
 enforcement worker, so the 5 s renewal tick only dispatches it and never blocks
 on a hung VMM call. `ReportVolumeLeaseViolation` durably closes an
 owned volume as `suspect` and refuses all new grants/renewals/releases/
-activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. There is no
-shared read-only `nfs` mode, and the CP attach carrier still sends only the
-backend class, so attaching an existing `nfs` volume is not wired end to end
+activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. An operator
+can now force-release a `suspect`/`fenced` row through an admin-only route
+that requires the inspected holder + epoch, a second confirmation re-typing
+the holder (and, for `suspect`, echoing the row's durable
+`violation_reason`), and a non-empty reason (recorded as durable evidence); a
+healthy `held` row is refused. This is an operator attestation, not a
+mechanical proof of death: a partitioned holder can keep writing until its
+renewal ladder self-pauses, and the epoch fence bounds the window. There is no
+shared read-only `nfs` mode. Core-managed attach/detach is wired end to end through
+the durable journal — the CP carrier supplies the validated `nfs` block, the
+authority appends/removes the attachment, and the runtime opens under the
+lease before hot-plugging `add_disk` / removing the device and releasing on
+detach. The portable `export_ref` identity remains the single #893 blocker
 ([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)). Destroy **is**
 gated by the live CP lease at accept, at dispatch, and by the agent's
 fail-closed release confirmation (CP release accepted, no local live open
@@ -1004,17 +1014,20 @@ Proved by:
   can still be resumed locally. Operator consequence: cross-node restart of a
   *stopped* (not deleted) VM requires an explicit detach (or delete), not a
   wait for lease expiry.
-- **Standby create under a `handoff_prepared` ticket**: `OpenVolume` requires a
-  write grant, and the witness has no non-writable ticket state, so a
-  migration-receiver standby open is refused today (fail closed). The E09/agent
-  slice must define how the destination ticket is presented without claiming
-  `held` write authority.
+- **Standby create under a `handoff_prepared` ticket**: stord now implements a
+  non-writable standby open (`OpenVolumeRequest.standby`) that verifies a live
+  source witness names the same export without minting `E+1` or rewriting the
+  record. The E09/agent slice still owns presenting the destination
+  `handoff_prepared` ticket and the source-stop + CP `activate` cutover.
 - **Activation RPC**: intentionally none. `VolumeLeaseRepository::activate` is
   CP-internal; the E09 orchestrator must verify the source stopped before
   calling it. Adding an agent-facing activation RPC would be a split-brain
   regression, not a feature.
-- **Attach/detach lease gating**: no attach lease check; acquire/release is
-  wired, but no attach-time gate exists. Destroy gating and the
+- **Attach/detach lease gating**: attach now opens through the same resource
+  seam as create (CP grant before the stord open), so a conflicting writer is
+  refused before the volume is opened; detach removes the device, detaches the
+  session, closes it, and releases. The multi-host attach race is covered by
+  the lease suites, not a real-export lane. Destroy gating and the
   `expected_generation` precondition (contract §4 rule 10) **are** implemented
   end-to-end: the BFF requires a caller-supplied generation and compares it to
   the current `volume_desired_state.desired_generation` in the tombstone
@@ -1029,9 +1042,16 @@ Proved by:
   confirms the CP release, no remaining local live open, and no cached hint.
   Destroy gating is unit/integration-tested only; no multi-host lab run was
   made.
-- **Operator reconciliation**: `fenced` rows and `suspect` rows produced by a
-  `write_unfenced` report have no `force-release`/override RPC; v1 deliberately
-  refuses until an operator reconciles with recorded evidence.
+- **Portable `export_ref` registry/resolver**: not implemented. A volume still
+  carries the resolved per-node mount path + `fsid`; the stable export identity
+  and cross-host resolver are the single remaining #893 blocker (E08 must reuse
+  this model, not add a second locator).
+- **Operator reconciliation is admin-only and evidence-recording**: the
+  `suspect`/`fenced` force-release route exists (holder + epoch precondition,
+  a second confirmation re-typing the holder and, for `suspect`, echoing its
+  `violation_reason`, non-empty reason, audit row); it deliberately cannot
+  clear a healthy `held` row, there is no bulk or automatic reconciliation,
+  and it is an attestation rather than a proof of holder death.
 - **CP restart / HA reconciliation** of in-flight handoffs.
 - **Core-native hint visibility**: core-native persists lease hints only in
   `<cache_path>.lease-hints.json`, never in `cache.json` (the native-only
@@ -1054,10 +1074,10 @@ Proved by:
 | `NFS_LEASE_STALE` | recorded epoch behind the CP grant | implemented: CP renew/release epoch check (and CP-internal activation checks its ticket epoch); stord witness refuses equal-epoch/different-holder, replay-of-released-epoch, and release epoch mismatches; agent logs and keeps the hint |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
 | `NFS_READ_ONLY_UNSUPPORTED` | a `read_only` disk requests class `nfs` | implemented at CP dispatch (before facts) and at the agent before lease acquisition (`InvalidArgument`, no retry) |
-| `NFS_BUFFERED_IO_NOT_MIGRATABLE` | migratable disk not opened with `direct=true` | **not implemented**: `direct=true` is emitted and the incoherent pair is refused, but no preflight reads persisted config yet |
+| `NFS_BUFFERED_IO_NOT_MIGRATABLE` (wire `MIGRATION_DISK_BUFFERED_IO`) | migratable disk not opened with `direct=true` | implemented (#869 W2): the applied spec is inspected; an absent/malformed fragment is refused `MIGRATION_DISK_SPEC_UNRESOLVED` rather than admitted |
 | `NFS_LEASE_FENCED` | caller presents a stale epoch | implemented: CP refusal of a fenced claim, stord refuses a witness epoch higher than the grant and an `nfs` open with no grant, agent fail-closed acquire |
 | `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, or `ENOSPC` | implemented in CP create dispatch and stord create/open (`ResourceExhausted`) |
-| `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | **not implemented**: UID/GID are reported, not compared |
+| `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | implemented (#869 W2): every fresh eligible node's probe `uid`/`gid` must match; divergence is `AccessDenied` (403 at the BFF) and the row stays eligible |
 
 ## Commands and results
 
@@ -1521,6 +1541,70 @@ that fails on the old code before the fix.
 | `cargo nextest run -p chv-agent --bin chv-agent core_native --no-fail-fast` | 9 passed |
 | `cargo clippy -p chv-agent-core -p chv-agent --all-targets -- -D warnings` | clean |
 
+## W2 completion slice (2026-12-12)
+
+This slice closes the E07 items that were still open after the two-node lab
+lane. It is unit/hermetic verification only; the 3-node NFS lane remains
+pending.
+
+- **Core-managed attach/detach**: `AttachVolume`/`DetachVolume` now travel
+  through the same durable authority/journal as every other mutation
+  (`legacy_core_adapter` → `MutationCommand` → `desired_state` → store →
+  runtime effector). The runtime acquires the write lease before the stord
+  open, hot-plugs with `vm.add-disk`, persists the disk into `vm-config.json`
+  for respawn, and on detach removes the device, detaches, closes, and
+  releases. A failed hot-plug unwinds the open; a VMM that cannot be inspected
+  is a terminal error, never a blind second add. The legacy path is unchanged;
+  force-detach is refused in Core mode.
+- **Buffered-I/O fail-closed (#869)**: `NodeCache::buffered_nfs_volumes`
+  returns `BufferedNfsSpecError` for an absent, non-UTF-8, or malformed applied
+  fragment. The source migration guard refuses
+  `MIGRATION_DISK_SPEC_UNRESOLVED` instead of admitting an unprovable disk.
+- **`NFS_UID_MISMATCH`**: the placement gate compares every fresh eligible
+  node's probe `uid`/`gid`; divergence is `AccessDenied` (403 at the BFF).
+  Absent identities are compatible so a mixed-version fleet is not stranded.
+- **WebUI/CLI**: `nfs` is a selectable volume-create class and `chvctl volume`
+  / `chvctl vm` help lists it.
+- **Operator reconciliation**: an admin-only
+  `POST /admin/volumes/:id/lease/force-release` (and
+  `chvctl volume force-release-lease`) clears only `suspect`/`fenced` rows,
+  requires the observed holder + epoch, a second confirmation re-typing the
+  holder (and, for `suspect`, echoing its recorded `violation_reason`), and a
+  non-empty reason, records `operator-force-release: …` as durable evidence,
+  and refuses a healthy `held` row. It is an attestation, not proof the old
+  holder is dead: a partitioned holder can keep writing until its renewal
+  ladder self-pauses.
+- **Deferred**: portable `export_ref` registry/resolver (single #893 blocker).
+
+### Hermetic single-node NFS harness
+
+All tests run in-process over a temp-directory "export"; no `#[ignore]`, no
+network, no real NFS server. The cross-host 3-node lane is not claimed.
+
+| Scenario | Test |
+|---|---|
+| no-grant open refused before creating/writing the witness | `chv-stord-core::handlers::tests::nfs_open_without_a_grant_is_refused_before_creating_anything` |
+| witness epoch fence (stale/open-lower epoch refused, no reopen) | `handlers::tests::nfs_open_at_a_lower_epoch_is_fenced_and_does_not_reopen` |
+| destroy under a held witness (even with no session row) refused | `handlers::tests::nfs_destroy_refuses_a_held_witness_with_no_session_row` |
+| destroy after a released witness permitted | `handlers::tests::nfs_destroy_allows_a_released_witness_with_no_session_row` |
+| detach release → next epoch opens | `handlers::tests::nfs_open_after_detach_release_succeeds_at_the_next_epoch` |
+| CP-unreachable acquire fails the open closed before stord | `chv-agent-core::resources::tests::nfs_open_with_an_unreachable_cp_is_refused_before_stord` |
+| renewal → pause → stop → `write_unfenced` | `chv-agent-core::volume_lease_renewal::tests::unconfirmed_pause_and_stop_reports_write_unfenced_and_retries`, `unconfirmed_pause_and_stop_records_an_unfenced_fence` |
+| witness identity regression (different `fsid`) refused | `handlers::tests::nfs_open_refuses_a_witness_with_a_different_export_identity` |
+
+### Commands and results (this slice)
+
+| Command | Result |
+|---|---|
+| `cargo test -p cellhv-core-types -p cellhv-core-store -p cellhv-core-operations -p cellhv-nodecache-migration` | all pass |
+| `cargo test -p chv-agent-core` | 675 passed, 1 ignored (pre-existing) |
+| `cargo test -p chv-stord-core` | all pass (9 NFS/witness tests) |
+| `cargo test -p chv-controlplane-store` | 324 passed |
+| `cargo test -p chv-controlplane-service --lib` | 880 passed, 6 ignored (pre-existing) |
+| `cargo test -p chv-webui-bff -p chvctl -p chv-hypervisor-api` | all pass |
+| `cargo test -p chv-agent-runtime-ch` | 134 passed, 13 failed — **environment**: the `linux_observation`/`process` tests require a trusted (non-world-writable) directory chain; this worktree is under `/tmp` (mode `1777`), so `require_trusted_directory` returns `UnsafePath` before the test body. Not a diff regression; CI runs from a trusted workspace. The new hotplug test passes. |
+| `cargo fmt --all --check` | clean |
+
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
@@ -1528,16 +1612,17 @@ witness**, the agent **acquire/release wiring**, the **renewal + self-pause
 loop**, the **agent stop-after-unconfirmed-pause ladder including its
 `write_unfenced` invocation**, and the **CP fail-closed `write_unfenced`
 report** are implemented and unit/integration-tested. A real NFS export was
-exercised on two nested-KVM nodes (above); attaching an existing `nfs` volume is
-still not wired through the CP attach carrier, and no 3/5-node KVM lane ran.
-The lanes below remain open.
+exercised on two nested-KVM nodes (above); core-managed attach/detach is wired
+but has not been exercised on a multi-host lane, the portable `export_ref`
+identity is still unimplemented (#893), and no 3/5-node KVM lane ran. The lanes
+below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
 | Multi-host acquire race over a real NFS export | the lab lane is two nodes and did not race; the SQLite/database race is what the suites prove | E07 / E13 |
-| `nfs` attach through the CP carrier | the agent lease gate is in front of the same open, but `volume_attach_spec_json` sends only the backend class, so attach is refused for lack of export identity ([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)) | E07 / E09 |
+| Multi-host attach/detach cycle | wired in core-managed through the journal and unit/integration-tested; not run against a real multi-host export | E07 / E13 |
 | Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | implemented and unit-tested (pause → stop → report, including the restored-hint startup path); not exercised against a real VMM lane | E07 / E09 |
-| `NFS_BUFFERED_IO_NOT_MIGRATABLE` preflight over persisted config | not implemented in this slice | E09 |
+| `NFS_BUFFERED_IO_NOT_MIGRATABLE` / `MIGRATION_DISK_BUFFERED_IO` preflight over persisted config | implemented (#869 W2): the applied disk spec is inspected and a missing/malformed fragment is `MIGRATION_DISK_SPEC_UNRESOLVED`; not exercised in a live shared-storage migration lane | E09 |
 | 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | the lab has two hypervisor VMs; a third would need the E03 VLAN lane | E07 / E13 |
 | 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no 5-node KVM + NFS lane here | E07 / E13 |
 | Real `ENOSPC` fill and a real `ESTALE`/server-restart cycle | the mapping is unit-tested; the lab export is not sized to force it | E13 |

@@ -1,4 +1,4 @@
-use crate::api::{auth, bootstrap, health, migrations, nodes, operations, stub, version};
+use crate::api::{auth, bootstrap, health, leases, migrations, nodes, operations, stub, version};
 use crate::convergence_metrics::SharedConvergenceMetrics;
 use axum::{
     extract::Request,
@@ -275,6 +275,13 @@ pub fn admin_router_with_guest_agents(
         .route("/admin/nodes/:id", get(nodes::get_node))
         .route("/admin/operations", get(operations::list_operations))
         .route("/admin/operations/:id", get(operations::get_operation))
+        // E07 operator reconciliation: the ONLY way to clear a
+        // suspect/fenced lease row. Admin-only, explicit confirmation,
+        // holder+epoch precondition, durable evidence.
+        .route(
+            "/admin/volumes/:id/lease/force-release",
+            post(leases::force_release_volume_lease),
+        )
         .route(
             // Same `{id}` → `:id` fix as the siblings above (see the
             // comment there); verified by the #372 PR 4 contract row.

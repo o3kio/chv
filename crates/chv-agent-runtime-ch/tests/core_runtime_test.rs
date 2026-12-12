@@ -15,6 +15,7 @@ use cellhv_core_types::{
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
+use chv_agent_runtime_ch::CloudHypervisorAdapter;
 use chv_hypervisor_api::resources::{
     vm_api_socket, vm_config_file, vm_pid_file, ObservedAttachmentSource, ObservedVmAttachments,
     VmNicAttachmentRef,
@@ -38,6 +39,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             image_type: None,
             migratable: None,
             direct: None,
+            locator: None,
         })
         .collect();
     let networks = (0..nnics)
@@ -1951,7 +1953,7 @@ async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
 }
 
 #[tokio::test]
-async fn update_attach_detach_are_unsupported() {
+async fn update_and_network_and_snapshot_are_unsupported() {
     let h = harness(None);
     let vm_id = "vm-f";
     let vm = VmId::new(vm_id).expect("vm id");
@@ -1960,32 +1962,6 @@ async fn update_attach_detach_are_unsupported() {
             OperationKind::UpdateVm,
             MutationCommand::UpdateVm {
                 definition: definition(vm_id, 0, 0),
-            },
-        ),
-        (
-            OperationKind::AttachVolume,
-            MutationCommand::AttachVolume {
-                vm_id: vm.clone(),
-                attachment: StorageAttachmentRef {
-                    attachment_id: "vol-x".to_string(),
-                    storage_ref: "vol-x".to_string(),
-                    read_only: false,
-                    size_bytes: None,
-                    seed_from: None,
-                    backend_class: None,
-                    nfs_mount_path: None,
-                    nfs_fsid: None,
-                    image_type: None,
-                    migratable: None,
-                    direct: None,
-                },
-            },
-        ),
-        (
-            OperationKind::DetachVolume,
-            MutationCommand::DetachVolume {
-                vm_id: vm.clone(),
-                attachment_id: "vol-x".to_string(),
             },
         ),
         (
@@ -2073,6 +2049,296 @@ async fn update_attach_detach_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn attach_and_detach_volume_hotplug_through_the_runtime() {
+    let h = harness(None);
+    let vm_id = "vm-attach";
+    let vm = VmId::new(vm_id).expect("vm id");
+
+    // A running VM with one disk, so the runtime records a side-effect entry
+    // it can reuse for the later detach close.
+    let create = MutationCommand::CreateVm {
+        definition: definition(vm_id, 1, 0),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create",
+            envelope(create),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-hot".to_string(),
+        storage_ref: "vol-hot".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: vm.clone(),
+                attachment: attachment.clone(),
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "attach must succeed: {result:?}");
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(&log, &["open:vol-hot", "attach:vol-hot"]),
+        "attach must open under the lease, then attach: {log:?}"
+    );
+    assert_eq!(
+        h.adapter.added_disks.lock().unwrap().as_slice(),
+        &[(vm_id.to_string(), PathBuf::from("/dev/mock/vol-hot"), false)],
+        "the exported disk must be hot-plugged with the attachment id as device id"
+    );
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachVolume,
+            vm_id,
+            "op-detach",
+            envelope(MutationCommand::DetachVolume {
+                vm_id: vm.clone(),
+                attachment_id: attachment.attachment_id.clone(),
+                storage_ref: attachment.storage_ref.clone(),
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "detach must succeed: {result:?}");
+    assert_eq!(
+        h.adapter.removed_devices.lock().unwrap().as_slice(),
+        &[(vm_id.to_string(), attachment.attachment_id.clone())],
+        "detach must hot-remove the device before releasing the session"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(&log, &["detach:vol-hot", "close:vol-hot"]),
+        "detach must detach then close (release the lease): {log:?}"
+    );
+}
+
+/// m4: a migratable NFS dynamic attach must carry `direct=true` all the way
+/// to the adapter seam (the create path already mirrors
+/// `direct: nfs.migratable`). Without it the guest mounts a buffered shared
+/// disk and a later migration preflight refuses the VM.
+#[tokio::test]
+async fn migratable_attach_carries_direct_to_the_adapter() {
+    let h = harness(None);
+    let vm_id = "vm-attach-direct";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-direct",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-direct".to_string(),
+        storage_ref: "vol-direct".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        direct: Some(true),
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-direct",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "migratable attach must succeed: {result:?}");
+    let params = h.adapter.added_disk_params.lock().unwrap();
+    assert_eq!(params.len(), 1, "exactly one hot-plug");
+    assert!(
+        params[0].direct,
+        "a migratable nfs attach must hot-plug with O_DIRECT, got {params:?}"
+    );
+}
+
+/// m4: a failed `add_disk` must not leave the stord session attached/leased
+/// to a VM that never received the disk. The attach unwinds (detach + close)
+/// and reports the original failure.
+#[tokio::test]
+async fn add_disk_failure_unwinds_the_attach_session() {
+    let h = harness(None);
+    let vm_id = "vm-add-disk-fail";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-addfail",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    h.adapter.fail_next_add_disk();
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-addfail".to_string(),
+        storage_ref: "vol-addfail".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-addfail",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "a failed add_disk is an Internal effect failure, got {result:?}"
+    );
+    assert!(
+        h.adapter.added_disks.lock().unwrap().is_empty(),
+        "the failed hot-plug must not be recorded as applied"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &[
+                "open:vol-addfail",
+                "attach:vol-addfail",
+                "detach:vol-addfail",
+                "close:vol-addfail"
+            ]
+        ),
+        "the failed attach must detach and close the session: {log:?}"
+    );
+}
+
+/// m4: when the device removal succeeds but the follow-up close fails, the
+/// detach must report the failure (the lease may still be held) rather than
+/// claim success. The removed device is real, so a retry's `NotFound` arm is
+/// the recovery path.
+#[tokio::test]
+async fn detach_close_failure_escalates_after_device_removal() {
+    let h = harness(Some("close:1"));
+    let vm_id = "vm-detach-close-fail";
+    let vm = VmId::new(vm_id).unwrap();
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-closefail",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-closefail".to_string(),
+        storage_ref: "vol-closefail".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-closefail",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: vm.clone(),
+                attachment: attachment.clone(),
+            }),
+        ))
+        .await
+        .expect("attach must succeed");
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachVolume,
+            vm_id,
+            "op-detach-closefail",
+            envelope(MutationCommand::DetachVolume {
+                vm_id: vm,
+                attachment_id: attachment.attachment_id.clone(),
+                storage_ref: attachment.storage_ref.clone(),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "a failed release must be a retryable failure, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.removed_devices.lock().unwrap().as_slice(),
+        &[(vm_id.to_string(), attachment.attachment_id.clone())],
+        "the device removal still happened before the failed close"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        log.iter().any(|call| call == "detach:vol-closefail"),
+        "stord detach must precede the close: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call == "close:vol-closefail"),
+        "the injected close failure must not be recorded as a success: {log:?}"
+    );
 }
 
 fn kind_name(kind: OperationKind) -> &'static str {
@@ -2677,6 +2943,7 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
         image_type: Some("raw".to_string()),
         migratable: Some(true),
         direct: Some(true),
+        locator: None,
     }];
 
     h.runtime
@@ -2754,6 +3021,7 @@ async fn create_vm_non_nfs_open_keeps_the_historical_locator_and_options() {
         image_type: None,
         migratable: None,
         direct: None,
+        locator: None,
     }];
 
     h.runtime
@@ -2825,6 +3093,7 @@ async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() 
         image_type: Some("raw".to_string()),
         migratable: Some(true),
         direct: None,
+        locator: None,
     }];
 
     let result = h
@@ -2847,4 +3116,172 @@ async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() 
         "no volume open may run for a mismatched identity: {:?}",
         calls(&h.controller)
     );
+}
+
+/// M1: when the VMM process is gone (a stopped VM with no live runtime), the
+/// attachment is staged in the persisted `vm.create` payload, which is exactly
+/// what the next start's respawn replays; the stord open/attach still happens
+/// so the write session exists for that boot.
+#[tokio::test]
+async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
+    let h = harness(None);
+    let vm_id = "vm-stopped";
+    let create = MutationCommand::CreateVm {
+        definition: definition(vm_id, 0, 0),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-stopped",
+            envelope(create),
+        ))
+        .await
+        .expect("create must succeed");
+
+    // The real process adapter persists the create payload; the mock keeps
+    // only the in-memory config, so write the payload the respawn reads.
+    let vm_dir = vm_dir_path(&h, vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(
+        vm_config_file(&vm_dir),
+        serde_json::json!({"cpus": 2, "memory_bytes": 1024, "disks": []}).to_string(),
+    )
+    .expect("persisted payload");
+
+    // Model a VMM process that has exited: no live adapter entry, so the
+    // runtime probe is `NotFound` and the payload is the next boot's source.
+    h.adapter.vms.lock().unwrap().remove(vm_id);
+    assert!(
+        matches!(
+            h.adapter.get_vm_state(vm_id).await,
+            Err(chv_errors::ChvError::NotFound { .. })
+        ),
+        "the fixture must exercise the no-live-VMM branch"
+    );
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-stopped".to_string(),
+        storage_ref: "vol-stopped".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_string()),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: Some(true),
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-stopped",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped attach must succeed: {result:?}");
+
+    // The stord session was opened and bound to the VM (next boot's lease),
+    // but no hot-plug was attempted against the absent VMM.
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(&log, &["open:vol-stopped", "attach:vol-stopped"]),
+        "the stopped attach still holds the session: {log:?}"
+    );
+    assert!(
+        h.adapter.added_disks.lock().unwrap().is_empty(),
+        "an absent VMM must not receive a hot-plug call"
+    );
+
+    // The persisted payload carries the disk, exactly as a respawn replays it.
+    let payload: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_config_file(&vm_dir)).expect("payload readable"),
+    )
+    .expect("payload parses");
+    let disks = payload
+        .get("disks")
+        .and_then(|value| value.as_array())
+        .expect("disks array");
+    assert_eq!(disks.len(), 1, "the attachment must be staged: {payload}");
+    assert_eq!(
+        disks[0].get("id").and_then(|v| v.as_str()),
+        Some("vol-stopped")
+    );
+    assert_eq!(
+        disks[0].get("path").and_then(|v| v.as_str()),
+        Some("/dev/mock/vol-stopped")
+    );
+    assert_eq!(
+        disks[0].get("direct").and_then(|v| v.as_bool()),
+        Some(true),
+        "the O_DIRECT intent must survive into the next boot"
+    );
+}
+
+/// M1: a stopped-but-alive VMM (a graceful stop leaves the process under
+/// `--no-shutdown`, state `Shutdown`/`Created`) must receive the disk in its
+/// device manager so the *in-place* `/vm.boot` carries it. Persisting only
+/// `vm-config.json` would be a lie here: the same process boots again and
+/// never re-reads the payload.
+#[tokio::test]
+async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
+    let h = harness(None);
+    let vm_id = "vm-shutdown-live";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-shutdown",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+    h.adapter.seed_vm(vm_id, "Shutdown");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-shutdown".to_string(),
+        storage_ref: "vol-shutdown".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_string()),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: Some(true),
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-shutdown",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "attach to a stopped-but-alive VMM must succeed: {result:?}"
+    );
+    let params = h.adapter.added_disk_params.lock().unwrap();
+    assert_eq!(
+        params.len(),
+        1,
+        "the disk must reach the live VMM's device manager for the in-place boot"
+    );
+    assert!(params[0].direct, "O_DIRECT must survive the stopped attach");
 }

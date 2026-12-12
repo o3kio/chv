@@ -3364,6 +3364,34 @@ fn persist_accepted_desired_state(
                 }
             }
         }
+        // E07: attach/detach are dedicated attachment operations. The
+        // accepted desired VM state carries the complete next topology, so
+        // the VM row advances exactly like every other mutation, while the
+        // attachment rows are reconciled to match it (insert on attach,
+        // delete on detach). The generic arm below must not be used: it
+        // rejects any topology change via `require_same_attachments`.
+        OperationKind::AttachVolume | OperationKind::DetachVolume => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
+            let desired = required_desired_vm(request)?;
+            let accepted = expected
+                .next()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if desired.resource_version != accepted {
+                return Err(StoreError::InvalidDomain(
+                    "desired VM state must carry expected resource version + 1".to_owned(),
+                ));
+            }
+            let changed = conn.execute(
+                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
+            )?;
+            if changed != 1 {
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
+            }
+            sync_storage_attachments(conn, desired, accepted)?;
+            Ok(accepted)
+        }
         _ => {
             let expected = required_expected_vm_version(request)?;
             let requested_vm_id = required_vm_id(operation)?;
@@ -3448,6 +3476,63 @@ fn schema_fingerprint(conn: &Connection) -> Result<String> {
 
 fn normalize_schema_sql(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Reconcile the VM's `storage` attachment rows to the accepted topology.
+///
+/// Attach and detach are the only operations that legitimately change the
+/// attachment set. They run this inside the acceptance transaction so the
+/// durable attachment projection commits atomically with the VM row. Rows of
+/// `kind = 'network'` are never touched (network attach/detach remain their
+/// own operation types), and an existing storage row keeps its identity but
+/// adopts the new version/provider reference.
+fn sync_storage_attachments(
+    conn: &Connection,
+    definition: &VmDefinition,
+    accepted: ResourceVersion,
+) -> Result<()> {
+    let desired: Vec<(&str, &str)> = definition
+        .storage
+        .iter()
+        .map(|item| (item.attachment_id.as_str(), item.storage_ref.as_str()))
+        .collect();
+    // Delete storage rows that the accepted topology no longer carries.
+    let existing: Vec<String> = {
+        let mut statement = conn
+            .prepare("SELECT attachment_id FROM attachments WHERE vm_id=?1 AND kind='storage'")?;
+        let rows = statement
+            .query_map([definition.id.as_str()], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attachment_id in existing {
+        if !desired
+            .iter()
+            .any(|(desired_id, _)| *desired_id == attachment_id)
+        {
+            conn.execute(
+                "DELETE FROM attachments WHERE vm_id=?1 AND attachment_id=?2 AND kind='storage'",
+                params![definition.id.as_str(), attachment_id],
+            )?;
+        }
+    }
+    // Upsert every attachment the accepted topology carries. The primary key
+    // is `(vm_id, attachment_id)`; the `UNIQUE(vm_id, kind, provider_ref)`
+    // constraint still refuses a second attachment to the same volume.
+    for (attachment_id, provider_ref) in desired {
+        conn.execute(
+            "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'storage',?3,'attached','unknown',?4) \
+             ON CONFLICT(vm_id,attachment_id) DO UPDATE SET provider_ref=excluded.provider_ref,requested_state='attached',resource_version=excluded.resource_version",
+            params![attachment_id, definition.id.as_str(), provider_ref, version_i64(accepted)?],
+        )?;
+    }
+    // The VM row's version is authoritative for the storage attachment set.
+    // Network rows carry their own operations and are left untouched.
+    conn.execute(
+        "UPDATE attachments SET resource_version=?1 WHERE vm_id=?2 AND kind='storage'",
+        params![version_i64(accepted)?, definition.id.as_str()],
+    )?;
+    Ok(())
 }
 
 fn insert_attachments(conn: &Connection, definition: &VmDefinition) -> Result<()> {
@@ -3921,6 +4006,7 @@ mod tests {
                 image_type: None,
                 migratable: None,
                 direct: None,
+                locator: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_owned(),
@@ -5285,6 +5371,103 @@ mod tests {
             reopened.operation(&delete.id).unwrap().kind,
             OperationKind::DeleteVm
         );
+    }
+
+    #[test]
+    fn attach_and_detach_reconcile_the_attachment_projection() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+
+        let attachment = StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "volume-2".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        };
+
+        // Attach: the accepted desired state carries the next topology.
+        let mut attached = vm("vm-1", 2);
+        attached.storage.push(attachment.clone());
+        let attach_request = serde_json::json!({"command":"attach"});
+        let mut attach = operation(
+            "op-attach",
+            &canonical_request_fingerprint(&attach_request).unwrap(),
+        );
+        attach.kind = OperationKind::AttachVolume;
+        let attach_key = IdempotencyKey::new("attach-1").unwrap();
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &attach,
+                request: &attach_request,
+                desired_vm: Some(&attached),
+                metadata: &test_metadata(),
+                idempotency_scope: "caller",
+                idempotency_key: &attach_key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(store.get_vm(&attached.id).unwrap(), attached);
+        assert_eq!(
+            storage_attachment_rows(&store, "vm-1"),
+            vec![
+                ("disk-0".to_owned(), "volume-1".to_owned()),
+                ("disk-1".to_owned(), "volume-2".to_owned()),
+            ],
+            "attach must insert the new storage attachment row"
+        );
+
+        // Detach: the accepted desire drops the original disk.
+        let mut detached = vm("vm-1", 3);
+        detached.storage.clear();
+        detached.storage.push(attachment);
+        let detach_request = serde_json::json!({"command":"detach"});
+        let mut detach = operation(
+            "op-detach",
+            &canonical_request_fingerprint(&detach_request).unwrap(),
+        );
+        detach.kind = OperationKind::DetachVolume;
+        let detach_key = IdempotencyKey::new("detach-1").unwrap();
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &detach,
+                request: &detach_request,
+                desired_vm: Some(&detached),
+                metadata: &test_metadata(),
+                idempotency_scope: "caller",
+                idempotency_key: &detach_key,
+                expected_vm_version: Some(version(2)),
+            })
+            .unwrap();
+        assert_eq!(store.get_vm(&detached.id).unwrap(), detached);
+        assert_eq!(
+            storage_attachment_rows(&store, "vm-1"),
+            vec![("disk-1".to_owned(), "volume-2".to_owned())],
+            "detach must delete the removed storage attachment row"
+        );
+    }
+
+    fn storage_attachment_rows(store: &CoreStore, vm_id: &str) -> Vec<(String, String)> {
+        let mut statement = store
+            .conn
+            .prepare(
+                "SELECT attachment_id,provider_ref FROM attachments WHERE vm_id=?1 AND kind='storage' ORDER BY attachment_id",
+            )
+            .unwrap();
+        statement
+            .query_map([vm_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
     }
 
     #[test]

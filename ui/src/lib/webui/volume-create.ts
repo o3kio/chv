@@ -22,7 +22,7 @@ export const VOLUME_NAME_PATTERN = /^[A-Za-z0-9 ._-]{1,64}$/;
 
 // Mirror of chv_hypervisor_api::resources::BACKEND_CLASSES — the one
 // shared vocabulary the BFF validates against (#379 DP3 / #513 DP5).
-export const STORAGE_CLASSES = ['local', 'iscsi', 'ceph', 'lvm'] as const;
+export const STORAGE_CLASSES = ['local', 'iscsi', 'ceph', 'lvm', 'nfs'] as const;
 export type StorageClass = (typeof STORAGE_CLASSES)[number];
 
 // The form is GiB-denominated (the sibling "Disk Size (GB)" convention);

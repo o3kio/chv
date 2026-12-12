@@ -2103,6 +2103,12 @@ fn build_vm_create_payload(
         if disk.read_only {
             disk_obj.insert("readonly".into(), serde_json::Value::from(true));
         }
+        // E07: persist the device id so a VMM respawn replays a disk the
+        // runtime can still address by id (`vm.remove-device`). Emitted only
+        // when present, so a definition without an id is unchanged.
+        if let Some(ref id) = disk.id {
+            disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+        }
         let image_type = if disk.path.extension().map(|e| e == "qcow2").unwrap_or(false) {
             "Qcow2"
         } else {
@@ -2249,6 +2255,161 @@ fn build_vm_create_payload(
         });
     }
     vm_config_json
+}
+
+/// Whether the live VMM already carries a disk matching `params` (read from
+/// `vm.info`). A VMM that cannot be inspected is an error, never a "no":
+/// issuing a blind add-disk could duplicate a device id.
+async fn live_vm_has_disk(api_socket: &Path, params: &AddDiskParams) -> Result<bool, ChvError> {
+    let (status, body) = ProcessCloudHypervisorAdapter::ch_api_request_with_body(
+        api_socket,
+        "GET",
+        "/api/v1/vm.info",
+        None,
+    )
+    .await?;
+    if status != 200 {
+        return Err(ChvError::Internal {
+            reason: format!("vm.info returned status {status}: {body}"),
+        });
+    }
+    let info: serde_json::Value = serde_json::from_str(&body).map_err(|e| ChvError::Internal {
+        reason: format!("failed to parse vm.info response: {e}: {body}"),
+    })?;
+    let Some(disks) = info.pointer("/config/disks").and_then(|d| d.as_array()) else {
+        return Ok(false);
+    };
+    let path = params.path.to_string_lossy();
+    Ok(disks.iter().any(|disk| {
+        params
+            .id
+            .as_deref()
+            .is_some_and(|id| disk.get("id").and_then(|v| v.as_str()) == Some(id))
+            || disk.get("path").and_then(|v| v.as_str()) == Some(path.as_ref())
+    }))
+}
+
+/// Append a hot-added disk to the persisted `vm.create` payload so a VMM
+/// respawn replays it. Best effort: a write failure is warned and never fails
+/// an already-applied hotplug (the guest has the disk either way; only the
+/// respawn fidelity degrades, which the warning names).
+fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
+    if let Err(error) = persist_disk_for_next_boot(vm_dir, params) {
+        warn!(
+            vm_dir = %vm_dir.display(),
+            error = %error,
+            "hot-added disk not persisted; the VMM respawn would drop it"
+        );
+    }
+}
+
+/// Fallible form of [`persist_hot_added_disk`] for the case where persistence
+/// is the *only* effect — a stopped VM cannot hot-plug, so the journaled
+/// attachment must reach the persisted `vm.create` payload that the next VMM
+/// respawn replays (M1). A failure here is the attach's failure: reporting
+/// success would promise the guest a disk that no future boot will carry.
+pub(crate) fn persist_disk_for_next_boot(
+    vm_dir: &Path,
+    params: &AddDiskParams,
+) -> Result<(), ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist disk for the next boot: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    let Some(object) = payload.as_object_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} is not an object",
+                path.display()
+            ),
+        });
+    };
+    let disks = object
+        .entry("disks")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(disks) = disks.as_array_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} disks is not an array",
+                path.display()
+            ),
+        });
+    };
+    let path_text = params.path.to_string_lossy().to_string();
+    if disks.iter().any(|disk| {
+        params
+            .id
+            .as_deref()
+            .is_some_and(|id| disk.get("id").and_then(|v| v.as_str()) == Some(id))
+            || disk.get("path").and_then(|v| v.as_str()) == Some(path_text.as_str())
+    }) {
+        return Ok(());
+    }
+    let mut disk_obj = serde_json::Map::new();
+    disk_obj.insert("path".into(), serde_json::Value::from(path_text));
+    if params.read_only {
+        disk_obj.insert("readonly".into(), serde_json::Value::from(true));
+    }
+    if let Some(ref id) = params.id {
+        disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+    }
+    let image_type = if params
+        .path
+        .extension()
+        .map(|e| e == "qcow2")
+        .unwrap_or(false)
+    {
+        "Qcow2"
+    } else {
+        "Raw"
+    };
+    disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+    if params.direct {
+        disk_obj.insert("direct".into(), serde_json::Value::from(true));
+    }
+    disks.push(serde_json::Value::Object(disk_obj));
+    std::fs::write(&path, payload.to_string()).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist disk for the next boot: writing {} failed: {error}",
+            path.display()
+        ),
+    })
+}
+
+/// Remove a hot-removed device from the persisted `vm.create` payload.
+/// Best effort, same rationale as [`persist_hot_added_disk`].
+pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
+    let path = vm_config_file(vm_dir);
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return;
+    };
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(disks) = object.get_mut("disks").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let before = disks.len();
+    disks.retain(|disk| disk.get("id").and_then(|v| v.as_str()) != Some(device_id));
+    if disks.len() == before {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, payload.to_string()) {
+        warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted: vm-config.json write failed");
+    }
 }
 
 /// The cloud-init NoCloud `meta-data` document. Both values are quoted so
@@ -5450,6 +5611,32 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let vm_dir = api_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| api_socket.clone());
+
+        // E07: make the hot-add idempotent across an agent restart. A
+        // replayed AttachVolume whose first attempt already hot-plugged the
+        // disk (but died before the journal recorded success) must converge,
+        // not fail forever on a duplicate device id. Query the live VMM
+        // rather than guessing from the error text.
+        match live_vm_has_disk(&api_socket, params).await {
+            Ok(true) => {
+                info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "disk already present in the VMM; treating hot-add as an idempotent replay");
+                // The disk may have been added to the live VMM before a crash
+                // prevented the persist step; make the payload converge too.
+                persist_hot_added_disk(&vm_dir, params);
+                return Ok("already-present".to_string());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The VMM cannot be inspected: refuse rather than issue a
+                // blind add-disk that could duplicate a device.
+                warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not inspect vm.info before hot-add");
+                return Err(error);
+            }
+        }
 
         info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "hot-adding disk via ch api");
 
@@ -5467,10 +5654,44 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         }
         let body = serde_json::Value::Object(obj).to_string();
 
-        let (status, response_body) =
-            Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.add-disk", Some(&body))
-                .await?;
-        Self::expect_status(status, "vm.add-disk")?;
+        let (status, response_body) = match Self::ch_api_request_with_body(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.add-disk",
+            Some(&body),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                // A lost response does not prove the disk was not added.
+                // Re-inspecting is the single-writer guard: if the VMM
+                // now carries it, report success so the caller does not
+                // detach/close a lease the guest is actively writing.
+                return match live_vm_has_disk(&api_socket, params).await {
+                    Ok(true) => {
+                        persist_hot_added_disk(&vm_dir, params);
+                        Ok(String::new())
+                    }
+                    _ => Err(error),
+                };
+            }
+        };
+        if let Err(error) = Self::expect_status(status, "vm.add-disk") {
+            // Same lost-response window as above: the VMM may have applied
+            // the add before returning a non-2xx or while the response was
+            // dropped.
+            return match live_vm_has_disk(&api_socket, params).await {
+                Ok(true) => {
+                    persist_hot_added_disk(&vm_dir, params);
+                    Ok(response_body)
+                }
+                _ => Err(error),
+            };
+        }
+        // Persist the hot-plugged disk into the `vm.create` payload so a VMM
+        // respawn replays it with the same path/id/O_DIRECT mode.
+        persist_hot_added_disk(&vm_dir, params);
         Ok(response_body)
     }
 
@@ -5481,6 +5702,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         let api_socket = self.get_vm_socket(vm_id).await?;
+        let vm_dir = api_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| api_socket.clone());
 
         info!(vm_id = %vm_id, device_id = %device_id, op = operation_id.unwrap_or("-"), "hot-removing device via ch api");
 
@@ -5489,6 +5714,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.remove-device", Some(&body))
                 .await?;
         Self::expect_status(status, "vm.remove-device")?;
+        // Drop the device from the persisted payload so a VMM respawn does
+        // not resurrect a volume the guest no longer owns.
+        persist_hot_removed_device(&vm_dir, device_id);
         Ok(())
     }
 
@@ -6553,6 +6781,8 @@ mod tests {
     use super::build_vm_create_payload;
     use super::cloud_init_meta_data;
     use super::parse_http_status;
+    use super::persist_hot_added_disk;
+    use super::persist_hot_removed_device;
     use super::persisted_serial_transport;
     use super::read_migration_http_response;
     use super::tcp_listener_present;
@@ -6571,6 +6801,79 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn hot_added_disk_is_persisted_for_respawn() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-hot");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            r#"{"cpus":1,"disks":[{"path":"/a.img","image_type":"Raw"}]}"#,
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
+            read_only: true,
+            id: Some("vol-hot".to_string()),
+            direct: true,
+        };
+        persist_hot_added_disk(&vm_dir, &params);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        let disks = persisted["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 2, "the hot-added disk must be appended");
+        let added = &disks[1];
+        assert_eq!(added["path"], "/mnt/chv-shared/vol-hot.img");
+        assert_eq!(added["id"], "vol-hot");
+        assert_eq!(added["readonly"], true);
+        assert_eq!(added["direct"], true);
+        assert_eq!(added["image_type"], "Raw");
+
+        // Re-appending the same disk is a no-op (idempotent replay).
+        persist_hot_added_disk(&vm_dir, &params);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["disks"].as_array().unwrap().len(), 2);
+
+        // A hot-remove drops exactly that device from the replayed payload.
+        persist_hot_removed_device(&vm_dir, "vol-hot");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        let disks = persisted["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0]["path"], "/a.img");
+    }
+
+    #[test]
+    fn hotplug_persistence_tolerates_missing_or_unparseable_config() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-missing");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-hot.img"),
+            read_only: false,
+            id: Some("vol-hot".to_string()),
+            direct: false,
+        };
+        // Missing config: warn-and-skip, never panic.
+        persist_hot_added_disk(&vm_dir, &params);
+        assert!(!vm_config_file(&vm_dir).exists());
+
+        // Unparseable config is left untouched.
+        std::fs::write(vm_config_file(&vm_dir), "not-json").unwrap();
+        persist_hot_added_disk(&vm_dir, &params);
+        persist_hot_removed_device(&vm_dir, "vol-hot");
+        assert_eq!(
+            std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+            "not-json"
+        );
+    }
 
     #[test]
     fn parse_http_status_extracts_200() {
@@ -11298,6 +11601,7 @@ mod tests {
                 "payload": { "kernel": "/tmp/kernel" },
                 "disks": [{
                     "path": "/mnt/chv-shared/vol-direct.img",
+                    "id": "5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c",
                     "image_type": "Raw",
                     "direct": true,
                 }],
@@ -11324,6 +11628,7 @@ mod tests {
                 "payload": { "kernel": "/tmp/kernel" },
                 "disks": [{
                     "path": "/mnt/chv-shared/vol-direct.img",
+                    "id": "5b0f3c7a-1d2e-4f6a-8b9c-0d1e2f3a4b5c",
                     "image_type": "Raw",
                 }],
                 "net": [],

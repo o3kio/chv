@@ -161,12 +161,25 @@ impl ProjectingCoreRuntime {
                     true
                 }
             }
+            // E07: a dynamic attach/detach changes the VM's durable topology,
+            // so the compatibility projection must apply it to the VM
+            // fragment and attachment axis — never leave the cache claiming
+            // the old disk set (a stale fragment would fail-open the
+            // buffered-I/O migration check for a just-attached nfs disk).
+            MutationCommand::AttachVolume { vm_id, attachment } => {
+                let mut cache = self.cache.lock().await;
+                cache.project_attach_disk(vm_id.as_str(), attachment)
+            }
+            MutationCommand::DetachVolume {
+                vm_id, storage_ref, ..
+            } => {
+                let mut cache = self.cache.lock().await;
+                cache.project_detach_disk(vm_id.as_str(), storage_ref)
+            }
             // Out-of-RC-lifecycle in M2.2a: these fail closed as Unsupported and
             // never reach a Succeeded outcome; if one somehow does, the
             // projection is a no-op (nothing to converge) rather than a failure.
             MutationCommand::UpdateVm { .. }
-            | MutationCommand::AttachVolume { .. }
-            | MutationCommand::DetachVolume { .. }
             | MutationCommand::AttachNetwork { .. }
             | MutationCommand::DetachNetwork { .. }
             | MutationCommand::SnapshotVm { .. }
@@ -627,6 +640,7 @@ mod tests {
                         image_type: None,
                         migratable: None,
                         direct: None,
+                        locator: None,
                     }];
                     def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
                         attachment_id: "nic-0".to_string(),
@@ -684,39 +698,12 @@ mod tests {
 
     #[tokio::test]
     async fn projection_noop_arms_leave_cache_untouched() {
-        use cellhv_core_types::StorageAttachmentRef;
         let f = fixture();
         let commands = [
             (
                 OperationKind::UpdateVm,
                 MutationCommand::UpdateVm {
                     definition: definition("vm-b"),
-                },
-            ),
-            (
-                OperationKind::AttachVolume,
-                MutationCommand::AttachVolume {
-                    vm_id: VmId::new("vm-b").unwrap(),
-                    attachment: StorageAttachmentRef {
-                        attachment_id: "vol-0".to_string(),
-                        storage_ref: "vol-0".to_string(),
-                        read_only: false,
-                        size_bytes: None,
-                        seed_from: None,
-                        backend_class: None,
-                        nfs_mount_path: None,
-                        nfs_fsid: None,
-                        image_type: None,
-                        migratable: None,
-                        direct: None,
-                    },
-                },
-            ),
-            (
-                OperationKind::DetachVolume,
-                MutationCommand::DetachVolume {
-                    vm_id: VmId::new("vm-b").unwrap(),
-                    attachment_id: "vol-0".to_string(),
                 },
             ),
             (
@@ -952,6 +939,94 @@ mod tests {
             cellhv_core_types::VolumeId::new(volume_id).unwrap(),
         );
         entry
+    }
+
+    #[tokio::test]
+    async fn attach_and_detach_project_into_the_vm_fragment_and_attachment_axis() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm(&definition("vm-a"), "1".to_string(), "core".to_string());
+        }
+        let attachment = cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "vol-1".to_owned(),
+            read_only: false,
+            size_bytes: Some(4096),
+            seed_from: None,
+            backend_class: Some("nfs".to_owned()),
+            nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+            nfs_fsid: Some("fsid-1".to_owned()),
+            image_type: Some("raw".to_owned()),
+            migratable: Some(true),
+            direct: Some(true),
+            locator: None,
+        };
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(entry(
+                OperationKind::AttachVolume,
+                "vm-a",
+                envelope(MutationCommand::AttachVolume {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment: attachment.clone(),
+                }),
+            ))
+            .await
+            .expect("attach projects over a Succeeded outcome");
+        {
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                    .expect("projected spec parses");
+            assert_eq!(spec.disks.len(), 1);
+            let disk = &spec.disks[0];
+            assert_eq!(disk.volume_id, "vol-1");
+            assert_eq!(disk.size_bytes, Some(4096));
+            assert_eq!(disk.direct, Some(true));
+            let nfs = disk.nfs.as_ref().expect("nfs identity survives projection");
+            assert_eq!(nfs.mount_path, "/mnt/chv-shared");
+            assert_eq!(nfs.fsid, "fsid-1");
+            assert_eq!(
+                cache
+                    .vm_attachment_state("vm-a")
+                    .expect("attachment state")
+                    .volume_ids,
+                vec!["vol-1".to_owned()]
+            );
+        }
+
+        wrapper
+            .execute(entry(
+                OperationKind::DetachVolume,
+                "vm-a",
+                envelope(MutationCommand::DetachVolume {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment_id: attachment.attachment_id.clone(),
+                    storage_ref: attachment.storage_ref.clone(),
+                }),
+            ))
+            .await
+            .expect("detach projects over a Succeeded outcome");
+        let cache = f.cache.lock().await;
+        let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).expect("utf8"))
+                .expect("projected spec parses");
+        assert!(
+            spec.disks.is_empty(),
+            "detach must remove the projected disk"
+        );
+        assert!(cache
+            .vm_attachment_state("vm-a")
+            .map(|state| state.volume_ids.is_empty())
+            .unwrap_or(true));
     }
 
     #[tokio::test]

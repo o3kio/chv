@@ -604,8 +604,9 @@ impl LifecycleServiceImplementation {
                     .unwrap_or("NFS_FACTS_STALE")
                     .trim()
                     .to_string();
+                let status = if code == "NFS_UID_MISMATCH" { 403 } else { 503 };
                 Err(ControlPlaneServiceError::ClusterApi {
-                    status: 503,
+                    status,
                     code,
                     message: reason,
                 })

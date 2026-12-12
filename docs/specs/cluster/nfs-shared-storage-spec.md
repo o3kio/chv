@@ -101,18 +101,28 @@ failure marks the export `Degraded` and blocks attach of its volumes.
 | Read-write | `mountinfo` `rw` + create/delete probe in `.chv/probe` | `NFS_READ_ONLY` |
 | Reachable | `statfs` within timeout; `ESTALE`/`EIO` fail | `NFS_EXPORT_UNREACHABLE` |
 | Same export identity | `statfs` `f_fsid` + source + configured `(server, path)` match the CP record | `NFS_EXPORT_IDENTITY_MISMATCH` |
-| Same mount path | CP record vs local, normalized | `NFS_PATH_MISMATCH` |
+| Same mount path | CP record vs local, normalized | `MIGRATION_DEST_PATH_MISMATCH` |
 | Free space | `statfs` free > `export.min_free_bytes` | `NFS_LOW_SPACE` (degrades) |
 
 The identity check prevents "same export" with one host on a different dataset.
 An `fsid` change after a rebuild is a **new export** (§9.6), never silently
 accepted.
 
+**Wire-code reconciliation.** The migration preflight emits the
+`MIGRATION_*` family defined in the live-migration contract. Two storage-profile
+names are aliases, not separate wire codes: `NFS_PATH_MISMATCH` is reported as
+`MIGRATION_DEST_PATH_MISMATCH`, and `NFS_BUFFERED_IO_NOT_MIGRATABLE` as
+`MIGRATION_DISK_BUFFERED_IO`. Operators and dashboards MUST match the
+`MIGRATION_*` code; the `NFS_*` names remain the storage-contract vocabulary.
+
 ### 5.4 UID/GID and root squash
 
 - The `chv` user MUST have the same numeric UID/GID on every host; validated by
-  comparing `st_uid`/`st_gid` of `.chv/probe`. Mismatch is `NFS_UID_MISMATCH`
-  and blocks attach on that host.
+  comparing `st_uid`/`st_gid` of `.chv/probe` across every fresh, eligible node.
+  A divergence is `NFS_UID_MISMATCH` and blocks placement on the divergent host
+  (the row stays eligible so the operator can repair one host). An absent
+  reported identity is not compared: pre-E07 agents and an unreadable owner
+  must not strand a mixed-version fleet.
 - Preferred server posture: `root_squash` on; files `0600`, directories `0700`,
   owned by `chv`. `no_root_squash` only on a dedicated storage network with a
   recorded exception, and it is a security-review finding.
@@ -171,11 +181,15 @@ the same qcow2 while the source holds it, so shared-storage migration fails at
    magic/extension disagreement is refused.
 4. **O_DIRECT is mandatory for migratable raw disks.** The persisted
    `vm.create` disk object MUST carry `direct=true`; preflight inspects the
-   persisted configuration and refuses otherwise with
-   `NFS_BUFFERED_IO_NOT_MIGRATABLE`. Buffered I/O on a shared export gives the
-   two hosts incoherent page caches; there is no NFS mount option that fixes
-   it. `cache=none` is a QEMU/CH disk concept, not an NFS mount option, and
-   MUST NOT appear in mount guidance.
+   applied/persisted configuration and refuses otherwise with
+   `MIGRATION_DISK_BUFFERED_IO` (storage-contract alias
+   `NFS_BUFFERED_IO_NOT_MIGRATABLE`). The check is fail-closed: an absent or
+   unparseable disk fragment is reported as `MIGRATION_DISK_SPEC_UNRESOLVED`,
+   never treated as "all direct", so an unprovable open mode cannot admit a
+   shared-storage transfer. Buffered I/O on a shared export gives the two hosts
+   incoherent page caches; there is no NFS mount option that fixes it.
+   `cache=none` is a QEMU/CH disk concept, not an NFS mount option, and MUST
+   NOT appear in mount guidance.
 
 ### 5.6 Single-writer lease
 
@@ -432,7 +446,8 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;
-the agent records the epoch in observed state. CP side: admin `exports` CRUD
+the agent records the epoch in observed state. CP side (planned, #893): admin
+`exports` CRUD
 (`export_id, server, export_path, mount_path, nfs_version, options, uid, gid,
 overcommit_ratio, enabled`); node inventory carries observed exports (identity
 hash, free bytes, health) so placement can refuse a node that cannot see the
@@ -443,9 +458,13 @@ export. Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
 ## 8. Data model
 
 - `exports(export_id PK, server, export_path, mount_path, nfs_version, options,
-  uid, gid, overcommit_ratio, enabled, created_at)`.
+  uid, gid, overcommit_ratio, enabled, created_at)` — **planned, not yet
+  implemented** (#893); the current store keeps per-node facts in
+  `node_nfs_mounts` and no portable `export_ref`.
 - Volume row: `storage_class = 'nfs'`, `storage_owner = 'legacy-stord'`,
-  `storage_pool_ref = export_id`, locator `nfs:<export_id>/<relative>`.
+  `storage_pool_ref = export_id`, locator `nfs:<export_id>/<relative>`
+  (planned #893; today the attach carrier resolves the node's absolute
+  `mount_path` + relative file instead).
 - `volume_lease_observed(volume_id, export_id, epoch, holder_node_id, state,
   expires_at, observed_at)` — the CP's projection; the lease file is
   authoritative.
@@ -481,7 +500,10 @@ the operator retries after inspecting which host holds the lease. A volume
 destroy is also refused while the lease is live: `NFS_LEASE_HELD` at accept and
 again at dispatch, so the holder must release (or the lease must expire) first.
 `fenced`/`suspect` rows refuse regardless of expiry and require operator
-reconciliation. A filesystem race cannot produce two winners because the
+reconciliation. The operator route requires the inspected holder + epoch, a
+second confirmation re-typing the holder (and, for `suspect`, echoing the
+durable `violation_reason`), and a recorded reason; it is an attestation, not a
+liveness probe. A filesystem race cannot produce two winners because the
 filesystem is not the arbiter (D-CL1).
 
 ### 9.4 Split-brain (two writers)
@@ -489,8 +511,13 @@ filesystem is not the arbiter (D-CL1).
 Possible only if the lease is bypassed (manual open) or export identity differs.
 The recorded `holder_node_id` refuses an attach by another live node. Resolution:
 stop the losing VM and use an audited, operator-only `force-release` after
-confirming the old holder dead — never automatic. A write canary/checksum is not
-a substitute for the lease.
+confirming the old holder dead — never automatic. The force-release is an
+operator **attestation**, not a mechanical proof: the API records who asserted
+what, but it cannot observe the holder's liveness. A partitioned holder can keep
+writing until its own renewal ladder self-pauses (the CP-unavailable rule in
+§5.6), so the dual-write window is bounded by that self-pause plus the epoch
+fence, not by the force-release call. A write canary/checksum is not a
+substitute for the lease.
 
 ### 9.5 ENOSPC
 
@@ -548,21 +575,35 @@ never transfers authority.
 
 ### 9.8 Known v1 limitations
 
-- **Attaching an existing `nfs` volume is not wired end to end.** The CP attach
-  carrier (`volume_attach_spec_json`, the #379 PR 2 shape) still sends only
-  `{"backend_class": ...}`, so an `nfs` attach reaches the agent without the
-  export identity and is refused by the locator contract (`invalid argument:
-  nfs_mount_path`). The agent parses and honours an `nfs` block when a caller
-  supplies one, and the lease gate sits in front of the same open either way,
-  but no CP path supplies it yet. E09's standby-create handoff owns the
-  attach/detach surface; until then `nfs` lifecycle in practice is create +
-  open-at-boot + destroy, which is what the lab lane exercises.
+- **Portable `export_ref` identity is not implemented.** A volume still
+  records the per-node resolved mount path and `fsid`; there is no
+  control-plane export registry, stable `export_ref`, or resolver that would
+  let the same volume be re-placed on a host whose mount path differs. The
+  work is specified in the storage-profile contract (§4 rule 2) and tracked as
+  the single remaining #893 blocker; E08 must not invent a second locator
+  model. It does not block the single-export deployment this spec documents,
+  where every host mounts the same absolute path.
+- **Attach/detach is wired through the Core journal in `core-managed` mode.**
+  The CP attach carrier already supplies the validated `nfs` block; the agent
+  now translates `AttachVolume`/`DetachVolume` into durable Core mutations, the
+  authority appends/removes the attachment, and the executor opens under the
+  lease, hot-plugs via `add_disk`, and removes the device before closing and
+  releasing. A typical stopped VM still keeps its lease (next bullet), and a
+  forced detach is refused in Core mode rather than silently downgraded. The
+  legacy (non-Core) path is unchanged. Multi-host attach/detach verification
+  remains part of the pending 3-node lane.
 - **A stopped VM keeps its volume lease.** `DetachVolume` and `DeleteVolume`
   release after a confirmed close, but a plain `StopVm` does not: the epoch
   stays owned until something detaches or deletes the volume. That is the
   conservative direction (the export may still hold the session) and it is
   deliberate for v1 — cross-node handoff of a live lease is owned by E09's
   planned-source-stop + CP `activate` cutover, not by `StopVm`.
+- **Packaged units still need an operator `ReadWritePaths` drop-in.** The
+  packaged `chv-stord`/`chv-agent` units do not grant an arbitrary export path
+  under `ProtectSystem=strict`; without the §5.4.1 drop-in the probe fails
+  `EROFS` and the class is never advertised. The requirement is intentional
+  (the units cannot guess the operator's mount path), but it means an `nfs`
+  deployment is not complete until both units carry the drop-in.
 
 ## 10. Security
 

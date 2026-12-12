@@ -81,7 +81,12 @@ pub enum MutationCommand {
     },
     DetachVolume {
         vm_id: VmId,
+        /// The attachment being removed (the CH disk / device id).
         attachment_id: String,
+        /// The backing volume id (stord session identity). Carried so the
+        /// effector can detach+close without deriving it from the attachment
+        /// id, whose equality is only a legacy convention.
+        storage_ref: String,
     },
     AttachNetwork {
         vm_id: VmId,
@@ -870,19 +875,65 @@ impl OperationService {
                 RequestedPowerState::Stopped,
             )?)),
             MutationCommand::AttachVolume { vm_id, attachment } => {
-                let _ = (vm_id, attachment);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                // E07: dynamic attach is a dedicated attachment operation.
+                // The command carries the validated storage attachment; the
+                // authority builds the next VM definition by appending it so
+                // the durable desired topology changes through the journal,
+                // never through an inline side effect.
+                attachment
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                let mut current = self.store.get_vm(vm_id)?;
+                if current
+                    .storage
+                    .iter()
+                    .any(|item| item.attachment_id == attachment.attachment_id)
+                {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "attachment {} is already attached to vm {}",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+                // One volume is one writable backing: a second attachment
+                // row for the same `storage_ref` would open the same file
+                // twice. Refuse at the authority so it never reaches stord.
+                if current
+                    .storage
+                    .iter()
+                    .any(|item| item.storage_ref == attachment.storage_ref)
+                {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "volume {} is already attached to vm {}",
+                        attachment.storage_ref, vm_id
+                    )));
+                }
+                current.storage.push(attachment.clone());
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
             }
             MutationCommand::DetachVolume {
                 vm_id,
                 attachment_id,
+                ..
             } => {
-                let _ = (vm_id, attachment_id);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                // E07: a detach is the dedicated removal operation. Refuse an
+                // attachment this VM does not carry rather than journaling a
+                // no-op that claims to have removed something.
+                let mut current = self.store.get_vm(vm_id)?;
+                let before = current.storage.len();
+                current
+                    .storage
+                    .retain(|item| item.attachment_id != *attachment_id);
+                if current.storage.len() == before {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "attachment {attachment_id} is not attached to vm {vm_id}"
+                    )));
+                }
+                current.resource_version = expected_next(expected)?;
+                Ok(Some(current))
             }
             MutationCommand::AttachNetwork { vm_id, attachment } => {
                 let _ = (vm_id, attachment);
@@ -1690,6 +1741,115 @@ mod tests {
             .submit(submission(detach_cmd, "op-3", "detach", 1))
             .unwrap_err();
         assert!(err.to_string().contains("unsupported for Core M1"));
+    }
+
+    #[test]
+    fn volume_attach_detach_build_the_next_topology_through_the_journal() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-1",
+                "create",
+                1,
+            ))
+            .unwrap();
+
+        let attachment = cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "vol-1".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        };
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-2",
+                "attach",
+                1,
+            ))
+            .unwrap();
+        let after_attach = service.vm(&vm_id).unwrap();
+        assert_eq!(after_attach.storage, vec![attachment.clone()]);
+        assert_eq!(after_attach.resource_version.get(), 2);
+
+        // Re-attaching the same attachment is refused, not silently journaled.
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-3",
+                "attach-again",
+                2,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("is already attached"), "{err}");
+
+        // The same backing volume under a different device id is the same
+        // writable file; it is refused too.
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::StorageAttachmentRef {
+                        attachment_id: "disk-2".to_owned(),
+                        ..attachment.clone()
+                    },
+                },
+                "op-3b",
+                "attach-second-id",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("volume vol-1 is already attached"),
+            "{err}"
+        );
+
+        // Detaching an attachment the VM does not carry is refused.
+        let err = service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "disk-missing".to_owned(),
+                    storage_ref: "vol-missing".to_owned(),
+                },
+                "op-4",
+                "detach-missing",
+                2,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("is not attached"), "{err}");
+
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "disk-1".to_owned(),
+                    storage_ref: "vol-1".to_owned(),
+                },
+                "op-5",
+                "detach",
+                2,
+            ))
+            .unwrap();
+        assert!(service.vm(&vm_id).unwrap().storage.is_empty());
     }
 
     #[test]

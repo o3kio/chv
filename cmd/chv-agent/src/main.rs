@@ -3478,6 +3478,7 @@ mod tests {
                 image_type: Some("raw".to_string()),
                 migratable: Some(true),
                 direct: Some(true),
+                locator: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "vm-1-net-0".to_string(),
