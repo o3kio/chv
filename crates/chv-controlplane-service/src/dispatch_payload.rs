@@ -34,9 +34,30 @@ pub(crate) fn coredump_destination_discriminator(destination: &str) -> String {
 
 /// The last `:`-separated segment of the idempotency key.
 ///
-/// A caller-supplied `meta.operation_id` produces `request:<id>`, which does
-/// not carry a payload discriminator. Callers parse the expected prefix and
-/// fail closed when it is absent instead of dispatching a default value.
+/// This is right for the fixed-shape `size=`/`force=` tokens. A caller-supplied
+/// `meta.operation_id` produces `request:<id>`, which does not carry a payload
+/// discriminator. Callers parse the expected prefix and fail closed when it is
+/// absent instead of dispatching a default value.
 pub(crate) fn idempotency_discriminator(idempotency_key: &str) -> &str {
     idempotency_key.rsplit(':').next().unwrap_or("")
+}
+
+/// Recover a pre-fix coredump destination from the idempotency key.
+///
+/// The path is everything after the first `:destination=` delimiter, not just
+/// the last `:`-separated segment: a real destination may contain colons (for
+/// example `/var/lib/chv/core:vm:1`), and last-segment parsing would recover
+/// only `1`. The accept key shape is
+/// `<Type>:<node>:<resource>:<generation>:destination=<path>`, and the type
+/// prefix cannot contain `:destination=`.
+pub(crate) fn coredump_destination_from_key(idempotency_key: &str) -> Option<&str> {
+    idempotency_key
+        .split_once(":destination=")
+        .map(|(_, destination)| destination)
+}
+
+/// A coredump destination is a bare absolute filesystem path; the agent
+/// builds `file://{destination}` from it, so a relative path is invalid.
+pub(crate) fn is_absolute_coredump_destination(destination: &str) -> bool {
+    std::path::Path::new(destination).is_absolute()
 }

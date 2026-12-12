@@ -297,11 +297,16 @@ fn dispatch_payload_value<'a>(
 /// #935: `ResizeVolume` dispatches the requested size from
 /// `operations.correlation_id` (`size=<bytes>`), falling back to the
 /// pre-fix idempotency discriminator only when the column is NULL.
-fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<u64> {
-    dispatch_payload_value(correlation_id, idempotency_key)
+///
+/// The value must fit `i64`: accept persists `resize_to_bytes` and success
+/// persistence writes `volumes.capacity_bytes` as `i64`, so dispatching a
+/// larger `u64` would apply a resize the control plane can never record.
+fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<i64> {
+    let bytes = dispatch_payload_value(correlation_id, idempotency_key)
         .strip_prefix(crate::dispatch_payload::RESIZE_SIZE_PREFIX)?
         .parse::<u64>()
-        .ok()
+        .ok()?;
+    i64::try_from(bytes).ok()
 }
 
 /// #935: `RebootVm` dispatches `force` from `operations.correlation_id`
@@ -320,19 +325,23 @@ fn reboot_payload_force(correlation_id: Option<&str>, idempotency_key: &str) -> 
 
 /// #935: `CoredumpVm` dispatches the destination from
 /// `operations.correlation_id` verbatim (the bare path, matching
-/// `SnapshotVm`/`RestoreSnapshot`). Only a NULL column falls back to stripping
-/// the `destination=` prefix from the pre-fix idempotency discriminator; a
-/// non-NULL payload is never stripped, because a real path may legitimately
-/// start with `destination=`.
+/// `SnapshotVm`/`RestoreSnapshot`). Only a NULL column falls back to the
+/// pre-fix `destination=` discriminator; a non-NULL payload is never stripped,
+/// because a real path may legitimately start with `destination=`.
+///
+/// The resolved value must be an absolute path. That rejects the ambiguous
+/// pre-fix caller-id fallback (`correlation_id = meta.operation_id`) and keeps
+/// a bare operation id or a relative path from ever reaching the agent, which
+/// would otherwise build `file://{destination}`.
 fn coredump_payload_destination<'a>(
     correlation_id: Option<&'a str>,
     idempotency_key: &'a str,
 ) -> Option<&'a str> {
-    match correlation_id {
-        Some(value) => Some(value),
-        None => crate::dispatch_payload::idempotency_discriminator(idempotency_key)
-            .strip_prefix(crate::dispatch_payload::COREDUMP_DESTINATION_PREFIX),
-    }
+    let destination = match correlation_id {
+        Some(value) => value,
+        None => crate::dispatch_payload::coredump_destination_from_key(idempotency_key)?,
+    };
+    crate::dispatch_payload::is_absolute_coredump_destination(destination).then_some(destination)
 }
 
 /// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
@@ -1569,16 +1578,21 @@ impl Orchestrator {
             status: OperationStatus::Failed,
             error_code: Some(DISPATCH_PAYLOAD_MISSING_ERROR_CODE.into()),
             error_message: Some(format!(
-                "{} operation {} has no dispatch payload: correlation_id is NULL and \
-                 idempotency_key '{}' has no '{}' discriminator",
-                row.operation_type, row.operation_id, row.idempotency_key, expected_discriminator
+                "{} operation {} has no valid dispatch payload: correlation_id is NULL or not a \
+                 valid '{}' value, and idempotency_key '{}' has no usable discriminator",
+                row.operation_type, row.operation_id, expected_discriminator, row.idempotency_key
             )),
             observed_generation: None,
             updated_by: Some("orchestrator".into()),
             updated_unix_ms: now_unix_ms(),
         };
-        self.operation_repo
-            .update_status(&status_update)
+        // The row left `Accepted`/`Running` while it was being dispatched if a
+        // concurrent tombstone (or reaper) already terminalised it. Never
+        // rewrite a terminal row, especially a `Failed/NODE_REMOVED`: the
+        // removal cause is authoritative and this dispatch never ran.
+        let applied = self
+            .operation_repo
+            .complete_if_active(&status_update)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!(
@@ -1586,6 +1600,15 @@ impl Orchestrator {
                     row.operation_id
                 ),
             })?;
+        if !applied {
+            info!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                idempotency_key = %row.idempotency_key,
+                "operation is no longer active; leaving its terminal state untouched after a missing dispatch payload"
+            );
+            return Ok(());
+        }
         warn!(
             operation_id = %row.operation_id,
             operation_type = %row.operation_type,
@@ -1904,7 +1927,9 @@ impl Orchestrator {
                         node_id,
                         &row.resource_id,
                         &generation,
-                        new_size,
+                        // `resize_payload_bytes` bounds this to `i64::MAX`, so
+                        // the cast back to the wire `u64` is lossless.
+                        new_size as u64,
                         &row.operation_id,
                         None,
                     )
@@ -2694,7 +2719,6 @@ impl Orchestrator {
                 if accepted && row.operation_type == "ResizeVolume" {
                     if let Some(new_size) =
                         resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
-                            .and_then(|bytes| i64::try_from(bytes).ok())
                     {
                         let volume_id = &row.resource_id;
                         if let Err(e) =
@@ -7480,6 +7504,120 @@ mod tests {
         );
     }
 
+    /// #935 review: `i64::MAX` is the largest resize the control plane can
+    /// persist, and it must round-trip to the agent unchanged.
+    #[tokio::test]
+    async fn resize_volume_accepts_and_dispatches_i64_max() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-max").await;
+        seed_volume(&pool, "vol-resize-max", "node-resize-max").await;
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let requested_size = i64::MAX as u64;
+        lifecycle
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-resize-max".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-resize-max".into(),
+                    volume_id: "vol-resize-max".into(),
+                    new_size_bytes: requested_size,
+                },
+                None,
+            )
+            .await
+            .expect("i64::MAX must be accepted");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-max", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the resize must dispatch once: {calls:?}");
+        assert_eq!(calls[0].new_size_bytes, requested_size);
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-resize-max'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, i64::MAX);
+    }
+
+    /// #935 review: a resize above `i64::MAX` cannot be persisted, so accept
+    /// rejects it before journaling instead of wrapping `resize_to_bytes`.
+    #[tokio::test]
+    async fn resize_volume_rejects_a_size_above_i64_max() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-overflow").await;
+        seed_volume(&pool, "vol-resize-overflow", "node-resize-overflow").await;
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+
+        let result = lifecycle
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-resize-overflow".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-resize-overflow".into(),
+                    volume_id: "vol-resize-overflow".into(),
+                    new_size_bytes: i64::MAX as u64 + 1,
+                },
+                None,
+            )
+            .await;
+        match result {
+            Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
+                assert!(message.contains("maximum persistable"), "got: {message}");
+            }
+            other => panic!("a size above i64::MAX must be rejected, got {other:?}"),
+        }
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, 0, "a rejected resize journals no operation");
+    }
+
     /// #935: an accepted `RebootVm` must carry `force` in the dispatch
     /// payload, not only in the dedupe key.
     #[tokio::test]
@@ -7629,6 +7767,106 @@ mod tests {
         );
     }
 
+    /// #935 review: an empty coredump destination is invalid on the wire (the
+    /// agent builds `file://{destination}`), so accept must reject it before
+    /// journaling rather than leaving `correlation_id` open to the caller-id
+    /// fallback.
+    #[tokio::test]
+    async fn coredump_vm_rejects_an_empty_destination() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-empty").await;
+        seed_vm(&pool, "vm-core-empty", "node-core-empty").await;
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+
+        let result = lifecycle
+            .coredump_vm(proto::CoredumpVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: String::new(),
+                    requested_by: "test".into(),
+                    target_node_id: "node-core-empty".into(),
+                    desired_state_version: "1".into(),
+                    request_unix_ms: 1000,
+                }),
+                node_id: "node-core-empty".into(),
+                vm_id: "vm-core-empty".into(),
+                destination: String::new(),
+            })
+            .await;
+        match result {
+            Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
+                assert!(message.contains("empty"), "got: {message}");
+            }
+            other => panic!("empty destination must be rejected, got {other:?}"),
+        }
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'CoredumpVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations, 0,
+            "a rejected destination journals no operation"
+        );
+    }
+
+    /// #935 review: a relative coredump destination cannot be built into a
+    /// `file://` URL, so accept rejects it.
+    #[tokio::test]
+    async fn coredump_vm_rejects_a_relative_destination() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-relative").await;
+        seed_vm(&pool, "vm-core-relative", "node-core-relative").await;
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+
+        let result = lifecycle
+            .coredump_vm(proto::CoredumpVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: String::new(),
+                    requested_by: "test".into(),
+                    target_node_id: "node-core-relative".into(),
+                    desired_state_version: "1".into(),
+                    request_unix_ms: 1000,
+                }),
+                node_id: "node-core-relative".into(),
+                vm_id: "vm-core-relative".into(),
+                destination: "coredumps/vm-core-relative.core".into(),
+            })
+            .await;
+        match result {
+            Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
+                assert!(message.contains("absolute"), "got: {message}");
+            }
+            other => panic!("relative destination must be rejected, got {other:?}"),
+        }
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'CoredumpVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations, 0,
+            "a rejected destination journals no operation"
+        );
+    }
+
     /// #935 backward compatibility: a genuine pre-fix `ResizeVolume` row has
     /// `correlation_id` NULL and carries the size only as the `size=`
     /// discriminator in `idempotency_key`. An already-claimed row must
@@ -7672,6 +7910,105 @@ mod tests {
         assert_eq!(
             calls[0].new_size_bytes, 8192,
             "the pre-fix size= discriminator is the dispatch payload fallback"
+        );
+    }
+
+    /// #935 review: a legacy row at exactly `i64::MAX` is persistable and
+    /// still dispatches unchanged.
+    #[tokio::test]
+    async fn pre_fix_resize_at_i64_max_dispatches() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-prefix-max").await;
+        seed_volume(&pool, "vol-resize-prefix-max", "node-resize-prefix-max").await;
+        let discriminator = format!("size={}", i64::MAX);
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-resize-prefix-max",
+            "node-resize-prefix-max",
+            "Volume",
+            "vol-resize-prefix-max",
+            "ResizeVolume",
+            Some(&discriminator),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-prefix-max", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the boundary row must dispatch: {calls:?}");
+        assert_eq!(calls[0].new_size_bytes, i64::MAX as u64);
+    }
+
+    /// #935 review: a legacy row above `i64::MAX` cannot be persisted, so it
+    /// must fail closed rather than send an unrecordable resize.
+    #[tokio::test]
+    async fn pre_fix_resize_above_i64_max_fails_closed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-prefix-overflow").await;
+        seed_volume(
+            &pool,
+            "vol-resize-prefix-overflow",
+            "node-resize-prefix-overflow",
+        )
+        .await;
+        let discriminator = format!("size={}", i64::MAX as u64 + 1);
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-resize-prefix-overflow",
+            "node-resize-prefix-overflow",
+            "Volume",
+            "vol-resize-prefix-overflow",
+            "ResizeVolume",
+            Some(&discriminator),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-prefix-overflow", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE operation_id = 'op-resize-prefix-overflow'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation row");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_PAYLOAD_MISSING"));
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "an unpersistable legacy size must never reach the agent"
         );
     }
 
@@ -7728,9 +8065,10 @@ mod tests {
         );
     }
 
-    /// #935: a non-NULL coredump payload is dispatched verbatim even when the
-    /// path itself starts with `destination=`; only the NULL fallback strips
-    /// that prefix from the idempotency key.
+    /// #935: a non-NULL coredump payload is dispatched verbatim, payload-first;
+    /// only the NULL fallback reads the `destination=` discriminator from the
+    /// idempotency key. Round 2 additionally requires the payload to be an
+    /// absolute path.
     #[tokio::test]
     async fn coredump_payload_is_dispatched_verbatim() {
         let pool = create_test_pool().await;
@@ -7745,9 +8083,11 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
-        let payload = "destination=/var/lib/chv/coredumps/verbatim.core";
+        let payload = "/var/lib/chv/coredumps/destination=verbatim.core";
         sqlx::query(
-            "UPDATE operations SET correlation_id = ? WHERE operation_id = 'op-core-verbatim'",
+            "UPDATE operations SET correlation_id = ?, \
+             idempotency_key = 'CoredumpVm:node-core-verbatim:vm-core-verbatim:1:destination=/tmp/other.core' \
+             WHERE operation_id = 'op-core-verbatim'",
         )
         .bind(payload)
         .execute(&pool)
@@ -7776,7 +8116,7 @@ mod tests {
         assert_eq!(calls.len(), 1, "the row must dispatch: {calls:?}");
         assert_eq!(
             calls[0].destination, payload,
-            "a non-NULL payload must not have the destination= prefix stripped"
+            "a non-NULL payload must be dispatched verbatim, not read or stripped from the key"
         );
     }
 
@@ -8123,6 +8463,114 @@ mod tests {
         );
     }
 
+    /// #935 review: a pre-fix coredump key may contain colons in the path.
+    /// Recovery must keep everything after the `:destination=` delimiter, not
+    /// just the last `:`-separated segment.
+    #[tokio::test]
+    async fn pre_fix_coredump_preserves_colons_in_the_destination() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-colon").await;
+        seed_vm(&pool, "vm-core-colon", "node-core-colon").await;
+        let destination = "/var/lib/chv/core:vm:1";
+        let discriminator = format!("destination={destination}");
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-core-colon",
+            "node-core-colon",
+            "Vm",
+            "vm-core-colon",
+            "CoredumpVm",
+            Some(&discriminator),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-colon", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the pre-fix row must dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].destination, destination,
+            "the colon-containing path must be recovered in full"
+        );
+    }
+
+    /// #935 review: a legacy caller-id coredump row (`request:<id>` key,
+    /// `correlation_id = <id>`) must not dispatch the operation id as a
+    /// destination; a non-absolute correlation fails closed.
+    #[tokio::test]
+    async fn legacy_coredump_caller_id_fails_closed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-caller").await;
+        seed_vm(&pool, "vm-core-caller", "node-core-caller").await;
+        seed_accepted_op(
+            &pool,
+            "op-core-caller",
+            "Vm",
+            "vm-core-caller",
+            "CoredumpVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET idempotency_key = 'request:caller-op-core', \
+             correlation_id = 'caller-op-core' WHERE operation_id = 'op-core-caller'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the legacy caller-id row");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-caller", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-core-caller'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation row");
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("DISPATCH_PAYLOAD_MISSING"),
+            "a caller id is not a coredump destination"
+        );
+        assert!(
+            agent.coredump_calls.lock().unwrap().is_empty(),
+            "the caller id must never reach the agent as a destination"
+        );
+    }
+
     /// #935 fail-closed: a NULL `correlation_id` with no payload discriminator
     /// cannot be reconstructed. Every affected surface must terminalise with
     /// `DISPATCH_PAYLOAD_MISSING` instead of dispatching the historical
@@ -8193,6 +8641,75 @@ mod tests {
         assert!(agent.resize_calls.lock().unwrap().is_empty());
         assert!(agent.reboot_calls.lock().unwrap().is_empty());
         assert!(agent.coredump_calls.lock().unwrap().is_empty());
+    }
+
+    /// #935 review: the missing-payload terminal write is active-only. If a
+    /// concurrent tombstone already wrote `Failed/NODE_REMOVED` after the
+    /// claim, the fail-closed path must leave that authoritative cause
+    /// untouched.
+    #[tokio::test]
+    async fn missing_payload_does_not_overwrite_a_terminal_node_removed_row() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-payload-terminal").await;
+        seed_volume(&pool, "vol-payload-terminal", "node-payload-terminal").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-payload-terminal",
+            "node-payload-terminal",
+            "Volume",
+            "vol-payload-terminal",
+            "ResizeVolume",
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed', error_code = 'NODE_REMOVED', \
+             error_message = 'node removed while dispatching' \
+             WHERE operation_id = 'op-payload-terminal'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the concurrent terminal row");
+
+        let row = AcceptedOperationRow {
+            operation_id: "op-payload-terminal".into(),
+            idempotency_key: "ResizeVolume:node-payload-terminal:vol-payload-terminal:1".into(),
+            operation_type: "ResizeVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-payload-terminal".into(),
+            desired_generation: Some(1),
+            expected_generation: Some(1),
+            node_id: Some("node-payload-terminal".into()),
+            correlation_id: None,
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        test_orchestrator(&pool, "/tmp/payload-terminal-{node_id}.sock")
+            .fail_missing_dispatch_payload(&row, crate::dispatch_payload::RESIZE_SIZE_PREFIX)
+            .await
+            .expect("the guarded terminal write must succeed without applying");
+
+        let (status, error_code, error_message): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, error_code, error_message FROM operations \
+                 WHERE operation_id = 'op-payload-terminal'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("operation row");
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("NODE_REMOVED"),
+            "the concurrent removal cause must survive the missing-payload attempt"
+        );
+        assert_eq!(
+            error_message.as_deref(),
+            Some("node removed while dispatching")
+        );
     }
 
     /// #533 (the #513 design's DP2 locator guard, §8): the

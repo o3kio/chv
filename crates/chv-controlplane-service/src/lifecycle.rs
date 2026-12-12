@@ -2090,6 +2090,18 @@ impl LifecycleService for LifecycleServiceImplementation {
         // discriminator left the column NULL and dispatched a resize to zero
         // bytes. The payload has the same shape as the discriminator, and the
         // idempotency key still includes it.
+        //
+        // `resize_to_bytes` and `volumes.capacity_bytes` are stored as `i64`,
+        // while the wire field is `u64`. Reject a size the control plane
+        // cannot persist instead of wrapping it at accept or silently skipping
+        // the post-dispatch capacity update.
+        let new_size_bytes = i64::try_from(request.new_size_bytes).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "resize size {} bytes exceeds the maximum persistable value {}",
+                request.new_size_bytes,
+                i64::MAX
+            ))
+        })?;
         let size_discriminator =
             crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
         let (operation_id, desired_generation, operation_created) = self
@@ -2115,7 +2127,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_status: None,
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
-                        resize_to_bytes: Some(request.new_size_bytes as i64),
+                        resize_to_bytes: Some(new_size_bytes),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -3374,10 +3386,24 @@ impl LifecycleService for LifecycleServiceImplementation {
         // `destination=<path>` discriminator left the column NULL and
         // dispatched an empty destination. The idempotency key keeps the
         // prefixed discriminator; the dispatch payload is the bare path.
+        //
+        // The agent builds `file://{destination}`, so an empty or relative
+        // path is invalid on the wire. Reject it here instead of journaling an
+        // operation that can only fail, and never leave the column open to the
+        // caller-id fallback (`meta.operation_id` is not a destination).
+        if request.destination.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "coredump destination must not be empty".into(),
+            ));
+        }
+        if !crate::dispatch_payload::is_absolute_coredump_destination(&request.destination) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "coredump destination must be an absolute path, got {:?}",
+                request.destination
+            )));
+        }
         let destination_discriminator =
             crate::dispatch_payload::coredump_destination_discriminator(&request.destination);
-        let destination_payload =
-            (!request.destination.is_empty()).then(|| request.destination.clone());
         let (operation_id, _, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "CoredumpVm",
@@ -3386,13 +3412,11 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(vm_id.clone()),
                 &meta,
                 Some(destination_discriminator),
-                destination_payload.clone(),
+                Some(request.destination.clone()),
             )
             .await?;
-        if let Some(payload) = destination_payload {
-            self.backfill_dispatch_payload(&operation_id, operation_created, &payload)
-                .await?;
-        }
+        self.backfill_dispatch_payload(&operation_id, operation_created, &request.destination)
+            .await?;
 
         self.accept_operation(&operation_id).await?;
 
