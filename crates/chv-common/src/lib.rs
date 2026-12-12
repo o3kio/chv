@@ -2,6 +2,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const OPERATION_ID_METADATA_KEY: &str = "x-operation-id";
 
+/// Status strings an agent returns in `AckResponse.result.status`.
+///
+/// Defined once so the agent producers and the control-plane consumer cannot
+/// drift: `ok` is a completed (or, for submit-only lifecycle verbs, accepted)
+/// dispatch, `in_progress` means a core-managed async operation is still
+/// `Accepted`/`Running` and must be polled by re-dispatch, and `failed` is a
+/// terminal executor failure whose journaled `error_code` the control plane
+/// persists (#938).
+pub const ACK_STATUS_OK: &str = "ok";
+pub const ACK_STATUS_IN_PROGRESS: &str = "in_progress";
+pub const ACK_STATUS_FAILED: &str = "failed";
+
 /// Audience bound into every short-lived console ticket (#660, #662).
 ///
 /// Domain separation between the console endpoint and the rest of the API:
