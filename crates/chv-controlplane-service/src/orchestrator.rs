@@ -271,6 +271,40 @@ fn stale_generation_status_update(
 /// authority), so a verbatim retry can never succeed.
 const UNSUPPORTED_BY_AGENT_ERROR_CODE: &str = "UNSUPPORTED_BY_AGENT";
 
+/// #935: `ResizeVolume` dispatches the requested size from
+/// `operations.correlation_id`, which the accept path populates as
+/// `size=<bytes>`. Earlier rows used the discriminator only, but it has the
+/// same shape, so this parse remains the backward-compatible fallback.
+fn resize_payload_bytes(correlation_id: Option<&str>) -> u64 {
+    correlation_id
+        .and_then(|value| value.strip_prefix("size="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// #935: `RebootVm` dispatches `force` from `operations.correlation_id`. New
+/// rows carry exactly `force=<bool>`; pre-fix rows may have embedded the
+/// discriminator in a larger token, which the historical dispatcher matched
+/// with `contains`.
+fn reboot_payload_force(correlation_id: Option<&str>) -> bool {
+    let Some(value) = correlation_id else {
+        return false;
+    };
+    match value.strip_prefix("force=") {
+        Some(flag) => flag == "true",
+        None => value.contains("force=true"),
+    }
+}
+
+/// #935: `CoredumpVm` dispatches the destination from
+/// `operations.correlation_id`. New rows carry the destination verbatim; a
+/// pre-fix row may only carry the accept discriminator
+/// (`destination=<path>`), so strip that prefix as the legacy fallback.
+fn coredump_payload_destination(correlation_id: Option<&str>) -> &str {
+    let value = correlation_id.unwrap_or("");
+    value.strip_prefix("destination=").unwrap_or(value)
+}
+
 /// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
 /// *fresh* `available_bytes`. The freshness bound is already enforced by the
 /// dispatch gate before this runs, so this is the binding capacity check
@@ -1650,11 +1684,7 @@ impl Orchestrator {
                     .await
             }
             "RebootVm" => {
-                let force_reboot = row
-                    .correlation_id
-                    .as_deref()
-                    .map(|s| s.contains("force=true"))
-                    .unwrap_or(false);
+                let force_reboot = reboot_payload_force(row.correlation_id.as_deref());
                 client
                     .reboot_vm(
                         node_id,
@@ -1774,12 +1804,7 @@ impl Orchestrator {
                     .await
             }
             "ResizeVolume" => {
-                let new_size = row
-                    .correlation_id
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix("size="))
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let new_size = resize_payload_bytes(row.correlation_id.as_deref());
                 client
                     .resize_volume(
                         node_id,
@@ -2138,7 +2163,7 @@ impl Orchestrator {
                     .await
             }
             "CoredumpVm" => {
-                let destination = row.correlation_id.as_deref().unwrap_or("");
+                let destination = coredump_payload_destination(row.correlation_id.as_deref());
                 client
                     .coredump_vm(
                         node_id,
@@ -5375,6 +5400,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-792", agent.clone());
 
@@ -5480,6 +5506,7 @@ mod tests {
             // #792: reuse the delete knob; Unimplemented is a terminal
             // refusal the tick's retry arm deliberately bypasses.
             delete_status: tonic::Status::unimplemented("vm delete is unsupported"),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-792f", agent.clone());
 
@@ -7182,6 +7209,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-att", agent.clone());
 
@@ -7221,6 +7249,383 @@ mod tests {
                     .expect("op status");
             assert_eq!(status, "Succeeded", "{op_id} must converge");
         }
+    }
+
+    /// #935: an accepted `ResizeVolume` must carry the requested size in
+    /// `operations.correlation_id` and dispatch it. Before the fix the size
+    /// lived only in the idempotency discriminator, so the column stayed NULL
+    /// and the orchestrator dispatched a resize to zero bytes.
+    #[tokio::test]
+    async fn resize_volume_accept_dispatches_the_requested_size() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-935").await;
+        seed_volume(&pool, "vol-resize-935", "node-resize-935").await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let requested_size = 42 * 1024 * 1024 * 1024_u64;
+        let ack = lifecycle
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-resize-935".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-resize-935".into(),
+                    volume_id: "vol-resize-935".into(),
+                    new_size_bytes: requested_size,
+                },
+                None,
+            )
+            .await
+            .expect("resize must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlated: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("resize operation");
+        assert_eq!(
+            correlated.as_deref(),
+            Some(format!("size={requested_size}").as_str()),
+            "the accept must write the dispatch payload on the operation row"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-935", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the resize must dispatch once: {calls:?}");
+        assert_eq!(
+            calls[0].new_size_bytes, requested_size,
+            "the agent must receive the size from the request payload"
+        );
+    }
+
+    /// #935: an accepted `RebootVm` must carry `force` in the dispatch
+    /// payload, not only in the dedupe key.
+    #[tokio::test]
+    async fn reboot_vm_accept_dispatches_the_force_flag() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-reboot-935").await;
+        seed_vm(&pool, "vm-reboot-935", "node-reboot-935").await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let ack = lifecycle
+            .reboot_vm(
+                proto::RebootVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-reboot-935".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-reboot-935".into(),
+                    vm_id: "vm-reboot-935".into(),
+                    force: true,
+                },
+                None,
+            )
+            .await
+            .expect("reboot must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlated: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_type = 'RebootVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("reboot operation");
+        assert_eq!(
+            correlated.as_deref(),
+            Some("force=true"),
+            "the accept must write the dispatch payload on the operation row"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-reboot-935", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.reboot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the reboot must dispatch once: {calls:?}");
+        assert!(
+            calls[0].force,
+            "the agent must receive force=true from the request payload"
+        );
+    }
+
+    /// #935: an accepted `CoredumpVm` must carry the destination verbatim in
+    /// the dispatch payload; the idempotency key keeps the
+    /// `destination=<path>` discriminator.
+    #[tokio::test]
+    async fn coredump_vm_accept_dispatches_the_destination() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-935").await;
+        seed_vm(&pool, "vm-core-935", "node-core-935").await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let destination = "/var/lib/chv/coredumps/vm-core-935.core";
+        let ack = lifecycle
+            .coredump_vm(proto::CoredumpVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: String::new(),
+                    requested_by: "test".into(),
+                    target_node_id: "node-core-935".into(),
+                    desired_state_version: "1".into(),
+                    request_unix_ms: 1000,
+                }),
+                node_id: "node-core-935".into(),
+                vm_id: "vm-core-935".into(),
+                destination: destination.into(),
+            })
+            .await
+            .expect("coredump must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlated: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_type = 'CoredumpVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("coredump operation");
+        assert_eq!(
+            correlated.as_deref(),
+            Some(destination),
+            "the dispatch payload is the bare destination, not the discriminator"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-935", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the coredump must dispatch once: {calls:?}");
+        assert_eq!(
+            calls[0].destination, destination,
+            "the agent must receive the destination from the request payload"
+        );
+    }
+
+    /// #935 backward compatibility: a pre-fix `ResizeVolume` row carries the
+    /// size only as the `size=` discriminator. The dispatcher must still
+    /// parse it, so replaying an in-flight old row keeps working.
+    #[tokio::test]
+    async fn legacy_resize_volume_discriminator_still_dispatches_the_size() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-legacy").await;
+        seed_volume(&pool, "vol-resize-legacy", "node-resize-legacy").await;
+        seed_accepted_op(
+            &pool,
+            "op-resize-legacy",
+            "Volume",
+            "vol-resize-legacy",
+            "ResizeVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'size=8192' WHERE operation_id = 'op-resize-legacy'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the legacy discriminator");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-legacy", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].new_size_bytes, 8192,
+            "the legacy size= discriminator remains the fallback parse"
+        );
+    }
+
+    /// #935 backward compatibility: a pre-fix `RebootVm` row carries `force`
+    /// only as the `force=` discriminator.
+    #[tokio::test]
+    async fn legacy_reboot_vm_discriminator_still_dispatches_force() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-reboot-legacy").await;
+        seed_vm(&pool, "vm-reboot-legacy", "node-reboot-legacy").await;
+        seed_accepted_op(
+            &pool,
+            "op-reboot-legacy",
+            "Vm",
+            "vm-reboot-legacy",
+            "RebootVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'force=true' WHERE operation_id = 'op-reboot-legacy'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the legacy discriminator");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-reboot-legacy", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.reboot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
+        assert!(
+            calls[0].force,
+            "the legacy force= discriminator remains the fallback parse"
+        );
+    }
+
+    /// #935 backward compatibility: a pre-fix `CoredumpVm` row may carry the
+    /// accept discriminator (`destination=<path>`) instead of the bare
+    /// destination. The dispatcher must strip the prefix on that fallback.
+    #[tokio::test]
+    async fn legacy_coredump_discriminator_still_dispatches_the_destination() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-legacy").await;
+        seed_vm(&pool, "vm-core-legacy", "node-core-legacy").await;
+        seed_accepted_op(
+            &pool,
+            "op-core-legacy",
+            "Vm",
+            "vm-core-legacy",
+            "CoredumpVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'destination=/tmp/legacy.core' \
+             WHERE operation_id = 'op-core-legacy'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the legacy discriminator");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-legacy", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].destination, "/tmp/legacy.core",
+            "the legacy destination= discriminator must be stripped on dispatch"
+        );
     }
 
     /// #533 (the #513 design's DP2 locator guard, §8): the
@@ -7311,6 +7716,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-att-533", agent.clone());
 
@@ -7426,6 +7832,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-cr", agent.clone());
 
@@ -7529,6 +7936,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-cr2", agent.clone());
 
@@ -7616,6 +8024,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-crnfs", agent.clone());
 
@@ -7710,6 +8119,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-cap", agent.clone());
 
@@ -7801,6 +8211,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-stale", agent.clone());
 
@@ -7903,6 +8314,7 @@ mod tests {
             create_status: tonic::Status::unimplemented(
                 "create_volume is unsupported in core-managed mode",
             ),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-cr3", agent.clone());
 
@@ -8015,6 +8427,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dl", agent.clone());
 
@@ -8126,6 +8539,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dt", agent);
 
@@ -8208,6 +8622,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         let reconcile = MockReconcileAgent::default();
         {
@@ -8338,6 +8753,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dlnfs", agent.clone());
 
@@ -8420,6 +8836,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dlnfs2", agent.clone());
 
@@ -8502,6 +8919,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dl-lease", agent.clone());
 
@@ -8583,6 +9001,7 @@ mod tests {
             delete_status: tonic::Status::unimplemented(
                 "delete_volume is unsupported in core-managed mode",
             ),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-dl2", agent.clone());
 
@@ -8755,6 +9174,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-np-a", agent.clone());
         spawn_mock_lifecycle_agent(&pattern, "node-np-b", agent.clone());
@@ -8853,6 +9273,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-np-empty", agent.clone());
         spawn_mock_lifecycle_agent(&pattern, "node-np-null", agent.clone());
@@ -9024,6 +9445,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-np-del", agent.clone());
 
@@ -9073,6 +9495,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         }
     }
 
@@ -9271,6 +9694,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-np-ref", agent.clone());
 
@@ -10079,6 +10503,41 @@ mod tests {
         /// row would be discarded before dispatch and never reach the error
         /// arm.
         supersede_on_stop: Option<(chv_controlplane_store::StorePool, String, i64)>,
+        /// #935: every `RebootVm` request, answered with OK, so tests can pin
+        /// the `force` flag the CP threaded from `operations.correlation_id`.
+        reboot_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::RebootVmRequest>>>,
+        /// #935: every `ResizeVolume` request, answered with OK, so tests can
+        /// pin the `new_size_bytes` the CP threaded.
+        resize_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::ResizeVolumeRequest>>>,
+        /// #935: every `CoredumpVm` request, answered with OK, so tests can
+        /// pin the destination the CP threaded.
+        coredump_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::CoredumpVmRequest>>>,
+    }
+
+    impl Default for MockLifecycleAgent {
+        fn default() -> Self {
+            Self {
+                snapshot_calls: Default::default(),
+                snapshot_status: tonic::Status::ok(""),
+                ack_overrides: Default::default(),
+                snapshot_vm_calls: Default::default(),
+                snapshot_vm_status: tonic::Status::ok(""),
+                overlay_calls: Default::default(),
+                overlay_status_by_node: Default::default(),
+                attach_calls: Default::default(),
+                create_calls: Default::default(),
+                create_status: tonic::Status::ok(""),
+                delete_calls: Default::default(),
+                delete_status: tonic::Status::ok(""),
+                network_policy_calls: Default::default(),
+                network_policy_status: tonic::Status::ok(""),
+                stop_status: tonic::Status::unimplemented(""),
+                supersede_on_stop: None,
+                reboot_calls: Default::default(),
+                resize_calls: Default::default(),
+                coredump_calls: Default::default(),
+            }
+        }
     }
 
     /// A lifecycle mock with the historical defaults (snapshot acks ok, every
@@ -10103,6 +10562,9 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -10272,9 +10734,25 @@ mod tests {
 
         async fn reboot_vm(
             &self,
-            _request: tonic::Request<proto::RebootVmRequest>,
+            request: tonic::Request<proto::RebootVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.reboot_calls.lock().unwrap().push(inner);
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "reboot accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn delete_vm(
@@ -10437,9 +10915,25 @@ mod tests {
 
         async fn resize_volume(
             &self,
-            _request: tonic::Request<proto::ResizeVolumeRequest>,
+            request: tonic::Request<proto::ResizeVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.resize_calls.lock().unwrap().push(inner);
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "resize accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn restore_volume(
@@ -10550,9 +11044,25 @@ mod tests {
 
         async fn coredump_vm(
             &self,
-            _request: tonic::Request<proto::CoredumpVmRequest>,
+            request: tonic::Request<proto::CoredumpVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.coredump_calls.lock().unwrap().push(inner);
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "coredump accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn ping_vmm(
@@ -10838,6 +11348,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-ff", agent.clone());
 
@@ -10943,6 +11454,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-ff", agent.clone());
 
@@ -11092,6 +11604,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-m11", agent);
 
@@ -11156,6 +11669,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-m11-r", agent);
 
@@ -12020,6 +12534,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-a", agent.clone());
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-b", agent.clone());
@@ -12146,6 +12661,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-a", agent.clone());
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-b", agent.clone());
@@ -12270,6 +12786,7 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             create_status: tonic::Status::ok(""),
+            ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-a", agent.clone());
         spawn_mock_lifecycle_agent(&pattern, "node-ovl-b", agent.clone());

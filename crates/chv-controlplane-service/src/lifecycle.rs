@@ -1733,15 +1733,25 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+        // #935: `force` is the dispatch payload, not only the dedupe key. The
+        // orchestrator reads it from `operations.correlation_id`; writing it
+        // only into the idempotency discriminator left the column NULL and
+        // dispatched `force=false` for every accepted reboot. The payload has
+        // the same shape as the discriminator, and the idempotency key still
+        // includes it.
+        let force_discriminator = format!("force={}", request.force);
+        let (operation_id, desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "RebootVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!("force={}", request.force)),
+                Some(force_discriminator.clone()),
+                Some(force_discriminator.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &force_discriminator)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2073,15 +2083,25 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
 
-        let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+        // #935: the requested size is the dispatch payload, not only the
+        // dedupe key. The orchestrator reads `size=<bytes>` from
+        // `operations.correlation_id`; writing it only into the idempotency
+        // discriminator left the column NULL and dispatched a resize to zero
+        // bytes. The payload has the same shape as the discriminator, and the
+        // idempotency key still includes it.
+        let size_discriminator = format!("size={}", request.new_size_bytes);
+        let (operation_id, desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "ResizeVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(format!("size={}", request.new_size_bytes)),
+                Some(size_discriminator.clone()),
+                Some(size_discriminator.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &size_discriminator)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -3346,16 +3366,30 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
+        // #935: the destination is the dispatch payload, not only the dedupe
+        // key. The orchestrator reads it verbatim from
+        // `operations.correlation_id`; writing only the
+        // `destination=<path>` discriminator left the column NULL and
+        // dispatched an empty destination. The idempotency key keeps the
+        // prefixed discriminator; the dispatch payload is the bare path.
+        let destination_discriminator = format!("destination={}", request.destination);
+        let destination_payload =
+            (!request.destination.is_empty()).then(|| request.destination.clone());
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "CoredumpVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!("destination={}", request.destination)),
+                Some(destination_discriminator),
+                destination_payload.clone(),
             )
             .await?;
+        if let Some(payload) = destination_payload {
+            self.backfill_dispatch_payload(&operation_id, operation_created, &payload)
+                .await?;
+        }
 
         self.accept_operation(&operation_id).await?;
 

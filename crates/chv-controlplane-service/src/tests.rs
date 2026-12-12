@@ -8673,6 +8673,80 @@ async fn clone_volume_replay_backfills_a_null_dispatch_payload() {
     );
 }
 
+/// #935: the dispatch-payload backfill is NULL-only. A caller-supplied (or
+/// otherwise already populated) `correlation_id` on a replayed operation must
+/// never be overwritten by the accept-time payload: the caller's value is the
+/// dispatch contract for that operation and a same-key replay can carry a
+/// different request.
+#[tokio::test]
+async fn reboot_replay_does_not_overwrite_a_caller_supplied_dispatch_payload() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-reboot-keep', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-reboot-keep', 'node-reboot-keep', 'vm-reboot-keep')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+
+    let request = proto::RebootVmRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "".into(),
+            requested_by: "test".into(),
+            target_node_id: "node-reboot-keep".into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-reboot-keep".into(),
+        vm_id: "vm-reboot-keep".into(),
+        force: false,
+    };
+
+    service
+        .reboot_vm(request.clone(), None)
+        .await
+        .expect("first accept");
+    // Model a caller/source that already supplied the dispatch payload.
+    sqlx::query(
+        "UPDATE operations SET correlation_id = 'caller-supplied' \
+         WHERE operation_type = 'RebootVm'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let replay = service
+        .reboot_vm(request, None)
+        .await
+        .expect("replay accept");
+    assert_eq!(replay.result.expect("ack result").status, "OK");
+
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'RebootVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("caller-supplied"),
+        "a non-NULL dispatch payload must not be overwritten by a replay"
+    );
+}
+
 /// #706 review: a clone replay that finds the target absent (a crash between
 /// the operation journal INSERT and the target transaction) materializes the
 /// target and commits the request's outbox row with it, so the ticket is
