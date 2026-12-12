@@ -43,8 +43,14 @@
 > passed its exact-tag real-KVM (6/6) and fresh-host (4/4) lanes, and opened
 > its Stage C window with a clean install at 2026-12-03T12:16:44Z; day 1
 > completed, then the window **closed on 2026-12-04** when #815/#816 landed on
-> `main`. rc.12 is not qualified, no completion result is claimed, and a new
-> `v0.4.0-rc.13` is required. rc.10's pre-window drills and
+> `main`. rc.12 is not qualified and no completion result is claimed. rc.13
+> through rc.17 were published in turn; each was superseded before completing
+> its window, and rc.17 closed on 2026-12-12 when the cluster-1.0 wave landed.
+> `v0.4.0-rc.18` is the current stable-base candidate, published 2026-12-12
+> with a green exact-tag real-KVM lane and an open Stage C window; it is not
+> yet qualified. See the
+> [release status page](release/current-status.md) for the current candidate,
+> evidence, and window. rc.10's pre-window drills and
 > tag lanes are recorded in §5
 > and are not claimed as field-window evidence.
 
@@ -772,8 +778,10 @@ found it.
   2026-12-02 (#798), and rc.11's window was superseded before completion by
   the yanked `pin-project-lite 0.2.18` (#803). rc.12 was published on
   2026-12-03 and opened its window that day, but the window **closed on
-  2026-12-04** when #815/#816 landed on `main`; rc.12 is not qualified and a
-  new `v0.4.0-rc.13` is required.**
+  2026-12-04** when #815/#816 landed on `main`; rc.12 is not qualified. rc.13
+  through rc.17 were superseded before completing their windows, and
+  `v0.4.0-rc.18` is the current stable-base candidate with an open Stage C
+  window (not yet qualified).**
   `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
   acknowledged during the install process lifetime (a direct `sqlite3` write
   unlinked the WAL the live control plane still held open); fixed in

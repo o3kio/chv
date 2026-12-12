@@ -7,35 +7,37 @@
 > the known boundaries are in §9. Stale entries that were verified against the
 > code are corrected inline below.
 
-## Current Status (2026-12-03)
+## Current Status (2026-12-12)
 
 **Actual phase:** early-to-MVP transitioning to stability (`AGENTS.md`). This
 section is the current status; the sprint-era plan body below is historical and
 is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
-`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.12`
-(published 2026-12-03); its Stage C window opened 2026-12-03T12:16:44Z and
-day 1 completed, but the window was **superseded on 2026-12-04** when #815
-and #816 landed on `main`. rc.12 is **not qualified**; a new `v0.4.0-rc.13`
-is required. rc.10's exact-tag and fresh-host lanes passed and
-its §6.4 pre-window drills passed, but its Stage C field window was
-**terminated on 2026-12-02** by a lifecycle state divergence that does not
-self-heal ([#798](https://github.com/o3kio/chv/issues/798)). It is no longer
-the stable base. `v0.4.0-rc.11` carried the fix and reopened the window on
-2026-12-02, but its window was superseded before completion because
-`pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release
-preflight on rc.11's lockfile ([#803](https://github.com/o3kio/chv/issues/803)).
-`v0.4.0-rc.12` carries the one-line `Cargo.lock` fix (0.2.19), published
-2026-12-03, and passed its exact-tag real-KVM (6/6) and fresh-host (4/4)
-lanes. `v0.4.0-rc.9` is
+`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.18`
+(published 2026-12-12). Its exact-tag real-KVM full lane passed (m4.3–m4.8),
+and its clean install opened the Stage C window on 2026-12-12; the window has
+not completed and rc.18 is **not qualified**. **No stable `v0.4.0` has been
+published.** The release status page
+([`docs/release/current-status.md`](docs/release/current-status.md)) is the
+single source of truth for the current candidate and evidence.
+
+The rc.9–rc.17 history below is retained as history and is not a current
+candidate claim:
+
+`v0.4.0-rc.10`'s Stage C field window was terminated on 2026-12-02 by a
+lifecycle state divergence that does not self-heal
+([#798](https://github.com/o3kio/chv/issues/798)). rc.11 carried the fix and
+reopened the window, but `pin-project-lite 0.2.18` was yanked
+([#803](https://github.com/o3kio/chv/issues/803)). rc.12 carried the one-line
+`Cargo.lock` fix and passed its exact-tag real-KVM (6/6) and fresh-host (4/4)
+lanes, but its window closed on 2026-12-04 when #815/#816 landed. rc.13
+through rc.17 were superseded before completing their windows; rc.9 remains
 disqualified by its own §6.4 clean-install drill (the seeded default network
 was never materialized because the single-owner gate ran before the VM
-attach); it stays published and is not rewritten. **No stable `v0.4.0` has
-been published.** See the
+attach). See the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-(2026-12-03 amendment) and the
-[rc.8 release notes](docs/release/v0.4.0-rc.8-release-notes.md).
+for the rc.18 amendment.
 
 **Shipped through rc.8:**
 
