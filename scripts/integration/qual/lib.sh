@@ -237,6 +237,24 @@ qual_chvctl() {
         "$QUAL_CHVCTL" --server "$QUAL_BFF_URL" "$@"
 }
 
+# node_is_tenant_ready — the control plane's observed state for QUAL_NODE_ID is
+# TenantReady, which placement requires. Killing a supervised child (nwd/stord)
+# makes the agent report Degraded on the health tick that sees the death, even
+# when the supervisor has already restarted it; the state returns to
+# TenantReady on a later tick (5 s cadence). Scenarios that create a VM right
+# after a child restart must poll this, not socket liveness: socket-up is not
+# schedulable, and placement refuses with `lifecycle state is Degraded` in the
+# window between the two.
+node_is_tenant_ready() {
+    [ -n "${QUAL_NODE_ID:-}" ] || return 1
+    qual_chvctl --output json node list 2>/dev/null \
+        | python3 -c 'import json,sys
+nodes = json.load(sys.stdin)
+target = sys.argv[1]
+raise SystemExit(0 if any(n.get("node_id") == target and n.get("state") == "TenantReady" for n in nodes) else 1)' \
+            "$QUAL_NODE_ID"
+}
+
 # ---------------------------------------------------------------------------
 # Migration authorization (issue #663)
 # ---------------------------------------------------------------------------
