@@ -1059,3 +1059,71 @@ async fn create_redrive_residue_is_idempotent_against_the_local_backend() {
         );
     }
 }
+
+/// #953: an explicit `size_bytes` smaller than the seed's materialized length
+/// is refused as a terminal `INVALID_ARGUMENT` at the stord RPC boundary, and
+/// the refusal leaves neither a volume artifact nor an open session behind.
+#[tokio::test]
+async fn open_refuses_seed_larger_than_requested_size_without_artifact_or_session() {
+    let (dir, _socket, mut client) = setup_server().await;
+    let seed = dir.path().join("seed.img");
+    std::fs::write(&seed, vec![9u8; 8192]).unwrap();
+
+    let mut options = std::collections::HashMap::new();
+    options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+    options.insert("size_bytes".to_string(), "4096".to_string());
+
+    let open_resp = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: "vol-undersized".to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: "vol-undersized.img".to_string(),
+                options,
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let result = open_resp
+        .result
+        .as_ref()
+        .expect("open must return an in-band result");
+    assert_eq!(result.status, "error");
+    assert_eq!(result.error_code, chv_errors::ErrorCode::INVALID_ARGUMENT);
+    assert!(
+        result.human_summary.contains("4096") && result.human_summary.contains("8192"),
+        "the refusal must name both sizes: {}",
+        result.human_summary
+    );
+
+    assert!(
+        !dir.path().join("vol-undersized.img").exists(),
+        "no volume artifact may be left"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "seed.img" && name != "stord.sock")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no temp/.part/final artifact may be left: {leftovers:?}"
+    );
+
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        sessions.sessions.is_empty(),
+        "a refused open must not create a session"
+    );
+}

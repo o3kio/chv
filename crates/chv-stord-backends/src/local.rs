@@ -544,6 +544,78 @@ impl LocalFileBackend {
         "raw".to_string()
     }
 
+    /// The length the seed will occupy once materialized as the volume's raw
+    /// artifact — before any copy or conversion touches the destination.
+    ///
+    /// A raw seed's length is its on-disk length. A qcow2 seed is converted to
+    /// raw by `convert_qcow2_to_raw`, whose output length is the image's
+    /// virtual size, so query that (via `qemu-img`) instead of the much
+    /// smaller qcow2 container length. Querying it up front lets `open`
+    /// refuse an undersized request before creating any file, temp artifact,
+    /// or session; the conversion itself keeps its existing semantics.
+    fn seed_materialized_len(seed_path: &Path) -> Result<u64, ChvError> {
+        if Self::detect_kind(seed_path) == "qcow2" {
+            let output = std::process::Command::new("qemu-img")
+                .args(["info", "-f", "qcow2", "--output=json"])
+                .arg(seed_path)
+                .output();
+            return match output {
+                Ok(out) if out.status.success() => {
+                    let info: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).map_err(|e| {
+                            ChvError::BackendUnavailable {
+                                backend: "local".to_string(),
+                                reason: format!(
+                                    "failed to parse qemu-img info for seed image {}: {}",
+                                    seed_path.display(),
+                                    e
+                                ),
+                            }
+                        })?;
+                    info.get("virtual-size")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!(
+                                "qemu-img info for seed image {} did not report a virtual-size",
+                                seed_path.display()
+                            ),
+                        })
+                }
+                Ok(out) => Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "qemu-img info failed for seed image {} with {}: {}",
+                        seed_path.display(),
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: "seed image is qcow2 but qemu-img is not installed; install qemu-utils or convert the image to raw".to_string(),
+                    })
+                }
+                Err(e) => Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to run qemu-img info for seed image {}: {}",
+                        seed_path.display(),
+                        e
+                    ),
+                }),
+            };
+        }
+
+        std::fs::metadata(seed_path)
+            .map(|metadata| metadata.len())
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to stat seed image {}: {}", seed_path.display(), e),
+            })
+    }
+
     fn convert_qcow2_to_raw(path: &std::path::Path) -> Result<(), ChvError> {
         let raw_path = path.with_extension("img.raw");
         let status = std::process::Command::new("qemu-img")
@@ -988,6 +1060,20 @@ impl LocalFileBackend {
 
 #[async_trait]
 impl StorageBackend for LocalFileBackend {
+    /// Open (and, when the path is absent, provision) a local volume.
+    ///
+    /// Seeded provisioning refuses an explicitly sized request whose
+    /// `size_bytes` is smaller than the seed's materialized length (raw
+    /// on-disk length, or a qcow2 image's virtual size). The check runs
+    /// before the parent/copy/temp/final file is created, so a refusal leaves
+    /// no artifact and no stord session behind. A seed at or below the request
+    /// is copied and grown to exactly `size_bytes`, which makes the artifact
+    /// length equal the requested capacity for every accepted seeded volume;
+    /// that is what keeps the CP's `volumes.capacity_bytes` truthful. (Returning
+    /// the materialized size end-to-end is a separate follow-up; until then a
+    /// request larger than its seed is materialized at exactly the request,
+    /// never silently at the seed's larger size.) An open without an explicit
+    /// `size_bytes` keeps the historical default-size behaviour.
     async fn open(
         &self,
         volume_id: &str,
@@ -1043,6 +1129,10 @@ impl StorageBackend for LocalFileBackend {
 
         if !path_exists {
             let size_bytes = self.parse_size_bytes(locator)?;
+            // "No declared size" keeps today's historical default-size
+            // behaviour, including for a seed larger than that default: the
+            // refusal applies only to an explicit capacity request.
+            let size_bytes_declared = locator.options.contains_key("size_bytes");
             let seed_from = locator
                 .options
                 .get("seed_from")
@@ -1059,6 +1149,31 @@ impl StorageBackend for LocalFileBackend {
                 .map(|seed| self.resolve_optional_path(seed));
 
             tokio::task::spawn_blocking(move || {
+                // Validate the seed BEFORE creating the parent directory or
+                // copying anything. An undersized request must leave no
+                // artifact (not even an empty parent for the local carrier)
+                // and no `.part`/converted temp file behind.
+                if let Some(ref seed_path) = seed_path {
+                    if !seed_path.exists() {
+                        return Err(ChvError::NotFound {
+                            resource: "seed_source".to_string(),
+                            id: seed_path.to_string_lossy().to_string(),
+                        });
+                    }
+                    if size_bytes_declared {
+                        let seed_len = LocalFileBackend::seed_materialized_len(seed_path)?;
+                        if seed_len > size_bytes {
+                            return Err(ChvError::InvalidArgument {
+                                field: "size_bytes".to_string(),
+                                reason: format!(
+                                    "requested size_bytes {size_bytes} is smaller than the materialized seed image {seed_len} bytes ({}); refusing to materialize more than the recorded capacity",
+                                    seed_path.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+
                 if let Some(parent) = path_clone.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         capacity_exhausted_error(&class, "failed to create parent directory", &e)
@@ -1071,12 +1186,6 @@ impl StorageBackend for LocalFileBackend {
 
                 match seed_path {
                     Some(seed_path) => {
-                        if !seed_path.exists() {
-                            return Err(ChvError::NotFound {
-                                resource: "seed_source".to_string(),
-                                id: seed_path.to_string_lossy().to_string(),
-                            });
-                        }
                         std::fs::copy(&seed_path, &path_clone).map_err(|e| {
                             capacity_exhausted_error(&class, "failed to seed volume from image", &e)
                                 .unwrap_or_else(|| ChvError::BackendUnavailable {
@@ -1977,6 +2086,20 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Sorted, deduplicated entries under `dir`. Refusal tests use this (not a
+    /// single-path existence check) so a leaked `.part`, a qcow2 `.raw`
+    /// conversion temp, or any other stray artifact fails the assertion.
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// E07.5/#939: the capacity mapping is one helper for every class.
     /// `ENOSPC` and `EDQUOT` are both resource exhaustion whether they arrive
     /// as a typed `ErrorKind` or a raw OS error; `nfs` gets the contract's
@@ -2793,6 +2916,80 @@ mod tests {
         assert_eq!(meta.len(), 4096);
     }
 
+    /// #953: an explicitly sized seed provisioning must never materialize more
+    /// than the CP will record. A seed larger than the request is refused with
+    /// a deterministic user error before any destination artifact exists.
+    #[tokio::test]
+    async fn local_backend_refuses_seed_larger_than_requested_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("oversized-seed.img");
+        std::fs::write(&seed, vec![7u8; 8192]).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+        options.insert("size_bytes".to_string(), "4096".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "undersized.img".to_string(),
+            options,
+        };
+
+        let err = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect_err("a seed larger than size_bytes must be refused");
+        match &err {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "size_bytes");
+                assert!(
+                    reason.contains("4096") && reason.contains("8192"),
+                    "the refusal must name both sizes: {reason}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(err.error_code(), chv_errors::ErrorCode::INVALID_ARGUMENT);
+
+        assert_eq!(
+            dir_entries(dir.path()),
+            vec!["oversized-seed.img".to_string()],
+            "a refused raw seed provisioning must leave exactly the seed source: \
+             no final artifact, no `.part`, no stray temp"
+        );
+    }
+
+    /// #953: a seed exactly at the requested size is accepted without growing,
+    /// so the artifact length is still exactly `size_bytes`.
+    #[tokio::test]
+    async fn local_backend_accepts_seed_equal_to_requested_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("equal-seed.img");
+        std::fs::write(&seed, vec![3u8; 4096]).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+        options.insert("size_bytes".to_string(), "4096".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "equal.img".to_string(),
+            options,
+        };
+
+        backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join("equal.img"))
+                .unwrap()
+                .len(),
+            4096,
+            "an equal-sized seed must materialize at exactly size_bytes"
+        );
+    }
+
     #[tokio::test]
     async fn local_backend_rejects_invalid_size_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2818,10 +3015,13 @@ mod tests {
         let seed = dir.path().join("seed-qcow2.img");
 
         // Create a valid minimal qcow2 file so qemu-img convert succeeds.
+        // Its virtual size matches the requested 4096-byte capacity: an
+        // undersized request is now refused by #953, while conversion itself
+        // keeps its existing semantics.
         let qemu_img_ok = std::process::Command::new("qemu-img")
             .args(["create", "-f", "qcow2"])
             .arg(&seed)
-            .arg("4M")
+            .arg("4096")
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -2849,6 +3049,11 @@ mod tests {
         if qemu_img_ok {
             let export = result.unwrap();
             assert_eq!(export.export_kind, "raw");
+            assert_eq!(
+                std::fs::metadata(&export.export_path).unwrap().len(),
+                4096,
+                "a converted seed at the requested size must materialize at exactly size_bytes"
+            );
         } else {
             let err = result.unwrap_err();
             match err {
@@ -2862,6 +3067,116 @@ mod tests {
                 other => panic!("expected BackendUnavailable, got {:?}", other),
             }
         }
+    }
+
+    /// #953: a qcow2 seed is measured by the raw length its conversion would
+    /// produce (the virtual size), not by the much smaller qcow2 container.
+    /// A request above the container but below the virtual size is refused
+    /// before conversion/copy.
+    #[tokio::test]
+    async fn local_backend_refuses_qcow2_seed_larger_than_requested_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("oversized-qcow2-seed.img");
+        let qemu_img_ok = std::process::Command::new("qemu-img")
+            .args(["create", "-f", "qcow2"])
+            .arg(&seed)
+            .arg("4M")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !qemu_img_ok {
+            return;
+        }
+        let container_len = std::fs::metadata(&seed).unwrap().len();
+        assert!(
+            container_len < 1024 * 1024,
+            "the qcow2 container must stay below the requested size for this test to be meaningful"
+        );
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+        options.insert("size_bytes".to_string(), "1048576".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "undersized-qcow2.img".to_string(),
+            options,
+        };
+
+        let err = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect_err("the qcow2 virtual size exceeds the request");
+        assert!(matches!(
+            err,
+            ChvError::InvalidArgument { ref field, .. } if field == "size_bytes"
+        ));
+        assert_eq!(
+            dir_entries(dir.path()),
+            vec!["oversized-qcow2-seed.img".to_string()],
+            "a refused qcow2 seed provisioning must leave exactly the seed source: \
+             no final artifact, no `.raw` conversion temp, no `.part`"
+        );
+    }
+
+    /// #953 MINOR 2: an absent `size_bytes` keeps the historical behaviour even
+    /// when the seed's materialized length exceeds the 10 GiB
+    /// `DEFAULT_SPARSE_SIZE_BYTES`. `parse_size_bytes` still yields the
+    /// default, but the grow step is grow-only (`if len < size_bytes`), so a
+    /// larger seed is never shrunk: the artifact ends at the seed's
+    /// materialized length (`DEFAULT_SPARSE_SIZE_BYTES + 1 MiB` here), not at
+    /// the default. A qcow2 seed keeps this cheap (tiny container, sparse raw
+    /// conversion output). Skipped only where `qemu-img` is absent; CI installs
+    /// `qemu-utils` so the required job runs it.
+    #[tokio::test]
+    async fn local_backend_seed_without_size_bytes_keeps_grow_only_behaviour() {
+        const SEED_MATERIALIZED_BYTES: u64 = DEFAULT_SPARSE_SIZE_BYTES + 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("large-sparse-seed.img");
+        let qemu_img_ok = std::process::Command::new("qemu-img")
+            .args(["create", "-f", "qcow2"])
+            .arg(&seed)
+            .arg(SEED_MATERIALIZED_BYTES.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !qemu_img_ok {
+            return;
+        }
+        assert!(
+            std::fs::metadata(&seed).unwrap().len() < 1024 * 1024,
+            "the qcow2 container must stay tiny for this test to be cheap"
+        );
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+        // Deliberately no `size_bytes`: the historical sizeless-seed shape.
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "no-size-seeded.img".to_string(),
+            options,
+        };
+
+        let export = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect("an absent size_bytes must not refuse a seed larger than the default");
+        assert_eq!(export.export_kind, "raw");
+        assert_eq!(
+            std::fs::metadata(&export.export_path).unwrap().len(),
+            SEED_MATERIALIZED_BYTES,
+            "grow-only must keep the seed's larger materialized length, not shrink to the 10 GiB default"
+        );
+        assert_eq!(
+            dir_entries(dir.path()),
+            vec![
+                "large-sparse-seed.img".to_string(),
+                "no-size-seeded.img".to_string(),
+            ],
+            "the accepted seed must materialize exactly one artifact and no conversion temp"
+        );
     }
 
     // --- Phase 2.1-2.2 unit tests ---
