@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Nothing yet.
+
+## [0.4.0-rc.18] - 2026-12-12
+
+> Cumulative from `v0.4.0-rc.17` (`f0a505bd`, 2026-12-08). rc.17 was
+> published without a dedicated CHANGELOG heading, so a few entries below
+> shipped in rc.17 as well; everything from the cluster-1.0 wave landed after
+> it. No qualification is claimed by this section — rc.18's Stage C window
+> opens with its first clean install.
+
 ### Security
 - **Enrollment bootstrap identities now name their node (#895).** `EnrollNode`
   binds the inventory's asserted `node_id` to the mTLS peer certificate, but
@@ -253,6 +264,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server identity on a second line.
 
 ### Fixed
+- **The KVM qualification harness now waits for `TenantReady` after a
+  supervised-child or agent restart.** m4.4, m4.5 (Leg C and Leg G) and m4.7
+  (F3/F4 retries) create VMs immediately after such a restart. The health tick
+  that observes the child down reports `Degraded`, and the agent reports
+  `TenantReady` again only on a later 5 s tick, so creates inside that window
+  were refused with `PLACEMENT_UNSATISFIABLE ... lifecycle state is Degraded`
+  (runs 48903981698 and 48913210110). The scenarios now poll the control
+  plane's observed node state (bounded at 60 s, pinned to the deployed node)
+  before those creates; a node that stays `Degraded` still fails the leg. This
+  is harness-only: no product code, placement rule, or readiness check changed.
 - **A restarted agent reports inventory on its first tick.** The periodic
   inventory and service-version report only fired every 30 s, counted from
   process start. The control plane marks a node's inventory stale after
