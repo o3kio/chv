@@ -155,17 +155,19 @@ with `prerelease=true`, and `releases/latest` still resolves to `v0.3.0`.
 | Lane | Result | Environment |
 |---|---|---|
 | Exact-tag real-KVM lane | **Passed (6/6)** | Run [48926688102](https://github.com/o3kio/chv/actions/runs/48926688102) dispatched on ref `v0.4.0-rc.18`; the harness recorded candidate SHA `77017121` (the tag commit). m4.3–m4.8 pass with rc `0`, zero `FAIL`/`FORBIDDEN` ([record](../evidence/production-readiness/v0.4.0-rc18/real-kvm-full-lane.md)). |
+| Post-publication fresh-host lane | **Passed (4/4)** | Run [48933597163](https://github.com/o3kio/chv/actions/runs/48933597163) on the tag: tarball install, deb package install, upgrade from `v0.3.0`, and the candidate quick installer all pass with `LEG_FAILURES=0` ([record](../evidence/production-readiness/v0.4.0-rc18/fresh-host-qualification.md)). It is a debootstrap + systemd-nspawn lane without `/dev/kvm`, not bare-metal evidence. |
 | Pre-tag head full lane | **Passed (6/6)** | Run [48920153109](https://github.com/o3kio/chv/actions/runs/48920153109) on `931b82db`; it authorised the cut but is not exact-tag evidence. |
-| Post-publication fresh-host lane | **Delete/drift re-verification passed** | Clean rc.18 install on 2026-12-12 (which opened the Stage C window); the [#857 create → delete drill](../evidence/production-readiness/v0.4.0-rc18/delete-drift-reverification.md) passed all six criteria, including VM drift `0` and a converged `Deleted` tombstone. This is day-1 Stage C evidence, not a completed window. |
+| Stage C day-1 delete/drift | **Passed** | Clean rc.18 install on 2026-12-12 (which opened the Stage C window); the [#857 create → delete drill](../evidence/production-readiness/v0.4.0-rc18/delete-drift-reverification.md) passed all six criteria, including VM drift `0` and a converged `Deleted` tombstone. This is day-1 Stage C evidence, not a completed window. |
 | Nightly KVM qualification (scheduled `main`, non-exact-tag) | **Scheduled chaos failed, then passed** | The scheduled chaos run [48837334808](https://github.com/o3kio/chv/actions/runs/48837334808) on `60b4f899` (2026-12-11) failed on the pre-#895 enrollment identity (`peer node_id qual-enroll does not match request node_id qual-node-1`). The chaos lane then passed on `1c277eb8` ([48899481317](https://github.com/o3kio/chv/actions/runs/48899481317)), and the full lane passed on `931b82db` ([48920153109](https://github.com/o3kio/chv/actions/runs/48920153109)). None of these is exact-tag evidence. |
 
 rc.18 was published on 2026-12-12 and clean-installed the same day, which
-opened its Stage C window. The #857 re-verification is day-1 evidence. No
-window completion is claimed. No Stage C field-window qualification evidence
-is claimed, transferred from rc.17, rc.16, rc.15, rc.14, rc.13, or rc.12, or
-implied by the artifact checksum verification. The exact-tag KVM lane and the
-day-1 drill are single-host evidence; they do not qualify multi-host
-operation or any cluster-1.0 capability.
+opened its Stage C window. The exact-tag KVM lane and the 4/4 fresh-host lane
+pass on the tag; the #857 re-verification is day-1 evidence. No window
+completion is claimed. No Stage C field-window qualification evidence is
+claimed, transferred from rc.17, rc.16, rc.15, rc.14, rc.13, or rc.12, or
+implied by the artifact checksum verification. The exact-tag KVM lane, the
+fresh-host lane, and the day-1 drill are single-host evidence; they do not
+qualify multi-host operation or any cluster-1.0 capability.
 
 ## What is missing
 
