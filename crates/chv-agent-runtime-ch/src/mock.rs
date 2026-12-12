@@ -377,6 +377,10 @@ pub struct MockCloudHypervisorAdapter {
     pub vm_states: Arc<Mutex<HashMap<String, String>>>,
     /// VM ids passed to `pause_vm`, in call order.
     pub pause_calls: Arc<Mutex<Vec<String>>>,
+    /// E07: hot-plugged disks in call order: `(vm_id, path, read_only)`.
+    pub added_disks: Arc<Mutex<Vec<(String, std::path::PathBuf, bool)>>>,
+    /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
+    pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -552,19 +556,28 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn add_disk(
         &self,
-        _vm_id: &str,
-        _params: &AddDiskParams,
+        vm_id: &str,
+        params: &AddDiskParams,
         _operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        self.added_disks.lock().unwrap().push((
+            vm_id.to_string(),
+            params.path.clone(),
+            params.read_only,
+        ));
         Ok("mock-disk-id".to_string())
     }
 
     async fn remove_device(
         &self,
-        _vm_id: &str,
-        _device_id: &str,
+        vm_id: &str,
+        device_id: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.removed_devices
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), device_id.to_string()));
         Ok(())
     }
 

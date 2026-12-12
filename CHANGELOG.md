@@ -8,7 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Nothing yet.
+- **Core-managed `nfs` attach/detach (#869).** In `core-managed` authority
+  mode the CP attach/detach carriers now become journaled `AttachVolume`/
+  `DetachVolume` mutations instead of inline runtime calls: the authority
+  builds the next topology, the store reconciles `attachments`, and the
+  runtime acquires the write lease before the stord open, hot-plugs via
+  `vm.add-disk`, removes the device before detach/close, and persists the
+  hot-plug into `vm-config.json` so a VMM respawn replays it. The legacy path
+  is unchanged; force-detach under Core mode is refused.
+- **Operator force-release for a stuck volume lease (#869).** Admins can clear
+  a `suspect`/`fenced` row through `POST
+  /admin/volumes/:id/lease/force-release` or `chvctl volume
+  force-release-lease`. The observed holder + epoch and a non-empty reason are
+  required, the reason is stored as `operator-force-release: …`, and a healthy
+  `held` row is refused.
+- **`nfs` is selectable in the WebUI volume-create form**, matching the shared
+  backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
+
+### Fixed
+- **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
+  non-UTF-8, or malformed applied disk fragment is refused
+  (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks
+  are direct".
+- **`NFS_UID_MISMATCH` is now enforced (#869).** The placement gate compares
+  each fresh eligible node's probe `uid`/`gid`; divergence is an access
+  refusal (403 at the BFF) instead of an admitted mount. Nodes that report no
+  numeric identity remain compatible.
 
 ## [0.4.0-rc.18] - 2026-12-12
 

@@ -1525,6 +1525,102 @@ impl VolumeLeaseRepository {
         Ok(activated.reported())
     }
 
+    /// Operator reconciliation: clear a `suspect`/`fenced` row after a human
+    /// has inspected the export, and record the decision durably.
+    ///
+    /// This is the ONLY transition that clears `suspect`/`fenced`, and it is
+    /// deliberately narrow and evidence-bearing:
+    ///
+    /// * only `suspect` and `fenced` rows are eligible; a healthy `held` /
+    ///   handoff row is refused (`NFS_FORCE_RELEASE_REFUSED`). Fail closed:
+    ///   an operator cannot use this as an ordinary release or to steal a
+    ///   live writer's authority;
+    /// * the caller must name the holder + epoch it inspected. A different
+    ///   live row (`Stale`) or a vanished row (`Fenced`) is refused, so a
+    ///   stale operator command cannot clear a newer claim;
+    /// * `operator` and `reason` are required and non-empty. They are joined
+    ///   into `release_reason`, the durable row evidence the Admin API and
+    ///   audit trail carry;
+    /// * an idempotent replay of the same cleared row is a no-op success
+    ///   (`Ok(false)`), like the other release paths.
+    ///
+    /// The CP audit outbox row is written by the HTTP/Admin surface that
+    /// calls this method; the store commit here is the state change that
+    /// row describes.
+    pub async fn force_release(
+        &self,
+        volume_id: &ResourceId,
+        operator: &str,
+        reason: &str,
+        expected_node_id: &NodeId,
+        expected_epoch: u64,
+        now_unix_ms: i64,
+    ) -> Result<bool, VolumeLeaseError> {
+        let operator = operator.trim();
+        let reason = reason.trim();
+        if operator.is_empty() {
+            return Err(VolumeLeaseError::Invalid {
+                reason: "NFS_FORCE_RELEASE_REFUSED: operator must not be empty".into(),
+            });
+        }
+        if reason.is_empty() {
+            return Err(VolumeLeaseError::Invalid {
+                reason: "NFS_FORCE_RELEASE_REFUSED: reason must not be empty".into(),
+            });
+        }
+        let evidence = format!("operator-force-release: {operator}: {reason}");
+        let evidence: String = evidence.chars().take(1024).collect();
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let Some(lease) = load_live(&mut tx, volume_id.as_str()).await? else {
+            // Already released/cleared: replay succeeds. This is the same
+            // idempotent-release contract as `release`.
+            return Ok(false);
+        };
+        if lease.owner_node_id != *expected_node_id || lease.epoch != expected_epoch {
+            return Err(VolumeLeaseError::Stale {
+                volume_id: volume_id.to_string(),
+                expected: expected_epoch,
+                current: lease.epoch,
+            });
+        }
+        if !matches!(lease.state, LeaseState::Suspect | LeaseState::Fenced) {
+            return Err(VolumeLeaseError::Invalid {
+                reason: format!(
+                    "NFS_FORCE_RELEASE_REFUSED: volume {volume_id} is {} at epoch {}; only \
+                     suspect/fenced rows may be force-released",
+                    lease.state.as_str(),
+                    lease.epoch
+                ),
+            });
+        }
+        let updated = sqlx::query(
+            "UPDATE volume_lease SET state=?, released_unix_ms=?, release_reason=? \
+             WHERE volume_id=? AND released_unix_ms IS NULL AND owner_node_id=? AND epoch=? \
+             AND state IN ('suspect','fenced')",
+        )
+        .bind(lease.state.as_str())
+        .bind(now_unix_ms)
+        .bind(&evidence)
+        .bind(volume_id.as_str())
+        .bind(expected_node_id.as_str())
+        .bind(
+            i64::try_from(expected_epoch).map_err(|_| VolumeLeaseError::Corrupt {
+                reason: "epoch does not fit the store".into(),
+            })?,
+        )
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(VolumeLeaseError::Corrupt {
+                reason: "live suspect/fenced lease disappeared inside its own reconciliation"
+                    .into(),
+            });
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// The live claim for a volume, or `None` when the volume is `free`
     /// (never leased or released). Released rows are history, not authority.
     pub async fn get(&self, volume_id: &ResourceId) -> Result<Option<Lease>, VolumeLeaseError> {
@@ -2399,6 +2495,160 @@ mod tests {
                 assert!(matches!(release, VolumeLeaseError::Suspect { .. }));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn operator_force_release_clears_only_suspect_or_fenced_rows_with_evidence() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-a").await;
+        seed_node(&db.pool, "node-b").await;
+        seed_volume(&db.pool, "vol-1").await;
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+
+        repo.acquire(
+            &volume("vol-1"),
+            &node("node-a"),
+            "op-a",
+            LeasePurpose::Write,
+            1_000,
+        )
+        .await
+        .expect("acquire");
+
+        // Fail closed on a healthy held row: this is reconciliation, not an
+        // ordinary release or an authority steal.
+        let held = repo
+            .force_release(
+                &volume("vol-1"),
+                "operator@example",
+                "looks stuck",
+                &node("node-a"),
+                1,
+                1_100,
+            )
+            .await
+            .expect_err("a held row must refuse force-release");
+        assert!(
+            matches!(held, VolumeLeaseError::Invalid { ref reason } if reason.contains("NFS_FORCE_RELEASE_REFUSED")),
+            "{held:?}"
+        );
+
+        sqlx::query("UPDATE volume_lease SET state = 'suspect' WHERE volume_id = ?")
+            .bind("vol-1")
+            .execute(&db.pool)
+            .await
+            .expect("force suspect");
+
+        // Evidence is mandatory.
+        for (operator, reason) in [("", "why"), ("operator@example", "  ")] {
+            let refused = repo
+                .force_release(
+                    &volume("vol-1"),
+                    operator,
+                    reason,
+                    &node("node-a"),
+                    1,
+                    1_200,
+                )
+                .await
+                .expect_err("empty evidence must refuse");
+            assert!(
+                matches!(refused, VolumeLeaseError::Invalid { ref reason } if reason.contains("NFS_FORCE_RELEASE_REFUSED")),
+                "{refused:?}"
+            );
+        }
+
+        // A different observed holder/epoch must not clear this row.
+        let stale = repo
+            .force_release(
+                &volume("vol-1"),
+                "operator@example",
+                "inspected the export",
+                &node("node-b"),
+                1,
+                1_200,
+            )
+            .await
+            .expect_err("a different holder must refuse");
+        assert!(matches!(
+            stale,
+            VolumeLeaseError::Stale {
+                expected: 1,
+                current: 1,
+                ..
+            }
+        ));
+
+        let cleared = repo
+            .force_release(
+                &volume("vol-1"),
+                "operator@example",
+                "inspected the export; holder confirmed stopped",
+                &node("node-a"),
+                1,
+                1_200,
+            )
+            .await
+            .expect("force release");
+        assert!(cleared);
+        assert_eq!(live_count(&db.pool, "vol-1").await, 0);
+        assert!(repo.get(&volume("vol-1")).await.expect("get").is_none());
+        let reason: String = sqlx::query_scalar(
+            "SELECT release_reason FROM volume_lease WHERE volume_id = ? AND release_reason IS NOT NULL",
+        )
+        .bind("vol-1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("release evidence");
+        assert!(
+            reason.contains("operator-force-release: operator@example:")
+                && reason.contains("inspected the export"),
+            "{reason}"
+        );
+
+        // Idempotent replay of a cleared row is a no-op success.
+        assert!(!repo
+            .force_release(
+                &volume("vol-1"),
+                "operator@example",
+                "inspected the export; holder confirmed stopped",
+                &node("node-a"),
+                1,
+                1_300,
+            )
+            .await
+            .expect("replay"));
+
+        // A fresh grant gets the next epoch (never reused) and can itself be
+        // fenced, then cleared.
+        let fresh = repo
+            .acquire(
+                &volume("vol-1"),
+                &node("node-b"),
+                "op-b",
+                LeasePurpose::Write,
+                1_400,
+            )
+            .await
+            .expect("acquire after reconciliation");
+        assert_eq!(fresh.epoch, 2);
+        sqlx::query("UPDATE volume_lease SET state = 'fenced' WHERE volume_id = ?")
+            .bind("vol-1")
+            .execute(&db.pool)
+            .await
+            .expect("force fenced");
+        assert!(repo
+            .force_release(
+                &volume("vol-1"),
+                "operator@example",
+                "power fence recorded",
+                &node("node-b"),
+                2,
+                1_500,
+            )
+            .await
+            .expect("clear fenced"));
+        assert_eq!(live_count(&db.pool, "vol-1").await, 0);
     }
 
     #[tokio::test]

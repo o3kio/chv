@@ -1310,6 +1310,44 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         }
 
+        // E07 defense-in-depth: a live witness means some node may still hold
+        // the write lease even when no local session row survived (agent
+        // crash between grant and session persistence). Unlinking under a
+        // held witness is the data-loss direction, so refuse. A released or
+        // absent witness permits the destroy; a locator without a full nfs
+        // identity keeps the historical (session-only) behavior rather than
+        // inventing a new refusal for a legacy carrier.
+        if locator.backend_class == "nfs" {
+            match crate::lease_witness::LeaseWitness::resolve(&locator) {
+                Ok(witness) => match witness.inspect(&req.volume_id).await {
+                    Ok(Some(record))
+                        if record.state == crate::lease_witness::WitnessState::Held =>
+                    {
+                        return Ok(Response::new(
+                            ChvError::InvalidArgument {
+                                field: "volume_id".to_string(),
+                                reason: format!(
+                                    "NFS_LEASE_FENCED: volume {} still has a held lease witness \
+                                     (epoch {}, node {}); release it before destroying",
+                                    req.volume_id, record.epoch, record.owner_node
+                                ),
+                            }
+                            .to_proto_result(),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Ok(Response::new(e.to_proto_result())),
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        volume_id = %req.volume_id,
+                        error = %error,
+                        "nfs destroy locator lacks a full export identity; skipping the witness guard"
+                    );
+                }
+            }
+        }
+
         if let Err(e) = self.backend.destroy(&req.volume_id, &locator).await {
             return Ok(Response::new(e.to_proto_result()));
         }
@@ -2219,9 +2257,12 @@ mod tests {
         async fn destroy(
             &self,
             _volume_id: &str,
-            _locator: &BackendLocator,
+            locator: &BackendLocator,
         ) -> Result<(), ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            // The hermetic harness has no real backend; model the unlink so
+            // the destroy-guard tests can assert the file's fate.
+            let _ = std::fs::remove_file(&locator.locator);
+            Ok(())
         }
 
         async fn set_device_policy(
@@ -2647,5 +2688,205 @@ mod tests {
             !dir.path().join(".chv").exists(),
             "non-nfs classes must not touch the witness directory"
         );
+    }
+
+    // ---- E07 W2 hermetic single-node NFS harness --------------------------
+    //
+    // One loopback "export" (a temp dir) exercises the full witness contract
+    // in-process: no network, no real NFS server, no `#[ignore]`. The 3-node
+    // cross-host lane remains lab-only (recorded in the PR evidence).
+
+    fn write_raw_witness(mount: &std::path::Path, record: &crate::lease_witness::LeaseRecord) {
+        let path = witness_path(mount);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
+    }
+
+    fn held_witness(fsid: &str) -> crate::lease_witness::LeaseRecord {
+        crate::lease_witness::LeaseRecord {
+            volume_id: "vol-1".to_string(),
+            owner_node: "node-a".to_string(),
+            epoch: 2,
+            state: crate::lease_witness::WitnessState::Held,
+            operation_id: "op-open".to_string(),
+            export_fsid: fsid.to_string(),
+            acquired_unix_ms: 1_700_000_000_000,
+            expires_unix_ms: 1_700_000_030_000,
+        }
+    }
+
+    fn nfs_destroy_request(
+        volume_id: &str,
+        mount: &std::path::Path,
+    ) -> proto::DestroyVolumeRequest {
+        proto::DestroyVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-destroy".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "nfs".to_string(),
+                locator: mount
+                    .join(format!("{volume_id}.img"))
+                    .to_string_lossy()
+                    .to_string(),
+                options: [
+                    (
+                        "nfs_mount_path".to_string(),
+                        mount.to_string_lossy().to_string(),
+                    ),
+                    ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+                ]
+                .into_iter()
+                .collect(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_refuses_a_held_witness_with_no_session_row() {
+        // The crash window: the grant committed and the witness is held, but
+        // no session row survived. A destroy must still refuse — unlinking a
+        // file another node may write is the data-loss direction.
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+        write_raw_witness(dir.path(), &held_witness(WITNESS_FSID));
+        let img = dir.path().join("vol-1.img");
+        std::fs::write(&img, b"payload").unwrap();
+
+        let response = proto::storage_service_server::StorageService::destroy_volume(
+            &svc,
+            Request::new(nfs_destroy_request("vol-1", dir.path())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(&response);
+        assert_ne!(status, "OK", "a held witness must refuse the destroy");
+        assert!(
+            summary.contains("NFS_LEASE_FENCED:"),
+            "the refusal must carry the fenced code: {summary}"
+        );
+        assert!(img.exists(), "the backing file must survive the refusal");
+    }
+
+    #[tokio::test]
+    async fn nfs_destroy_allows_a_released_witness_with_no_session_row() {
+        // The normal delete path: the agent released the lease after detach,
+        // so the leftover witness is `released` and no longer blocks.
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+        let mut released = held_witness(WITNESS_FSID);
+        released.state = crate::lease_witness::WitnessState::Released;
+        write_raw_witness(dir.path(), &released);
+        let img = dir.path().join("vol-1.img");
+        std::fs::write(&img, b"payload").unwrap();
+
+        let response = proto::storage_service_server::StorageService::destroy_volume(
+            &svc,
+            Request::new(nfs_destroy_request("vol-1", dir.path())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, code, summary) = result_fields(&response);
+        assert_eq!(
+            status, "OK",
+            "a released witness permits destroy: {code} {summary}"
+        );
+        assert!(!img.exists(), "the backing file must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn nfs_open_refuses_a_witness_with_a_different_export_identity() {
+        // Witness-identity regression: the volume is shared by fsid. A
+        // witness written against a different export must not be reused —
+        // the node would otherwise fence/overwrite the wrong export's lease.
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+        write_raw_witness(dir.path(), &held_witness("ffffffffffffffff"));
+
+        let response = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(3, "node-b", "op-open")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+        assert_ne!(status, "OK", "a different export identity must be refused");
+        assert!(
+            summary.contains("NFS_EXPORT_IDENTITY_MISMATCH:"),
+            "the refusal must name the identity mismatch: {summary}"
+        );
+        assert_eq!(
+            backend.opens(),
+            0,
+            "the identity-mismatched open must not reach the backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn nfs_open_after_detach_release_succeeds_at_the_next_epoch() {
+        // Detach releases the witness; the next owner's higher epoch opens
+        // cleanly over the released record (the single-node detach cycle).
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+
+        let first = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-a", "op-open")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(first.result.as_ref().unwrap().status, "OK");
+
+        let release = proto::storage_service_server::StorageService::release_volume_lease(
+            &svc,
+            Request::new(proto::ReleaseVolumeLeaseRequest {
+                meta: None,
+                volume_id: "vol-1".to_string(),
+                backend: Some(nfs_locator(dir.path())),
+                holder_node_id: "node-a".to_string(),
+                epoch: 1,
+                reason: "detach".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(release.status, "OK");
+        assert_eq!(
+            read_witness(dir.path()).state,
+            crate::lease_witness::WitnessState::Released
+        );
+
+        let next = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node-b", "op-next")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            next.result.as_ref().unwrap().status,
+            "OK",
+            "a released witness permits the next epoch"
+        );
+        assert_eq!(backend.opens(), 2);
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node-b");
+        assert_eq!(record.epoch, 2);
     }
 }

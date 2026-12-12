@@ -3,6 +3,7 @@ pub mod agent_routes;
 pub mod auth;
 pub mod bootstrap;
 pub mod health;
+pub mod leases;
 pub mod migrations;
 pub mod nodes;
 pub mod operations;

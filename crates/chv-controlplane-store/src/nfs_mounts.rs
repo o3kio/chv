@@ -165,6 +165,53 @@ impl NfsMountRecord {
     }
 }
 
+/// E07 `NFS_UID_MISMATCH`: every fresh, eligible node must report the same
+/// numeric owner/group for the export's probe file.
+///
+/// The probe writes a file on the export as the node's `chv` service user;
+/// the reported `uid`/`gid` are that user's numeric identity on the host.
+/// NFS owners are numeric on the wire, so if two hosts disagree, a volume
+/// created by one may be unwritable by the other even though both mounts
+/// pass the mount/source/fsid gates. This is a *cluster identity* check, not
+/// a per-file ACL check: the control plane refuses placement on a divergent
+/// node and keeps the existing node usable.
+///
+/// Absent reported identities (`None`, pre-E07 agents or an export whose
+/// ownership the probe could not read) are not compared: there is no value
+/// to disagree with, and treating absence as divergence would strand every
+/// mixed-version fleet. A target that reports an identity is compared with
+/// every other fresh eligible row that also reports one.
+pub fn nfs_uid_mismatch(
+    target: &NfsMountRecord,
+    rows: &[NfsMountRecord],
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Option<String> {
+    let (Some(target_uid), Some(target_gid)) = (target.uid, target.gid) else {
+        return None;
+    };
+    for other in rows {
+        if other.node_id == target.node_id
+            || !other.is_fresh(now_ms, max_age_ms)
+            || !other.is_eligible()
+        {
+            continue;
+        }
+        let (Some(other_uid), Some(other_gid)) = (other.uid, other.gid) else {
+            continue;
+        };
+        if other_uid != target_uid || other_gid != target_gid {
+            return Some(format!(
+                "NFS_UID_MISMATCH: node {} reports export owner {target_uid}:{target_gid} but \
+                 node {} reports {other_uid}:{other_gid}; every node must run the same numeric \
+                 chv uid/gid on a shared export",
+                target.node_id, other.node_id
+            ));
+        }
+    }
+    None
+}
+
 const UPSERT_NFS_MOUNT_SQL: &str = r#"
 INSERT INTO node_nfs_mounts (
     node_id,
@@ -304,6 +351,24 @@ impl NfsMountRepository {
             .fetch_optional(&mut *conn)
             .await?;
         Ok(record)
+    }
+
+    /// All persisted NFS facts, on an existing connection.
+    ///
+    /// Used by the fleet identity check (`NFS_UID_MISMATCH`): every eligible
+    /// node must present the same numeric `chv` owner/group, or a volume
+    /// created by one node may be unwritable by another even though both
+    /// mounts pass every other gate. Rows are read in `node_id` order so the
+    /// refusal evidence names a stable reference.
+    pub async fn list_on(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<NfsMountRecord>, StoreError> {
+        let rows = sqlx::query_as::<_, NfsMountRecord>(
+            "SELECT node_id,mount_path,export_source,fsid,fstype,version,options,writable,sparse_capable,uid,gid,capacity_bytes,available_bytes,validated_unix_ms,status,detail,updated_at FROM node_nfs_mounts ORDER BY node_id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows)
     }
 
     /// Remove facts when a node stops reporting NFS. Idempotent.
@@ -725,6 +790,67 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn placement_gate_refuses_a_divergent_uid_identity_across_nodes() {
+        let db = TestDb::new().await;
+        let repo = NodeRepository::new(db.pool.clone());
+        let mounts = NfsMountRepository::new(db.pool.clone());
+
+        let alpha = node_with_classes(&db.pool, "uid-alpha", Some(&["nfs"])).await;
+        let beta = node_with_classes(&db.pool, "uid-beta", Some(&["nfs"])).await;
+        let mut alpha_fact = fresh_fact(alpha);
+        alpha_fact.uid = Some(9_001);
+        alpha_fact.gid = Some(9_002);
+        mounts
+            .upsert(&alpha_fact)
+            .await
+            .expect("upsert alpha facts");
+        let mut beta_fact = fresh_fact(beta.clone());
+        beta_fact.uid = Some(9_101);
+        beta_fact.gid = Some(9_102);
+        mounts.upsert(&beta_fact).await.expect("upsert beta facts");
+
+        let reason = repo
+            .node_nfs_placement_rejection(&beta, "test")
+            .await
+            .expect("gate")
+            .expect("a divergent numeric identity must refuse");
+        assert!(
+            reason.starts_with("NFS_UID_MISMATCH:")
+                && reason.contains("uid-alpha")
+                && reason.contains("9001:9002")
+                && reason.contains("9101:9102"),
+            "{reason}"
+        );
+
+        // Repairing the host identity clears the refusal.
+        beta_fact.uid = Some(9_001);
+        beta_fact.gid = Some(9_002);
+        mounts.upsert(&beta_fact).await.expect("repair beta facts");
+        assert_eq!(
+            repo.node_nfs_placement_rejection(&beta, "test")
+                .await
+                .expect("gate"),
+            None
+        );
+
+        // An absent identity is compatible (pre-E07 / unreadable owner):
+        // there is no value to compare, and absence must not strand a
+        // mixed-version fleet.
+        beta_fact.uid = None;
+        beta_fact.gid = None;
+        mounts
+            .upsert(&beta_fact)
+            .await
+            .expect("upsert absent facts");
+        assert_eq!(
+            repo.node_nfs_placement_rejection(&beta, "test")
+                .await
+                .expect("gate"),
+            None
+        );
     }
 
     #[tokio::test]

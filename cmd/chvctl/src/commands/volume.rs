@@ -25,7 +25,7 @@ pub enum VolumeCommands {
         /// DP9).
         #[arg(long)]
         size: String,
-        /// Storage class (local, iscsi, ceph, lvm) — validated
+        /// Storage class (local, iscsi, ceph, lvm, nfs) — validated
         /// client-side against the same shared vocabulary the BFF
         /// checks (#372 DP9 / #513 DP5)
         #[arg(long)]
@@ -51,6 +51,26 @@ pub enum VolumeCommands {
     Delete {
         /// Volume identifier
         volume_id: String,
+    },
+    /// Clear a `suspect` or `fenced` NFS volume lease after operator
+    /// inspection (D-CL1). The only way to clear those states; a healthy
+    /// `held` lease is refused. The holder and epoch you observed are
+    /// required, and the reason is recorded as durable evidence.
+    ForceReleaseLease {
+        /// Volume identifier
+        volume_id: String,
+        /// Holder node id observed in the lease status
+        #[arg(long)]
+        holder: String,
+        /// Lease epoch observed in the lease status
+        #[arg(long)]
+        epoch: u64,
+        /// Why this row is being cleared (recorded with the admin identity)
+        #[arg(long)]
+        reason: String,
+        /// Destructive-action confirmation; must be exactly "force-release"
+        #[arg(long)]
+        confirm: String,
     },
 }
 
@@ -193,6 +213,42 @@ pub async fn execute(
             // DeleteVolume dispatch fails.
             let resp = client.post("/v1/volumes/delete", &body).await?;
             println!("Volume {volume_id} deleted.");
+            output::print_value(&resp, format);
+        }
+        VolumeCommands::ForceReleaseLease {
+            volume_id,
+            holder,
+            epoch,
+            reason,
+            confirm,
+        } => {
+            // Admin-only reconciliation surface (D-CL1). Fail closed
+            // client-side on the same explicit confirmation marker the
+            // server requires: an accidental invocation must not clear a
+            // lease.
+            if confirm != "force-release" {
+                return Err(CliError::Usage(
+                    "--confirm must be exactly \"force-release\"".to_string(),
+                ));
+            }
+            if reason.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "--reason is required and is recorded as evidence".to_string(),
+                ));
+            }
+            let body = json!({
+                "holder_node_id": holder,
+                "epoch": epoch,
+                "reason": reason,
+                "confirm": confirm,
+            });
+            let resp = client
+                .post(
+                    &format!("/admin/volumes/{volume_id}/lease/force-release"),
+                    &body,
+                )
+                .await?;
+            println!("Volume {volume_id} lease cleared by operator reconciliation.");
             output::print_value(&resp, format);
         }
     }

@@ -46,11 +46,41 @@ pub struct LegacyMutationIntent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LegacyVmMutation {
-    Create { vm_id: String, spec: Box<VmSpec> },
-    Start { vm_id: String },
-    Stop { vm_id: String, force: bool },
-    Reboot { vm_id: String, force: bool },
-    Delete { vm_id: String, force: bool },
+    Create {
+        vm_id: String,
+        spec: Box<VmSpec>,
+    },
+    Start {
+        vm_id: String,
+    },
+    Stop {
+        vm_id: String,
+        force: bool,
+    },
+    Reboot {
+        vm_id: String,
+        force: bool,
+    },
+    Delete {
+        vm_id: String,
+        force: bool,
+    },
+    /// E07: dynamic volume attach. `spec_json` is the CP attach carrier
+    /// (`{"backend_class": ..., "locator": ..., "nfs": {...}, ...}`); it is
+    /// parsed into the same validated [`StorageAttachmentRef`] a create
+    /// definition carries, so the Core journal, not an inline side effect,
+    /// owns the topology change.
+    AttachVolume {
+        vm_id: String,
+        volume_id: String,
+        spec_json: Vec<u8>,
+    },
+    /// E07: dynamic volume detach. `volume_id` is the stord session identity;
+    /// the legacy attachment id is the same volume id by convention.
+    DetachVolume {
+        vm_id: String,
+        volume_id: String,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -101,6 +131,31 @@ pub fn adapt_legacy_vm_mutation(
             reject_force(force, "delete")?;
             let vm_id = VmId::new(vm_id)?;
             (vm_id.clone(), MutationCommand::DeleteVm { vm_id })
+        }
+        LegacyVmMutation::AttachVolume {
+            vm_id,
+            volume_id,
+            spec_json,
+        } => {
+            let attachment = convert_attach_spec(&volume_id, &spec_json)?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::AttachVolume { vm_id, attachment },
+            )
+        }
+        LegacyVmMutation::DetachVolume { vm_id, volume_id } => {
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::DetachVolume {
+                    vm_id,
+                    attachment_id: cellhv_nodecache_migration::legacy_storage_attachment_id(
+                        &volume_id,
+                    ),
+                    storage_ref: volume_id,
+                },
+            )
         }
     };
 
@@ -270,6 +325,104 @@ fn tuning_from_legacy(overrides: chv_common::hypervisor::HypervisorOverrides) ->
     }
 }
 
+/// Parse the CP attach carrier (`volume_spec_json`) into the validated
+/// storage attachment a Core AttachVolume command carries.
+///
+/// Mirrors the legacy `open_and_attach_volume` parser field for field so the
+/// Core path and the legacy handler cannot drift: absent class means the
+/// node-level default, absent `read_only` means writable, an absent/`null`
+/// `lease_purpose` means the write lease, and the `nfs` identity is parsed
+/// only when present (the Core validator then enforces all-or-nothing).
+///
+/// An empty payload is treated as `{}`: the pre-#533 NULL-class carrier
+/// emitted empty bytes, and the legacy handler's serde parse rejected them
+/// at the seam. The Core adapter normalizes to the documented "no keys means
+/// defaults" shape rather than refusing an otherwise attachable volume.
+fn convert_attach_spec(
+    volume_id: &str,
+    spec_json: &[u8],
+) -> Result<StorageAttachmentRef, ChvError> {
+    require_non_empty("volume_id", volume_id)?;
+    let spec: serde_json::Value = if spec_json.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(spec_json).map_err(|error| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: format!("is not valid JSON: {error}"),
+        })?
+    };
+    let backend_class = match spec.get("backend_class") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "backend_class".to_owned(),
+                    reason: "must be a string".to_owned(),
+                })?
+                .to_owned(),
+        ),
+    };
+    let read_only = match spec.get("read_only") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| ChvError::InvalidArgument {
+            field: "read_only".to_owned(),
+            reason: "must be a boolean".to_owned(),
+        })?,
+    };
+    let locator = match spec.get("locator") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "locator".to_owned(),
+                    reason: "must be a string".to_owned(),
+                })?
+                .to_owned(),
+        ),
+    };
+    let (nfs_mount_path, nfs_fsid, image_type, migratable) =
+        match spec.get("nfs") {
+            None | Some(serde_json::Value::Null) => (None, None, None, None),
+            Some(value) => {
+                let nfs: crate::spec::NfsVolumeSpec = serde_json::from_value(value.clone())
+                    .map_err(|error| ChvError::InvalidArgument {
+                        field: "nfs".to_owned(),
+                        reason: format!("is not a valid export identity: {error}"),
+                    })?;
+                (
+                    Some(nfs.mount_path),
+                    Some(nfs.fsid),
+                    Some(nfs.image_type),
+                    Some(nfs.migratable),
+                )
+            }
+        };
+    let attachment = StorageAttachmentRef {
+        attachment_id: cellhv_nodecache_migration::legacy_storage_attachment_id(volume_id),
+        storage_ref: volume_id.to_owned(),
+        read_only,
+        size_bytes: None,
+        seed_from: None,
+        backend_class,
+        nfs_mount_path,
+        nfs_fsid,
+        image_type,
+        migratable,
+        direct: match spec.get("direct") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_bool().ok_or_else(|| ChvError::InvalidArgument {
+                field: "direct".to_owned(),
+                reason: "must be a boolean".to_owned(),
+            })?),
+        },
+        locator,
+    };
+    attachment.validate()?;
+    Ok(attachment)
+}
+
 fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvError> {
     spec.validate()?;
     // Legacy fields Core does not model are still rejected explicitly —
@@ -348,6 +501,9 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     // is carried rather than refused; absent stays absent
                     // (the executor's historical buffered open).
                     direct: disk.direct,
+                    // Create definitions never carry an explicit attach
+                    // locator: the runtime derives the class/VM-dir path.
+                    locator: None,
                     // The legacy seed path is per-VM and applies to the boot
                     // disk only — a deliberate divergence from the legacy
                     // reconcile loop, which would seed every absent disk from
@@ -1183,5 +1339,49 @@ mod tests {
         drop(app);
         authority.shutdown().await.unwrap();
         owner.join().await.unwrap();
+    }
+
+    #[test]
+    fn attach_spec_converts_the_legacy_carrier_into_a_storage_attachment() {
+        let spec_json = serde_json::json!({
+            "backend_class": "nfs",
+            "read_only": true,
+            "locator": "volume-a.img",
+            "direct": true,
+            "nfs": {
+                "mount_path": "/mnt/chv-shared",
+                "fsid": "fsid-1",
+                "image_type": "raw",
+                "migratable": true,
+            },
+        })
+        .to_string();
+        let attachment = convert_attach_spec("volume-a", spec_json.as_bytes()).unwrap();
+        assert_eq!(attachment.attachment_id, "volume-a");
+        assert_eq!(attachment.storage_ref, "volume-a");
+        assert!(attachment.read_only);
+        assert_eq!(attachment.backend_class.as_deref(), Some("nfs"));
+        assert_eq!(attachment.locator.as_deref(), Some("volume-a.img"));
+        assert_eq!(attachment.direct, Some(true));
+        assert_eq!(
+            attachment.nfs_mount_path.as_deref(),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(attachment.nfs_fsid.as_deref(), Some("fsid-1"));
+        assert_eq!(attachment.image_type.as_deref(), Some("raw"));
+        assert_eq!(attachment.migratable, Some(true));
+
+        // Empty payload (the pre-#533 NULL-class carrier) means defaults,
+        // not a malformed request.
+        let defaults = convert_attach_spec("volume-b", &[]).unwrap();
+        assert_eq!(defaults.attachment_id, "volume-b");
+        assert!(!defaults.read_only);
+        assert_eq!(defaults.backend_class, None);
+        assert_eq!(defaults.locator, None);
+
+        // Invalid JSON and a partial NFS identity are refused.
+        assert!(convert_attach_spec("volume-c", b"{").is_err());
+        let partial = serde_json::json!({"nfs": {"mount_path": "/mnt/chv-shared"}}).to_string();
+        assert!(convert_attach_spec("volume-d", partial.as_bytes()).is_err());
     }
 }

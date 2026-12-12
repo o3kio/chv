@@ -38,6 +38,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
             image_type: None,
             migratable: None,
             direct: None,
+            locator: None,
         })
         .collect();
     let networks = (0..nnics)
@@ -1951,7 +1952,7 @@ async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
 }
 
 #[tokio::test]
-async fn update_attach_detach_are_unsupported() {
+async fn update_and_network_and_snapshot_are_unsupported() {
     let h = harness(None);
     let vm_id = "vm-f";
     let vm = VmId::new(vm_id).expect("vm id");
@@ -1960,32 +1961,6 @@ async fn update_attach_detach_are_unsupported() {
             OperationKind::UpdateVm,
             MutationCommand::UpdateVm {
                 definition: definition(vm_id, 0, 0),
-            },
-        ),
-        (
-            OperationKind::AttachVolume,
-            MutationCommand::AttachVolume {
-                vm_id: vm.clone(),
-                attachment: StorageAttachmentRef {
-                    attachment_id: "vol-x".to_string(),
-                    storage_ref: "vol-x".to_string(),
-                    read_only: false,
-                    size_bytes: None,
-                    seed_from: None,
-                    backend_class: None,
-                    nfs_mount_path: None,
-                    nfs_fsid: None,
-                    image_type: None,
-                    migratable: None,
-                    direct: None,
-                },
-            },
-        ),
-        (
-            OperationKind::DetachVolume,
-            MutationCommand::DetachVolume {
-                vm_id: vm.clone(),
-                attachment_id: "vol-x".to_string(),
             },
         ),
         (
@@ -2073,6 +2048,91 @@ async fn update_attach_detach_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn attach_and_detach_volume_hotplug_through_the_runtime() {
+    let h = harness(None);
+    let vm_id = "vm-attach";
+    let vm = VmId::new(vm_id).expect("vm id");
+
+    // A running VM with one disk, so the runtime records a side-effect entry
+    // it can reuse for the later detach close.
+    let create = MutationCommand::CreateVm {
+        definition: definition(vm_id, 1, 0),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create",
+            envelope(create),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-hot".to_string(),
+        storage_ref: "vol-hot".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: vm.clone(),
+                attachment: attachment.clone(),
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "attach must succeed: {result:?}");
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(&log, &["open:vol-hot", "attach:vol-hot"]),
+        "attach must open under the lease, then attach: {log:?}"
+    );
+    assert_eq!(
+        h.adapter.added_disks.lock().unwrap().as_slice(),
+        &[(vm_id.to_string(), PathBuf::from("/dev/mock/vol-hot"), false)],
+        "the exported disk must be hot-plugged with the attachment id as device id"
+    );
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachVolume,
+            vm_id,
+            "op-detach",
+            envelope(MutationCommand::DetachVolume {
+                vm_id: vm.clone(),
+                attachment_id: attachment.attachment_id.clone(),
+                storage_ref: attachment.storage_ref.clone(),
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "detach must succeed: {result:?}");
+    assert_eq!(
+        h.adapter.removed_devices.lock().unwrap().as_slice(),
+        &[(vm_id.to_string(), attachment.attachment_id.clone())],
+        "detach must hot-remove the device before releasing the session"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(&log, &["detach:vol-hot", "close:vol-hot"]),
+        "detach must detach then close (release the lease): {log:?}"
+    );
 }
 
 fn kind_name(kind: OperationKind) -> &'static str {
@@ -2677,6 +2737,7 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
         image_type: Some("raw".to_string()),
         migratable: Some(true),
         direct: Some(true),
+        locator: None,
     }];
 
     h.runtime
@@ -2754,6 +2815,7 @@ async fn create_vm_non_nfs_open_keeps_the_historical_locator_and_options() {
         image_type: None,
         migratable: None,
         direct: None,
+        locator: None,
     }];
 
     h.runtime
@@ -2825,6 +2887,7 @@ async fn create_vm_refuses_an_nfs_identity_on_a_non_nfs_class_before_any_open() 
         image_type: Some("raw".to_string()),
         migratable: Some(true),
         direct: None,
+        locator: None,
     }];
 
     let result = h

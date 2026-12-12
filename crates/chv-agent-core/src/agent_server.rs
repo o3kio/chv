@@ -4030,12 +4030,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "attach_volume")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "attach_volume is unsupported in core-managed mode",
-            ));
-        }
-
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -4045,6 +4039,48 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .volume
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing volume"))?;
+        if let Some(ref authority) = self.core_authority {
+            // E07: core-managed authority owns the topology change. Translate
+            // the legacy carrier into a durable Core AttachVolume through the
+            // shared adapter (never an inline stord open), preserving the CP
+            // operation id, idempotency key, and VM subject; the executor
+            // then opens under the lease and hot-plugs the disk.
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&vol.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::AttachVolume {
+                    vm_id: vol.vm_id.clone(),
+                    volume_id: vol.volume_id.clone(),
+                    spec_json: vol.volume_spec_json.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status: "ok".to_string(),
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code: "".to_string(),
+                    human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &vol.volume_id)
@@ -4090,17 +4126,58 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "detach_volume")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "detach_volume is unsupported in core-managed mode",
-            ));
-        }
-
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if let Some(ref authority) = self.core_authority {
+            // E07: core-managed authority owns the topology change. Translate
+            // the legacy carrier into a durable Core DetachVolume through the
+            // shared adapter (never an inline stord detach), preserving the
+            // CP operation id, idempotency key, and VM subject. A forced
+            // detach stays a legacy-only escape hatch; core mode refuses it
+            // rather than silently downgrading to a non-forced detach.
+            if inner.force {
+                return Err(Status::invalid_argument(
+                    "force detach is not supported on core-managed nodes",
+                ));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = authority_vm_version_or_status(authority, vm_id).await?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::DetachVolume {
+                    vm_id: inner.vm_id.clone(),
+                    volume_id: inner.volume_id.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status: "ok".to_string(),
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code: "".to_string(),
+                    human_summary: format!("{:?}", accepted.disposition),
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
 
         // Extract what we need from cache, then drop the lock before I/O
         let volume_handle = {
@@ -4829,6 +4906,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             } else {
                 Some(inner.disk_id.clone())
             },
+            direct: false,
         };
         self.vm_runtime
             .add_disk(&inner.vm_id, &params, Some(&meta.operation_id))
@@ -5449,6 +5527,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                              intent ({existing}); refusing another source dispatch"
                         )));
                     }
+                    let buffered = match buffered {
+                        Ok(buffered) => buffered,
+                        Err(error) => {
+                            // #869 fail-closed: the source cannot prove the
+                            // disk open mode it applied, so it must not admit
+                            // the shared-storage transfer. "Unknown" is
+                            // refused, not treated as "all direct".
+                            tracing::warn!(
+                                marker = "MIGRATION_DISK_SPEC_UNRESOLVED",
+                                vm_id = %vm_id,
+                                operation_id = %operation_id,
+                                error = %error,
+                                "source agent: refusing shared-storage migration because the \
+                                 applied disk spec could not be resolved"
+                            );
+                            return Err(Status::failed_precondition(format!(
+                                "MIGRATION_DISK_SPEC_UNRESOLVED: the applied disk spec for vm \
+                                 {vm_id} could not be resolved ({error}); refusing \
+                                 shared-storage migration because O_DIRECT cannot be proven"
+                            )));
+                        }
+                    };
                     if !buffered.is_empty() {
                         tracing::warn!(
                             marker = "MIGRATION_DISK_BUFFERED_IO",

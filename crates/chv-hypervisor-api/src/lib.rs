@@ -297,6 +297,11 @@ pub struct AddDiskParams {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// O_DIRECT intent for a hot-plugged disk (E07.2d). Honoured when the
+    /// runtime persists the disk into `vm-config.json` so a VMM respawn
+    /// replays the same open mode; defaults to buffered for every legacy
+    /// caller that does not set it.
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone)]

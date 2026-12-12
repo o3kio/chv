@@ -1127,6 +1127,17 @@ impl NodeRepository {
                 record.sparse_capable,
             )));
         }
+        // E07 `NFS_UID_MISMATCH`: the same export must present the same
+        // numeric `chv` identity on every eligible host. A divergent node
+        // is refused here (create/attach/migration preflight all route
+        // through this gate); the row itself stays eligible so the
+        // operator can repair one host without deleting facts.
+        let rows = NfsMountRepository::list_on(conn).await?;
+        if let Some(reason) =
+            crate::nfs_mounts::nfs_uid_mismatch(&record, &rows, now_ms, NFS_MOUNT_STALE_AFTER_MS)
+        {
+            return Ok(Some(reason));
+        }
         let advertised = Self::get_storage_classes_on(conn, node_id).await?;
         if !advertised.iter().any(|class| class == "nfs") {
             return Ok(Some(format!(

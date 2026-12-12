@@ -924,6 +924,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nfs_open_with_an_unreachable_cp_is_refused_before_stord() {
+        // CP-unreachable fail-closed: an acquire that errors must stop the
+        // open at the lease seam. The stord socket is deliberately absent, so
+        // reaching stord would surface a different (I/O) error and the exact
+        // CP refusal proves the open never got there.
+        struct UnreachableAuthority;
+        #[tonic::async_trait]
+        impl crate::volume_lease_client::VolumeLeaseAuthority for UnreachableAuthority {
+            async fn acquire(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _operation_id: &str,
+                _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+            ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
+            {
+                Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: control plane unreachable".to_string(),
+                })
+            }
+
+            async fn renew(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _epoch: u64,
+            ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError>
+            {
+                Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: control plane unreachable".to_string(),
+                })
+            }
+
+            async fn release(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _epoch: u64,
+                _reason: &str,
+            ) -> Result<(), ChvError> {
+                Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: control plane unreachable".to_string(),
+                })
+            }
+
+            async fn get(
+                &self,
+                _volume_id: &str,
+            ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+            {
+                Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: control plane unreachable".to_string(),
+                })
+            }
+
+            async fn report_volume_lease_violation(
+                &self,
+                _node_id: &str,
+                _volume_id: &str,
+                _epoch: u64,
+                _kind: &str,
+                _reason: &str,
+            ) -> Result<bool, ChvError> {
+                Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: control plane unreachable".to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(UnreachableAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache,
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+
+        let error = controller
+            .open_volume(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                false,
+                HashMap::new(),
+                Some("op-open"),
+            )
+            .await
+            .expect_err("an unreachable CP must fail the nfs open closed");
+        match error {
+            ChvError::ControlPlaneUnavailable { reason } => {
+                assert!(reason.contains("unreachable"), "{reason}");
+            }
+            other => panic!("expected ControlPlaneUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn nfs_open_with_a_manager_acquires_and_sends_the_exact_grant() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("stord.sock");

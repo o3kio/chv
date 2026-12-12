@@ -281,6 +281,12 @@ pub(crate) async fn resolve_nfs_mount_record(
             reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
         })?
     {
+        if reason.trim_start().starts_with("NFS_UID_MISMATCH:") {
+            return Err(ChvError::AccessDenied {
+                resource: format!("nfs export for node {node_id}"),
+                reason,
+            });
+        }
         return Err(ChvError::InvalidArgument {
             field: "nfs".to_string(),
             reason,
@@ -3146,6 +3152,12 @@ impl Orchestrator {
                     reason: format!("failed to check nfs facts for node {node_id}: {e}"),
                 })?
             {
+                if reason.trim_start().starts_with("NFS_UID_MISMATCH:") {
+                    return Err(ChvError::AccessDenied {
+                        resource: format!("nfs export for node {node_id}"),
+                        reason,
+                    });
+                }
                 return Err(ChvError::InvalidArgument {
                     field: "nfs".to_string(),
                     reason,
