@@ -3765,6 +3765,105 @@ async fn create_vm_nfs_open_shapes_the_export_locator_options_and_direct() {
     assert!(!config.disks[0].read_only);
 }
 
+/// #950: a create-time NFS volume is exported as `{volume_id}.img` even when
+/// its content is qcow2. The declared type must reach the adapter's
+/// `VmDiskConfig` (and the stord open, canonicalized) instead of the create
+/// path passing `None` and letting the boot payload infer Raw from `.img`.
+#[tokio::test]
+async fn create_vm_nfs_carries_declared_qcow2_image_type_for_img_locator() {
+    let h = harness(None);
+    let vm_id = "vm-nfs-qcow2";
+    let mut def = definition(vm_id, 0, 0);
+    def.storage = vec![StorageAttachmentRef {
+        attachment_id: "disk-qcow2".to_string(),
+        storage_ref: "vol-nfs-qcow2".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("qcow2".to_string()),
+        migratable: Some(false),
+        direct: None,
+        locator: None,
+    }];
+
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-nfs-qcow2",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("a qcow2-on-img nfs create must open through the Core runtime");
+
+    // The `.img` locator is the NFS shape; its content is declared qcow2.
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert_eq!(
+        locators.as_slice(),
+        &[(
+            "vol-nfs-qcow2".to_string(),
+            "/mnt/chv-shared/vol-nfs-qcow2.img".to_string()
+        )],
+        "the nfs locator stays `{{volume_id}}.img`"
+    );
+
+    // The canonical token reaches stord's locator options, not the raw input.
+    let opens = h.controller.open_options.lock().expect("options lock");
+    assert_eq!(
+        opens[0].2.get("image_type").map(String::as_str),
+        Some("qcow2")
+    );
+
+    // The create path must hand the declared type to the adapter; before the
+    // fix this disk reached `create_vm` with `image_type: None`, so the
+    // persisted `vm.create` payload inferred Raw from the `.img` path.
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(config.disks.len(), 1);
+    assert_eq!(
+        config.disks[0].image_type.as_deref(),
+        Some("qcow2"),
+        "the create path must carry the declared qcow2 type, got {:?}",
+        config.disks[0].image_type
+    );
+}
+
+/// #950: with no declared type the create path keeps `None`, so the
+/// `vm.create` payload's historical extension fallback still emits `Raw` for
+/// a `.img` disk (pinned by `process.rs`'s
+/// `vm_create_payload_prefers_declared_image_type_over_extension`).
+#[tokio::test]
+async fn create_vm_without_declared_image_type_keeps_none_for_img_fallback() {
+    let h = harness(None);
+    let vm_id = "vm-no-image-type";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-no-image-type",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 1, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let locators = h.controller.open_locators.lock().expect("locators lock");
+    assert!(
+        locators[0].1.ends_with("/vol-0.img"),
+        "the local locator is the historical `.img` path: {locators:?}"
+    );
+    let vms = h.adapter.vms.lock().expect("vms lock");
+    let config = vms.get(vm_id).expect("vm must be present");
+    assert_eq!(
+        config.disks[0].image_type, None,
+        "an undeclared type must stay None so the payload keeps its extension fallback"
+    );
+}
+
 /// E07 regression: a non-`nfs` Core open keeps the historical VM-dir
 /// locator, its size/seed hints only, buffered I/O, and the read-only
 /// intent from the definition — no export options leak into other classes.
