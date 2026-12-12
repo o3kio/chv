@@ -550,9 +550,12 @@ is not supported.
 
 **Pending:** Prompt 06 (reference deployment / field qualification) will add the
 first field-evidence tier and is not pre-claimed here. The current release
-support matrix ([release/v0.4.0-rc.8-support-matrix.md](release/v0.4.0-rc.8-support-matrix.md))
-carries the same claims with per-row evidence pointers; `v0.4.0-rc.8` is a
-pre-release, not a stable support announcement. **rc.8 is no longer the
+support matrix is
+[`release/v0.4.0-rc.18-support-matrix.md`](release/v0.4.0-rc.18-support-matrix.md);
+it governs the rc.18 artifact only, and the historical
+[rc.8 matrix](release/v0.4.0-rc.8-support-matrix.md) remains the record for
+the rc.8 artifact. `v0.4.0-rc.18` is a pre-release, not a stable support
+announcement. **rc.8 is no longer the
 stable base:** `main` received product changes that no rc lane had exercised,
 so `v0.4.0-rc.9` was cut from `main` on 2026-11-30 to supersede it; rc.9 was
 then disqualified by its own pre-window clean-install drill (the seeded default
@@ -884,7 +887,7 @@ deploy them; do not file evidence against them.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design and data flow | The deleted upgrade stack and the removed `chvctl upgrade` surface are recorded there in past tense; this document supersedes on deployment matters. |
 | [specs/adr/](specs/adr/) | Design authority | ADRs are decisions; this document records their qualification tier (for example ADR-021 is DESIGN-ONLY). |
 | [evidence/](evidence/) (frozen prompt-04 milestones) | Proof | Every [QUALIFIED — KVM-VERIFIED] label here cites a milestone doc. |
-| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The published [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) restate this document's claims; the RC is a **pre-release**, not a stable support announcement. |
+| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The current [v0.4.0-rc.18 support matrix](release/v0.4.0-rc.18-support-matrix.md) governs the rc.18 artifact; the historical [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) remain the record for rc.8. The RC is a **pre-release**, not a stable support announcement. |
 
 ---
 
