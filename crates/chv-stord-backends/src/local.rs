@@ -11,10 +11,50 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Chunk size for the snapshot/clone copy loop. Each awaited read/write is
+/// bounded to this many bytes so a dropped (cancelled) future can have at most
+/// one chunk in flight, never a detached copy of the whole artifact.
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Test-only per-copy progress hooks keyed by the temp path. Keying by path
+/// keeps parallel tests from observing each other's copies: the cancellation
+/// test waits on its own counter, not a process-global one. No production build
+/// includes this registry or the per-chunk yield.
+#[cfg(test)]
+static COPY_LOOP_HOOKS: std::sync::Mutex<
+    Option<HashMap<PathBuf, Arc<std::sync::atomic::AtomicUsize>>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn register_copy_hook(part: &Path) -> Arc<std::sync::atomic::AtomicUsize> {
+    let hook = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut hooks = COPY_LOOP_HOOKS.lock().expect("copy hook registry lock");
+    hooks
+        .get_or_insert_with(HashMap::new)
+        .insert(part.to_path_buf(), Arc::clone(&hook));
+    hook
+}
+
+#[cfg(test)]
+fn unregister_copy_hook(part: &Path) {
+    if let Ok(mut hooks) = COPY_LOOP_HOOKS.lock() {
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.remove(part);
+        }
+    }
+}
+
+#[cfg(test)]
+fn copy_loop_hook(part: &Path) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+    let hooks = COPY_LOOP_HOOKS.lock().ok()?;
+    hooks.as_ref()?.get(part).cloned()
+}
 
 /// `NFS_SUPER_MAGIC` from `linux/magic.h` (`0x6969`). A mount whose
 /// `statfs().f_type` is not this value is not an NFS mount, regardless of
@@ -367,6 +407,52 @@ fn statfs_export(mount: &Path) -> std::io::Result<(i64, u64)> {
     Ok((stat.f_type as i64, fsid))
 }
 
+/// Owns an unpublished copy temporary and removes it on `Drop` unless it is
+/// explicitly disarmed after the atomic rename.
+///
+/// #955/#956: a gRPC caller cancellation drops the server-side copy future at
+/// an await point, so no error branch runs and an error-only cleanup is not
+/// enough. This guard covers cancellation, early return, and panic unwind, and
+/// is cheap by construction: `Drop` does a best-effort synchronous
+/// `remove_file` and never fsyncs or spawns a task.
+struct CopyTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl CopyTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Stop owning the path: the artifact has been published under its final
+    /// name, so there is no temporary left to remove.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CopyTempGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            // The copy may have been cancelled before it created the temp.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Best-effort: never panic or fail the operation from `Drop`.
+            Err(error) => {
+                warn!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "failed to remove copy temporary"
+                );
+            }
+        }
+    }
+}
+
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
@@ -611,43 +697,7 @@ impl LocalFileBackend {
             }
         }
 
-        // M5: never expose a final-named artifact until the copy is complete.
-        // Write a sibling `.part` file in the SAME directory (so the rename is
-        // atomic), fsync the data, then rename. A failure/crash leaves only a
-        // `.part` file that no open/restore path navigates, never a truncated
-        // final artifact.
-        let dest = self.runtime_dir.join(dest_file);
-        let part = self
-            .runtime_dir
-            .join(format!(".{}.{}.part", dest_file, std::process::id()));
-        let copy_result: Result<(), ChvError> = async {
-            tokio::fs::copy(&path, &part)
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to copy file", &e))?;
-            let file = tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&part)
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to reopen copy for fsync", &e))?;
-            file.sync_all()
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to fsync copy", &e))?;
-            tokio::fs::rename(&part, &dest)
-                .await
-                .map_err(|e| Self::copy_error(op_label, "failed to publish artifact", &e))?;
-            // Best-effort directory fsync so the rename survives a crash.
-            if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
-                let _ = dir.sync_all().await;
-            }
-            Ok(())
-        }
-        .await;
-        if copy_result.is_err() {
-            // Never leave a stray temp file behind on a failed copy/publish.
-            let _ = tokio::fs::remove_file(&part).await;
-        }
-        copy_result?;
+        let dest = self.copy_to_part(&path, dest_file, op_label).await?;
 
         info!(
             volume_id,
@@ -657,6 +707,118 @@ impl LocalFileBackend {
             "prepared local {}", op_label
         );
         Ok(())
+    }
+
+    /// Copy `source` into a sibling `.part` file and publish it as `dest_file`
+    /// under the runtime dir, returning the final path.
+    ///
+    /// M5: never expose a final-named artifact until the copy is complete.
+    /// Write the `.part` in the SAME directory (so the rename is atomic),
+    /// fsync the data, then rename. A failure/crash leaves only a `.part` file
+    /// that no open/restore path navigates, never a truncated final artifact.
+    ///
+    /// The copy loop is owned by this future: unlike `tokio::fs::copy`, which
+    /// detaches a blocking `std::fs::copy` that keeps running after the request
+    /// is dropped, dropping this future stops between chunks. The guard is
+    /// created before the temp file so every await in the loop is already
+    /// covered by drop cleanup.
+    ///
+    /// `rename` is the commit point. If the future is dropped after the rename
+    /// is dispatched, a complete, fsynced artifact may be published under its
+    /// final name; that is not a partial artifact. A drop before the rename
+    /// leaves only the guard-owned temp, which the guard removes.
+    async fn copy_to_part(
+        &self,
+        source: &Path,
+        dest_file: &str,
+        op_label: &str,
+    ) -> Result<PathBuf, ChvError> {
+        let dest = self.runtime_dir.join(dest_file);
+        let part = self
+            .runtime_dir
+            .join(format!(".{}.{}.part", dest_file, std::process::id()));
+
+        // #955/#956: tonic drops this future when the client cancels at its
+        // 30 s per-request deadline, so the temp must be owned by a guard that
+        // cleans up on drop rather than only in the error branch. Create the
+        // guard before the file so no await can leave an unowned temp.
+        let mut temp = CopyTempGuard::new(part.clone());
+        let mut source_file = tokio::fs::File::open(source)
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to open copy source", &e))?;
+        let source_permissions = source_file
+            .metadata()
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to read source metadata", &e))?
+            .permissions();
+        // Create the temp synchronously in this poll. Tokio's async open is a
+        // detached `spawn_blocking` too, so cancelling while waiting for it
+        // could let the open run after the guard unlinked the path and
+        // recreate the orphan. Guard + create must complete without an await.
+        let std_part = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .map_err(|e| Self::copy_error(op_label, "failed to create copy temporary", &e))?;
+        let mut part_file = tokio::fs::File::from_std(std_part);
+
+        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+        loop {
+            let read = source_file
+                .read(&mut buffer)
+                .await
+                .map_err(|e| Self::copy_error(op_label, "failed to read copy source", &e))?;
+            if read == 0 {
+                break;
+            }
+            part_file
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|e| Self::copy_error(op_label, "failed to write copy", &e))?;
+            // Test-only suspend point: guarantees a cancellation test can
+            // observe its own partially copied temp without timing sleeps.
+            #[cfg(test)]
+            if let Some(hook) = copy_loop_hook(&part) {
+                hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+        // `tokio::fs::File` buffers writes and reports write errors from
+        // `flush`; surface them before the fsync so ENOSPC/EDQUOT keep their
+        // #939 resource-exhausted classification.
+        part_file
+            .flush()
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to flush copy", &e))?;
+        // Preserve `std::fs::copy` semantics: publish the source's mode, not
+        // the umask-filtered default from OpenOptions. Apply it only after the
+        // data is complete in the temp and before the durability barrier and
+        // publish, so a failed/partial copy returns its ENOSPC/EDQUOT error
+        // before mutating the temp's (or a symlinked target's) metadata.
+        // fchmod the open temp fd, so a read-only source mode does not block
+        // the writes above and no path is re-resolved.
+        part_file
+            .set_permissions(source_permissions)
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to set copy permissions", &e))?;
+        part_file
+            .sync_all()
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to fsync copy", &e))?;
+        // Close the write handle before publishing; `rename` is still atomic.
+        drop(part_file);
+        tokio::fs::rename(&part, &dest)
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to publish artifact", &e))?;
+        // The rename is the publish point; from here the final name owns the
+        // artifact and the temporary path must not be removed.
+        temp.disarm();
+        // Best-effort directory fsync so the rename survives a crash.
+        if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
+            let _ = dir.sync_all().await;
+        }
+        Ok(dest)
     }
 
     /// Map a failure from one step of the copy/publish pipeline. A full
@@ -2317,6 +2479,179 @@ mod tests {
         assert!(
             !part.exists(),
             "the failed copy must remove its .part entry"
+        );
+    }
+
+    /// #956: an unarmed guard removes the temporary on drop, covering the
+    /// cancellation/early-return/panic paths that never reach an error branch.
+    #[test]
+    fn copy_temp_guard_removes_unpublished_temp_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".vol-1-snap1.img.4242.part");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        drop(CopyTempGuard::new(temp.clone()));
+
+        assert!(!temp.exists(), "an armed guard must remove its temp");
+    }
+
+    /// #956: after the rename publishes the artifact, disarming the guard
+    /// leaves the path alone.
+    #[test]
+    fn copy_temp_guard_does_not_remove_after_disarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".vol-1-snap1.img.4242.part");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        let mut guard = CopyTempGuard::new(temp.clone());
+        guard.disarm();
+        drop(guard);
+
+        assert!(
+            temp.exists(),
+            "a disarmed guard must not remove a published artifact"
+        );
+    }
+
+    /// #956 review: the old `std::fs::copy` copied the source's permission
+    /// bits; the future-owned loop must too instead of publishing the
+    /// umask-filtered default from `OpenOptions`. No process-global umask
+    /// change: for any umask, at least one of these source modes differs from
+    /// `0666 & !umask`, so a missing fchmod fails the test.
+    #[tokio::test]
+    async fn copy_to_part_preserves_source_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        for mode in [0o640, 0o600] {
+            let source = dir.path().join(format!("source-{mode:o}.img"));
+            std::fs::write(&source, b"payload").unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let dest = backend
+                .copy_to_part(&source, &format!("copied-{mode:o}.img"), "snapshot")
+                .await
+                .unwrap();
+
+            let published = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                published, mode,
+                "the published artifact must keep the source mode {mode:o}, got {published:o}"
+            );
+        }
+    }
+
+    /// #956: cancellation is a drop of the still-pending copy future, not an
+    /// `Err`. Drive the REAL copy helper over a sparse 64 MiB source, wait
+    /// (by yielding, never sleeping) until it has created the guard-owned temp
+    /// and written a chunk, assert it is still `Pending`, then drop it. The
+    /// `.part` must disappear, no final artifact may appear, and the source
+    /// must be untouched.
+    ///
+    /// Why this provably cannot complete before the drop: `copy_to_part` is
+    /// future-owned and each 1 MiB read/write is awaited; under `cfg(test)` the
+    /// loop also yields after every chunk, so at most one chunk can advance per
+    /// poll. The test registers a hook for its own temp path and breaks out once
+    /// that per-copy counter moves, far short of 64 MiB, then asserts the poll
+    /// that wrote it returned `Pending`.
+    ///
+    /// The chunk boundary is the representative await point for cancellation:
+    /// `flush`, `sync_all`, and the pre-rename work all live in the same guard
+    /// scope and follow the same drop-cleanup path. `rename` is the documented
+    /// commit point (see `copy_to_part`), so a drop after it may publish a
+    /// complete artifact by design, not a partial one.
+    #[tokio::test]
+    async fn copy_to_part_cancellation_removes_temp_and_keeps_source() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        const SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+        // `tokio::fs` opens/reads/writes run on the blocking pool. Await a
+        // no-op blocking task between polls so the test thread parks and lets
+        // those tasks run; this is a scheduler turn, not a timing sleep.
+        async fn blocking_pool_turn() {
+            tokio::task::spawn_blocking(|| {})
+                .await
+                .expect("blocking pool join");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vol.img");
+        {
+            let file = std::fs::File::create(&source).unwrap();
+            file.set_len(SOURCE_BYTES).unwrap();
+        }
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let part = dir
+            .path()
+            .join(format!(".vol-1-snap1.img.{}.part", std::process::id()));
+        let final_artifact = dir.path().join("vol-1-snap1.img");
+        let chunks = register_copy_hook(&part);
+
+        let mut future = Box::pin(backend.copy_to_part(&source, "vol-1-snap1.img", "snapshot"));
+        let mut context = Context::from_waker(Waker::noop());
+
+        // The first polls schedule the blocking-pool source open; yield to let
+        // it run without any timing-based wait.
+        let mut temp_created = false;
+        for _ in 0..1_000 {
+            assert!(
+                future.as_mut().poll(&mut context).is_pending(),
+                "the copy must not finish before cancellation"
+            );
+            if part.exists() {
+                temp_created = true;
+                break;
+            }
+            blocking_pool_turn().await;
+        }
+        assert!(temp_created, "the copy must create its .part temp");
+
+        // Advance until the real loop has processed a chunk and suspended at
+        // the test-only yield, then cancel. 64 MiB cannot finish in one poll,
+        // so the future is still in flight.
+        let chunks_before = chunks.load(std::sync::atomic::Ordering::Relaxed);
+        let mut wrote_chunk = false;
+        for _ in 0..10_000 {
+            assert!(
+                future.as_mut().poll(&mut context).is_pending(),
+                "the 64 MiB copy must still be in flight"
+            );
+            if chunks.load(std::sync::atomic::Ordering::Relaxed) > chunks_before {
+                wrote_chunk = true;
+                break;
+            }
+            blocking_pool_turn().await;
+        }
+        assert!(
+            wrote_chunk,
+            "the copy must have started writing (chunks_before={chunks_before}, now={}, part={:?})",
+            chunks.load(std::sync::atomic::Ordering::Relaxed),
+            std::fs::metadata(&part)
+        );
+
+        // Dropping the boxed future is what tonic does on request cancellation.
+        drop(future);
+        unregister_copy_hook(&part);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            !part.exists(),
+            "a cancelled copy must remove its .part temp"
+        );
+        assert!(
+            !final_artifact.exists(),
+            "a cancelled copy must not publish a final artifact"
+        );
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().len(),
+            SOURCE_BYTES,
+            "a cancelled copy must leave the source unchanged"
         );
     }
 
