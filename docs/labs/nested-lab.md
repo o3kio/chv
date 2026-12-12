@@ -379,10 +379,12 @@ This run used `node_id = "node1"`. `chv-agent` logged
 `state transition from=Bootstrapping to=HostReady`.
 
 Multi-host enrollment is **not** part of this run: `scripts/install.sh`
-deliberately refuses `--role node|control-plane` until E01/E02 productize
-enrollment, and the packaged configs are single-host-shaped. The E01 lane owns
-that path (`scripts/gen-multi-host-pki.sh`,
-`scripts/gen-node-bootstrap-cert.sh`).
+refuses `--role node|control-plane` because it only writes the single-host
+all-in-one shape (one CA, loopback control-plane address), which a multi-host
+control plane rejects. The transport and enrollment path exists (E01) and is
+documented in [`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md)
+(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`), but
+applying it to a node is still manual.
 
 ## 9. Teardown
 

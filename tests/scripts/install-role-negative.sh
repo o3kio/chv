@@ -1,12 +1,13 @@
 #!/bin/bash
 # cluster-1.0 E00: scripts/install.sh role selection.
 #
-# A node-only host can now be installed without a control plane (ADR-029 P2.1),
-# but a node without the authenticated transport has nothing to enroll with,
-# and a control plane without node listeners can manage no node. Both roles
-# therefore fail closed with exit 2 until E01 (mTLS transport) and E02 (enroll +
-# role-aware install) land. Refusing is deliberate: silently installing the
-# all-in-one shape under a different name is the bug this flag prevents.
+# A node-only host can now be installed without a control plane (ADR-029 P2.1).
+# The multi-host transport and enrollment a role install needs are implemented
+# (E01) and documented in docs/runbooks/multi-host-pki.md, but the installer
+# still emits only the single-host all-in-one shape (one CA, loopback control
+# plane). Both roles therefore fail closed with exit 2 and point at the manual
+# path. Refusing is deliberate: silently installing the all-in-one shape under
+# a different name is the bug this flag prevents.
 #
 # Every case below exits during argument parsing, before any host mutation, so
 # this test is safe to run unprivileged.
@@ -43,11 +44,14 @@ expect_refusal() {
     esac
 }
 
-# Roles that need the transport + enrollment land fail closed.
-expect_refusal "not available yet" --role=node
-expect_refusal "not available yet" --role=control-plane
-expect_refusal "not available yet" --role=controlplane
-expect_refusal "not available yet" --role control-plane
+# Roles that need the multi-host PKI/config path fail closed.
+expect_refusal "not automated yet" --role=node
+expect_refusal "not automated yet" --role=control-plane
+expect_refusal "not automated yet" --role=controlplane
+expect_refusal "not automated yet" --role control-plane
+# The refusal must point at the working manual path, not just say no.
+expect_refusal "docs/runbooks/multi-host-pki.md" --role=node
+expect_refusal "docs/runbooks/multi-host-pki.md" --role=control-plane
 
 # Bad input is a usage error, not a silent fallback to all-in-one.
 expect_refusal "requires a value" --role

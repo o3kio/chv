@@ -342,12 +342,15 @@ chv-in-kvm-group
 chv-can-read-kvm
 ```
 
-**Multi-host enrollment is not claimed.** `scripts/install.sh` deliberately
-refuses `--role node|control-plane` until E01/E02 productize role-aware install
-and remote enrollment, and the packaged agent/control-plane configs are
-single-host-shaped. The E01 lane owns the multi-host PKI/enrollment path
-(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`). Node2
-and node3 have the node package installed and `stord`/`nwd` active, but their
+**Multi-host enrollment is not claimed.** `scripts/install.sh` refuses
+`--role node|control-plane`: it only writes the single-host all-in-one
+configuration (one CA for everything, a loopback control-plane address), which
+a multi-host control plane rejects by design. The transport, enrollment,
+rotation, and revocation path does exist (E01,
+[`docs/runbooks/multi-host-pki.md`](../../runbooks/multi-host-pki.md),
+`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`), but
+enrolling a node still means applying that configuration by hand. Node2 and
+node3 have the node package installed and `stord`/`nwd` active, but their
 agents are not enrolled and no cluster state is claimed.
 
 ## 6. Blockers and deviations found
