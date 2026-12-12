@@ -241,13 +241,13 @@ fi
 [ ! -e "${conv}/pki/node-ca.key" ] && [ ! -e "${conv}/certs/ca.key" ] \
     || FAIL "node conversion did not delete CP keys after --confirm-clean-pki"
 
-# #932: --wipe must not run until every node input has been staged and
-# validated. main() is invoked (not sourced), so the root check has to be
-# bypassed with an `id` stub while keeping the real `id` for everything else.
-# CHV_INSTALL_TEST_WIPE_MARKER makes wipe_deployment record that it was entered
-# and stop, so a regression can never destroy the test host.
+# #932: --wipe must not run until every role input has been validated. The
+# installer supports sourcing (its BASH_SOURCE guard skips main), so run the
+# real main() with wipe_deployment overridden to record entry and stop. That
+# keeps production free of test-only early exits and never wipes the test host
+# even if the ordering regresses.
 prewipe="${guard_tmp}/prewipe"
-mkdir -p "${prewipe}/bin"
+mkdir -p "${prewipe}/bin" "${prewipe}/stage"
 real_id="$(command -v id)"
 cat > "${prewipe}/bin/id" <<EOF
 #!/bin/sh
@@ -259,9 +259,22 @@ chmod +x "${prewipe}/bin/id"
 run_prewipe() {
     local marker="$1"
     shift
-    PATH="${prewipe}/bin:${PATH}" \
-        CHV_INSTALL_TEST_WIPE_MARKER="${marker}" \
-        bash "${INSTALL}" "$@"
+    (
+        PATH="${prewipe}/bin:${PATH}"
+        # shellcheck source=/dev/null
+        source "${INSTALL}" "$@" >/dev/null 2>&1
+        # The test is unprivileged; production stages under /run.
+        # shellcheck disable=SC2034  # read by the sourced installer.
+        CHV_ROLE_INSTALL_STAGE_ROOT="${prewipe}/stage"
+        # Override the destructive function after sourcing: record that it was
+        # reached and stop before it can touch the host.
+        # shellcheck disable=SC2317  # invoked indirectly by main.
+        wipe_deployment() {
+            printf 'wipe_deployment\n' >> "$marker"
+            exit 0
+        }
+        main
+    )
 }
 
 missing_cert_marker="${prewipe}/wipe-missing-cert"
@@ -284,11 +297,66 @@ fi
 [ ! -e "${missing_cert_marker}" ] \
     || FAIL "missing bootstrap cert reached --wipe (destructive marker written)"
 
-# A valid staged credential set is required to reach the bootstrap-token check,
-# so generate a throwaway identity. Then prove an unreadable/unstgable token
-# source is refused before --wipe, and that the same shape with a readable
-# token DOES reach the (test-stubbed) wipe. The positive control keeps the
-# marker assertion above honest: it shows the marker is reachable.
+# Control-plane JWT inputs are also validated before the wipe. A short
+# candidate, and --rotate-jwt-secret without a candidate, must fail before any
+# teardown; valid JWT inputs must reach the (test-stubbed) wipe.
+cp_short_marker="${prewipe}/wipe-cp-short-jwt"
+set +e
+cp_short_out="$(
+    CHV_JWT_SECRET=short
+    export CHV_JWT_SECRET
+    run_prewipe "${cp_short_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 2>&1
+)"
+cp_short_status=$?
+set -e
+if [ "${cp_short_status}" -eq 0 ]; then
+    FAIL "control-plane --wipe accepted a short JWT secret"
+elif [[ "${cp_short_out}" != *"shorter than 32"* ]]; then
+    FAIL "short control-plane JWT secret did not report the refused input; output: ${cp_short_out}"
+fi
+[ ! -e "${cp_short_marker}" ] \
+    || FAIL "short control-plane JWT secret reached --wipe (destructive marker written)"
+
+cp_rotate_marker="${prewipe}/wipe-cp-rotate-no-secret"
+set +e
+cp_rotate_out="$(
+    unset CHV_JWT_SECRET
+    run_prewipe "${cp_rotate_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 \
+        --rotate-jwt-secret 2>&1
+)"
+cp_rotate_status=$?
+set -e
+if [ "${cp_rotate_status}" -eq 0 ]; then
+    FAIL "control-plane --wipe accepted --rotate-jwt-secret without a candidate"
+elif [[ "${cp_rotate_out}" != *"requires a new secret"* ]]; then
+    FAIL "--rotate-jwt-secret without a candidate did not report the refused input; output: ${cp_rotate_out}"
+fi
+[ ! -e "${cp_rotate_marker}" ] \
+    || FAIL "--rotate-jwt-secret without a candidate reached --wipe (destructive marker written)"
+
+cp_valid_marker="${prewipe}/wipe-cp-valid-jwt"
+set +e
+cp_valid_out="$(
+    CHV_JWT_SECRET=0123456789abcdef0123456789abcdef
+    export CHV_JWT_SECRET
+    run_prewipe "${cp_valid_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 2>&1
+)"
+cp_valid_status=$?
+set -e
+if [ "${cp_valid_status}" -ne 0 ]; then
+    FAIL "valid control-plane JWT inputs did not reach the wipe marker; status=${cp_valid_status} output: ${cp_valid_out}"
+fi
+[ -e "${cp_valid_marker}" ] \
+    || FAIL "valid control-plane JWT inputs never reached wipe_deployment; the marker assertion above is not meaningful"
+
+# A valid staged credential set is required to reach the bootstrap-token and
+# JWT checks, so generate a throwaway identity. Then prove unreadable token,
+# malformed PEM, and short JWT inputs are refused before --wipe, and that the
+# same shape with valid inputs DOES reach the (test-stubbed) wipe. The positive
+# control keeps the marker assertions above honest.
 if command -v openssl >/dev/null 2>&1; then
     pki="${prewipe}/pki"
     mkdir -p "${pki}"
@@ -362,6 +430,31 @@ if command -v openssl >/dev/null 2>&1; then
     [ ! -e "${malformed_cert_marker}" ] \
         || FAIL "malformed control-plane CA reached --wipe (destructive marker written)"
 
+    node_short_jwt_marker="${prewipe}/wipe-node-short-jwt"
+    set +e
+    node_short_jwt_out="$(
+        CHV_JWT_SECRET=short
+        export CHV_JWT_SECRET
+        run_prewipe "${node_short_jwt_marker}" \
+            --role=node --wipe \
+            --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+            --advertise-addr 192.0.2.11 \
+            --bootstrap-token-file "${pki}/readable.token" \
+            --bootstrap-cert "${pki}/bootstrap.crt" \
+            --bootstrap-key "${pki}/bootstrap.key" \
+            --control-plane-ca-cert "${pki}/ca.crt" \
+            --client-ca-cert "${pki}/ca.crt" 2>&1
+    )"
+    node_short_jwt_status=$?
+    set -e
+    if [ "${node_short_jwt_status}" -eq 0 ]; then
+        FAIL "node --wipe accepted a short JWT secret"
+    elif [[ "${node_short_jwt_out}" != *"shorter than 32"* ]]; then
+        FAIL "short node JWT secret did not report the refused input; output: ${node_short_jwt_out}"
+    fi
+    [ ! -e "${node_short_jwt_marker}" ] \
+        || FAIL "short node JWT secret reached --wipe (destructive marker written)"
+
     control_marker="${prewipe}/wipe-valid-inputs"
     set +e
     control_out="$(run_prewipe "${control_marker}" \
@@ -382,7 +475,7 @@ if command -v openssl >/dev/null 2>&1; then
     [ -e "${control_marker}" ] \
         || FAIL "valid node inputs never reached wipe_deployment; the marker assertion above is not meaningful"
 else
-    echo "SKIP: openssl is not installed; token-ordering cases need a bootstrap cert." >&2
+    echo "SKIP: openssl is not installed; node cert/token/JWT ordering cases need a bootstrap cert." >&2
 fi
 
 if [ "${failures}" -ne 0 ]; then

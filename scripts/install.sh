@@ -2995,14 +2995,6 @@ remove_agent_authority_state() {
 }
 
 wipe_deployment() {
-    # Test hook: scripts/install-role-negative.sh must prove an invalid role
-    # install is refused before this destructive path is entered, without
-    # running as root and without ever wiping the host it runs on. When the
-    # marker path is set, record entry and stop before touching any state.
-    if [ -n "${CHV_INSTALL_TEST_WIPE_MARKER:-}" ]; then
-        printf 'wipe_deployment\n' >> "$CHV_INSTALL_TEST_WIPE_MARKER"
-        exit 0
-    fi
     info "Wiping previous CHV deployment (--wipe)..."
     # Stop the control plane and the agent first so nothing reconciles the VMs
     # back to life, terminate the VMMs the agent leaves running (KillMode=process
@@ -3434,7 +3426,53 @@ ensure_multi_host_pki() {
 # Role preflight: validate and stage every input BEFORE any destructive
 # teardown. These functions run after setup_user_and_dirs and before
 # prepare_role_reinstall.
+#
+# Side-effect-free control-plane checks. Runs before --wipe so a bad shared
+# secret aborts before the existing deployment is destroyed. PKI generation
+# stays post-wipe because it writes into the config root the wipe removes.
+validate_control_plane_jwt_inputs() {
+    local candidate="${CHV_JWT_SECRET:-}" existing=""
+
+    if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ] && [ -z "$candidate" ]; then
+        fatal "--rotate-jwt-secret requires a new secret in CHV_JWT_SECRET; refusing to rotate to the existing value"
+    fi
+    if [ -n "$candidate" ] && [ "${#candidate}" -lt 32 ]; then
+        fatal "the shared JWT secret is shorter than 32 characters; refusing to write a weak control-plane secret"
+    fi
+
+    # --wipe removes ${CHV_CONFIG_DIR}/jwt.secret, so a weak or foreign
+    # existing secret must not block a rebuild: resolve_control_plane_jwt_secret
+    # generates a fresh one after the wipe.
+    if [ "$INSTALL_CHV_WIPE" != "1" ] && [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
+        existing="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"
+        if [ -n "$existing" ] && [ -n "$candidate" ] \
+            && [ "$candidate" != "$existing" ] \
+            && [ "$INSTALL_CHV_ROTATE_JWT_SECRET" != "1" ]; then
+            fatal "${CHV_CONFIG_DIR}/jwt.secret already exists and CHV_JWT_SECRET differs. Re-run with --rotate-jwt-secret to replace it deliberately, or unset CHV_JWT_SECRET to reuse the existing secret."
+        fi
+        if [ -z "$candidate" ] && [ "${#existing}" -lt 32 ]; then
+            fatal "the shared JWT secret in ${CHV_CONFIG_DIR}/jwt.secret is shorter than 32 characters; refusing to reuse a weak control-plane secret"
+        fi
+    fi
+}
+
+preflight_control_plane_role() {
+    # Resolve and validate the management address without generating PKI.
+    CP_ADDRESS="${INSTALL_CHV_CONTROL_PLANE_ADDRESS}"
+    if [ -z "$CP_ADDRESS" ]; then
+        CP_ADDRESS="$(get_local_ip)"
+    fi
+    is_ip_literal "$CP_ADDRESS" \
+        || fatal "--role=control-plane needs an IP literal management address; pass --control-plane-address (got '${CP_ADDRESS}')"
+    is_loopback_or_unspecified "$CP_ADDRESS" \
+        && fatal "--role=control-plane needs a non-loopback management address; pass --control-plane-address (got '${CP_ADDRESS}')"
+
+    validate_control_plane_jwt_inputs
+}
+
 resolve_control_plane_jwt_secret() {
+    validate_control_plane_jwt_inputs
+
     local existing="" candidate="${CHV_JWT_SECRET:-}"
 
     if [ "$INSTALL_CHV_ROTATE_JWT_SECRET" = "1" ] && [ -z "$candidate" ]; then
@@ -3468,7 +3506,7 @@ resolve_control_plane_jwt_secret() {
 }
 
 prepare_control_plane_role() {
-    CP_ADDRESS="$INSTALL_CHV_CONTROL_PLANE_ADDRESS"
+    CP_ADDRESS="${CP_ADDRESS:-$INSTALL_CHV_CONTROL_PLANE_ADDRESS}"
     if [ -z "$CP_ADDRESS" ]; then
         CP_ADDRESS="$(get_local_ip)"
     fi
@@ -3569,12 +3607,15 @@ ensure_role_stage_dir() {
         return 0
     fi
     # Role inputs are validated and staged BEFORE --wipe can remove
-    # ${CHV_RUN_DIR}, so the staging directory must live somewhere that is
-    # safe pre-wipe. cleanup() removes it on exit. The directory is root-owned
-    # and 0700, so only the installer can swap the staged bytes after
-    # validation.
-    ROLE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/chv-role-install.XXXXXX")" \
-        || fatal "could not create a role input staging directory under ${TMPDIR:-/tmp}"
+    # ${CHV_RUN_DIR}, so the staging directory cannot live under ${CHV_RUN_DIR}.
+    # /run is tmpfs: staging the bootstrap private key and one-time token there
+    # keeps them out of a disk-backed /tmp. The directory is root-owned and
+    # 0700, so only the installer can swap the staged bytes after validation.
+    # Tests redirect this through CHV_ROLE_INSTALL_STAGE_ROOT because they run
+    # unprivileged; production always uses /run and does not honor TMPDIR.
+    local stage_root="${CHV_ROLE_INSTALL_STAGE_ROOT:-/run}"
+    ROLE_STAGE_DIR="$(mktemp -d "${stage_root}/chv-role-install.XXXXXX")" \
+        || fatal "could not create a role input staging directory under ${stage_root}"
     chmod 0700 "$ROLE_STAGE_DIR"
 }
 
@@ -3619,12 +3660,6 @@ prepare_node_role() {
     local node_id="$CHV_NODE_ID"
     local cert_identity cert_pub key_pub eku jwt_secret="" bootstrap_token=""
 
-    # This runs before install_dependencies and before --wipe, so openssl may
-    # not have been installed by the installer yet. Fail closed with an
-    # actionable message instead of reporting a bogus PEM error.
-    cmd_exists openssl \
-        || fatal "openssl is required to validate node role inputs before any teardown; install openssl and retry"
-
     ensure_role_stage_dir
 
     NODE_BOOTSTRAP_CERT_STAGED="${ROLE_STAGE_DIR}/bootstrap.crt"
@@ -3637,6 +3672,13 @@ prepare_node_role() {
     role_stage_input "$INSTALL_CHV_BOOTSTRAP_KEY" "$NODE_BOOTSTRAP_KEY_STAGED"
     role_stage_input "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" "$NODE_CP_CA_STAGED"
     role_stage_input "$INSTALL_CHV_CLIENT_CA_CERT" "$NODE_CLIENT_CA_STAGED"
+
+    # This runs before install_dependencies and before --wipe, so openssl may
+    # not have been installed by the installer yet. Missing/unreadable inputs
+    # are already refused above; fail closed here with an actionable message
+    # instead of reporting a bogus PEM error.
+    cmd_exists openssl \
+        || fatal "openssl is required to validate node role certificates before any teardown; install openssl and retry"
 
     openssl x509 -in "$NODE_CP_CA_STAGED" -noout 2>/dev/null \
         || fatal "control-plane CA certificate is not a valid PEM certificate: ${INSTALL_CHV_CONTROL_PLANE_CA_CERT}"
@@ -3691,6 +3733,11 @@ prepare_node_role() {
         jwt_secret="$CHV_JWT_SECRET"
     elif [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
         jwt_secret="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"
+        if [ "$INSTALL_CHV_WIPE" = "1" ]; then
+            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret before --wipe removes it. The rebuilt node will keep the destroyed deployment's secret; pass --jwt-secret-file or CHV_JWT_SECRET to use the current control plane's secret explicitly."
+        else
+            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret. Pass --jwt-secret-file or CHV_JWT_SECRET to be explicit."
+        fi
     else
         fatal "--role=node requires the control plane's shared secret (--jwt-secret-file, CHV_JWT_SECRET, or ${CHV_CONFIG_DIR}/jwt.secret)"
     fi
@@ -3852,15 +3899,21 @@ main() {
 
     trap cleanup EXIT
 
-    # Validate and stage every node input BEFORE any destructive step. A
-    # --wipe run must not destroy the existing node state and only then abort
-    # because a credential path was wrong (#932). prepare_node_role() stages
-    # the exact bytes in a pre-wipe-safe temp dir and validates that copy, so
-    # the later install consumes what was validated.
-    if [ "$INSTALL_CHV_ROLE" = "node" ]; then
-        CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
-        prepare_node_role
-    fi
+    # Validate every role input BEFORE any destructive step. A --wipe run must
+    # not destroy the existing deployment and only then abort because a
+    # credential path or shared secret was wrong (#932). Node inputs are staged
+    # in a pre-wipe-safe tmpfs directory and validated as the exact copy the
+    # install later consumes; control-plane JWT inputs are checked
+    # side-effect-free while PKI generation stays post-wipe.
+    case "$INSTALL_CHV_ROLE" in
+        node)
+            CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
+            prepare_node_role
+            ;;
+        control-plane)
+            preflight_control_plane_role
+            ;;
+    esac
 
     if [ "$INSTALL_CHV_WIPE" = "1" ]; then
         wipe_deployment
