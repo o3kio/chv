@@ -278,8 +278,14 @@ class CellHvCorePackagingTests(unittest.TestCase):
             "core.db",
             ".core.db.cellhv-runtime-authority.lease",
             "node-cache-v1.archive",
+            # E01 role lane: the cached managed enrollment identity is
+            # identity-bound authority state and must not survive the wipe.
+            'rm -rf "${agent_dir}/identity"',
         ):
             self.assertIn(expected, helper_body)
+        # A full teardown also destroys workload state: leftover agent/vms
+        # made the next start fail closed with ArchiveMismatch.
+        self.assertIn('rm -rf "${CHV_DATA_DIR}/agent/vms"', wipe_body)
 
     def test_default_seed_owns_the_gateway_once(self):
         # Field blocker B3: the legacy chvbr0 and nwd's bridge both carried the
@@ -415,6 +421,45 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertEqual(out, list(cases.values()))
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_renamed_local_release_directory_uses_the_shipped_binary_version(self):
+        # E01 role lane: an operator who extracts with --strip-components (or
+        # renames the directory) loses the `chv-<version>-linux-amd64` name.
+        # The installer must not print the stale stable pin as the artifact
+        # version; it asks the shipped binary instead.
+        source = (ROOT / "scripts/install.sh").read_text()
+        helper = re.search(
+            r"version_from_release_binary\(\) \{(.*?)\n\}", source, re.S
+        ).group(0)
+        self.assertIn('version_from_release_binary "$INSTALL_CHV_TARBALL_PATH"', source)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            good = root / "renamed"
+            good.mkdir()
+            binary = good / "chv-controlplane"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "printf 'chv-controlplane 0.4.0-rc.18 (commit deadbeef, build 2026-12-12, channel stable)\\n'\n"
+            )
+            binary.chmod(0o755)
+            garbage = root / "garbage"
+            garbage.mkdir()
+            (garbage / "chv-controlplane").write_text(
+                "#!/bin/sh\nprintf 'not a version\\n'\n"
+            )
+            (garbage / "chv-controlplane").chmod(0o755)
+            empty = root / "empty"
+            empty.mkdir()
+            script = "set -euo pipefail\n" + helper + "\n"
+            for path in (good, garbage, empty, root / "absent"):
+                script += (
+                    f"printf '%s\\n' \"$(version_from_release_binary '{path}')\"\n"
+                )
+            out = subprocess.run(
+                ["bash", "-c", script], check=True, capture_output=True, text=True
+            ).stdout.splitlines()
+        self.assertEqual(out, ["0.4.0-rc.18", "", "", ""])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_release_tarball_ships_the_multi_host_role_helpers(self):
         # cluster-1.0 E01: a released tarball must be able to run
         # `install.sh --role=control-plane` and mint-node-bootstrap.sh without
@@ -477,7 +522,7 @@ class CellHvCorePackagingTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_wipe_removes_identity_bound_core_state_but_keeps_other_agent_state(self):
-        # Exercise the helper itself: only the identity-bound authority files
+        # Exercise the helper itself: only the identity-bound authority state
         # may disappear; certificates and anything else in the agent dir stay.
         source = (ROOT / "scripts/install.sh").read_text()
         helper = re.search(
@@ -497,6 +542,12 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 ".node-cache-v1.archive.cellhv-authority.lock",
             ):
                 (agent / name).write_text("state")
+            # The managed enrollment identity (E01 role lane): retaining it
+            # across --wipe made the agent adopt the retired generation and
+            # enrollment fail closed with DecryptError.
+            identity = agent / "identity" / "g1"
+            identity.mkdir(parents=True)
+            (identity / "current").write_text("generation")
             keep = agent / "agent.crt"
             keep.write_text("keep")
             script = (
