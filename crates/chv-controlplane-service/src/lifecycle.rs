@@ -1733,15 +1733,26 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+        // #935: `force` is the dispatch payload, not only the dedupe key. The
+        // orchestrator reads it from `operations.correlation_id`; writing it
+        // only into the idempotency discriminator left the column NULL and
+        // dispatched `force=false` for every accepted reboot. The payload has
+        // the same shape as the discriminator, and the idempotency key still
+        // includes it.
+        let force_discriminator =
+            crate::dispatch_payload::reboot_force_discriminator(request.force);
+        let (operation_id, desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "RebootVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!("force={}", request.force)),
+                Some(force_discriminator.clone()),
+                Some(force_discriminator.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &force_discriminator)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2073,15 +2084,38 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
 
-        let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+        // #935: the requested size is the dispatch payload, not only the
+        // dedupe key. The orchestrator reads `size=<bytes>` from
+        // `operations.correlation_id`; writing it only into the idempotency
+        // discriminator left the column NULL and dispatched a resize to zero
+        // bytes. The payload has the same shape as the discriminator, and the
+        // idempotency key still includes it.
+        //
+        // `resize_to_bytes` and `volumes.capacity_bytes` are stored as `i64`,
+        // while the wire field is `u64`. Reject a size the control plane
+        // cannot persist instead of wrapping it at accept or silently skipping
+        // the post-dispatch capacity update.
+        let new_size_bytes = i64::try_from(request.new_size_bytes).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "resize size {} bytes exceeds the maximum persistable value {}",
+                request.new_size_bytes,
+                i64::MAX
+            ))
+        })?;
+        let size_discriminator =
+            crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
+        let (operation_id, desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "ResizeVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(format!("size={}", request.new_size_bytes)),
+                Some(size_discriminator.clone()),
+                Some(size_discriminator.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &size_discriminator)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2093,7 +2127,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_status: None,
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
-                        resize_to_bytes: Some(request.new_size_bytes as i64),
+                        resize_to_bytes: Some(new_size_bytes),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -3346,15 +3380,54 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
+        // #935: the destination is the dispatch payload, not only the dedupe
+        // key. The orchestrator reads it verbatim from
+        // `operations.correlation_id`; writing only the
+        // `destination=<path>` discriminator left the column NULL and
+        // dispatched an empty destination. The idempotency key keeps the
+        // prefixed discriminator; the dispatch payload is the bare path.
+        //
+        // The agent builds `file://{destination}`, so an empty or relative
+        // path is invalid on the wire. Reject it here instead of journaling an
+        // operation that can only fail, and never leave the column open to the
+        // caller-id fallback (`meta.operation_id` is not a destination).
+        if request.destination.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "coredump destination must not be empty".into(),
+            ));
+        }
+        if !crate::dispatch_payload::is_absolute_coredump_destination(&request.destination) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "coredump destination must be an absolute path, got {:?}",
+                request.destination
+            )));
+        }
+        // A caller-supplied operation id becomes `request:<id>` and, before
+        // this payload override, its id was also the correlation value. If the
+        // destination is byte-identical to that id, dispatch cannot tell the
+        // legacy caller-id row from a real destination, so refuse to guess.
+        let caller_operation_id = meta.operation_id.trim();
+        if !caller_operation_id.is_empty() && request.destination.as_str() == caller_operation_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "coredump destination must differ from meta.operation_id {:?}: the two values are \
+                 ambiguous with a legacy caller-id row",
+                caller_operation_id
+            )));
+        }
+        let destination_discriminator =
+            crate::dispatch_payload::coredump_destination_discriminator(&request.destination);
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "CoredumpVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
-                Some(format!("destination={}", request.destination)),
+                Some(destination_discriminator),
+                Some(request.destination.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &request.destination)
             .await?;
 
         self.accept_operation(&operation_id).await?;
