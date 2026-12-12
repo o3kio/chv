@@ -991,6 +991,31 @@ version_from_release_dir() {
     esac
 }
 
+# A release directory that was renamed (custom extract dir, tar
+# --strip-components) no longer carries the version in its name. Ask the
+# shipped control-plane binary instead; it prints
+# `chv-controlplane <version> (commit ...)`. The release layout puts it under
+# `bin/`, but a locally built tree may have it at the directory root, so
+# probe both. Returns nothing when the directory/binary is absent or the
+# output is not a version, so callers can keep their existing fallback.
+version_from_release_binary() {
+    local dir="$1" output version binary
+    [ -d "$dir" ] || return 0
+    binary=""
+    for candidate in "$dir/bin/chv-controlplane" "$dir/chv-controlplane"; do
+        if [ -x "$candidate" ]; then
+            binary="$candidate"
+            break
+        fi
+    done
+    [ -n "$binary" ] || return 0
+    output="$(timeout 5 "$binary" --version 2>/dev/null)" || return 0
+    version="$(printf '%s\n' "$output" | awk 'NR == 1 {print $2}')"
+    if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$'; then
+        printf '%s' "$version"
+    fi
+}
+
 resolve_version() {
     # Offline/air-gapped fallback pin: used ONLY when the GitHub API cannot be
     # reached or queried (never silently — every use is logged as a warning
@@ -1013,8 +1038,18 @@ resolve_version() {
             INSTALL_CHV_VERSION="$local_dir_version"
             info "Local tarball mode: using ${INSTALL_CHV_VERSION} from the release directory name."
         else
-            INSTALL_CHV_VERSION="$fallback_version"
-            info "Local tarball mode with no explicit version — using ${INSTALL_CHV_VERSION} for the extracted directory name."
+            # A renamed custom extract dir (e.g. /tmp/chv-release) carries no
+            # version. Ask the shipped binary rather than printing the stale
+            # stable pin as if it were the artifact's version.
+            local local_binary_version
+            local_binary_version="$(version_from_release_binary "$INSTALL_CHV_TARBALL_PATH")"
+            if [ -n "$local_binary_version" ]; then
+                INSTALL_CHV_VERSION="$local_binary_version"
+                info "Local tarball mode: release directory name carries no version; using ${INSTALL_CHV_VERSION} from the shipped binary."
+            else
+                INSTALL_CHV_VERSION="$fallback_version"
+                warn "Local tarball mode with no version in the path and no readable release binary — falling back to ${INSTALL_CHV_VERSION}. Set INSTALL_CHV_VERSION to override."
+            fi
         fi
     fi
     if [ "$INSTALL_CHV_VERSION" = "latest" ]; then
@@ -2947,6 +2982,13 @@ remove_agent_authority_state() {
           "${agent_dir}/.core.db.cellhv-runtime-authority.lease" \
           "${agent_dir}/node-cache-v1.archive" \
           "${agent_dir}/.node-cache-v1.archive.cellhv-authority.lock"
+    # The managed enrollment identity is identity-bound authority state.
+    # Keeping it across `--wipe` made the agent adopt the retired generation
+    # (and its old node CA) instead of redeeming the fresh bootstrap
+    # credential, so enrollment failed closed. A wipe discards /etc/chv and
+    # regenerates the node identity; the cached managed generation must go
+    # with it.
+    rm -rf "${agent_dir}/identity"
 }
 
 wipe_deployment() {
@@ -2983,6 +3025,11 @@ wipe_deployment() {
     # goes with cache/storage rather than surviving an otherwise-clean wipe.
     rm -rf "${CHV_CONFIG_DIR}"
     rm -rf "${CHV_DATA_DIR}/cache" "${CHV_DATA_DIR}/storage" "${CHV_DATA_DIR}/monitoring"
+    # VM runtime state and any legacy agent-staged disk images are workload
+    # state that a full teardown destroys; leaving `agent/vms` behind made the
+    # next agent start fail closed with ArchiveMismatch (E01 role lane).
+    rm -rf "${CHV_DATA_DIR}/agent/vms"
+    rm -f "${CHV_DATA_DIR}/agent/"*.img
     rm -f "${CHV_DATA_DIR}/agent/agent.crt" "${CHV_DATA_DIR}/agent/agent.key" "${CHV_DATA_DIR}/agent/ca.crt"
     rm -f "${CHV_DATA_DIR}/controlplane.db"*
     rm -rf "${CHV_RUN_DIR}"
