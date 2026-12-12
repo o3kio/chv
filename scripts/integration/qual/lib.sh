@@ -238,13 +238,17 @@ qual_chvctl() {
 }
 
 # node_is_tenant_ready — the control plane's observed state for QUAL_NODE_ID is
-# TenantReady, which placement requires. Killing a supervised child (nwd/stord)
-# makes the agent report Degraded on the health tick that sees the death, even
-# when the supervisor has already restarted it; the state returns to
-# TenantReady on a later tick (5 s cadence). Scenarios that create a VM right
-# after a child restart must poll this, not socket liveness: socket-up is not
-# schedulable, and placement refuses with `lifecycle state is Degraded` in the
-# window between the two.
+# TenantReady, which placement requires. Killing a supervised child (nwd/stord),
+# or restarting the agent while a supervised child is stopping/starting (Leg G
+# stops both), makes the agent report Degraded on the health probe that fails —
+# on an agent restart, that is its first tick, when the replacement child is not
+# ready yet. A bare agent restart that adopts live child sockets stays healthy.
+# The state returns to TenantReady on a later tick (5 s cadence). Scenarios that
+# create a VM right after such a restart must poll this, not socket liveness or
+# the inventory row: both can be current while the observed state is still
+# Degraded, and placement then refuses with `lifecycle state is Degraded`. The
+# 2026-12-12 lanes hit this at m4.4/m4.5 Leg C (run 48903981698) and m4.5 Leg G
+# (run 48913210110).
 node_is_tenant_ready() {
     [ -n "${QUAL_NODE_ID:-}" ] || return 1
     qual_chvctl --output json node list 2>/dev/null \
