@@ -373,12 +373,16 @@ fields. In outline:
    mint that node's **one-time bootstrap client credential** with
    `scripts/gen-node-bootstrap-cert.sh <pki-dir> <node-id> <outdir>`. Its
    CN/DNS SAN must equal the node id.
-3. **On the node**, install the `chv-node` package (agent, stord, nwd, and
-   Cloud Hypervisor), then write `agent.toml` with the control-plane address,
-   the control-plane **server CA** (`control_plane_ca_cert_path`), the
-   bootstrap pair (`tls_cert_path`/`tls_key_path`), and the `[agent.grpc]` TCP
-   listener: `bind`, `allow_wildcard_bind`, `advertise_addr` (the address the
-   control plane dials), `port`, `client_ca_path`, and
+3. **On the node**, install the `chv-node` package (agent, stord, nwd) and the
+   pinned Cloud Hypervisor VMM plus `rust-hypervisor-firmware` separately — the
+   package deliberately does not ship either (see
+   [`docs/PACKAGING.md`](PACKAGING.md); `scripts/install.sh` is what downloads
+   them, and it cannot install a node role yet). Then write `agent.toml` with
+   the control-plane address, the control-plane **server CA**
+   (`control_plane_ca_cert_path`), the bootstrap pair
+   (`tls_cert_path`/`tls_key_path`), and the `[agent.grpc]` TCP listener:
+   `bind`, `allow_wildcard_bind`, `advertise_addr` (the address the control
+   plane dials), `port`, `client_ca_path`, and
    `allowed_client_identity = "chv-controlplane-client"`.
 4. Place the token at `/etc/chv/bootstrap.token` (`root:chv`, `0640`) and
    start `chv-stord`, `chv-nwd`, then `chv-agent`. The agent enrolls, receives
@@ -448,7 +452,7 @@ network constraints are checked after that and report their own messages.
 | `lifecycle state is …` | The node has not converged to `TenantReady`; wait for the reconciler, or clear drain/maintenance |
 | `scheduling is paused` | `chvctl node resume <node>` (or the Web UI action) |
 | `heartbeat evidence is stale` / `no inventory reported` / `inventory is stale` | The agent is down, wedged, or not connected. `chvctl health report <node>` shows `age_seconds`/`stale`; `journalctl -u chv-agent` shows the report cadence |
-| `derived health is degraded` | The agent declared degraded/warning/critical — inspect node alerts plus `chv-stord`/`chv-nwd` |
+| `derived health is suspect` (or `unreachable`/`unknown`) | Evidence is fresh but not healthy: the agent declared degraded/warning/critical (→ `suspect`), or its health value is missing/unrecognized (→ `unknown`). Inspect node alerts plus `chv-stord`/`chv-nwd` |
 | `inventory advertises no capacity` | Broken or pre-migration inventory; restart the agent and confirm a fresh report |
 | `does not offer storage class …` | The requested `storage_class` is not advertised by that node |
 | network class/uplink messages | The requested network needs a capability the node does not advertise |
