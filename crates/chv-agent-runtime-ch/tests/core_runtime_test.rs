@@ -2561,6 +2561,120 @@ async fn migratable_attach_carries_direct_to_the_adapter() {
         params[0].direct,
         "a migratable nfs attach must hot-plug with O_DIRECT, got {params:?}"
     );
+    assert_eq!(
+        params[0].image_type.as_deref(),
+        Some("raw"),
+        "the declared nfs image_type must reach the adapter, got {params:?}"
+    );
+}
+
+/// #950: an NFS volume is exported as `{volume_id}.img` even when its content
+/// is qcow2. The declared type must reach the hot-plug request instead of being
+/// re-inferred from the path (which would wrongly say Raw).
+#[tokio::test]
+async fn attach_carries_declared_qcow2_type_for_an_img_path() {
+    let h = harness(None);
+    let vm_id = "vm-attach-qcow2";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-qcow2",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-qcow2".to_string(),
+        storage_ref: "vol-qcow2".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("QCOW2".to_string()),
+        migratable: Some(false),
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-qcow2",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(result.is_ok(), "qcow2 attach must succeed: {result:?}");
+    let params = h.adapter.added_disk_params.lock().unwrap();
+    assert_eq!(params.len(), 1, "exactly one hot-plug");
+    assert_eq!(
+        params[0].image_type.as_deref(),
+        Some("qcow2"),
+        "the declared qcow2 type must not be re-inferred from the .img path: {params:?}"
+    );
+}
+
+/// #950: an unrecognized declared type is refused before any stord side effect
+/// rather than silently becoming Raw.
+#[tokio::test]
+async fn attach_rejects_an_unknown_declared_image_type() {
+    let h = harness(None);
+    let vm_id = "vm-attach-vmdk";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-vmdk",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-vmdk".to_string(),
+        storage_ref: "vol-vmdk".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("nfs".to_string()),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("vmdk".to_string()),
+        migratable: Some(true),
+        direct: None,
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-attach-vmdk",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "an unknown declared image_type must be InvalidRequest, got {result:?}"
+    );
+    assert!(
+        h.adapter.added_disk_params.lock().unwrap().is_empty(),
+        "the refusal must precede any hot-plug"
+    );
 }
 
 /// m4/#936: only an add-disk proven not to have reached the VMM may unwind

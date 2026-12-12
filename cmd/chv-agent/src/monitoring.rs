@@ -1138,6 +1138,7 @@ mod tests {
                 path: image_qcow2,
                 read_only: true,
                 id: None,
+                image_type: None,
                 direct: false,
             }],
             nics: vec![],

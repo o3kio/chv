@@ -583,6 +583,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
             path: root_disk,
             read_only: false,
             id: None,
+            image_type: None,
             direct: false,
         }],
         nics: vec![chv_hypervisor_api::VmNicConfig {

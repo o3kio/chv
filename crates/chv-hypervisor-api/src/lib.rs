@@ -274,6 +274,11 @@ pub struct VmDiskConfig {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// Declared disk image format (`raw`/`qcow2`), when known. `Some` wins
+    /// over path-extension inference in the `vm.create` payload; `None`
+    /// keeps the historical extension inference. Recovered from a persisted
+    /// hot-add payload so a VMM respawn replays the declared intent.
+    pub image_type: Option<String>,
     /// Open this disk with O_DIRECT (`vm.create` disk `direct`, ADR-031
     /// §3, E07.2d). Default `false` (buffered) at every construction
     /// site; only a migratable `nfs` disk carries `true`. Not serialized
@@ -297,6 +302,12 @@ pub struct AddDiskParams {
     pub path: PathBuf,
     pub read_only: bool,
     pub id: Option<String>,
+    /// Declared disk image format (`raw`/`qcow2`) carried from the storage
+    /// attachment, when known. `Some` is emitted as Cloud Hypervisor's
+    /// `image_type`; `None` omits the key so Cloud Hypervisor autodetects
+    /// exactly as it did before this field existed. Never inferred from the
+    /// path: an NFS qcow2 volume is still exported as `{id}.img`.
+    pub image_type: Option<String>,
     /// O_DIRECT intent for a hot-plugged disk (E07.2d). Honoured when the
     /// runtime persists the disk into `vm-config.json` so a VMM respawn
     /// replays the same open mode; defaults to buffered for every legacy

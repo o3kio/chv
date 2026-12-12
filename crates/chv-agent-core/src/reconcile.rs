@@ -1907,6 +1907,7 @@ async fn prepare_vm_resources(
             // E07.2d: the cached spec is the authority — a reconcile
             // re-attach must not silently switch a migratable nfs disk
             // back to buffered I/O.
+            image_type: None,
             direct: disk.direct_io(),
         });
         volume_ids.push(disk.volume_id.clone());

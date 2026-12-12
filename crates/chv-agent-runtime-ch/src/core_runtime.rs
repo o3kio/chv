@@ -682,6 +682,10 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(export_path),
             read_only: storage.read_only,
             id: Some(storage.attachment_id.clone()),
+            // The boot payload keeps its historical path-extension
+            // inference on this create path; the declared attachment type is
+            // carried only by the live hot-add body today.
+            image_type: None,
             // E07.2d: the Core definition carries the CP's O_DIRECT intent
             // (`storage.direct`), so a migratable `nfs` disk is created
             // buffered only when the CP did not ask for `direct=true`.
@@ -860,8 +864,10 @@ impl CloudHypervisorCoreRuntime {
         operation: &OperationJournalEntry,
         op_id: &str,
     ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
-        let MutationCommand::AttachVolume { vm_id, attachment } =
-            Self::request_command(&operation.request)?
+        let MutationCommand::AttachVolume {
+            vm_id,
+            mut attachment,
+        } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
         };
@@ -872,6 +878,30 @@ impl CloudHypervisorCoreRuntime {
         {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // Carry the declared storage image type to the hypervisor instead of
+        // inferring it from the exported path: an NFS volume is always named
+        // `{volume_id}.img`, even when its content is qcow2. Only the two
+        // types Cloud Hypervisor understands are accepted; anything else is
+        // refused before any stord side effect rather than silently becoming
+        // Raw (or falling back to autodetect).
+        let image_type = match attachment.image_type.as_deref() {
+            None => None,
+            Some(declared) if declared.eq_ignore_ascii_case("raw") => Some("raw".to_string()),
+            Some(declared) if declared.eq_ignore_ascii_case("qcow2") => Some("qcow2".to_string()),
+            Some(declared) => {
+                warn!(
+                    vm_id,
+                    volume_id = %attachment.storage_ref,
+                    image_type = declared,
+                    "refusing attach: storage image_type is not raw or qcow2"
+                );
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        };
+        // Normalize the value the stord open sees as well: the nfs locator
+        // option producer only accepts the lowercase tokens, while the
+        // declared identity comparison above is deliberately case-insensitive.
+        attachment.image_type = image_type.clone();
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         let (handle, export_path) = match self
             .open_and_attach_volume_handle(&attachment, &vm_dir, vm_id, op_id)
@@ -884,6 +914,7 @@ impl CloudHypervisorCoreRuntime {
             path: PathBuf::from(&export_path),
             read_only: attachment.read_only,
             id: Some(attachment.attachment_id.clone()),
+            image_type,
             direct: attachment.direct.unwrap_or(false),
         };
         // M1: a stopped VM must still end up with the disk, either attached to
