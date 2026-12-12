@@ -1519,41 +1519,52 @@ class CellHvCorePackagingTests(unittest.TestCase):
         # allowlists (agent pass-through + stord config), and a regression
         # in either one must fail.
         surfaces = {
-            "docs/examples/agent.toml": ("stord_path_allowlist",),
-            "docs/examples/stord.toml": ("path_allowlist",),
-            "scripts/install.sh": ("stord_path_allowlist", "path_allowlist"),
-            "scripts/quick-install.sh": ("stord_path_allowlist", "path_allowlist"),
-            "packaging/container/webui-smoke-entrypoint.sh": (
-                "stord_path_allowlist",
-                "path_allowlist",
-            ),
-            "scripts/integration/qual/deploy.sh": (
-                "stord_path_allowlist",
-                "path_allowlist",
-            ),
+            "docs/examples/agent.toml": {"stord_path_allowlist": 1},
+            "docs/examples/stord.toml": {"path_allowlist": 1},
+            # install.sh carries the all-in-one template and the multi-host
+            # role template; both agent pass-throughs and both stord configs
+            # must stay confined to the same disk roots.
+            "scripts/install.sh": {
+                "stord_path_allowlist": 2,
+                "path_allowlist": 2,
+            },
+            "scripts/quick-install.sh": {
+                "stord_path_allowlist": 1,
+                "path_allowlist": 1,
+            },
+            "packaging/container/webui-smoke-entrypoint.sh": {
+                "stord_path_allowlist": 1,
+                "path_allowlist": 1,
+            },
+            "scripts/integration/qual/deploy.sh": {
+                "stord_path_allowlist": 1,
+                "path_allowlist": 1,
+            },
         }
         for relative, fields in surfaces.items():
             lines = (ROOT / relative).read_text().splitlines()
             blocks = []
-            for field in fields:
+            for field, expected in fields.items():
                 starts = [
                     index for index, line in enumerate(lines) if line.startswith(field + " =")
                 ]
                 self.assertEqual(
-                    len(starts), 1, f"{relative}: expected exactly one {field} field"
+                    len(starts),
+                    expected,
+                    f"{relative}: expected {expected} {field} field(s)",
                 )
-                index = starts[0]
-                block = lines[index]
-                if block.rstrip().endswith("["):
-                    cursor = index + 1
-                    while cursor < len(lines) and not lines[cursor].strip().startswith("]"):
-                        block += "\n" + lines[cursor]
-                        cursor += 1
-                blocks.append(block)
-                self.assertTrue(
-                    "agent/vms" in block or "${agent_dir}/vms" in block,
-                    f"{relative}: {field} must include the agent vms dir",
-                )
+                for index in starts:
+                    block = lines[index]
+                    if block.rstrip().endswith("["):
+                        cursor = index + 1
+                        while cursor < len(lines) and not lines[cursor].strip().startswith("]"):
+                            block += "\n" + lines[cursor]
+                            cursor += 1
+                    blocks.append(block)
+                    self.assertTrue(
+                        "agent/vms" in block or "${agent_dir}/vms" in block,
+                        f"{relative}: {field} must include the agent vms dir",
+                    )
             # Parse every quoted element so a regression that inserts the
             # agent root anywhere in the array fails, not only at the ends.
             forbidden = {
