@@ -271,38 +271,68 @@ fn stale_generation_status_update(
 /// authority), so a verbatim retry can never succeed.
 const UNSUPPORTED_BY_AGENT_ERROR_CODE: &str = "UNSUPPORTED_BY_AGENT";
 
-/// #935: `ResizeVolume` dispatches the requested size from
-/// `operations.correlation_id`, which the accept path populates as
-/// `size=<bytes>`. Earlier rows used the discriminator only, but it has the
-/// same shape, so this parse remains the backward-compatible fallback.
-fn resize_payload_bytes(correlation_id: Option<&str>) -> u64 {
+/// Terminal error code written when a pre-fix operation carries no dispatch
+/// payload at all (#935). Neither a NULL `correlation_id` nor the idempotency
+/// key yields a parseable discriminator, so dispatching the historical
+/// default (`size=0`, `force=false`, an empty destination) would apply a
+/// different request than the one the caller made. Fail closed instead of
+/// retrying a request that can never be reconstructed.
+const DISPATCH_PAYLOAD_MISSING_ERROR_CODE: &str = "DISPATCH_PAYLOAD_MISSING";
+
+/// #935: the payload-bearing value, payload-first.
+///
+/// A new row carries the request parameter in `correlation_id`. A genuine
+/// pre-fix row has a NULL column and carries only the accept discriminator as
+/// the idempotency key's last segment. A non-NULL column is never second-
+/// guessed: a caller-supplied `meta.operation_id` is not a payload, so it
+/// fails the prefix parse and the caller terminalises instead of falling back.
+fn dispatch_payload_value<'a>(
+    correlation_id: Option<&'a str>,
+    idempotency_key: &'a str,
+) -> &'a str {
     correlation_id
-        .and_then(|value| value.strip_prefix("size="))
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|| crate::dispatch_payload::idempotency_discriminator(idempotency_key))
 }
 
-/// #935: `RebootVm` dispatches `force` from `operations.correlation_id`. New
-/// rows carry exactly `force=<bool>`; pre-fix rows may have embedded the
-/// discriminator in a larger token, which the historical dispatcher matched
-/// with `contains`.
-fn reboot_payload_force(correlation_id: Option<&str>) -> bool {
-    let Some(value) = correlation_id else {
-        return false;
-    };
-    match value.strip_prefix("force=") {
-        Some(flag) => flag == "true",
-        None => value.contains("force=true"),
+/// #935: `ResizeVolume` dispatches the requested size from
+/// `operations.correlation_id` (`size=<bytes>`), falling back to the
+/// pre-fix idempotency discriminator only when the column is NULL.
+fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<u64> {
+    dispatch_payload_value(correlation_id, idempotency_key)
+        .strip_prefix(crate::dispatch_payload::RESIZE_SIZE_PREFIX)?
+        .parse::<u64>()
+        .ok()
+}
+
+/// #935: `RebootVm` dispatches `force` from `operations.correlation_id`
+/// (`force=<bool>`), falling back to the pre-fix idempotency discriminator
+/// only when the column is NULL. The parse is exact: a token that merely
+/// contains `force=true` is not a payload.
+fn reboot_payload_force(correlation_id: Option<&str>, idempotency_key: &str) -> Option<bool> {
+    match dispatch_payload_value(correlation_id, idempotency_key)
+        .strip_prefix(crate::dispatch_payload::REBOOT_FORCE_PREFIX)?
+    {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 
 /// #935: `CoredumpVm` dispatches the destination from
-/// `operations.correlation_id`. New rows carry the destination verbatim; a
-/// pre-fix row may only carry the accept discriminator
-/// (`destination=<path>`), so strip that prefix as the legacy fallback.
-fn coredump_payload_destination(correlation_id: Option<&str>) -> &str {
-    let value = correlation_id.unwrap_or("");
-    value.strip_prefix("destination=").unwrap_or(value)
+/// `operations.correlation_id` verbatim (the bare path, matching
+/// `SnapshotVm`/`RestoreSnapshot`). Only a NULL column falls back to stripping
+/// the `destination=` prefix from the pre-fix idempotency discriminator; a
+/// non-NULL payload is never stripped, because a real path may legitimately
+/// start with `destination=`.
+fn coredump_payload_destination<'a>(
+    correlation_id: Option<&'a str>,
+    idempotency_key: &'a str,
+) -> Option<&'a str> {
+    match correlation_id {
+        Some(value) => Some(value),
+        None => crate::dispatch_payload::idempotency_discriminator(idempotency_key)
+            .strip_prefix(crate::dispatch_payload::COREDUMP_DESTINATION_PREFIX),
+    }
 }
 
 /// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
@@ -650,6 +680,7 @@ impl Orchestrator {
             )
             RETURNING
                 operation_id,
+                idempotency_key,
                 operation_type,
                 resource_kind,
                 resource_id,
@@ -698,6 +729,7 @@ impl Orchestrator {
             )
             RETURNING
                 operation_id,
+                idempotency_key,
                 operation_type,
                 resource_kind,
                 resource_id,
@@ -1519,6 +1551,50 @@ impl Orchestrator {
         }))
     }
 
+    /// #935: terminalise a pre-fix operation whose dispatch payload cannot be
+    /// reconstructed (NULL `correlation_id` and no payload discriminator in
+    /// the idempotency key). Dispatching the historical default would apply a
+    /// different request, so it is never attempted.
+    async fn fail_missing_dispatch_payload(
+        &self,
+        row: &AcceptedOperationRow,
+        expected_discriminator: &str,
+    ) -> Result<(), ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(DISPATCH_PAYLOAD_MISSING_ERROR_CODE.into()),
+            error_message: Some(format!(
+                "{} operation {} has no dispatch payload: correlation_id is NULL and \
+                 idempotency_key '{}' has no '{}' discriminator",
+                row.operation_type, row.operation_id, row.idempotency_key, expected_discriminator
+            )),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        self.operation_repo
+            .update_status(&status_update)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to terminalise operation {} with a missing dispatch payload: {e}",
+                    row.operation_id
+                ),
+            })?;
+        warn!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            idempotency_key = %row.idempotency_key,
+            "operation has no dispatch payload; failing closed without retry"
+        );
+        Ok(())
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -1684,7 +1760,16 @@ impl Orchestrator {
                     .await
             }
             "RebootVm" => {
-                let force_reboot = reboot_payload_force(row.correlation_id.as_deref());
+                let Some(force_reboot) =
+                    reboot_payload_force(row.correlation_id.as_deref(), &row.idempotency_key)
+                else {
+                    return self
+                        .fail_missing_dispatch_payload(
+                            row,
+                            crate::dispatch_payload::REBOOT_FORCE_PREFIX,
+                        )
+                        .await;
+                };
                 client
                     .reboot_vm(
                         node_id,
@@ -1804,7 +1889,16 @@ impl Orchestrator {
                     .await
             }
             "ResizeVolume" => {
-                let new_size = resize_payload_bytes(row.correlation_id.as_deref());
+                let Some(new_size) =
+                    resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
+                else {
+                    return self
+                        .fail_missing_dispatch_payload(
+                            row,
+                            crate::dispatch_payload::RESIZE_SIZE_PREFIX,
+                        )
+                        .await;
+                };
                 client
                     .resize_volume(
                         node_id,
@@ -2163,7 +2257,17 @@ impl Orchestrator {
                     .await
             }
             "CoredumpVm" => {
-                let destination = coredump_payload_destination(row.correlation_id.as_deref());
+                let Some(destination) = coredump_payload_destination(
+                    row.correlation_id.as_deref(),
+                    &row.idempotency_key,
+                ) else {
+                    return self
+                        .fail_missing_dispatch_payload(
+                            row,
+                            crate::dispatch_payload::COREDUMP_DESTINATION_PREFIX,
+                        )
+                        .await;
+                };
                 client
                     .coredump_vm(
                         node_id,
@@ -2588,11 +2692,9 @@ impl Orchestrator {
 
                 // For successful resize, apply the new size to volumes.capacity_bytes
                 if accepted && row.operation_type == "ResizeVolume" {
-                    if let Some(new_size) = row
-                        .correlation_id
-                        .as_deref()
-                        .and_then(|s| s.strip_prefix("size="))
-                        .and_then(|s| s.parse::<i64>().ok())
+                    if let Some(new_size) =
+                        resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
+                            .and_then(|bytes| i64::try_from(bytes).ok())
                     {
                         let volume_id = &row.resource_id;
                         if let Err(e) =
@@ -4148,6 +4250,11 @@ fn validate_merged_overrides(overrides: &HypervisorOverrides) -> Result<(), Stri
 #[derive(sqlx::FromRow)]
 struct AcceptedOperationRow {
     operation_id: String,
+    /// #935: the last `:`-separated segment is the accept discriminator. A
+    /// genuine pre-fix `ResizeVolume`/`RebootVm`/`CoredumpVm` row kept its
+    /// dispatch parameter only here (`correlation_id` was NULL), so the claim
+    /// selects it to recover the payload without depending on a replay.
+    idempotency_key: String,
     operation_type: String,
     #[allow(dead_code)]
     resource_kind: String,
@@ -4432,6 +4539,7 @@ mod tests {
         )
         RETURNING
             operation_id,
+            idempotency_key,
             operation_type,
             resource_kind,
             resource_id,
@@ -4714,6 +4822,43 @@ mod tests {
         .expect("insert operation");
     }
 
+    /// #935: seeds a genuine pre-fix operation row. Before the payload fix
+    /// the accept wrote the request parameter only into the idempotency
+    /// discriminator, so `correlation_id` is NULL and the key ends in
+    /// `size=`/`force=`/`destination=`. `None` models a key with no payload
+    /// segment at all (the four-segment shape).
+    async fn seed_pre_fix_accepted_op(
+        pool: &StorePool,
+        operation_id: &str,
+        node_id: &str,
+        resource_kind: &str,
+        resource_id: &str,
+        operation_type: &str,
+        discriminator: Option<&str>,
+    ) {
+        let idempotency_key = match discriminator {
+            Some(discriminator) => {
+                format!("{operation_type}:{node_id}:{resource_id}:1:{discriminator}")
+            }
+            None => format!("{operation_type}:{node_id}:{resource_id}:1"),
+        };
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, expected_generation, correlation_id, requested_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, 1, NULL, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(operation_id)
+        .bind(idempotency_key)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .bind(operation_type)
+        .execute(pool)
+        .await
+        .expect("insert pre-fix operation");
+    }
+
     /// #798: seeds an operation row with an explicit lifecycle generation
     /// and status, mirroring what the BFF/orchestrator leave behind.
     async fn seed_lifecycle_op(
@@ -4751,6 +4896,7 @@ mod tests {
     ) -> AcceptedOperationRow {
         AcceptedOperationRow {
             operation_id: operation_id.to_string(),
+            idempotency_key: format!("idem-{operation_id}"),
             operation_type: operation_type.to_string(),
             resource_kind: "vm".to_string(),
             resource_id: vm_id.to_string(),
@@ -5005,6 +5151,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m2-attach".into(),
+            idempotency_key: "idem-op-m2-attach".into(),
             operation_type: "AttachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-m2-attach".into(),
@@ -5053,6 +5200,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m2-detach".into(),
+            idempotency_key: "idem-op-m2-detach".into(),
             operation_type: "DetachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-m2-detach".into(),
@@ -5102,6 +5250,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m2-stale".into(),
+            idempotency_key: "idem-op-m2-stale".into(),
             operation_type: "AttachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-m2-newer".into(),
@@ -5161,6 +5310,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/m4-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m4-prev".into(),
+            idempotency_key: "idem-op-m4-prev".into(),
             operation_type: "AttachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-m4-prev".into(),
@@ -5242,6 +5392,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/m4-rm-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m4-rm".into(),
+            idempotency_key: "idem-op-m4-rm".into(),
             operation_type: "AttachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-m4-rm".into(),
@@ -7478,29 +7629,25 @@ mod tests {
         );
     }
 
-    /// #935 backward compatibility: a pre-fix `ResizeVolume` row carries the
-    /// size only as the `size=` discriminator. The dispatcher must still
-    /// parse it, so replaying an in-flight old row keeps working.
+    /// #935 backward compatibility: a genuine pre-fix `ResizeVolume` row has
+    /// `correlation_id` NULL and carries the size only as the `size=`
+    /// discriminator in `idempotency_key`. An already-claimed row must
+    /// dispatch the size from the key without waiting for a replay.
     #[tokio::test]
-    async fn legacy_resize_volume_discriminator_still_dispatches_the_size() {
+    async fn pre_fix_resize_volume_discriminator_still_dispatches_the_size() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-resize-legacy").await;
-        seed_volume(&pool, "vol-resize-legacy", "node-resize-legacy").await;
-        seed_accepted_op(
+        seed_node(&pool, "node-resize-prefix").await;
+        seed_volume(&pool, "vol-resize-prefix", "node-resize-prefix").await;
+        seed_pre_fix_accepted_op(
             &pool,
-            "op-resize-legacy",
+            "op-resize-prefix",
+            "node-resize-prefix",
             "Volume",
-            "vol-resize-legacy",
+            "vol-resize-prefix",
             "ResizeVolume",
-            "2026-01-01T00:00:00Z",
+            Some("size=8192"),
         )
         .await;
-        sqlx::query(
-            "UPDATE operations SET correlation_id = 'size=8192' WHERE operation_id = 'op-resize-legacy'",
-        )
-        .execute(&pool)
-        .await
-        .expect("seed the legacy discriminator");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -7513,7 +7660,7 @@ mod tests {
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             ..MockLifecycleAgent::default()
         };
-        spawn_mock_lifecycle_agent(&pattern, "node-resize-legacy", agent.clone());
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-prefix", agent.clone());
 
         test_orchestrator(&pool, &pattern)
             .tick()
@@ -7524,32 +7671,36 @@ mod tests {
         assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
         assert_eq!(
             calls[0].new_size_bytes, 8192,
-            "the legacy size= discriminator remains the fallback parse"
+            "the pre-fix size= discriminator is the dispatch payload fallback"
         );
     }
 
-    /// #935 backward compatibility: a pre-fix `RebootVm` row carries `force`
-    /// only as the `force=` discriminator.
+    /// #935: the retry claim must carry the same payload fallback as the
+    /// Accepted claim. A pre-fix row that already consumed a retry still has a
+    /// NULL `correlation_id` and only the key discriminator to dispatch from.
     #[tokio::test]
-    async fn legacy_reboot_vm_discriminator_still_dispatches_force() {
+    async fn pre_fix_retry_row_recovers_the_discriminator_payload() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-reboot-legacy").await;
-        seed_vm(&pool, "vm-reboot-legacy", "node-reboot-legacy").await;
-        seed_accepted_op(
+        seed_node(&pool, "node-resize-retry-prefix").await;
+        seed_volume(&pool, "vol-resize-retry-prefix", "node-resize-retry-prefix").await;
+        seed_pre_fix_accepted_op(
             &pool,
-            "op-reboot-legacy",
-            "Vm",
-            "vm-reboot-legacy",
-            "RebootVm",
-            "2026-01-01T00:00:00Z",
+            "op-resize-retry-prefix",
+            "node-resize-retry-prefix",
+            "Volume",
+            "vol-resize-retry-prefix",
+            "ResizeVolume",
+            Some("size=16384"),
         )
         .await;
         sqlx::query(
-            "UPDATE operations SET correlation_id = 'force=true' WHERE operation_id = 'op-reboot-legacy'",
+            "UPDATE operations SET status = 'RetryPending', retry_count = 1, \
+             next_retry_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-resize-retry-prefix'",
         )
         .execute(&pool)
         .await
-        .expect("seed the legacy discriminator");
+        .expect("seed retry state");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -7559,48 +7710,49 @@ mod tests {
             .unwrap()
             .to_string();
         let agent = MockLifecycleAgent {
-            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             ..MockLifecycleAgent::default()
         };
-        spawn_mock_lifecycle_agent(&pattern, "node-reboot-legacy", agent.clone());
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-retry-prefix", agent.clone());
 
         test_orchestrator(&pool, &pattern)
             .tick()
             .await
             .expect("tick");
 
-        let calls = agent.reboot_calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
-        assert!(
-            calls[0].force,
-            "the legacy force= discriminator remains the fallback parse"
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the retry row must dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].new_size_bytes, 16384,
+            "the retry claim must recover the pre-fix idempotency discriminator"
         );
     }
 
-    /// #935 backward compatibility: a pre-fix `CoredumpVm` row may carry the
-    /// accept discriminator (`destination=<path>`) instead of the bare
-    /// destination. The dispatcher must strip the prefix on that fallback.
+    /// #935: a non-NULL coredump payload is dispatched verbatim even when the
+    /// path itself starts with `destination=`; only the NULL fallback strips
+    /// that prefix from the idempotency key.
     #[tokio::test]
-    async fn legacy_coredump_discriminator_still_dispatches_the_destination() {
+    async fn coredump_payload_is_dispatched_verbatim() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-core-legacy").await;
-        seed_vm(&pool, "vm-core-legacy", "node-core-legacy").await;
+        seed_node(&pool, "node-core-verbatim").await;
+        seed_vm(&pool, "vm-core-verbatim", "node-core-verbatim").await;
         seed_accepted_op(
             &pool,
-            "op-core-legacy",
+            "op-core-verbatim",
             "Vm",
-            "vm-core-legacy",
+            "vm-core-verbatim",
             "CoredumpVm",
             "2026-01-01T00:00:00Z",
         )
         .await;
+        let payload = "destination=/var/lib/chv/coredumps/verbatim.core";
         sqlx::query(
-            "UPDATE operations SET correlation_id = 'destination=/tmp/legacy.core' \
-             WHERE operation_id = 'op-core-legacy'",
+            "UPDATE operations SET correlation_id = ? WHERE operation_id = 'op-core-verbatim'",
         )
+        .bind(payload)
         .execute(&pool)
         .await
-        .expect("seed the legacy discriminator");
+        .expect("seed the verbatim payload");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -7613,7 +7765,97 @@ mod tests {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             ..MockLifecycleAgent::default()
         };
-        spawn_mock_lifecycle_agent(&pattern, "node-core-legacy", agent.clone());
+        spawn_mock_lifecycle_agent(&pattern, "node-core-verbatim", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the row must dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].destination, payload,
+            "a non-NULL payload must not have the destination= prefix stripped"
+        );
+    }
+
+    /// #935 backward compatibility: a genuine pre-fix `RebootVm` row carries
+    /// `force` only as the `force=` discriminator in `idempotency_key`.
+    #[tokio::test]
+    async fn pre_fix_reboot_vm_discriminator_still_dispatches_force() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-reboot-prefix").await;
+        seed_vm(&pool, "vm-reboot-prefix", "node-reboot-prefix").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-reboot-prefix",
+            "node-reboot-prefix",
+            "Vm",
+            "vm-reboot-prefix",
+            "RebootVm",
+            Some("force=true"),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-reboot-prefix", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.reboot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
+        assert!(
+            calls[0].force,
+            "the pre-fix force= discriminator is the dispatch payload fallback"
+        );
+    }
+
+    /// #935 backward compatibility: a genuine pre-fix `CoredumpVm` row carries
+    /// the accept discriminator (`destination=<path>`) in `idempotency_key`
+    /// and a NULL `correlation_id`. The dispatcher strips the prefix on that
+    /// fallback only.
+    #[tokio::test]
+    async fn pre_fix_coredump_discriminator_still_dispatches_the_destination() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-prefix").await;
+        seed_vm(&pool, "vm-core-prefix", "node-core-prefix").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-core-prefix",
+            "node-core-prefix",
+            "Vm",
+            "vm-core-prefix",
+            "CoredumpVm",
+            Some("destination=/tmp/pre-fix.core"),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-prefix", agent.clone());
 
         test_orchestrator(&pool, &pattern)
             .tick()
@@ -7623,9 +7865,334 @@ mod tests {
         let calls = agent.coredump_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "the old row must still dispatch: {calls:?}");
         assert_eq!(
-            calls[0].destination, "/tmp/legacy.core",
-            "the legacy destination= discriminator must be stripped on dispatch"
+            calls[0].destination, "/tmp/pre-fix.core",
+            "the pre-fix destination= discriminator must be stripped on dispatch"
         );
+    }
+
+    /// #935: replaying a genuine pre-fix `ResizeVolume` through the real accept
+    /// path backfills `correlation_id` from the idempotency discriminator, so
+    /// both the row and the fake agent see the requested size.
+    #[tokio::test]
+    async fn resize_volume_replay_backfills_a_pre_fix_discriminator() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-resize-replay").await;
+        seed_volume(&pool, "vol-resize-replay", "node-resize-replay").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-resize-replay",
+            "node-resize-replay",
+            "Volume",
+            "vol-resize-replay",
+            "ResizeVolume",
+            Some("size=8192"),
+        )
+        .await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let ack = lifecycle
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-resize-replay".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-resize-replay".into(),
+                    volume_id: "vol-resize-replay".into(),
+                    new_size_bytes: 8192,
+                },
+                None,
+            )
+            .await
+            .expect("replay must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlation: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_id = 'op-resize-replay'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("resize operation");
+        assert_eq!(
+            correlation.as_deref(),
+            Some("size=8192"),
+            "the replay must backfill the pre-fix row's NULL dispatch payload"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-resize-replay", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the replay must dispatch once: {calls:?}");
+        assert_eq!(
+            calls[0].new_size_bytes, 8192,
+            "the agent must receive the size recovered from the pre-fix key"
+        );
+    }
+
+    /// #935: replaying a genuine pre-fix `RebootVm` backfills the dispatch
+    /// force flag from `idempotency_key` and dispatches it.
+    #[tokio::test]
+    async fn reboot_vm_replay_backfills_a_pre_fix_discriminator() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-reboot-replay").await;
+        seed_vm(&pool, "vm-reboot-replay", "node-reboot-replay").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-reboot-replay",
+            "node-reboot-replay",
+            "Vm",
+            "vm-reboot-replay",
+            "RebootVm",
+            Some("force=true"),
+        )
+        .await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let ack = lifecycle
+            .reboot_vm(
+                proto::RebootVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-reboot-replay".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-reboot-replay".into(),
+                    vm_id: "vm-reboot-replay".into(),
+                    force: true,
+                },
+                None,
+            )
+            .await
+            .expect("replay must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlation: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_id = 'op-reboot-replay'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("reboot operation");
+        assert_eq!(
+            correlation.as_deref(),
+            Some("force=true"),
+            "the replay must backfill the pre-fix row's NULL dispatch payload"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-reboot-replay", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.reboot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the replay must dispatch once: {calls:?}");
+        assert!(
+            calls[0].force,
+            "the agent must receive the force flag recovered from the pre-fix key"
+        );
+    }
+
+    /// #935: replaying a genuine pre-fix `CoredumpVm` backfills the bare
+    /// destination from the `destination=` key discriminator and dispatches it.
+    #[tokio::test]
+    async fn coredump_vm_replay_backfills_a_pre_fix_discriminator() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-replay").await;
+        seed_vm(&pool, "vm-core-replay", "node-core-replay").await;
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-core-replay",
+            "node-core-replay",
+            "Vm",
+            "vm-core-replay",
+            "CoredumpVm",
+            Some("destination=/tmp/pre-fix-replay.core"),
+        )
+        .await;
+
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let ack = lifecycle
+            .coredump_vm(proto::CoredumpVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: String::new(),
+                    requested_by: "test".into(),
+                    target_node_id: "node-core-replay".into(),
+                    desired_state_version: "1".into(),
+                    request_unix_ms: 1000,
+                }),
+                node_id: "node-core-replay".into(),
+                vm_id: "vm-core-replay".into(),
+                destination: "/tmp/pre-fix-replay.core".into(),
+            })
+            .await
+            .expect("replay must be accepted");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+
+        let correlation: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations WHERE operation_id = 'op-core-replay'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("coredump operation");
+        assert_eq!(
+            correlation.as_deref(),
+            Some("/tmp/pre-fix-replay.core"),
+            "the replay must backfill the bare destination on the pre-fix row"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-replay", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the replay must dispatch once: {calls:?}");
+        assert_eq!(
+            calls[0].destination, "/tmp/pre-fix-replay.core",
+            "the agent must receive the destination recovered from the pre-fix key"
+        );
+    }
+
+    /// #935 fail-closed: a NULL `correlation_id` with no payload discriminator
+    /// cannot be reconstructed. Every affected surface must terminalise with
+    /// `DISPATCH_PAYLOAD_MISSING` instead of dispatching the historical
+    /// default (0 bytes / `force=false` / an empty path).
+    #[tokio::test]
+    async fn pre_fix_rows_without_a_discriminator_fail_closed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-payload-missing").await;
+        seed_volume(&pool, "vol-payload-missing", "node-payload-missing").await;
+        seed_vm(&pool, "vm-payload-missing", "node-payload-missing").await;
+        for (op_id, kind, resource_id, operation_type) in [
+            (
+                "op-resize-missing",
+                "Volume",
+                "vol-payload-missing",
+                "ResizeVolume",
+            ),
+            ("op-reboot-missing", "Vm", "vm-payload-missing", "RebootVm"),
+            ("op-core-missing", "Vm", "vm-payload-missing", "CoredumpVm"),
+        ] {
+            seed_pre_fix_accepted_op(
+                &pool,
+                op_id,
+                "node-payload-missing",
+                kind,
+                resource_id,
+                operation_type,
+                None,
+            )
+            .await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-payload-missing", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        for operation_type in ["ResizeVolume", "RebootVm", "CoredumpVm"] {
+            let (status, error_code): (String, Option<String>) = sqlx::query_as(
+                "SELECT status, error_code FROM operations WHERE operation_type = ?",
+            )
+            .bind(operation_type)
+            .fetch_one(&pool)
+            .await
+            .expect("operation row");
+            assert_eq!(status, "Failed", "{operation_type} must fail closed");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("DISPATCH_PAYLOAD_MISSING"),
+                "{operation_type} must name the missing payload"
+            );
+        }
+        assert!(agent.resize_calls.lock().unwrap().is_empty());
+        assert!(agent.reboot_calls.lock().unwrap().is_empty());
+        assert!(agent.coredump_calls.lock().unwrap().is_empty());
     }
 
     /// #533 (the #513 design's DP2 locator guard, §8): the

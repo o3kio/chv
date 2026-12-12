@@ -8673,11 +8673,12 @@ async fn clone_volume_replay_backfills_a_null_dispatch_payload() {
     );
 }
 
-/// #935: the dispatch-payload backfill is NULL-only. A caller-supplied (or
-/// otherwise already populated) `correlation_id` on a replayed operation must
-/// never be overwritten by the accept-time payload: the caller's value is the
-/// dispatch contract for that operation and a same-key replay can carry a
-/// different request.
+/// #935: `meta.operation_id` is the only caller-controlled correlation value.
+/// On a fresh accept the dispatch payload override wins for
+/// `correlation_id` and the `OperationStarted` event, while the caller id
+/// remains the idempotency key. A replay of a pre-fix-style row — whose
+/// `correlation_id` is that caller id — must not overwrite the non-NULL value,
+/// because a same-key replay can carry a different request.
 #[tokio::test]
 async fn reboot_replay_does_not_overwrite_a_caller_supplied_dispatch_payload() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
@@ -8704,7 +8705,7 @@ async fn reboot_replay_does_not_overwrite_a_caller_supplied_dispatch_payload() {
 
     let request = proto::RebootVmRequest {
         meta: Some(proto::RequestMeta {
-            operation_id: "".into(),
+            operation_id: "caller-op-reboot-935".into(),
             requested_by: "test".into(),
             target_node_id: "node-reboot-keep".into(),
             desired_state_version: "1".into(),
@@ -8712,16 +8713,54 @@ async fn reboot_replay_does_not_overwrite_a_caller_supplied_dispatch_payload() {
         }),
         node_id: "node-reboot-keep".into(),
         vm_id: "vm-reboot-keep".into(),
-        force: false,
+        force: true,
     };
 
     service
         .reboot_vm(request.clone(), None)
         .await
         .expect("first accept");
-    // Model a caller/source that already supplied the dispatch payload.
+
+    let (correlation, idempotency_key): (Option<String>, String) = sqlx::query_as(
+        "SELECT correlation_id, idempotency_key FROM operations \
+         WHERE operation_type = 'RebootVm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("force=true"),
+        "the accept-time payload overrides meta.operation_id for the dispatch column"
+    );
+    assert_eq!(
+        idempotency_key, "request:caller-op-reboot-935",
+        "the caller id remains the idempotency key"
+    );
+    let operation_id: String =
+        sqlx::query_scalar("SELECT operation_id FROM operations WHERE operation_type = 'RebootVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let event_correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM events \
+         WHERE operation_id = ? AND event_type = 'OperationStarted'",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        event_correlation.as_deref(),
+        Some("force=true"),
+        "the accept-time payload override also wins for the started event"
+    );
+
+    // Model the pre-fix row: with a caller-supplied `meta.operation_id` the
+    // old accept wrote that id to `correlation_id` (there was no payload
+    // override), while the key stayed `request:<id>`.
     sqlx::query(
-        "UPDATE operations SET correlation_id = 'caller-supplied' \
+        "UPDATE operations SET correlation_id = 'caller-op-reboot-935' \
          WHERE operation_type = 'RebootVm'",
     )
     .execute(&pool)
@@ -8734,16 +8773,34 @@ async fn reboot_replay_does_not_overwrite_a_caller_supplied_dispatch_payload() {
         .expect("replay accept");
     assert_eq!(replay.result.expect("ack result").status, "OK");
 
-    let correlation: Option<String> = sqlx::query_scalar(
-        "SELECT correlation_id FROM operations WHERE operation_type = 'RebootVm'",
+    let (correlation, idempotency_key): (Option<String>, String) = sqlx::query_as(
+        "SELECT correlation_id, idempotency_key FROM operations \
+         WHERE operation_type = 'RebootVm'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
         correlation.as_deref(),
-        Some("caller-supplied"),
-        "a non-NULL dispatch payload must not be overwritten by a replay"
+        Some("caller-op-reboot-935"),
+        "a replay must not overwrite the pre-fix row's non-NULL caller value"
+    );
+    assert_eq!(
+        idempotency_key, "request:caller-op-reboot-935",
+        "the caller id remains the idempotency key across a replay"
+    );
+    let latest_event_correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM events WHERE operation_id = ? \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        latest_event_correlation.as_deref(),
+        Some("force=true"),
+        "the replay's started event carries the payload override, not the caller id"
     );
 }
 

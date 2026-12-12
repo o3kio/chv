@@ -1739,7 +1739,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         // dispatched `force=false` for every accepted reboot. The payload has
         // the same shape as the discriminator, and the idempotency key still
         // includes it.
-        let force_discriminator = format!("force={}", request.force);
+        let force_discriminator =
+            crate::dispatch_payload::reboot_force_discriminator(request.force);
         let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "RebootVm",
@@ -2089,7 +2090,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         // discriminator left the column NULL and dispatched a resize to zero
         // bytes. The payload has the same shape as the discriminator, and the
         // idempotency key still includes it.
-        let size_discriminator = format!("size={}", request.new_size_bytes);
+        let size_discriminator =
+            crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
         let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "ResizeVolume",
@@ -3372,7 +3374,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         // `destination=<path>` discriminator left the column NULL and
         // dispatched an empty destination. The idempotency key keeps the
         // prefixed discriminator; the dispatch payload is the bare path.
-        let destination_discriminator = format!("destination={}", request.destination);
+        let destination_discriminator =
+            crate::dispatch_payload::coredump_destination_discriminator(&request.destination);
         let destination_payload =
             (!request.destination.is_empty()).then(|| request.destination.clone());
         let (operation_id, _, operation_created) = self

@@ -9,6 +9,7 @@ pub mod compat;
 mod container;
 pub mod convergence_metrics;
 mod denial_audit;
+mod dispatch_payload;
 pub mod dispatch_tls;
 mod enrollment;
 mod error;
