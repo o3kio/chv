@@ -52,8 +52,10 @@ step-by-step path, see the [Quickstart](quickstart.md).
 
 ## `install.sh` flags and `--wipe`
 
-The only accepted flags are `--wipe` and `--fresh`; they are identical. Any
-other argument is silently ignored.
+The wipe flags `--wipe` and `--fresh` are identical. Role flags (`--role`,
+the `--control-plane-*` and `--bootstrap-*` options, `--jwt-secret-file`,
+`--rotate-jwt-secret`, and `--confirm-clean-pki`) are listed in the role
+section below. Unknown arguments are a usage error.
 
 | Flag | Effect |
 |---|---|
