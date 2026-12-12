@@ -665,9 +665,12 @@ save_evidence "leg-c recovered"
 #   - the CP operation row reaches terminal success;
 #   - the agent's Core operation reaches terminal success;
 #   - the artifact exists in the live stord runtime_dir after convergence;
+#   - the snapshot intent (volume_desired_state.snapshot_op='create') is
+#     observed while the operation is genuinely in flight, and m11 clears it
+#     on the terminal ack (no permanent migration block);
 #   - no "… is unsupported in core-managed mode" dispatch-refusal line;
 #   - restore and delete-snapshot are still refused PRE-JOURNAL (E04 did
-#     not move them), leaving no operation row and no intent flip.
+#     not move them), leaving no operation row and no new snapshot intent.
 #
 # The CP operation flips Succeeded on the agent's journal-only ack (the
 # same semantics as core-managed CreateVm/StartVm); the Core journal row
@@ -707,6 +710,26 @@ core_volume_op_row() {
 core_volume_op_succeeded() {
     [ "$(core_volume_op_row "$1")" = "$2:succeeded" ]
 }
+volume_snapshot_op() {
+    sqlite_query "$QUAL_DB" \
+        "SELECT snapshot_op FROM volume_desired_state WHERE volume_id='$1'" 2>/dev/null | head -1
+}
+# m11: terminal success clears the in-flight marker, so "cleared" is the
+# post-success contract. sqlite_query renders SQL NULL as an empty line.
+volume_snapshot_intent_cleared() {
+    [ -z "$(volume_snapshot_op "$1")" ]
+}
+# A CP operation whose status can still change (Pending/Accepted/Running/
+# RetryPending) is not terminal; an absent row is not terminal success either.
+cp_volume_op_terminal() {
+    local status
+    status="$(cp_volume_op_status "$1" "$2")"
+    [ -n "$status" ] || return 1
+    case "$status" in
+        Pending|Accepted|Running|RetryPending) return 1 ;;
+        *) return 0 ;;
+    esac
+}
 cp_log_has() { grep -aq "$1" "${QUAL_LOGS_DIR}/controlplane.log"; }
 # --------------------------------------------------------------------------
 
@@ -724,6 +747,30 @@ else
     qual_error "chvctl volume snapshot REFUSED on a core-managed node — E04 must accept it: ${SNAP_OUT}"
 fi
 
+# Prove the intent was journaled while it is genuinely in flight. The
+# lifecycle writes snapshot_op='create' BEFORE it returns the accept ack, so
+# this sample is not racy for a real boot-volume copy. m11 then clears the
+# marker when the operation is terminal, so a poll can legitimately miss the
+# in-flight window; a missed sample on an already-terminal operation is
+# informational, not a failure (the cleared assertion below is authoritative).
+SNAP_OP_SEEN=""
+SNAP_INTENT_WAIT=0
+while :; do
+    SNAP_OP_SEEN="$(volume_snapshot_op "$VOL1_ID")"
+    [ "$SNAP_OP_SEEN" = "create" ] && break
+    cp_volume_op_terminal "$VOL1_ID" "SnapshotVolume" && break
+    [ "$SNAP_INTENT_WAIT" -ge "$DISPATCH_TIMEOUT" ] && break
+    sleep 1
+    SNAP_INTENT_WAIT=$((SNAP_INTENT_WAIT + 1))
+done
+if [ "$SNAP_OP_SEEN" = "create" ]; then
+    qual_pass "snapshot create intent journaled while in flight (volume_desired_state.snapshot_op=create for ${VOL1_ID})"
+elif cp_volume_op_terminal "$VOL1_ID" "SnapshotVolume"; then
+    qual_info "snapshot create intent not sampled: CP SnapshotVolume already terminal ($(cp_volume_op_status "$VOL1_ID" SnapshotVolume)) before the poll; the terminal-clear assertion below is authoritative"
+else
+    qual_error "snapshot create intent NOT journaled (snapshot_op='${SNAP_OP_SEEN}', CP SnapshotVolume status='$(cp_volume_op_status "$VOL1_ID" SnapshotVolume)') — E04 must accept+journal"
+fi
+
 wait_for "CP SnapshotVolume operation reaches Succeeded" "$E04_ARTIFACT_TIMEOUT" \
     cp_volume_op_succeeded "$VOL1_ID" "SnapshotVolume" \
     || qual_error "CP SnapshotVolume did not reach Succeeded (status='$(cp_volume_op_status "$VOL1_ID" SnapshotVolume)')"
@@ -732,13 +779,12 @@ wait_for "Core snapshot_volume operation reaches succeeded" "$E04_ARTIFACT_TIMEO
     core_volume_op_succeeded "$VOL1_ID" "snapshot_volume" \
     || qual_error "Core snapshot_volume did not reach succeeded (row='$(core_volume_op_row "$VOL1_ID")')"
 
-# The snapshot journal intent is real, not just an op row (the opposite of
-# the pre-E04 absence assertion).
-SNAP_OP_NOW="$(sqlite_query "$QUAL_DB" \
-    "SELECT snapshot_op FROM volume_desired_state WHERE volume_id='${VOL1_ID}'" 2>/dev/null | head -1)"
-[ "${SNAP_OP_NOW}" = "create" ] \
-    && qual_pass "snapshot create intent journaled (volume_desired_state.snapshot_op=create for ${VOL1_ID})" \
-    || qual_error "snapshot create intent NOT journaled (snapshot_op='${SNAP_OP_NOW}') — E04 must accept+journal"
+# m11: a terminal snapshot operation clears the durable in-flight marker.
+# After success the row must be NULL again, or the volume would stay
+# permanently blocked from migration (preflight refuses a set snapshot_op).
+wait_for "snapshot intent cleared after terminal success (m11: snapshot_op is NULL — no permanent migration block)" \
+    "$DISPATCH_TIMEOUT" volume_snapshot_intent_cleared "$VOL1_ID" \
+    || qual_error "snapshot_op still '$(volume_snapshot_op "$VOL1_ID")' after SnapshotVolume Succeeded — m11 must clear the in-flight marker"
 
 # The executor must actually materialize the artifact (stord's local
 # snapshot name is `{volume_id}-{snapshot_name}.img`).
@@ -797,8 +843,8 @@ fi
 
 # Restore and delete-snapshot did NOT move to the Core path in E04: both
 # still refuse PRE-JOURNAL on a core-managed node (HTTP 400 with the CP
-# message, no operations row, no intent flip). chvctl has no verb for
-# either; drive the BFF routes directly (the response body is saved by
+# message, no operations row, no new snapshot intent). chvctl has no verb
+# for either; drive the BFF routes directly (the response body is saved by
 # bff_post_json as bff-<basename>.json).
 RESTORE_BODY="$(mktemp "${QUAL_TEST_DIR}/m45-restore-snap.XXXXXX")"
 echo "{\"volume_id\":\"${VOL1_ID}\",\"snapshot_name\":\"${SNAP_NAME}\"}" > "$RESTORE_BODY"
@@ -823,11 +869,10 @@ else
 fi
 
 # DB trail, not just the HTTP code: the refused restore/delete must leave
-# NO operation row and must not flip the snapshot create intent. The
-# snapshot create above set snapshot_op='create'; the pre-E04 leg could
-# assert EMPTY because nothing was ever created — post-E04 the stable
-# post-refusal value is 'create' (a 'restore'/'delete' flip would mean
-# the refusal happened after journaling).
+# NO operation row and must not re-set the snapshot intent. The successful
+# snapshot above cleared snapshot_op (m11), so the stable post-refusal value
+# is NULL — a 'restore'/'delete' value would mean the refusal happened after
+# journaling.
 sleep 5
 RESTORE_OPS="$(sqlite_query "$QUAL_DB" \
     "SELECT COUNT(*) FROM operations WHERE resource_id='${VOL1_ID}' AND operation_type='RestoreVolume'" 2>/dev/null | head -1)"
@@ -838,10 +883,9 @@ if [ "${RESTORE_OPS:-x}" = "0" ] && [ "${DELETE_OPS:-x}" = "0" ]; then
 else
     qual_error "refused restore/delete-snapshot journaled an operation row (RestoreVolume='${RESTORE_OPS}', DeleteVolumeSnapshot='${DELETE_OPS}') — the rejection was NOT pre-journal"
 fi
-SNAP_OP_AFTER_DEL="$(sqlite_query "$QUAL_DB" \
-    "SELECT snapshot_op FROM volume_desired_state WHERE volume_id='${VOL1_ID}'" 2>/dev/null | head -1)"
-if [ "${SNAP_OP_AFTER_DEL}" = "create" ]; then
-    qual_pass "refused restore/delete did not flip the snapshot intent (snapshot_op stays 'create' for ${VOL1_ID})"
+SNAP_OP_AFTER_DEL="$(volume_snapshot_op "$VOL1_ID")"
+if [ -z "${SNAP_OP_AFTER_DEL}" ]; then
+    qual_pass "refused restore/delete did not set a snapshot intent (snapshot_op stays NULL for ${VOL1_ID})"
 else
     qual_error "snapshot_op='${SNAP_OP_AFTER_DEL}' after the refused restore/delete-snapshot — the rejection was NOT pre-journal"
 fi
