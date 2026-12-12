@@ -2618,6 +2618,29 @@ fn verify_persisted_disk(
     Ok(())
 }
 
+/// Stage at which an atomic config write failed.
+///
+/// A pre-rename failure provably left the destination untouched. A
+/// post-rename failure means the new payload has already replaced the
+/// destination but its directory entry may not be durable; the caller must
+/// treat the persisted state as uncertain and compensate if it can.
+#[derive(Debug)]
+enum AtomicWriteError {
+    BeforeRename(std::io::Error),
+    AfterRename(std::io::Error),
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeRename(error) => write!(f, "before rename: {error}"),
+            Self::AfterRename(error) => {
+                write!(f, "after rename (directory durability uncertain): {error}")
+            }
+        }
+    }
+}
+
 /// Replace the persisted `vm.create` payload atomically: write a sibling
 /// temporary file, fsync it, then rename over the destination.
 ///
@@ -2625,17 +2648,44 @@ fn verify_persisted_disk(
 /// write must not leave a config the next respawn cannot parse. The temp file
 /// is created in the same directory so the rename stays on one filesystem, and
 /// a failed attempt removes it rather than leaving debris.
-fn write_vm_config_atomically(path: &Path, payload: &str) -> std::io::Result<()> {
+fn write_vm_config_atomically(path: &Path, payload: &str) -> Result<(), AtomicWriteError> {
+    write_vm_config_atomically_with_sync(
+        path,
+        payload,
+        |temp| temp.sync_all(),
+        sync_directory_entry,
+    )
+}
+
+fn sync_directory_entry(parent: &Path) -> std::io::Result<()> {
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Atomic payload replacement with injectable durability operations.
+///
+/// Production callers use [`write_vm_config_atomically`]; tests pass a
+/// temporary-file sync or directory sync that fails to exercise the pre- and
+/// post-rename failure paths without a faulty filesystem or root.
+fn write_vm_config_atomically_with_sync<F, G>(
+    path: &Path,
+    payload: &str,
+    mut sync_temp: F,
+    mut sync_directory: G,
+) -> Result<(), AtomicWriteError>
+where
+    F: FnMut(&std::fs::File) -> std::io::Result<()>,
+    G: FnMut(&Path) -> std::io::Result<()>,
+{
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
+        AtomicWriteError::BeforeRename(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "vm config path has no file name",
-        )
+        ))
     })?;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_path = parent.join(format!(
@@ -2650,7 +2700,7 @@ fn write_vm_config_atomically(path: &Path, payload: &str) -> std::io::Result<()>
     let mode = std::fs::metadata(path)
         .map(|metadata| metadata.permissions().mode() & 0o777)
         .unwrap_or(0o644);
-    let result = (|| {
+    let written = (|| {
         let mut temp = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2658,15 +2708,18 @@ fn write_vm_config_atomically(path: &Path, payload: &str) -> std::io::Result<()>
             .open(&temp_path)?;
         temp.write_all(payload.as_bytes())?;
         temp.flush()?;
-        temp.sync_all()?;
+        sync_temp(&temp)?;
         std::fs::rename(&temp_path, path)?;
-        // Persist the directory entry as well as the file contents.
-        std::fs::File::open(parent)?.sync_all()
+        Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&temp_path);
+        return Err(AtomicWriteError::BeforeRename(error));
     }
-    result
+    // The rename has committed the new payload. Persist the directory entry
+    // as well as the file contents; a failure here is durability-uncertain,
+    // not a pre-write failure.
+    sync_directory(parent).map_err(AtomicWriteError::AfterRename)
 }
 
 /// Idempotently upsert the attachment into the persisted `vm.create` payload
@@ -2681,6 +2734,37 @@ pub(crate) fn persist_disk_for_next_boot(
     vm_dir: &Path,
     params: &AddDiskParams,
 ) -> Result<(), ChvError> {
+    persist_disk_for_next_boot_with_writer(vm_dir, params, write_vm_config_atomically)
+}
+
+/// Test-only seam: run the production persist path while the atomic writer's
+/// temporary-file and directory syncs are supplied by the test. This can make
+/// the directory sync fail *after* the rename without root or a real faulty
+/// filesystem.
+#[cfg(test)]
+fn persist_disk_for_next_boot_with_sync<F, G>(
+    vm_dir: &Path,
+    params: &AddDiskParams,
+    mut sync_temp: F,
+    mut sync_directory: G,
+) -> Result<(), ChvError>
+where
+    F: FnMut(&std::fs::File) -> std::io::Result<()>,
+    G: FnMut(&Path) -> std::io::Result<()>,
+{
+    persist_disk_for_next_boot_with_writer(vm_dir, params, |path, payload| {
+        write_vm_config_atomically_with_sync(path, payload, &mut sync_temp, &mut sync_directory)
+    })
+}
+
+fn persist_disk_for_next_boot_with_writer<W>(
+    vm_dir: &Path,
+    params: &AddDiskParams,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
     let path = vm_config_file(vm_dir);
     let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
         reason: format!(
@@ -2767,14 +2851,54 @@ pub(crate) fn persist_disk_for_next_boot(
         disks.push(serde_json::Value::Object(disk_obj));
     }
     verify_persisted_disk(&payload, &path, params)?;
-    write_vm_config_atomically(&path, &payload.to_string()).map_err(|error| {
-        ChvError::Internal {
-            reason: format!(
-                "cannot persist disk for the next boot: writing {} failed: {error}",
-                path.display()
-            ),
+    let payload = payload.to_string();
+    match write_config(&path, &payload) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed: {error}",
+                    path.display()
+                ),
+            });
         }
-    })?;
+        Err(AtomicWriteError::AfterRename(error)) => {
+            // The rename already replaced the persisted payload. Compensate by
+            // writing back the exact body this call read at entry, so a
+            // reported failure does not leave a durable half-commit behind.
+            warn!(
+                vm_dir = %vm_dir.display(),
+                path = %path.display(),
+                error = %error,
+                "vm-config write failed after rename; restoring the pre-write payload"
+            );
+            match write_config(&path, &body) {
+                Ok(()) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist disk for the next boot: writing {} failed ({error}); the pre-write payload was restored",
+                            path.display()
+                        ),
+                    });
+                }
+                Err(restore_error) => {
+                    error!(
+                        vm_dir = %vm_dir.display(),
+                        path = %path.display(),
+                        error = %error,
+                        restore_error = %restore_error,
+                        "vm-config write failed after rename and the pre-write payload could not be restored; persisted state is ambiguous"
+                    );
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot persist disk for the next boot: writing {} failed ({error}); restoring the pre-write payload also failed ({restore_error}), so the persisted state is ambiguous",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
     // Re-read the just-renamed payload: durable success is only claimed when
     // the file on disk proves the exact requested entry.
     let persisted = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
@@ -7246,6 +7370,8 @@ mod tests {
     use super::disk_replay_decision;
     use super::live_disk_state_from_info;
     use super::parse_http_status;
+    use super::persist_disk_for_next_boot;
+    use super::persist_disk_for_next_boot_with_sync;
     use super::persist_hot_added_disk;
     use super::persist_hot_removed_device;
     use super::persisted_serial_transport;
@@ -7472,6 +7598,240 @@ mod tests {
         assert_eq!(
             live_disk_state_from_info(&split, &params),
             LiveDiskState::Uninspectable
+        );
+    }
+
+    fn vm_config_tmp_debris(vm_dir: &Path) -> Vec<String> {
+        std::fs::read_dir(vm_dir)
+            .expect("read vm dir")
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
+
+    fn next_boot_params(path: &str) -> chv_hypervisor_api::AddDiskParams {
+        chv_hypervisor_api::AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-post-rename".to_string()),
+            direct: true,
+        }
+    }
+
+    /// #937: a directory-sync failure after the atomic rename has already
+    /// installed the new payload. The persist must report failure and restore
+    /// the exact pre-write body, leaving the file parseable with no trace of
+    /// this disk and no temp debris.
+    #[test]
+    fn post_rename_directory_sync_failure_restores_the_pre_write_payload() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-post-rename");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let body = r#"{"cpus":1,"disks":[]}"#.to_string();
+        std::fs::write(&config, &body).unwrap();
+        let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
+
+        let directory_syncs = Cell::new(0usize);
+        let error = persist_disk_for_next_boot_with_sync(
+            &vm_dir,
+            &params,
+            |_| Ok(()),
+            |_| {
+                let call = directory_syncs.get();
+                directory_syncs.set(call + 1);
+                if call == 0 {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("the post-rename directory-sync failure must be reported");
+
+        match error {
+            ChvError::Internal { reason } => assert!(
+                reason.contains("was restored"),
+                "the compensated failure must say the prior payload was restored: {reason}"
+            ),
+            other => panic!("expected an Internal persist failure, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            body,
+            "the persisted file must be byte-for-byte the pre-write payload"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap())
+                .expect("the restored payload must parse");
+        assert_eq!(
+            persisted["disks"].as_array().map(Vec::len),
+            Some(0),
+            "the restored payload must carry no entry for this disk: {persisted}"
+        );
+        assert_eq!(
+            directory_syncs.get(),
+            2,
+            "the restore write must also fsync the directory"
+        );
+        assert!(
+            vm_config_tmp_debris(&vm_dir).is_empty(),
+            "no .tmp debris may remain: {:?}",
+            vm_config_tmp_debris(&vm_dir)
+        );
+    }
+
+    /// #937: after the post-rename failure was compensated, an ordinary retry
+    /// converges and persists exactly one entry (no duplicate from the
+    /// half-committed attempt).
+    #[test]
+    fn post_rename_failure_retry_converges_to_one_entry() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-post-rename-retry");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        std::fs::write(&config, r#"{"cpus":1,"disks":[]}"#).unwrap();
+        let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
+
+        let directory_syncs = Cell::new(0usize);
+        persist_disk_for_next_boot_with_sync(
+            &vm_dir,
+            &params,
+            |_| Ok(()),
+            |_| {
+                let call = directory_syncs.get();
+                directory_syncs.set(call + 1);
+                if call == 0 {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("the injected post-rename failure must fail the first persist");
+
+        persist_disk_for_next_boot(&vm_dir, &params).expect("the retry must converge");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let disks = persisted["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 1, "exactly one entry after retry: {persisted}");
+        assert_eq!(disks[0]["path"], "/mnt/chv-shared/vol-post-rename.img");
+        assert_eq!(disks[0]["direct"], true);
+        assert!(
+            vm_config_tmp_debris(&vm_dir).is_empty(),
+            "no .tmp debris may remain: {:?}",
+            vm_config_tmp_debris(&vm_dir)
+        );
+    }
+
+    /// #937: if the compensating restore itself fails, the error must report
+    /// the failure without claiming the prior payload was restored.
+    #[test]
+    fn post_rename_failure_with_failed_restore_reports_an_ambiguous_state() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-post-rename-ambiguous");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let body = r#"{"cpus":1,"disks":[]}"#.to_string();
+        std::fs::write(&config, &body).unwrap();
+        let params = next_boot_params("/mnt/chv-shared/vol-post-rename.img");
+
+        let directory_syncs = Cell::new(0usize);
+        let temp_syncs = Cell::new(0usize);
+        let error = persist_disk_for_next_boot_with_sync(
+            &vm_dir,
+            &params,
+            |_| {
+                let call = temp_syncs.get();
+                temp_syncs.set(call + 1);
+                if call == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("injected restore temp sync failure"))
+                }
+            },
+            |_| {
+                let call = directory_syncs.get();
+                directory_syncs.set(call + 1);
+                if call == 0 {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("the failed restore must not be reported as success");
+
+        match error {
+            ChvError::Internal { reason } => {
+                assert!(
+                    reason.contains("ambiguous"),
+                    "the failure must name the durable ambiguity: {reason}"
+                );
+                assert!(
+                    !reason.contains("was restored"),
+                    "the failure must not claim the prior payload was restored: {reason}"
+                );
+            }
+            other => panic!("expected an Internal persist failure, got {other:?}"),
+        }
+        assert!(
+            vm_config_tmp_debris(&vm_dir).is_empty(),
+            "the failed restore must not leave .tmp debris: {:?}",
+            vm_config_tmp_debris(&vm_dir)
+        );
+    }
+
+    /// #937: a pre-rename failure is provably before the durable payload
+    /// changed: the file stays byte-for-byte intact and the temp file is gone.
+    #[test]
+    fn pre_rename_failure_leaves_the_payload_unchanged_without_debris() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-pre-rename");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let body = r#"{"cpus":2,"disks":[]}"#.to_string();
+        std::fs::write(&config, &body).unwrap();
+        let params = next_boot_params("/mnt/chv-shared/vol-pre-rename.img");
+
+        let error = persist_disk_for_next_boot_with_sync(
+            &vm_dir,
+            &params,
+            |_| Err(std::io::Error::other("injected temp-file sync failure")),
+            |_| Ok(()),
+        )
+        .expect_err("a pre-rename failure must be reported");
+
+        match error {
+            ChvError::Internal { reason } => {
+                assert!(
+                    reason.contains("injected temp-file sync failure"),
+                    "the original pre-rename cause must survive: {reason}"
+                );
+                assert!(
+                    !reason.contains("was restored"),
+                    "a pre-rename failure did not need a restore: {reason}"
+                );
+            }
+            other => panic!("expected an Internal persist failure, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            body,
+            "a pre-rename failure must leave the file untouched"
+        );
+        assert!(
+            vm_config_tmp_debris(&vm_dir).is_empty(),
+            "no .tmp debris may remain: {:?}",
+            vm_config_tmp_debris(&vm_dir)
         );
     }
 
