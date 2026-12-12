@@ -370,6 +370,20 @@ impl StordClient {
                 && !res.status.eq_ignore_ascii_case("0")
                 && !res.status.is_empty()
             {
+                // The in-band error code is the only machine-readable signal
+                // stord returns. Preserve a deterministic request refusal
+                // (e.g. #953's undersized seed) as InvalidArgument instead of
+                // flattening it into a retryable backend outage. Every other
+                // code keeps the historical BackendUnavailable shape.
+                if res
+                    .error_code
+                    .eq_ignore_ascii_case(ErrorCode::INVALID_ARGUMENT)
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "open_volume".to_string(),
+                        reason: res.human_summary.clone(),
+                    });
+                }
                 return Err(ChvError::BackendUnavailable {
                     backend: "stord".to_string(),
                     reason: format!(
@@ -2095,6 +2109,10 @@ mod tests {
         ));
     }
 
+    /// In-band `(error_code, human_summary)` the mock answers `open_volume`
+    /// with. Shared so one test can play more than one stord code.
+    type SharedOpenError = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
+
     #[derive(Default)]
     struct MockStord {
         /// Sessions returned by `list_volume_sessions`; empty by default.
@@ -2125,6 +2143,11 @@ mod tests {
                 std::sync::Mutex<Option<chv_stord_api::chv_stord_api::OpenVolumeRequest>>,
             >,
         >,
+        /// When set, `open_volume` answers RPC-OK with this in-band
+        /// `(error_code, human_summary)` error result. `None` keeps the
+        /// historical success/unimplemented behaviour. Shared so one test can
+        /// exercise more than one stord code against the same server.
+        open_error: Option<SharedOpenError>,
         /// #955 regression: when set, `prepare_snapshot` sleeps this long
         /// before answering OK, modelling a copy whose duration scales with
         /// volume size.
@@ -2155,10 +2178,27 @@ mod tests {
             &self,
             req: Request<chv_stord_api::chv_stord_api::OpenVolumeRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::OpenVolumeResponse>, Status> {
+            let inner = req.into_inner();
+            if let Some(open_error) = &self.open_error {
+                if let Some((error_code, human_summary)) = open_error.lock().unwrap().clone() {
+                    return Ok(Response::new(
+                        chv_stord_api::chv_stord_api::OpenVolumeResponse {
+                            result: Some(chv_stord_api::chv_stord_api::Result {
+                                status: "error".to_string(),
+                                error_code,
+                                human_summary,
+                            }),
+                            volume_id: inner.volume_id,
+                            attachment_handle: String::new(),
+                            export_kind: String::new(),
+                            export_path: String::new(),
+                        },
+                    ));
+                }
+            }
             let Some(capture) = &self.capture_open else {
                 return Err(Status::unimplemented(""));
             };
-            let inner = req.into_inner();
             *capture.lock().unwrap() = Some(inner.clone());
             Ok(Response::new(
                 chv_stord_api::chv_stord_api::OpenVolumeResponse {
@@ -2829,6 +2869,7 @@ mod tests {
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
+            open_error: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -2905,6 +2946,7 @@ mod tests {
             skew_no_echo: true,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
+            open_error: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -2998,6 +3040,7 @@ mod tests {
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(resource_exhausted_first),
             capture_open: None,
+            open_error: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -3388,5 +3431,104 @@ mod tests {
             .expect("write open succeeds");
         let request = captured.lock().unwrap().clone().expect("open captured");
         assert!(!request.standby, "an ordinary open keeps standby = false");
+    }
+
+    /// #953 follow-up: stord's in-band `INVALID_ARGUMENT` is a deterministic
+    /// request refusal and must reach the Core runtime as the typed
+    /// `InvalidArgument`, with the human summary preserved. Every other code
+    /// keeps the historical `BackendUnavailable` flattening.
+    #[tokio::test]
+    async fn open_volume_preserves_invalid_argument_and_flattens_other_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let summary =
+            "requested size_bytes 1073741824 is smaller than the seed image 3758096384 bytes";
+        let open_error = std::sync::Arc::new(std::sync::Mutex::new(Some((
+            ErrorCode::INVALID_ARGUMENT.to_string(),
+            summary.to_string(),
+        ))));
+        let service = MockStord {
+            open_error: Some(open_error.clone()),
+            ..MockStord::default()
+        };
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        service,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = StordClient::connect(&socket).await.unwrap();
+        let err = client
+            .open_volume(
+                "vol-undersized",
+                "local",
+                "vol-undersized.img",
+                None,
+                false,
+                Some("op-undersized"),
+            )
+            .await
+            .expect_err("an in-band INVALID_ARGUMENT is a refusal");
+        match err {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "open_volume");
+                assert_eq!(reason, summary, "the stord summary must survive verbatim");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        // Case-insensitive, as the wire contract does not guarantee casing.
+        *open_error.lock().unwrap() = Some((
+            ErrorCode::INVALID_ARGUMENT.to_ascii_lowercase(),
+            summary.to_string(),
+        ));
+        let err = client
+            .open_volume(
+                "vol-undersized-lower",
+                "local",
+                "vol-undersized-lower.img",
+                None,
+                false,
+                Some("op-undersized-lower"),
+            )
+            .await
+            .expect_err("a lowercase invalid_argument is still the same refusal");
+        assert!(
+            matches!(err, ChvError::InvalidArgument { .. }),
+            "lowercase INVALID_ARGUMENT must be preserved, got {err:?}"
+        );
+
+        *open_error.lock().unwrap() = Some((
+            ErrorCode::INTERNAL.to_string(),
+            "stord exploded".to_string(),
+        ));
+        let err = client
+            .open_volume(
+                "vol-internal",
+                "local",
+                "vol-internal.img",
+                None,
+                false,
+                Some("op-internal"),
+            )
+            .await
+            .expect_err("a non-refusal error remains a backend failure");
+        match err {
+            ChvError::BackendUnavailable { backend, reason } => {
+                assert_eq!(backend, "stord");
+                assert!(
+                    reason.contains("stord exploded"),
+                    "the historical flattening must keep the summary: {reason}"
+                );
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
     }
 }
