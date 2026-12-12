@@ -345,41 +345,57 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 
 ## Scaling: Multi-Node
 
-> **Qualification status:** Multi-node operation is unqualified. The enrollment
-> protocol is code-supported, but control-plane dispatch resolves a local
-> Unix-socket path and cannot drive a remote node. The qualified topology is
-> single-host.
+> **Qualification status:** Multi-host operation is **unqualified**. The
+> multi-host mTLS transport, enrollment, rotation/revocation, endpoint fencing,
+> and TCP dispatch are implemented (cluster-1.0 E01) and were exercised on a
+> five-node nested-KVM lane, but there is no bare-metal 3-/5-node
+> qualification, no control-plane HA, and no live migration. The qualified
+> topology is the single-host all-in-one install.
+> `scripts/install.sh --role=node|control-plane` is still refused because the
+> installer only generates the single-host certificate set; a multi-host
+> deployment is configured by hand from the runbook below.
 
 ### Add a hypervisor-only node
 
-1. **On the control plane host**, create a bootstrap token:
-   ```bash
-   TOKEN=$(openssl rand -hex 32)
-   echo "$TOKEN" | sudo tee /etc/chv/bootstrap.token.new
-   # Insert into DB (one-time use)
-   ```
+The authoritative procedure is
+[`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md) — it defines
+the three-CA trust model, the file placement, and the exact configuration
+fields. In outline:
 
-2. **On the new hypervisor node**, install binaries and Cloud Hypervisor (the VMM):
-   ```bash
-   sudo apt install -y qemu-kvm bridge-utils iproute2 iptables
-   # Copy chv-agent, chv-stord, chv-nwd from the control plane host
-   ```
+1. **On the control-plane host**, generate the credential set with
+   `scripts/gen-multi-host-pki.sh <pki-dir> <cp-address> [cp-dns]`. Configure
+   `controlplane.toml` with `deployment.topology = "multi-host"`, the node CA
+   as issuer (`[tls].ca_cert_path`/`ca_key_path`, `client_ca_path`), the
+   control-plane server leaf, and the `[agent_transport]` TCP block with the
+   control-plane client leaf.
+2. Mint **one bootstrap token** per node and insert its SHA-256 hash into
+   `bootstrap_tokens` (see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) §10), then
+   mint that node's **one-time bootstrap client credential** with
+   `scripts/gen-node-bootstrap-cert.sh <pki-dir> <node-id> <outdir>`. Its
+   CN/DNS SAN must equal the node id.
+3. **On the node**, install the `chv-node` package (agent, stord, nwd) and the
+   pinned Cloud Hypervisor VMM plus `rust-hypervisor-firmware` separately — the
+   package deliberately does not ship either (see
+   [`docs/PACKAGING.md`](PACKAGING.md); `scripts/install.sh` is what downloads
+   them, and it cannot install a node role yet). Then write `agent.toml` with
+   the control-plane address, the control-plane **server CA**
+   (`control_plane_ca_cert_path`), the bootstrap pair
+   (`tls_cert_path`/`tls_key_path`), and the `[agent.grpc]` TCP listener:
+   `bind`, `allow_wildcard_bind`, `advertise_addr` (the address the control
+   plane dials), `port`, `client_ca_path`, and
+   `allowed_client_identity = "chv-controlplane-client"`.
+4. Place the token at `/etc/chv/bootstrap.token` (`root:chv`, `0640`) and
+   start `chv-stord`, `chv-nwd`, then `chv-agent`. The agent enrolls, receives
+   its managed node-client/node-server identities, and reports inventory.
+5. **Verify** with `chvctl node list --output json`: the node must be
+   `TenantReady`, `health: "healthy"`, and `placement.schedulable: true`, and
+   `placement.inventory_age_seconds` must be within 45 s. Then create the
+   network and place workloads.
 
-3. Configure `/etc/chv/agent.toml`:
-   ```toml
-   control_plane_addr = "https://<CONTROL_PLANE_IP>:8443"
-   # ... other settings same as all-in-one deploy
-   ```
-
-4. Start services:
-   ```bash
-   sudo systemctl enable --now chv-stord chv-nwd chv-agent
-   ```
-
-5. **Verify enrollment** in the Web UI or via API:
-   ```bash
-   curl -s http://127.0.0.1:8080/v1/nodes | jq '.items[].name'
-   ```
+Never copy the control plane's `[tls]` key material to a node and never place
+`node-ca.key` on a node: the control plane holds the issuer key and delivers
+each node's long-lived identities in the enrollment response. Delete the
+bootstrap pair after enrollment.
 
 ---
 
@@ -389,10 +405,16 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 | Check | Command |
 |-------|---------|
 | Bootstrap token exists | `sudo cat /etc/chv/bootstrap.token` |
-| Token not expired | `sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" "SELECT expires_at FROM bootstrap_tokens;"` |
-| Control plane listening | `ss -tlnp | grep 8443` |
-| Agent can reach control plane | `curl -k https://127.0.0.1:8443/health` |
+| Token not expired or consumed | `sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" "SELECT expires_at, used_at FROM bootstrap_tokens;"` |
+| Control plane listening | `ss -tlnp \| grep 8443` |
+| Control plane reachable from the node | `nc -z <control-plane-address> 8443` (gRPC; `/health` is on the HTTP port) |
+| Bootstrap cert names the node | `openssl x509 -in bootstrap-<node>.crt -noout -subject -ext subjectAltName` — CN/first DNS SAN must equal `node_id` |
 | Agent logs | `journalctl -u chv-agent -n 100 --no-pager` |
+
+`peer node_id … does not match request node_id …` means the client certificate
+presented at enrollment names a different node than the inventory asserts; the
+token is not consumed in that case. The full trust model and failure table are
+in [`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md).
 
 ### VM Won't Start
 | Check | Command |
@@ -406,6 +428,41 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).
+
+### VM Create Refused: Placement Unsatisfiable
+
+`chvctl vm create` / `POST /v1/vms` fails with HTTP 409
+`PLACEMENT_UNSATISFIABLE`. The message names the node and the first failing
+predicate, for example:
+
+```text
+{"code":"PLACEMENT_UNSATISFIABLE","message":"placement unsatisfiable:
+ qual-node-1: node qual-node-1 is not schedulable: inventory is stale"}
+```
+
+A node is schedulable only when its observed **and** desired state are
+`TenantReady`, scheduling is not paused, the control plane received heartbeat
+evidence within 15 s and inventory within 45 s (strict `>`), derived health is
+`healthy`, and the inventory advertises CPU and memory. Storage-class and
+network constraints are checked after that and report their own messages.
+
+| Reported reason | What to check |
+|---|---|
+| `no observed state` | The agent never connected: `systemctl status chv-agent`, `journalctl -u chv-agent -n 100` |
+| `lifecycle state is …` | The node has not converged to `TenantReady`; wait for the reconciler, or clear drain/maintenance |
+| `scheduling is paused` | `chvctl node resume <node>` (or the Web UI action) |
+| `heartbeat evidence is stale` / `no inventory reported` / `inventory is stale` | The agent is down, wedged, or not connected. `chvctl health report <node>` shows `age_seconds`/`stale`; `journalctl -u chv-agent` shows the report cadence |
+| `derived health is suspect` (or `unknown`) | Evidence is fresh but not healthy: the agent declared degraded/warning/critical (→ `suspect`), or its health value is missing/unrecognized (→ `unknown`). Inspect node alerts plus `chv-stord`/`chv-nwd` |
+| `inventory advertises no capacity` | Broken or pre-migration inventory; restart the agent and confirm a fresh report |
+| `does not offer storage class …` | The requested `storage_class` is not advertised by that node |
+| network class/uplink messages | The requested network needs a capability the node does not advertise |
+
+The agent reports inventory on its first tick and every 30 s, so a restarted
+agent re-reports immediately. If `placement.inventory_age_seconds` keeps
+growing, the control plane is not receiving the reports at all — check
+`chvctl node list --output json` (node selected, `placement` block) and the
+agent log. Placement also refuses a node whose client or server certificate
+serial is revoked.
 
 ### Is This VM Actually Running? (#799)
 
