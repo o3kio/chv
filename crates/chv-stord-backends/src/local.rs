@@ -22,11 +22,39 @@ const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// one chunk in flight, never a detached copy of the whole artifact.
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Test-only count of chunks processed by the copy loop. The cancellation test
-/// uses it to prove a real chunk was written (and the loop then suspended)
-/// before it drops the future; no production path reads it.
+/// Test-only per-copy progress hooks keyed by the temp path. Keying by path
+/// keeps parallel tests from observing each other's copies: the cancellation
+/// test waits on its own counter, not a process-global one. No production build
+/// includes this registry or the per-chunk yield.
 #[cfg(test)]
-static COPY_LOOP_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COPY_LOOP_HOOKS: std::sync::Mutex<
+    Option<HashMap<PathBuf, Arc<std::sync::atomic::AtomicUsize>>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn register_copy_hook(part: &Path) -> Arc<std::sync::atomic::AtomicUsize> {
+    let hook = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut hooks = COPY_LOOP_HOOKS.lock().expect("copy hook registry lock");
+    hooks
+        .get_or_insert_with(HashMap::new)
+        .insert(part.to_path_buf(), Arc::clone(&hook));
+    hook
+}
+
+#[cfg(test)]
+fn unregister_copy_hook(part: &Path) {
+    if let Ok(mut hooks) = COPY_LOOP_HOOKS.lock() {
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.remove(part);
+        }
+    }
+}
+
+#[cfg(test)]
+fn copy_loop_hook(part: &Path) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+    let hooks = COPY_LOOP_HOOKS.lock().ok()?;
+    hooks.as_ref()?.get(part).cloned()
+}
 
 /// `NFS_SUPER_MAGIC` from `linux/magic.h` (`0x6969`). A mount whose
 /// `statfs().f_type` is not this value is not an NFS mount, regardless of
@@ -694,6 +722,11 @@ impl LocalFileBackend {
     /// is dropped, dropping this future stops between chunks. The guard is
     /// created before the temp file so every await in the loop is already
     /// covered by drop cleanup.
+    ///
+    /// `rename` is the commit point. If the future is dropped after the rename
+    /// is dispatched, a complete, fsynced artifact may be published under its
+    /// final name; that is not a partial artifact. A drop before the rename
+    /// leaves only the guard-owned temp, which the guard removes.
     async fn copy_to_part(
         &self,
         source: &Path,
@@ -713,6 +746,11 @@ impl LocalFileBackend {
         let mut source_file = tokio::fs::File::open(source)
             .await
             .map_err(|e| Self::copy_error(op_label, "failed to open copy source", &e))?;
+        let source_permissions = source_file
+            .metadata()
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to read source metadata", &e))?
+            .permissions();
         // Create the temp synchronously in this poll. Tokio's async open is a
         // detached `spawn_blocking` too, so cancelling while waiting for it
         // could let the open run after the guard unlinked the path and
@@ -723,6 +761,13 @@ impl LocalFileBackend {
             .truncate(true)
             .open(&part)
             .map_err(|e| Self::copy_error(op_label, "failed to create copy temporary", &e))?;
+        // Preserve `std::fs::copy` semantics: publish the source's mode, not
+        // the umask-filtered default from OpenOptions. fchmod the already-open
+        // temp so a read-only source mode is applied without blocking writes
+        // through this handle.
+        std_part
+            .set_permissions(source_permissions)
+            .map_err(|e| Self::copy_error(op_label, "failed to set copy permissions", &e))?;
         let mut part_file = tokio::fs::File::from_std(std_part);
 
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
@@ -739,10 +784,10 @@ impl LocalFileBackend {
                 .await
                 .map_err(|e| Self::copy_error(op_label, "failed to write copy", &e))?;
             // Test-only suspend point: guarantees a cancellation test can
-            // observe a partially copied temp without timing sleeps.
+            // observe its own partially copied temp without timing sleeps.
             #[cfg(test)]
-            {
-                COPY_LOOP_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(hook) = copy_loop_hook(&part) {
+                hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tokio::task::yield_now().await;
             }
         }
@@ -2464,6 +2509,36 @@ mod tests {
         );
     }
 
+    /// #956 review: the old `std::fs::copy` copied the source's permission
+    /// bits; the future-owned loop must too instead of publishing the
+    /// umask-filtered default from `OpenOptions`. No process-global umask
+    /// change: for any umask, at least one of these source modes differs from
+    /// `0666 & !umask`, so a missing fchmod fails the test.
+    #[tokio::test]
+    async fn copy_to_part_preserves_source_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        for mode in [0o640, 0o600] {
+            let source = dir.path().join(format!("source-{mode:o}.img"));
+            std::fs::write(&source, b"payload").unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let dest = backend
+                .copy_to_part(&source, &format!("copied-{mode:o}.img"), "snapshot")
+                .await
+                .unwrap();
+
+            let published = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                published, mode,
+                "the published artifact must keep the source mode {mode:o}, got {published:o}"
+            );
+        }
+    }
+
     /// #956: cancellation is a drop of the still-pending copy future, not an
     /// `Err`. Drive the REAL copy helper over a sparse 64 MiB source, wait
     /// (by yielding, never sleeping) until it has created the guard-owned temp
@@ -2474,8 +2549,15 @@ mod tests {
     /// Why this provably cannot complete before the drop: `copy_to_part` is
     /// future-owned and each 1 MiB read/write is awaited; under `cfg(test)` the
     /// loop also yields after every chunk, so at most one chunk can advance per
-    /// poll. The test breaks out once that chunk counter moves, far short of
-    /// 64 MiB, and asserts the poll that wrote it returned `Pending`.
+    /// poll. The test registers a hook for its own temp path and breaks out once
+    /// that per-copy counter moves, far short of 64 MiB, then asserts the poll
+    /// that wrote it returned `Pending`.
+    ///
+    /// The chunk boundary is the representative await point for cancellation:
+    /// `flush`, `sync_all`, and the pre-rename work all live in the same guard
+    /// scope and follow the same drop-cleanup path. `rename` is the documented
+    /// commit point (see `copy_to_part`), so a drop after it may publish a
+    /// complete artifact by design, not a partial one.
     #[tokio::test]
     async fn copy_to_part_cancellation_removes_temp_and_keeps_source() {
         use std::future::Future;
@@ -2503,6 +2585,7 @@ mod tests {
             .path()
             .join(format!(".vol-1-snap1.img.{}.part", std::process::id()));
         let final_artifact = dir.path().join("vol-1-snap1.img");
+        let chunks = register_copy_hook(&part);
 
         let mut future = Box::pin(backend.copy_to_part(&source, "vol-1-snap1.img", "snapshot"));
         let mut context = Context::from_waker(Waker::noop());
@@ -2526,14 +2609,14 @@ mod tests {
         // Advance until the real loop has processed a chunk and suspended at
         // the test-only yield, then cancel. 64 MiB cannot finish in one poll,
         // so the future is still in flight.
-        let chunks_before = COPY_LOOP_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+        let chunks_before = chunks.load(std::sync::atomic::Ordering::Relaxed);
         let mut wrote_chunk = false;
         for _ in 0..10_000 {
             assert!(
                 future.as_mut().poll(&mut context).is_pending(),
                 "the 64 MiB copy must still be in flight"
             );
-            if COPY_LOOP_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > chunks_before {
+            if chunks.load(std::sync::atomic::Ordering::Relaxed) > chunks_before {
                 wrote_chunk = true;
                 break;
             }
@@ -2542,12 +2625,13 @@ mod tests {
         assert!(
             wrote_chunk,
             "the copy must have started writing (chunks_before={chunks_before}, now={}, part={:?})",
-            COPY_LOOP_CHUNKS.load(std::sync::atomic::Ordering::Relaxed),
+            chunks.load(std::sync::atomic::Ordering::Relaxed),
             std::fs::metadata(&part)
         );
 
         // Dropping the boxed future is what tonic does on request cancellation.
         drop(future);
+        unregister_copy_hook(&part);
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
