@@ -2400,13 +2400,29 @@ fn disk_replay_decision(params: &AddDiskParams, live: LiveDiskState) -> DiskRepl
     }
 }
 
-/// Inspect the live VMM's `vm.info` for a disk matching `params`. A VMM that
-/// cannot be inspected is an error, never a "no": issuing a blind add-disk
-/// could duplicate a device id.
-async fn inspect_live_disk(
-    api_socket: &Path,
-    params: &AddDiskParams,
-) -> Result<LiveDiskState, ChvError> {
+/// The live VMM's view of a device id (detach path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveDeviceState {
+    /// The id is absent from **both** `config.disks` and the live
+    /// `device_tree`. Cloud Hypervisor drops the config entry immediately on
+    /// remove-device, but the device-tree node survives until the guest
+    /// handles the ACPI eject; both layers must agree before absence is
+    /// proven.
+    Absent,
+    /// The id is present in `config.disks` or in the live device tree, so the
+    /// VMM still owns/reserves it.
+    Present,
+    /// The id matched ambiguously, a disk entry or device-tree node was
+    /// malformed, or the live config could not be read. Callers must not treat
+    /// this as absent.
+    Uninspectable,
+}
+
+/// Fetch and parse the live VMM's `vm.info` document.
+///
+/// A VMM that cannot be inspected is an error, never a "no": both the add-disk
+/// and detach paths must refuse to guess the live device set.
+async fn fetch_vm_info(api_socket: &Path) -> Result<serde_json::Value, ChvError> {
     let (status, body) = ProcessCloudHypervisorAdapter::ch_api_request_with_body(
         api_socket,
         "GET",
@@ -2419,10 +2435,196 @@ async fn inspect_live_disk(
             reason: format!("vm.info returned status {status}: {body}"),
         });
     }
-    let info: serde_json::Value = serde_json::from_str(&body).map_err(|e| ChvError::Internal {
+    serde_json::from_str(&body).map_err(|e| ChvError::Internal {
         reason: format!("failed to parse vm.info response: {e}: {body}"),
-    })?;
+    })
+}
+
+/// Inspect the live VMM's `vm.info` for a disk matching `params`. A VMM that
+/// cannot be inspected is an error, never a "no": issuing a blind add-disk
+/// could duplicate a device id.
+async fn inspect_live_disk(
+    api_socket: &Path,
+    params: &AddDiskParams,
+) -> Result<LiveDiskState, ChvError> {
+    let info = fetch_vm_info(api_socket).await?;
     Ok(live_disk_state_from_info(&info, params))
+}
+
+/// Inspect the live VMM's `vm.info` for a device id (detach path).
+///
+/// This is the same wire machinery as [`inspect_live_disk`], but the detach
+/// proof is two-part and deliberately stricter. Cloud Hypervisor v53
+/// `DeviceManager::remove_device` drops the disk from `VmConfig` (what
+/// `vm.info.config.disks` shows) immediately, while the device-tree node is
+/// only removed by `eject_device` after the guest handles the ACPI eject; its
+/// `validate_identifier` (used by add-disk) keeps rejecting the id until then.
+/// A detach therefore calls the id absent only when neither `config.disks` nor
+/// `device_tree` carries it. An unreadable, malformed, or ambiguous live
+/// config/tree is [`LiveDeviceState::Uninspectable`], never absent.
+pub(crate) async fn inspect_live_device(
+    api_socket: &Path,
+    device_id: &str,
+) -> Result<LiveDeviceState, ChvError> {
+    let info = fetch_vm_info(api_socket).await?;
+    Ok(live_device_state_from_info(&info, device_id))
+}
+
+/// The live `config.disks` projection, with the "cannot prove absence" cases
+/// called out so every caller fails closed identically.
+enum LiveDisks<'a> {
+    /// The config has no disks array: a live VMM with no disks.
+    Absent,
+    Present(&'a [serde_json::Value]),
+    Uninspectable,
+}
+
+fn live_disks_from_info(info: &serde_json::Value) -> LiveDisks<'_> {
+    let Some(config) = info.get("config") else {
+        // A `vm.info` without a config cannot prove absence: issuing a
+        // device mutation against it could duplicate or strand a device whose
+        // entry we failed to read.
+        return LiveDisks::Uninspectable;
+    };
+    if !config.is_object() {
+        return LiveDisks::Uninspectable;
+    }
+    match config.get("disks") {
+        None => LiveDisks::Absent,
+        Some(serde_json::Value::Array(disks)) => LiveDisks::Present(disks),
+        Some(_) => LiveDisks::Uninspectable,
+    }
+}
+
+/// Pure parser for the live device presence carried by a `vm.info` document.
+///
+/// Detach absence needs a two-part proof, because Cloud Hypervisor v53 removes
+/// the `config.disks` entry before the device tree releases the id:
+///
+/// - `config.disks` must contain no entry with the id, and every entry must be
+///   an object with a string `id` (otherwise the state is uninspectable);
+/// - the live `device_tree` must be a usable object and must contain no node
+///   whose key, `id`, or `children` entry equals the id.
+///
+/// Presence in either layer is [`LiveDeviceState::Present`]. A missing,
+/// non-object, empty, or structurally malformed tree is
+/// [`LiveDeviceState::Uninspectable`] — never absent. Multiple matching disk
+/// entries are likewise ambiguous and uninspectable.
+fn live_device_state_from_info(info: &serde_json::Value, device_id: &str) -> LiveDeviceState {
+    let disks: &[serde_json::Value] = match live_disks_from_info(info) {
+        LiveDisks::Absent => &[],
+        LiveDisks::Present(disks) => disks,
+        LiveDisks::Uninspectable => return LiveDeviceState::Uninspectable,
+    };
+    let mut config_matches = 0usize;
+    for disk in disks {
+        // A syntactically valid but malformed entry (for example
+        // `{"id": null}`) cannot prove absence: fail closed rather than
+        // counting it as a non-match.
+        let Some(disk) = disk.as_object() else {
+            return LiveDeviceState::Uninspectable;
+        };
+        let Some(id) = disk.get("id").and_then(serde_json::Value::as_str) else {
+            return LiveDeviceState::Uninspectable;
+        };
+        if id == device_id {
+            config_matches += 1;
+        }
+    }
+    if config_matches > 1 {
+        return LiveDeviceState::Uninspectable;
+    }
+    let tree_present = match device_tree_contains_device_id(info, device_id) {
+        Ok(present) => present,
+        Err(()) => return LiveDeviceState::Uninspectable,
+    };
+    if config_matches == 1 || tree_present {
+        LiveDeviceState::Present
+    } else {
+        LiveDeviceState::Absent
+    }
+}
+
+/// Scan the live device tree for `device_id`.
+///
+/// `Err(())` means the tree cannot be used to prove absence (missing,
+/// non-object, empty, or structurally malformed). The top-level map is keyed
+/// by node id; a node also carries its own string `id` and a `children` array
+/// of ids. Nested objects/arrays are scanned defensively so an unexpected
+/// shape cannot hide the id.
+fn device_tree_contains_device_id(info: &serde_json::Value, device_id: &str) -> Result<bool, ()> {
+    let tree = info.get("device_tree").ok_or(())?;
+    let nodes = tree.as_object().ok_or(())?;
+    if nodes.is_empty() {
+        // A live Cloud Hypervisor VMM always carries at least its ioapic
+        // node; an empty tree is not trustworthy absence evidence.
+        return Err(());
+    }
+    let mut found = false;
+    for (node_id, node) in nodes {
+        if node_id == device_id {
+            found = true;
+        }
+        if !node.is_object() {
+            return Err(());
+        }
+        let own_id = node
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(())?;
+        if own_id == device_id {
+            found = true;
+        }
+        if device_tree_value_contains_id(node, device_id)? {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Recursively scan one device-tree value.
+///
+/// Only `id` fields and `children` entries are interpreted as node ids. Other
+/// objects/arrays are still walked so a nested or future shape cannot hide the
+/// id. Malformed `id`/`children` fields make the whole tree uninspectable.
+fn device_tree_value_contains_id(value: &serde_json::Value, device_id: &str) -> Result<bool, ()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut found = false;
+            for (key, child) in map {
+                if key == device_id {
+                    found = true;
+                }
+                if key == "id" {
+                    let id = child.as_str().ok_or(())?;
+                    if id == device_id {
+                        found = true;
+                    }
+                } else if key == "children" {
+                    let children = child.as_array().ok_or(())?;
+                    for child_id in children {
+                        let child_id = child_id.as_str().ok_or(())?;
+                        if child_id == device_id {
+                            found = true;
+                        }
+                    }
+                } else if device_tree_value_contains_id(child, device_id)? {
+                    found = true;
+                }
+            }
+            Ok(found)
+        }
+        serde_json::Value::Array(items) => {
+            let mut found = false;
+            for item in items {
+                if device_tree_value_contains_id(item, device_id)? {
+                    found = true;
+                }
+            }
+            Ok(found)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Pure parser for the live disk state carried by a `vm.info` document.
@@ -2432,19 +2634,10 @@ async fn inspect_live_disk(
 /// multiple matching entries, is uninspectable rather than "present" or
 /// "absent". The live document is the only proof of what the guest owns.
 fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -> LiveDiskState {
-    let Some(config) = info.get("config") else {
-        // A `vm.info` without a config cannot prove absence: issuing an
-        // add-disk against it could duplicate a device whose entry we failed
-        // to read.
-        return LiveDiskState::Uninspectable;
-    };
-    if !config.is_object() {
-        return LiveDiskState::Uninspectable;
-    }
-    let disks = match config.get("disks") {
-        None => return LiveDiskState::Absent,
-        Some(serde_json::Value::Array(disks)) => disks,
-        Some(_) => return LiveDiskState::Uninspectable,
+    let disks = match live_disks_from_info(info) {
+        LiveDisks::Absent => return LiveDiskState::Absent,
+        LiveDisks::Present(disks) => disks,
+        LiveDisks::Uninspectable => return LiveDiskState::Uninspectable,
     };
     let path = params.path.to_string_lossy();
     let id = params.id.as_deref();
@@ -7563,6 +7756,7 @@ mod tests {
     use super::ConsoleFanout;
     use super::ConsoleLogMode;
     use super::DiskReplayDecision;
+    use super::LiveDeviceState;
     use super::LiveDiskImageType;
     use super::LiveDiskState;
     use super::ProcessCloudHypervisorAdapter;
@@ -7570,6 +7764,13 @@ mod tests {
     use super::VmProcess;
     use super::VmmChild;
     use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmVsockConfig};
+    use crate::core_runtime::CloudHypervisorCoreRuntime;
+    use crate::mock::MockHostResourceController;
+    use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
+    use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
+    use cellhv_core_types::{
+        Operation, OperationId, OperationKind, OperationStatus, OperationSubject, VmId,
+    };
     use chv_common::hypervisor::HypervisorOverrides;
     use chv_errors::ChvError;
     use chv_hypervisor_api::resources::{vm_config_file, vm_pid_file};
@@ -8087,6 +8288,133 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_device_state_from_info_requires_two_part_absence() {
+        // Both layers prove absence only when neither carries the id.
+        let both_absent = serde_json::json!({
+            "config": {"disks": [{"id": "vol-b", "path": "/dev/b"}]},
+            "device_tree": device_tree_with(&["vol-b"]),
+        });
+        assert_eq!(
+            super::live_device_state_from_info(&both_absent, "vol-a"),
+            LiveDeviceState::Absent
+        );
+        assert_eq!(
+            super::live_device_state_from_info(&both_absent, "vol-b"),
+            LiveDeviceState::Present
+        );
+
+        // Config absent is NOT proof of absence while the device tree still
+        // reserves the id (the CH in-flight eject window).
+        let tree_only = serde_json::json!({
+            "config": {"disks": []},
+            "device_tree": device_tree_with(&["vol-a"]),
+        });
+        assert_eq!(
+            super::live_device_state_from_info(&tree_only, "vol-a"),
+            LiveDeviceState::Present,
+            "a device-tree node keeps the id reserved after config removal"
+        );
+
+        // The reverse is also present: config entry without a tree match.
+        let config_only = serde_json::json!({
+            "config": {"disks": [{"id": "vol-a", "path": "/dev/a"}]},
+            "device_tree": device_tree_with(&[]),
+        });
+        assert_eq!(
+            super::live_device_state_from_info(&config_only, "vol-a"),
+            LiveDeviceState::Present
+        );
+
+        // A child reference is an id too, even if the node key/id differ.
+        let child_reference = serde_json::json!({
+            "config": {"disks": []},
+            "device_tree": {
+                "__ioapic": {"id": "__ioapic", "resources": [], "children": []},
+                "_virtio-pci-x": {"id": "_virtio-pci-x", "children": ["vol-a"]},
+            },
+        });
+        assert_eq!(
+            super::live_device_state_from_info(&child_reference, "vol-a"),
+            LiveDeviceState::Present
+        );
+
+        // Duplicate disk ids stay ambiguous even with a usable tree.
+        let duplicate = serde_json::json!({
+            "config": {"disks": [
+                {"id": "vol-a", "path": "/dev/a"},
+                {"id": "vol-a", "path": "/dev/c"},
+            ]},
+            "device_tree": device_tree_with(&[]),
+        });
+        assert_eq!(
+            super::live_device_state_from_info(&duplicate, "vol-a"),
+            LiveDeviceState::Uninspectable,
+            "duplicate ids cannot prove presence or absence"
+        );
+
+        // A syntactically valid but malformed disk entry must fail closed
+        // rather than counting as a non-match.
+        for malformed_disk in [
+            serde_json::json!({"id": null}),
+            serde_json::json!({"path": "/dev/a"}),
+            serde_json::json!({"id": 7}),
+            serde_json::json!("not-an-object"),
+        ] {
+            let info = serde_json::json!({
+                "config": {"disks": [malformed_disk]},
+                "device_tree": device_tree_with(&[]),
+            });
+            assert_eq!(
+                super::live_device_state_from_info(&info, "vol-a"),
+                LiveDeviceState::Uninspectable,
+                "{info}"
+            );
+        }
+
+        // Missing, non-object, empty, or structurally malformed device trees
+        // cannot prove absence.
+        for unusable in [
+            serde_json::json!({"config": {"disks": []}}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": null}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": []}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": {}}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": {"node": "not-an-object"}}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": {"node": {"id": null}}}),
+            serde_json::json!({"config": {"disks": []}, "device_tree": {"node": {"id": "node", "children": "bad"}}}),
+        ] {
+            assert_eq!(
+                super::live_device_state_from_info(&unusable, "vol-a"),
+                LiveDeviceState::Uninspectable,
+                "{unusable}"
+            );
+        }
+
+        // Config-level shape failures remain uninspectable.
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"config": "Running"}),
+            serde_json::json!({"config": {"disks": "none"}}),
+        ] {
+            let mut malformed = malformed;
+            malformed["device_tree"] = device_tree_with(&[]);
+            assert_eq!(
+                super::live_device_state_from_info(&malformed, "vol-a"),
+                LiveDeviceState::Uninspectable,
+                "{malformed}"
+            );
+        }
+
+        // An omitted disks array with a usable tree is genuine absence.
+        assert_eq!(
+            super::live_device_state_from_info(
+                &serde_json::json!({"config": {}, "device_tree": device_tree_with(&[])}),
+                "vol-a"
+            ),
+            LiveDeviceState::Absent
+        );
+    }
+
     fn vm_config_tmp_debris(vm_dir: &Path) -> Vec<String> {
         std::fs::read_dir(vm_dir)
             .expect("read vm dir")
@@ -8344,6 +8672,580 @@ mod tests {
         let adapter = ProcessCloudHypervisorAdapter::new(root.join("chv"));
         let console_peer = insert_watchdog_vm(&adapter, vm_id, &vm_dir, "", 0).await;
         (adapter, mock, console_peer, vm_dir)
+    }
+
+    /// A Core runtime backed by the real process adapter and the fake CH wire
+    /// server, for end-to-end detach-as-absence tests.
+    struct DetachHarness {
+        runtime: CloudHypervisorCoreRuntime,
+        adapter: Arc<ProcessCloudHypervisorAdapter>,
+        mock: MockChApiHandle,
+        controller: Arc<MockHostResourceController>,
+        _console_peer: std::os::unix::net::UnixStream,
+        vm_dir: PathBuf,
+    }
+
+    async fn detach_harness(
+        root: &Path,
+        vm_id: &str,
+        disks: Vec<serde_json::Value>,
+        max_requests: usize,
+    ) -> DetachHarness {
+        // Keep the fake CH API socket path short: `<root>/vms/<vm_id>/vm.sock`
+        // must stay below the 108-byte `sockaddr_un` limit even when the
+        // checkout path is deep (CI runs from `<workspace>/crates/<crate>`).
+        // A dedicated `runtime` subdirectory is unnecessary here.
+        let runtime_dir = root.to_path_buf();
+        let vm_dir = runtime_dir.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let mock = MockChApiHandle::spawn(&api_socket, max_requests);
+        mock.set_vm_info_disks(disks);
+        let adapter = Arc::new(ProcessCloudHypervisorAdapter::new(runtime_dir.join("chv")));
+        let console_peer = insert_watchdog_vm(&adapter, vm_id, &vm_dir, "", 0).await;
+        let controller = Arc::new(MockHostResourceController::new());
+        let runtime =
+            CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir);
+        DetachHarness {
+            runtime,
+            adapter,
+            mock,
+            controller,
+            _console_peer: console_peer,
+            vm_dir,
+        }
+    }
+
+    fn detach_entry(
+        vm_id: &str,
+        attachment_id: &str,
+        storage_ref: &str,
+        op_id: &str,
+    ) -> OperationJournalEntry {
+        let command = MutationCommand::DetachVolume {
+            vm_id: VmId::new(vm_id).unwrap(),
+            attachment_id: attachment_id.to_string(),
+            storage_ref: storage_ref.to_string(),
+        };
+        OperationJournalEntry {
+            operation: Operation {
+                id: OperationId::new(op_id).unwrap(),
+                kind: OperationKind::DetachVolume,
+                subject: OperationSubject::Vm(VmId::new(vm_id).unwrap()),
+                status: OperationStatus::Running,
+                request_fingerprint: "fingerprint".to_string(),
+                attempt_count: 1,
+                max_attempts: 3,
+            },
+            request: serde_json::json!({"command": command, "expected_vm_version": 1}),
+            result: None,
+            error: None,
+            request_metadata: None,
+            recovery_assessment: None,
+        }
+    }
+
+    fn write_detach_config(vm_dir: &Path, device_ids: &[&str]) {
+        let disks: Vec<serde_json::Value> = device_ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "path": format!("/dev/mock/{id}"),
+                    "image_type": "Raw",
+                })
+            })
+            .collect();
+        std::fs::write(
+            vm_config_file(vm_dir),
+            serde_json::json!({"cpus": 1, "disks": disks}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn persisted_disk_ids(vm_dir: &Path) -> Vec<String> {
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(vm_dir)).unwrap())
+                .unwrap();
+        payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| {
+                disk.get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn detach_calls(controller: &MockHostResourceController, volume_id: &str) -> (bool, bool) {
+        let calls = controller.calls.lock().unwrap();
+        (
+            calls
+                .iter()
+                .any(|call| call == &format!("detach:{volume_id}")),
+            calls
+                .iter()
+                .any(|call| call == &format!("close:{volume_id}")),
+        )
+    }
+
+    /// Model Cloud Hypervisor's completed eject: drop the node keyed by the
+    /// device id and scrub id references from `children`/`parent` so the two
+    /// `vm.info` layers agree the device is gone.
+    fn remove_device_id_from_tree(tree: &mut serde_json::Value, device_id: &str) {
+        match tree {
+            serde_json::Value::Object(map) => {
+                map.remove(device_id);
+                for (key, child) in map.iter_mut() {
+                    if key == "children" {
+                        if let Some(children) = child.as_array_mut() {
+                            children.retain(|id| id.as_str() != Some(device_id));
+                        }
+                    } else if key == "parent" {
+                        if child.as_str() == Some(device_id) {
+                            *child = serde_json::Value::Null;
+                        }
+                    } else {
+                        remove_device_id_from_tree(child, device_id);
+                    }
+                }
+                map.retain(|_, child| !child.is_null());
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    remove_device_id_from_tree(item, device_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Build a `vm.info.device_tree` carrying the given disk ids (plus the
+    /// always-present ioapic node), in the shape Cloud Hypervisor serializes:
+    /// a map keyed by node id whose `children` reference the disk ids.
+    fn device_tree_with(ids: &[&str]) -> serde_json::Value {
+        let mut tree = serde_json::Map::new();
+        tree.insert(
+            "__ioapic".to_string(),
+            serde_json::json!({"id": "__ioapic", "resources": [], "children": []}),
+        );
+        for id in ids {
+            tree.insert(
+                (*id).to_string(),
+                serde_json::json!({
+                    "id": id,
+                    "resources": [],
+                    "parent": format!("_virtio-pci-{id}"),
+                    "children": [],
+                }),
+            );
+            let pci_id = format!("_virtio-pci-{id}");
+            tree.insert(
+                pci_id.clone(),
+                serde_json::json!({
+                    "id": pci_id,
+                    "resources": [],
+                    "children": [id],
+                    "pci_bdf": "0000:00:01.0",
+                }),
+            );
+        }
+        serde_json::Value::Object(tree)
+    }
+
+    /// #949: a detach of a device the live VMM already does not carry must
+    /// skip `vm.remove-device` entirely, still persist the removal, and still
+    /// detach + close the stord session.
+    #[tokio::test]
+    async fn detach_proves_absence_before_remove_device_and_skips_it() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-absent";
+        let volume = "vol-absent";
+        let h = detach_harness(dir.path(), vm_id, Vec::new(), 8).await;
+        // The live VMM carries another disk node, but not the target id, and
+        // the config has no disk entry either: both layers prove absence.
+        h.mock
+            .set_vm_info_device_tree(device_tree_with(&["vol-keep"]));
+        write_detach_config(&h.vm_dir, &[volume, "vol-keep"]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-absent");
+
+        let result = h
+            .runtime
+            .execute(detach_entry(vm_id, volume, volume, "op-detach-absent"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "a proven-absent device must detach successfully: {result:?}"
+        );
+        assert_eq!(
+            h.mock.remove_device_requests(),
+            0,
+            "the pre-check proved absence, so no vm.remove-device may be sent: {:?}",
+            h.mock.requests()
+        );
+        assert_eq!(
+            h.mock.vm_info_requests(),
+            1,
+            "one live inspection proves absence"
+        );
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(
+            detached,
+            "stord detach must still run: {:?}",
+            h.controller.calls
+        );
+        assert!(
+            closed,
+            "stord close must still run: {:?}",
+            h.controller.calls
+        );
+        assert_eq!(
+            persisted_disk_ids(&h.vm_dir),
+            vec!["vol-keep".to_string()],
+            "the absent device must be dropped from vm-config.json without touching other disks"
+        );
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949: a failed `vm.remove-device` whose follow-up `vm.info` proves
+    /// absence is the device effect holding (lost reply / raced removal), so
+    /// it completes the same success path instead of the generic failure.
+    #[tokio::test]
+    async fn detach_failed_remove_then_proven_absent_completes_success() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-race";
+        let volume = "vol-race";
+        let h = detach_harness(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume,
+                "path": format!("/dev/mock/{volume}"),
+                "direct": false,
+            })],
+            8,
+        )
+        .await;
+        h.mock.set_vm_info_device_tree(device_tree_with(&[volume]));
+        write_detach_config(&h.vm_dir, &[volume, "vol-keep"]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-race");
+        h.mock.set_remove_device_response(
+            400,
+            r#"["Error from API","UnknownDeviceId(\"vol-race\")"]"#,
+        );
+        // The removal reaches the device manager but the reply is a failure.
+        // The mock applies the completed eject to both layers.
+        h.mock.apply_remove_device_on_next_remove();
+
+        let result = h
+            .runtime
+            .execute(detach_entry(vm_id, volume, volume, "op-detach-race"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "absence on re-inspection must complete the detach: {result:?}"
+        );
+        assert_eq!(
+            h.mock.remove_device_requests(),
+            1,
+            "the failed call was issued exactly once: {:?}",
+            h.mock.requests()
+        );
+        assert_eq!(
+            h.mock.vm_info_requests(),
+            2,
+            "the failed call must be followed by a live re-inspection"
+        );
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(
+            detached,
+            "stord detach must still run: {:?}",
+            h.controller.calls
+        );
+        assert!(
+            closed,
+            "stord close must still run: {:?}",
+            h.controller.calls
+        );
+        assert_eq!(
+            persisted_disk_ids(&h.vm_dir),
+            vec!["vol-keep".to_string()],
+            "the removed device must be dropped from vm-config.json"
+        );
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949/#936: a failed `vm.remove-device` with the device still reserved in
+    /// `device_tree` (config entry already gone) must keep the existing typed
+    /// failure and must NOT detach/close the session.
+    #[tokio::test]
+    async fn detach_failed_remove_with_device_tree_still_present_preserves_session() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-present";
+        let volume = "vol-present";
+        let h = detach_harness(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume,
+                "path": format!("/dev/mock/{volume}"),
+                "direct": false,
+            })],
+            8,
+        )
+        .await;
+        h.mock.set_vm_info_device_tree(device_tree_with(&[volume]));
+        write_detach_config(&h.vm_dir, &[volume]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-present");
+        h.mock.set_remove_device_response(
+            400,
+            r#"["Error from API","UnknownDeviceId(\"vol-present\")"]"#,
+        );
+        // The in-flight-eject window: the failed removal dropped the config
+        // entry but the device tree still reserves the id. That is present,
+        // not proven absent.
+        h.mock.apply_remove_device_to_config_only_on_next_remove();
+
+        let result = h
+            .runtime
+            .execute(detach_entry(vm_id, volume, volume, "op-detach-present"))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Internal)),
+            "a live device keeps the existing typed failure: {result:?}"
+        );
+        assert_eq!(h.mock.remove_device_requests(), 1);
+        assert_eq!(
+            h.mock.vm_info_requests(),
+            2,
+            "the failed call is re-inspected before deciding"
+        );
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(
+            !detached && !closed,
+            "a present device must preserve the stord session: {:?}",
+            h.controller.calls
+        );
+        assert_eq!(
+            persisted_disk_ids(&h.vm_dir),
+            vec![volume.to_string()],
+            "a failed detach must not drop the persisted device"
+        );
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949: an unreadable follow-up `vm.info` is uninspectable, never a
+    /// guessed success. The typed failure and the stord session stay.
+    #[tokio::test]
+    async fn detach_failed_remove_with_uninspectable_vm_info_preserves_session() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-uninsp";
+        let volume = "vol-uninspectable";
+        let h = detach_harness(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume,
+                "path": format!("/dev/mock/{volume}"),
+                "direct": false,
+            })],
+            8,
+        )
+        .await;
+        write_detach_config(&h.vm_dir, &[volume]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-uninspectable");
+        h.mock.set_remove_device_response(
+            400,
+            r#"["Error from API","UnknownDeviceId(\"vol-uninspectable\")"]"#,
+        );
+        // The pre-check (1st vm.info) succeeds; the follow-up (2nd) fails.
+        h.mock.fail_vm_info_on_call(2);
+
+        let result = h
+            .runtime
+            .execute(detach_entry(
+                vm_id,
+                volume,
+                volume,
+                "op-detach-uninspectable",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Internal)),
+            "an uninspectable device is never success: {result:?}"
+        );
+        assert_eq!(h.mock.remove_device_requests(), 1);
+        assert_eq!(h.mock.vm_info_requests(), 2);
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(
+            !detached && !closed,
+            "uninspectable absence must preserve the stord session: {:?}",
+            h.controller.calls
+        );
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949: the ordinary present-device detach still issues exactly one
+    /// `vm.remove-device` and completes the stord detach + close.
+    #[tokio::test]
+    async fn detach_present_device_issues_exactly_one_remove_device() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-present-ok";
+        let volume = "vol-present-ok";
+        let h = detach_harness(
+            dir.path(),
+            vm_id,
+            vec![serde_json::json!({
+                "id": volume,
+                "path": format!("/dev/mock/{volume}"),
+                "direct": false,
+            })],
+            8,
+        )
+        .await;
+        h.mock.set_vm_info_device_tree(device_tree_with(&[volume]));
+        write_detach_config(&h.vm_dir, &[volume]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-present-ok");
+
+        let result = h
+            .runtime
+            .execute(detach_entry(vm_id, volume, volume, "op-detach-present-ok"))
+            .await;
+        assert!(result.is_ok(), "ordinary detach must succeed: {result:?}");
+        assert_eq!(
+            h.mock.remove_device_requests(),
+            1,
+            "exactly one vm.remove-device: {:?}",
+            h.mock.requests()
+        );
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(detached && closed, "{:?}", h.controller.calls);
+        assert!(persisted_disk_ids(&h.vm_dir).is_empty());
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949 MAJOR: `config.disks` can drop the entry before the device tree
+    /// releases the id (the ACPI eject window). Tree-present must therefore
+    /// issue the removal, and a failed removal stays a failure.
+    #[tokio::test]
+    async fn detach_config_absent_but_device_tree_present_is_not_absent() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-eject";
+        let volume = "vol-ejecting";
+        let h = detach_harness(dir.path(), vm_id, Vec::new(), 8).await;
+        h.mock.set_vm_info_device_tree(device_tree_with(&[volume]));
+        write_detach_config(&h.vm_dir, &[volume]);
+        h.controller
+            .add_volume_session(volume, vm_id, "handle-ejecting");
+        h.mock.set_remove_device_response(
+            400,
+            r#"["Error from API","UnknownDeviceId(\"vol-ejecting\")"]"#,
+        );
+
+        let result = h
+            .runtime
+            .execute(detach_entry(vm_id, volume, volume, "op-detach-ejecting"))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Internal)),
+            "config-absent but tree-present is not proven absence: {result:?}"
+        );
+        assert_eq!(
+            h.mock.remove_device_requests(),
+            1,
+            "the pre-check must not skip the removal while the tree holds the id: {:?}",
+            h.mock.requests()
+        );
+        assert_eq!(
+            h.mock.vm_info_requests(),
+            2,
+            "the failed call is re-inspected"
+        );
+        let (detached, closed) = detach_calls(&h.controller, volume);
+        assert!(
+            !detached && !closed,
+            "the in-flight eject must preserve the stord session: {:?}",
+            h.controller.calls
+        );
+        assert_eq!(
+            persisted_disk_ids(&h.vm_dir),
+            vec![volume.to_string()],
+            "a failed detach must not drop the persisted device"
+        );
+
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
+    }
+
+    /// #949 MINOR: a malformed disk entry or an unusable/missing device tree
+    /// is uninspectable, never absent. The removal is still attempted and its
+    /// real failure is propagated without releasing the session.
+    #[tokio::test]
+    async fn detach_uninspectable_device_state_issues_remove_and_preserves_session() {
+        for (case, disks, omit_tree) in [
+            (
+                "malformed-disk-entry",
+                vec![serde_json::json!({"id": null})],
+                false,
+            ),
+            ("missing-device-tree", Vec::new(), true),
+        ] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let vm_id = "vm-uninp";
+            let volume = "vol-uninsp";
+            let h = detach_harness(dir.path(), vm_id, disks, 8).await;
+            if omit_tree {
+                h.mock.omit_vm_info_device_tree();
+            } else {
+                h.mock.set_vm_info_device_tree(device_tree_with(&[]));
+            }
+            write_detach_config(&h.vm_dir, &[volume]);
+            h.controller
+                .add_volume_session(volume, vm_id, "handle-uninsp");
+            h.mock.set_remove_device_response(
+                400,
+                r#"["Error from API","UnknownDeviceId(\"vol-uninsp\")"]"#,
+            );
+
+            let result = h
+                .runtime
+                .execute(detach_entry(vm_id, volume, volume, "op-detach-uninsp"))
+                .await;
+            assert!(
+                matches!(result, Err(RuntimeFailure::Internal)),
+                "{case}: an uninspectable device is never success: {result:?}"
+            );
+            assert_eq!(
+                h.mock.remove_device_requests(),
+                1,
+                "{case}: uninspectable state must fall back to the removal call: {:?}",
+                h.mock.requests()
+            );
+            assert_eq!(
+                h.mock.vm_info_requests(),
+                2,
+                "{case}: the failed call is re-inspected"
+            );
+            let (detached, closed) = detach_calls(&h.controller, volume);
+            assert!(
+                !detached && !closed,
+                "{case}: uninspectable state must preserve the stord session: {:?}",
+                h.controller.calls
+            );
+
+            teardown_watchdog_vm(&h.adapter, vm_id).await;
+        }
     }
 
     /// #936: a direct-intent attach that lands on a buffered live device must
@@ -12069,10 +12971,16 @@ mod tests {
         vm_info_state: Arc<std::sync::Mutex<String>>,
         vm_info_nics: Arc<std::sync::Mutex<usize>>,
         vm_info_disks: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        vm_info_device_tree: Arc<std::sync::Mutex<serde_json::Value>>,
+        vm_info_omit_device_tree: Arc<std::sync::Mutex<bool>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
+        vm_remove_device: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_remove_device_applies: Arc<std::sync::Mutex<bool>>,
+        vm_remove_device_config_only: Arc<std::sync::Mutex<bool>>,
+        vm_info_fail_call: Arc<std::sync::Mutex<Option<usize>>>,
         vm_info_state_after_boot: Arc<std::sync::Mutex<Option<String>>>,
         paused: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     }
@@ -12089,10 +12997,18 @@ mod tests {
                 vm_info_state: Arc::new(std::sync::Mutex::new("Running".to_string())),
                 vm_info_nics: Arc::new(std::sync::Mutex::new(0)),
                 vm_info_disks: Arc::new(std::sync::Mutex::new(Vec::new())),
+                vm_info_device_tree: Arc::new(std::sync::Mutex::new(serde_json::json!({
+                    "__ioapic": {"id": "__ioapic", "resources": [], "children": []},
+                }))),
+                vm_info_omit_device_tree: Arc::new(std::sync::Mutex::new(false)),
                 vm_boot: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
                 vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
+                vm_remove_device: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_remove_device_applies: Arc::new(std::sync::Mutex::new(false)),
+                vm_remove_device_config_only: Arc::new(std::sync::Mutex::new(false)),
+                vm_info_fail_call: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_state_after_boot: Arc::new(std::sync::Mutex::new(None)),
                 paused: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             };
@@ -12100,10 +13016,16 @@ mod tests {
             let vm_info_state = handle.vm_info_state.clone();
             let vm_info_nics = handle.vm_info_nics.clone();
             let vm_info_disks = handle.vm_info_disks.clone();
+            let vm_info_device_tree = handle.vm_info_device_tree.clone();
+            let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
             let vm_add_disk = handle.vm_add_disk.clone();
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
             let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
+            let vm_remove_device = handle.vm_remove_device.clone();
+            let vm_remove_device_applies = handle.vm_remove_device_applies.clone();
+            let vm_remove_device_config_only = handle.vm_remove_device_config_only.clone();
+            let vm_info_fail_call = handle.vm_info_fail_call.clone();
             let vm_info_state_after_boot = handle.vm_info_state_after_boot.clone();
             let paused = handle.paused.clone();
             std::thread::spawn(move || {
@@ -12130,7 +13052,25 @@ mod tests {
                                 }
                             }
                         }
-                        let body = serde_json::json!({
+                        let info_call = requests
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|r| r.starts_with("GET /api/v1/vm.info"))
+                            .count();
+                        if *vm_info_fail_call.lock().unwrap() == Some(info_call) {
+                            let body = "[\"Error from API\",\"vm.info failed (mock)\"]";
+                            let _ = conn.write_all(
+                                format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .as_bytes(),
+                            );
+                            continue;
+                        }
+                        let mut info = serde_json::json!({
                             "state": vm_info_state.lock().unwrap().clone(),
                             "config": {
                                 "net": (0..*vm_info_nics.lock().unwrap())
@@ -12138,8 +13078,11 @@ mod tests {
                                     .collect::<Vec<_>>(),
                                 "disks": vm_info_disks.lock().unwrap().clone(),
                             },
-                        })
-                        .to_string();
+                        });
+                        if !*vm_info_omit_device_tree.lock().unwrap() {
+                            info["device_tree"] = vm_info_device_tree.lock().unwrap().clone();
+                        }
+                        let body = info.to_string();
                         let _ = conn.write_all(
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -12223,6 +13166,57 @@ mod tests {
                             )
                             .as_bytes(),
                         );
+                    } else if request_line.starts_with("PUT /api/v1/vm.remove-device") {
+                        // Model the CH device manager: the effect removes the
+                        // id from the live config, and can be applied even on
+                        // a configured non-2xx (the lost-response window).
+                        let body = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or("");
+                        let (status, response_body) = vm_remove_device.lock().unwrap().clone();
+                        let applies = (200..300).contains(&status)
+                            || std::mem::take(&mut *vm_remove_device_applies.lock().unwrap());
+                        if applies {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<serde_json::Value>(body.trim())
+                            {
+                                if let Some(id) = parsed.get("id").and_then(|v| v.as_str()) {
+                                    vm_info_disks.lock().unwrap().retain(|disk| {
+                                        disk.get("id").and_then(|v| v.as_str()) != Some(id)
+                                    });
+                                    if std::mem::take(
+                                        &mut *vm_remove_device_config_only.lock().unwrap(),
+                                    ) {
+                                        // In-flight eject: CH already dropped the
+                                        // config entry but the device tree still
+                                        // reserves the id.
+                                    } else {
+                                        remove_device_id_from_tree(
+                                            &mut vm_info_device_tree.lock().unwrap(),
+                                            id,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            400 => "Bad Request",
+                            404 => "Not Found",
+                            409 => "Conflict",
+                            500 => "Internal Server Error",
+                            _ => "Response",
+                        };
+                        let _ = conn.write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
+                                response_body.len(),
+                                response_body
+                            )
+                            .as_bytes(),
+                        );
                     } else {
                         let _ =
                             conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -12249,8 +13243,42 @@ mod tests {
             *self.vm_info_disks.lock().unwrap() = disks;
         }
 
+        fn set_vm_info_device_tree(&self, tree: serde_json::Value) {
+            *self.vm_info_device_tree.lock().unwrap() = tree;
+        }
+
+        /// Omit `device_tree` from the next `vm.info` responses, modelling a
+        /// VMM whose device-tree snapshot is not usable.
+        fn omit_vm_info_device_tree(&self) {
+            *self.vm_info_omit_device_tree.lock().unwrap() = true;
+        }
+
         fn set_add_disk_response(&self, status: u16, body: &str) {
             *self.vm_add_disk.lock().unwrap() = (status, body.to_string());
+        }
+
+        fn set_remove_device_response(&self, status: u16, body: &str) {
+            *self.vm_remove_device.lock().unwrap() = (status, body.to_string());
+        }
+
+        /// Apply the remove-device effect to `vm.info` on the next call even
+        /// when the configured response is a failure (the lost-response
+        /// window).
+        fn apply_remove_device_on_next_remove(&self) {
+            *self.vm_remove_device_applies.lock().unwrap() = true;
+        }
+
+        /// Model the in-flight-eject gap: the next removal drops the
+        /// `config.disks` entry but leaves the id in `device_tree`.
+        fn apply_remove_device_to_config_only_on_next_remove(&self) {
+            *self.vm_remove_device_applies.lock().unwrap() = true;
+            *self.vm_remove_device_config_only.lock().unwrap() = true;
+        }
+
+        /// Make the `n`th (1-based) `vm.info` request fail with a 500, so a
+        /// pre-check can succeed while the re-inspection is uninspectable.
+        fn fail_vm_info_on_call(&self, n: usize) {
+            *self.vm_info_fail_call.lock().unwrap() = Some(n);
         }
 
         /// Apply this disk to `vm.info` when the next add-disk arrives, even
@@ -12281,6 +13309,13 @@ mod tests {
             self.requests()
                 .iter()
                 .filter(|r| r.starts_with("GET /api/v1/vm.info"))
+                .count()
+        }
+
+        fn remove_device_requests(&self) -> usize {
+            self.requests()
+                .iter()
+                .filter(|r| r.starts_with("PUT /api/v1/vm.remove-device"))
                 .count()
         }
 
