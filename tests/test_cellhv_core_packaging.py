@@ -433,31 +433,39 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn('version_from_release_binary "$INSTALL_CHV_TARBALL_PATH"', source)
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
+            # The release tarball puts the binary under bin/; a local build
+            # tree may have it at the root. Both must be probed.
             good = root / "renamed"
-            good.mkdir()
-            binary = good / "chv-controlplane"
+            (good / "bin").mkdir(parents=True)
+            binary = good / "bin" / "chv-controlplane"
             binary.write_text(
                 "#!/bin/sh\n"
                 "printf 'chv-controlplane 0.4.0-rc.18 (commit deadbeef, build 2026-12-12, channel stable)\\n'\n"
             )
             binary.chmod(0o755)
+            flat = root / "flat"
+            flat.mkdir()
+            (flat / "chv-controlplane").write_text(
+                "#!/bin/sh\nprintf 'chv-controlplane 0.4.0 (commit deadbeef, build 2026-12-12, channel stable)\\n'\n"
+            )
+            (flat / "chv-controlplane").chmod(0o755)
             garbage = root / "garbage"
-            garbage.mkdir()
-            (garbage / "chv-controlplane").write_text(
+            (garbage / "bin").mkdir(parents=True)
+            (garbage / "bin" / "chv-controlplane").write_text(
                 "#!/bin/sh\nprintf 'not a version\\n'\n"
             )
-            (garbage / "chv-controlplane").chmod(0o755)
+            (garbage / "bin" / "chv-controlplane").chmod(0o755)
             empty = root / "empty"
             empty.mkdir()
             script = "set -euo pipefail\n" + helper + "\n"
-            for path in (good, garbage, empty, root / "absent"):
+            for path in (good, flat, garbage, empty, root / "absent"):
                 script += (
                     f"printf '%s\\n' \"$(version_from_release_binary '{path}')\"\n"
                 )
             out = subprocess.run(
                 ["bash", "-c", script], check=True, capture_output=True, text=True
             ).stdout.splitlines()
-        self.assertEqual(out, ["0.4.0-rc.18", "", "", ""])
+        self.assertEqual(out, ["0.4.0-rc.18", "0.4.0", "", "", ""])
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_release_tarball_ships_the_multi_host_role_helpers(self):

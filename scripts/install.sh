@@ -994,14 +994,22 @@ version_from_release_dir() {
 # A release directory that was renamed (custom extract dir, tar
 # --strip-components) no longer carries the version in its name. Ask the
 # shipped control-plane binary instead; it prints
-# `chv-controlplane <version> (commit ...)`. Returns nothing when the
-# directory/binary is absent or the output is not a version, so callers can
-# keep their existing fallback.
+# `chv-controlplane <version> (commit ...)`. The release layout puts it under
+# `bin/`, but a locally built tree may have it at the directory root, so
+# probe both. Returns nothing when the directory/binary is absent or the
+# output is not a version, so callers can keep their existing fallback.
 version_from_release_binary() {
-    local dir="$1" output version
+    local dir="$1" output version binary
     [ -d "$dir" ] || return 0
-    [ -x "$dir/chv-controlplane" ] || return 0
-    output="$(timeout 5 "$dir/chv-controlplane" --version 2>/dev/null)" || return 0
+    binary=""
+    for candidate in "$dir/bin/chv-controlplane" "$dir/chv-controlplane"; do
+        if [ -x "$candidate" ]; then
+            binary="$candidate"
+            break
+        fi
+    done
+    [ -n "$binary" ] || return 0
+    output="$(timeout 5 "$binary" --version 2>/dev/null)" || return 0
     version="$(printf '%s\n' "$output" | awk 'NR == 1 {print $2}')"
     if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$'; then
         printf '%s' "$version"
