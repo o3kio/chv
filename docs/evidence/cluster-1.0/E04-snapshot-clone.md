@@ -12,7 +12,7 @@ mapping were also observed live. Running-VM snapshot, agent restart mid-copy,
 and the 5-node lane were not run; the 3-node lane (snapshot+clone on node1 and
 on node3; node3 artifacts were absent on node1, cross-node attach/denial not
 exercised) was run in §7. A copy that crosses the fixed 30 s stord deadline
-fails (#955).
+fails and leaves a full-size `.part` orphan (#955, #956).
 
 Lab only: nested VMs under one lab hypervisor host, `192.168.122.0/24`
 management network. This is not bare metal and not qualification.
@@ -206,7 +206,7 @@ Does **not** prove (scoped to that original lane):
 - the 3-node lane (not run there; run in §7) or the 5-node concurrent lane;
 - any guest I/O, export/backup (E11), or qualification.
 
-The current not-run coverage for the re-run and 3-node lane is in §7.5.
+The current not-run coverage for the re-run and 3-node lane is in §7.7.
 
 Raw operator logs: `/tmp/opencode/e04-lane2/logs/` on the lab operator host:
 `cp-reinstall.txt`, `cp-post-reinstall.txt`, `create-vm.txt`, `boot-volume.txt`,
@@ -373,12 +373,14 @@ e04snap4b` (raw extract `marker-retention.txt`):
 
 That is the #938 marker rule live: the in-flight marker is retained while the
 execution is non-terminal (including `RetryPending`) and cleared only by the
-terminal outcome. This particular copy failed on the stord deadline (§7.6), not
-on a data error; the marker behaviour is independent of the failure class.
+terminal outcome. This transition was observed on the failing `e04snap4b` copy,
+which hit the stord deadline (§7.6); successful copies were checked only after
+completion (`snapshot_op` NULL, §7.2), not polled while running.
 
-### 7.6 Disk-full and copy-deadline outcomes (#939, #955)
+### 7.6 Disk-full and copy-deadline outcomes (#939, #955, #956)
 
-Two real outcomes were observed while probing the marker:
+Raw extract: `failure-classes.txt` (CP/Core rows, journal line, file and disk
+checks). Two real outcomes were observed while probing the marker:
 
 - **Node1 disk full (#939).** After `e04snap3b` and `e04clone3b` filled the
   30 GB virtual disk (96 %), a third 3.5 GiB snapshot `e04snap3c` failed:
@@ -390,9 +392,13 @@ Two real outcomes were observed while probing the marker:
   accepted `21:12:08.466Z` and cancelled at `21:12:38.671Z` (30.2 s):
   Core `snapshot_volume failed {"code":"RUNTIME_UNAVAILABLE"}`, CP
   `SnapshotVolume-0907ee6c… Failed/RUNTIME_UNAVAILABLE`, agent journal
-  `stord … "Timeout expired"`, no snapshot file. The same 3.5 GiB copy
-  succeeded on node1 at 19.7 s, so this is the fixed 30 s stord per-request
-  deadline, not a data error. Filed as #955.
+  `stord … "Timeout expired"`. There is no finalized snapshot file, but the
+  cancelled copy **leaked a full-size orphan**:
+  `.bd198655…-e04snap4b.img.55920.part` (3,758,096,384 bytes) remains in
+  `/var/lib/chv/storage/localdisk/`. The same 3.5 GiB copy succeeded on node1
+  at 19.7 s, so this is the fixed 30 s stord per-request deadline, not a data
+  error; the deadline path cancels the RPC, reports failure, and does not
+  clean the partial. Filed as #955; the orphan itself is #956.
 
 Neither outcome is a data-integrity result; both are recorded because they
 change what an operator can rely on for larger volumes / E11.
@@ -404,9 +410,10 @@ change what an operator can rely on for larger volumes / E11.
 | A refused snapshot in the unfinished-stop window is `Failed/SNAPSHOT_IN_USE` at the CP, not `Succeeded` (#938; `SnapshotVolume`/`CloneVolume` path) | **lab-observed at `1d9f56a5`** |
 | A terminal snapshot success is `Succeeded` at the CP and byte-identical to the source | **lab-observed** |
 | The same stopped-volume snapshot+clone executes on a second node, with local artifacts; node3 artifacts are absent on node1 (cross-node attach/denial not exercised) | **lab-observed (3-node topology)** |
-| The in-flight `snapshot_op` marker is retained while non-terminal (`RetryPending`) and cleared on the terminal outcome | **lab-observed** |
+| The in-flight `snapshot_op` marker is retained through `RetryPending` and cleared on the terminal row — polled on the failing `e04snap4b` copy; successful copies checked only post-completion | **lab-observed** |
 | ENOSPC on a snapshot copy maps to `RESOURCE_EXHAUSTED` and leaves no partial | **lab-observed (#939)** |
 | A snapshot/clone whose copy exceeds 30 s completes | **no — #955** |
+| A cancelled copy cleans up its temporaries | **no — full-size `.part` orphan, #956** |
 | Running-VM snapshot with the pause window | **not run** |
 | Agent restart mid-copy (`InspectRequired` recovery) | **not run** |
 | Concurrent attach/migration second-writer protection, `ESTALE` | **not run** |
